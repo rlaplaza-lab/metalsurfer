@@ -1005,17 +1005,17 @@ def evaluate_composite_batch(
         build_composite_candidate(slab_atoms, [w.atoms[w.slab_size :] for w in group])
         for group in config_groups
     ]
-    optimized = optimize_adsorbate_slab_batched(
-        composites,
-        slab_atoms,
-        ts_model,
-        config=config,
-        base_slab_for_frozen=base_slab,
-        saturation_reuse=True,
-    )
     valid: list[list[ScreeningResult]] = []
     failures: list[str] = []
     with log_prefix_context(log_prefix):
+        optimized = optimize_adsorbate_slab_batched(
+            composites,
+            slab_atoms,
+            ts_model,
+            config=config,
+            base_slab_for_frozen=base_slab,
+            saturation_reuse=True,
+        )
         for group, opt_atoms in zip(config_groups, optimized, strict=True):
             rewritten, failure = _finalize_relaxed_composite(
                 group,

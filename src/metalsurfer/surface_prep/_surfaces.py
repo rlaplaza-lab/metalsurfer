@@ -1008,7 +1008,7 @@ def substitute_alloy(
                 "Post-relax slab energy: %.4f eV",
                 best_atoms.get_potential_energy(),
             )
-        except OptimizationError:
+        except (OptimizationError, DependencyMissingError):
             raise
         except (RuntimeError, ValueError) as exc:
             raise OptimizationError(f"Alloy slab relaxation failed: {exc}") from exc
@@ -1242,7 +1242,7 @@ def deposit_adatoms(
             )
         relaxed_variants.append(candidate)
 
-    best_energy, best_atoms, _ = _rank_alloy_variants(
+    best_energy, best_atoms, ranking_failure = _rank_alloy_variants(
         relaxed_variants,
         calculator=calculator,
         keep_last_without_calculator=True,
@@ -1250,9 +1250,14 @@ def deposit_adatoms(
     )
 
     if best_atoms is None:
-        raise GeometryValidationError(
-            "Failed to generate any valid adatom-deposited slab"
-        )
+        message = "Failed to generate any valid adatom-deposited slab"
+        if ranking_failure is not None:
+            if isinstance(ranking_failure, (DependencyMissingError, MemoryError)):
+                raise ranking_failure
+            raise GeometryValidationError(
+                f"{message}: {ranking_failure}"
+            ) from ranking_failure
+        raise GeometryValidationError(message)
 
     pct = int(round(coverage_fraction * 100))
     label = f"{adatom_symbol}{pct}"

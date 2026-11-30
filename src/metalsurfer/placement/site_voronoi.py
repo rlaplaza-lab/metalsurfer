@@ -5,7 +5,7 @@ from collections.abc import Iterator, Sequence
 from typing import NamedTuple
 
 import numpy as np
-from scipy.spatial import Delaunay, KDTree, QhullError, Voronoi
+from scipy.spatial import Delaunay, KDTree, Voronoi
 
 from .._utils import cell_has_volume
 from ._constants import (
@@ -193,7 +193,7 @@ def _voronoi_sites(
 
     try:
         vor = Voronoi(extended)
-    except (QhullError, ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError) as exc:
         logger.debug("Voronoi computation failed (%s); returning no vertices", exc)
         return _empty_voronoi_result()
 

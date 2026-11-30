@@ -8,13 +8,12 @@ from typing import Any, Literal, cast
 from .campaign_schema import CampaignDocument
 from .config import AdsorptionConfig
 from .io_results import (
+    _timing_extra_fields,
     save_saturation_results,
     save_single_molecule_results,
     save_summary_results,
     screening_run_result,
     setup_directories,
-    write_run_metadata,
-    write_run_metadata_from_out,
     write_run_settings,
 )
 from .models import (
@@ -63,6 +62,29 @@ def _summarize_molecule(
 CampaignState = dict[str, Any]
 
 
+def _timing_kwargs_from_run_metadata(
+    run_metadata: dict[str, Any],
+    molecules: list[tuple[str, str]] | str,
+) -> dict[str, Any]:
+    """Return timing kwargs for :func:`_write_campaign_run_settings`, or ``{}``."""
+    required_keys = ("n_molecules", "total_configs", "t_ref_s", "t_total_s")
+    if not run_metadata:
+        return {}
+    if not all(key in run_metadata for key in required_keys):
+        logger.warning(
+            "Skipping timing metadata: incomplete run_metadata keys %s",
+            sorted(run_metadata.keys()),
+        )
+        return {}
+    smiles_file = molecules if isinstance(molecules, str) else "<inline-molecules>"
+    return {
+        "smiles_file": smiles_file,
+        "total_configs": int(run_metadata["total_configs"]),
+        "t_ref_s": float(run_metadata["t_ref_s"]),
+        "t_total_s": float(run_metadata["t_total_s"]),
+    }
+
+
 def _write_campaign_run_settings(
     surface_type: str,
     config: AdsorptionConfig,
@@ -71,8 +93,12 @@ def _write_campaign_run_settings(
     mode: Literal["bo", "non_bo"],
     molecule_names: list[str],
     n_configurations: int | None = None,
+    smiles_file: str | None = None,
+    total_configs: int | None = None,
+    t_ref_s: float | None = None,
+    t_total_s: float | None = None,
 ) -> None:
-    """Write shared campaign fields for run settings."""
+    """Write campaign settings (and optional timing) in one metadata RMW."""
     run_info: dict[str, Any] = {
         "campaign": campaign,
         "n_molecules": len(molecule_names),
@@ -80,6 +106,21 @@ def _write_campaign_run_settings(
     }
     if n_configurations is not None:
         run_info["n_configurations"] = n_configurations
+    if (
+        smiles_file is not None
+        and total_configs is not None
+        and t_ref_s is not None
+        and t_total_s is not None
+    ):
+        run_info.update(
+            _timing_extra_fields(
+                smiles_file=smiles_file,
+                n_molecules=len(molecule_names),
+                total_configs=total_configs,
+                t_ref_s=t_ref_s,
+                t_total_s=t_total_s,
+            )
+        )
     write_run_settings(surface_type, config, mode=mode, **run_info)
 
 
@@ -206,12 +247,10 @@ def _run_binding_campaign(
                 mode=mode,
                 molecule_names=[rr.molecule for rr in run_results],
                 n_configurations=total_configurations,
-            )
-            write_run_metadata(
-                surface_type=surface_type,
-                config=config,
                 smiles_file=molecules_source,
-                **run_stats,
+                total_configs=run_stats["total_configs"],
+                t_ref_s=run_stats["t_ref_s"],
+                t_total_s=run_stats["t_total_s"],
             )
         if run_metadata_out is not None:
             run_metadata_out.update(run_stats)
@@ -439,14 +478,8 @@ def _run_saturation_campaign(
                 campaign="saturation",
                 mode=mode,
                 molecule_names=molecule_names,
+                **_timing_kwargs_from_run_metadata(run_metadata, molecules),
             )
-            if run_metadata:
-                write_run_metadata_from_out(
-                    run_metadata,
-                    surface_type=surface_type,
-                    config=config,
-                    molecules=molecules,
-                )
 
         return SaturationCampaignResult(
             mode=mode,

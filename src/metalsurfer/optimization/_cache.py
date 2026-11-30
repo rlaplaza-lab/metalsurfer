@@ -220,91 +220,81 @@ def _get_inflight_autobatcher(
     if config is not None:
         max_memory_padding = config.autobatcher_max_memory_padding
         max_memory_scaler = config.autobatcher_max_memory_scaler
+    dev = getattr(ts_model, "device", None)
+    # Probe-cap is unused once a scaler is known; keep the key stable across
+    # BO batches whose n_systems (and thus max_atoms_to_try) differ.
+    keyed_max_atoms_to_try = (
+        0 if max_memory_scaler is not None else int(max_atoms_to_try)
+    )
+    key = (
+        id(ts_model),
+        _device_key(dev),
+        "n_atoms",
+        float(max_memory_padding),
+        int(max_n_atoms),
+        max_memory_scaler,
+        keyed_max_atoms_to_try,
+    )
+    with _CACHE_LOCK:
+        cached = _AUTOBATCHER_CACHE.get(key)
+        if cached is not None:
+            return cached, key
+        if saturation_reuse:
+            # Indices 0–3,5 only; [4] uses growth window, [6] probe-cap varies
+            # with n_systems and is omitted by design (OOM retry is backstop).
+            matching_candidates: list[tuple[tuple, Any]] = []
+            for cache_key, cache_ab in _AUTOBATCHER_CACHE.items():
+                if (
+                    cache_key[0] == key[0]
+                    and cache_key[1] == key[1]
+                    and cache_key[2] == key[2]
+                    and cache_key[3] == key[3]
+                    and cache_key[5] == key[5]
+                ):
+                    matching_candidates.append((cache_key, cache_ab))
+            matching_candidates.sort(key=lambda item: int(item[0][4]), reverse=True)
+            growth_atoms = SATURATION_AUTOBATCHER_REUSE_GROWTH_ATOMS
+            growth_fraction = SATURATION_AUTOBATCHER_REUSE_GROWTH_FRACTION
+            if config is not None:
+                growth_atoms = config.saturation_autobatcher_reuse_growth_atoms
+                growth_fraction = config.saturation_autobatcher_reuse_growth_fraction
+            for cache_key, cache_ab in matching_candidates:
+                cached_max_atoms = int(cache_key[4])
+                allowed_growth = max(
+                    growth_atoms,
+                    round(cached_max_atoms * growth_fraction),
+                )
+                if (
+                    cached_max_atoms
+                    < max_n_atoms
+                    <= (cached_max_atoms + allowed_growth)
+                ):
+                    logger.debug(
+                        "Reusing saturation autobatcher from max_n_atoms=%d for %d "
+                        "(allowed_growth=%d) to skip memory re-estimation",
+                        cached_max_atoms,
+                        max_n_atoms,
+                        allowed_growth,
+                    )
+                    # Re-key under the requested size: end-of-call eviction
+                    # removes entries with ``key[4] < max_n_atoms``, so
+                    # returning the old key would let the finally block in
+                    # optimize_adsorbate_slab_batched evict the just-reused
+                    # batcher and force a fresh probe every step.
+                    del _AUTOBATCHER_CACHE[cache_key]
+                    _AUTOBATCHER_CACHE[key] = cache_ab
+                    return cache_ab, key
+    kwargs: dict = {
+        "memory_scales_with": "n_atoms",
+        "max_memory_padding": max_memory_padding,
+        "max_atoms_to_try": max_atoms_to_try,
+    }
+    if max_memory_scaler is not None:
+        kwargs["max_memory_scaler"] = max_memory_scaler
+    # Constructed outside the lock: without a scaler, first load_states can
+    # GPU-probe, which must not block other threads' cache lookups.
     try:
-        dev = getattr(ts_model, "device", None)
-        # Probe-cap is unused once a scaler is known; keep the key stable across
-        # BO batches whose n_systems (and thus max_atoms_to_try) differ.
-        keyed_max_atoms_to_try = (
-            0 if max_memory_scaler is not None else int(max_atoms_to_try)
-        )
-        key = (
-            id(ts_model),
-            _device_key(dev),
-            "n_atoms",
-            float(max_memory_padding),
-            int(max_n_atoms),
-            max_memory_scaler,
-            keyed_max_atoms_to_try,
-        )
-        with _CACHE_LOCK:
-            cached = _AUTOBATCHER_CACHE.get(key)
-            if cached is not None:
-                return cached, key
-            if saturation_reuse:
-                # Indices 0–3,5 only; [4] uses growth window, [6] probe-cap varies
-                # with n_systems and is omitted by design (OOM retry is backstop).
-                matching_candidates: list[tuple[tuple, Any]] = []
-                for cache_key, cache_ab in _AUTOBATCHER_CACHE.items():
-                    if (
-                        cache_key[0] == key[0]
-                        and cache_key[1] == key[1]
-                        and cache_key[2] == key[2]
-                        and cache_key[3] == key[3]
-                        and cache_key[5] == key[5]
-                    ):
-                        matching_candidates.append((cache_key, cache_ab))
-                matching_candidates.sort(key=lambda item: int(item[0][4]), reverse=True)
-                growth_atoms = SATURATION_AUTOBATCHER_REUSE_GROWTH_ATOMS
-                growth_fraction = SATURATION_AUTOBATCHER_REUSE_GROWTH_FRACTION
-                if config is not None:
-                    growth_atoms = config.saturation_autobatcher_reuse_growth_atoms
-                    growth_fraction = (
-                        config.saturation_autobatcher_reuse_growth_fraction
-                    )
-                for cache_key, cache_ab in matching_candidates:
-                    cached_max_atoms = int(cache_key[4])
-                    allowed_growth = max(
-                        growth_atoms,
-                        round(cached_max_atoms * growth_fraction),
-                    )
-                    if (
-                        cached_max_atoms
-                        < max_n_atoms
-                        <= (cached_max_atoms + allowed_growth)
-                    ):
-                        logger.debug(
-                            "Reusing saturation autobatcher from max_n_atoms=%d for %d "
-                            "(allowed_growth=%d) to skip memory re-estimation",
-                            cached_max_atoms,
-                            max_n_atoms,
-                            allowed_growth,
-                        )
-                        # Re-key under the requested size: end-of-call eviction
-                        # removes entries with ``key[4] < max_n_atoms``, so
-                        # returning the old key would let the finally block in
-                        # optimize_adsorbate_slab_batched evict the just-reused
-                        # batcher and force a fresh probe every step.
-                        del _AUTOBATCHER_CACHE[cache_key]
-                        _AUTOBATCHER_CACHE[key] = cache_ab
-                        return cache_ab, key
-        kwargs: dict = {
-            "memory_scales_with": "n_atoms",
-            "max_memory_padding": max_memory_padding,
-            "max_atoms_to_try": max_atoms_to_try,
-        }
-        if max_memory_scaler is not None:
-            kwargs["max_memory_scaler"] = max_memory_scaler
-        # Constructed outside the lock: without a scaler, first load_states can
-        # GPU-probe, which must not block other threads' cache lookups.
         ab: Any = _deps.InFlightAutoBatcher(ts_model, **kwargs)
-        with _CACHE_LOCK:
-            # A concurrent caller may have inserted the same key meanwhile; prefer
-            # the already-published instance so all threads share one batcher.
-            existing = _AUTOBATCHER_CACHE.get(key)
-            if existing is not None:
-                return existing, key
-            _AUTOBATCHER_CACHE[key] = ab
-        return ab, key
     except DependencyMissingError:
         raise
     except RuntimeError as exc:
@@ -314,3 +304,11 @@ def _get_inflight_autobatcher(
             exc,
         )
         return None, None
+    with _CACHE_LOCK:
+        # A concurrent caller may have inserted the same key meanwhile; prefer
+        # the already-published instance so all threads share one batcher.
+        existing = _AUTOBATCHER_CACHE.get(key)
+        if existing is not None:
+            return existing, key
+        _AUTOBATCHER_CACHE[key] = ab
+    return ab, key

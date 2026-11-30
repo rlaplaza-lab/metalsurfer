@@ -274,7 +274,10 @@ def _get_unified_sites_with_plugin_vertices(
     if sites or not auto_widen:
         return sites, plugin_vertices
 
-    assert material_type is not None
+    if material_type is None:
+        raise ValueError(
+            "material_type is required when auto-widening the site distance window"
+        )
     plugin = resolve_site_generator(site_generator, material_type)
     if not plugin.widens_distance_window:
         return sites, plugin_vertices

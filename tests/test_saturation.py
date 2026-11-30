@@ -269,7 +269,7 @@ def test_load_molecules_skip_saturation_file_plural_opaque_label(workdir):
     assert status == "ok"
 
 
-def test_load_molecules_skip_saturation_file_prefers_plural_column(workdir):
+def test_load_molecules_skip_saturation_file_unions_key_columns(workdir):
     csv_path = workdir / "smiles.csv"
     csv_path.write_text("O,water_CO2\nO,water\nCCO,ethanol\n")
     results_dir = workdir / "results_manual"
@@ -285,8 +285,8 @@ def test_load_molecules_skip_saturation_file_prefers_plural_column(workdir):
         surface_type="manual",
     )
 
-    assert molecules == ["water", "ethanol"]
-    assert smiles == ["O", "CCO"]
+    assert molecules == ["ethanol"]
+    assert smiles == ["CCO"]
     assert status == "ok"
 
 

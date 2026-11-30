@@ -26,7 +26,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.sparse.csgraph import connected_components
 
 from ._logging import warn_once
-from ._messages import SKIP_DESORPTION_CHECK_WARNING, SKIP_TOPOLOGY_CHECK_WARNING
+from ._messages import SKIP_TOPOLOGY_CHECK_WARNING, warn_skip_desorption_check
 from ._numeric_defaults import BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM
 from ._rdkit import Chem, require_rdkit_chem
 from ._utils import cell_has_volume
@@ -831,7 +831,7 @@ def _run_filter_phase(
             for reason, pids in sorted(reasons.items(), key=lambda item: -len(item[1])):
                 example = pids[0]
                 logger.info(
-                    "  %s reason (%d): %s  [example placement_id=%s]",
+                    "%s reason (%d): %s  [example placement_id=%s]",
                     name.lower(),
                     len(pids),
                     reason,
@@ -891,11 +891,7 @@ def filter_results(
             SKIP_TOPOLOGY_CHECK_WARNING,
         )
     if config.skip_desorption_check:
-        warn_once(
-            logger,
-            "config.skip_desorption_check",
-            SKIP_DESORPTION_CHECK_WARNING,
-        )
+        warn_skip_desorption_check(logger)
 
     if not config.skip_topology_check:
         prefix = len(slab)

@@ -3,6 +3,7 @@
 import errno
 import json
 import logging
+import os
 import warnings
 from unittest.mock import patch
 
@@ -15,9 +16,37 @@ from metalsurfer.io_results import (
     _merge_preserving_existing_molecules,
     _write_clean_xyz,
     _write_run_metadata_file,
+    _write_saturation_csv_bundle,
     _write_saturation_step_xyz,
     _write_site_overlay_xyz,
 )
+from metalsurfer.result_paths import SATURATION_SUMMARY_CSV
+
+
+def test_empty_saturation_summary_rows_do_not_truncate_existing_csv(tmp_path):
+    """Empty summary_rows must not wipe saturation_summary.csv (skip_existing DB)."""
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    path = results_dir / SATURATION_SUMMARY_CSV
+    prior = pd.DataFrame(
+        [
+            {"molecules": "water", "n": 1},
+            {"molecules": "ethanol", "n": 2},
+        ]
+    )
+    prior.to_csv(path, index=False)
+
+    _write_saturation_csv_bundle(
+        str(results_dir),
+        detail_rows=[],
+        placement_rows=[],
+        summary_rows=[],
+        save_all=False,
+    )
+
+    surviving = pd.read_csv(path)
+    assert set(surviving["molecules"]) == {"water", "ethanol"}
+    assert surviving["n"].tolist() == [1, 2]
 
 
 def test_merge_preserves_molecules_absent_from_the_new_run(tmp_path):
@@ -199,6 +228,35 @@ def test_write_saturation_step_xyz_link_falls_back_on_exdev(tmp_path):
 
     assert (mol_dir / "step_001_best_slab.xyz").exists()
     assert (mol_dir / "step_001_Eads_-1.0000.xyz").exists()
+
+
+def test_write_saturation_step_xyz_replace_keeps_energy_path_visible(tmp_path):
+    """Replacing an existing energy-tagged XYZ must not unlink before the new link."""
+    from .conftest import make_screening_result
+
+    slab = fcc111("Cu", size=(2, 2, 2), a=3.6, vacuum=5.0)
+    best = make_screening_result(
+        atoms=slab, energy_adsorption=-1.0, slab_size=len(slab)
+    )
+    mol_dir = tmp_path / "mol"
+    mol_dir.mkdir()
+    energy_path = mol_dir / "step_001_Eads_-1.0000.xyz"
+    energy_path.write_text("stale\n")
+
+    seen_missing = False
+    real_replace = os.replace
+
+    def _tracking_replace(src, dst):
+        nonlocal seen_missing
+        if str(dst) == str(energy_path) and not energy_path.exists():
+            seen_missing = True
+        return real_replace(src, dst)
+
+    with patch("metalsurfer.io_results.os.replace", side_effect=_tracking_replace):
+        _write_saturation_step_xyz(best, str(mol_dir), step=1)
+
+    assert energy_path.exists()
+    assert not seen_missing
 
 
 def test_write_saturation_step_xyz_link_reraises_unexpected_oserror(tmp_path):

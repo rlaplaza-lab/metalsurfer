@@ -11,8 +11,10 @@ import pandas as pd
 from ase import Atoms
 from sklearn.preprocessing import StandardScaler
 
+from .._logging import log_context
 from ..config import (
     AdsorptionConfig,
+    require_resolved_bo_batch_fields,
     require_transfer_capable_surrogate,
     resolved_bo_eval_budget,
 )
@@ -484,9 +486,10 @@ def run_bo_acquisition_loop(
     stream (joint companion assembly). Pass a precomputed *sigma_scale* when
     occupancy inflation is fixed for the screening call.
     """
-    if config.bo.initial_random is None or config.bo.batch_size is None:
-        raise ValueError("bo.initial_random and bo.batch_size required for acquisition")
-    bo_eval_budget = resolved_bo_eval_budget(config)
+    initial_random, bo_batch_size = require_resolved_bo_batch_fields(
+        config, context="acquisition"
+    )
+    bo_eval_budget = initial_random + config.bo.total_batches * bo_batch_size
     n_slab = len(slab_atoms)
     if rng is None:
         rng = bo_exploration_rng(config.seed, n_slab, molecule=molecule_name)
@@ -496,7 +499,7 @@ def run_bo_acquisition_loop(
             0, 2**31 - 1
         )
     )
-    n_initial = min(config.bo.initial_random, n_pool)
+    n_initial = min(initial_random, n_pool)
     initial_positions = select_initial_bo_indices(
         candidate_features,
         n_initial,
@@ -517,7 +520,7 @@ def run_bo_acquisition_loop(
         if room <= 0:
             break
         if state.n_independent_trials < 3:
-            n_extra = min(config.bo.batch_size, len(unevaluated), room)
+            n_extra = min(bo_batch_size, len(unevaluated), room)
             next_positions = rng.choice(
                 unevaluated, size=n_extra, replace=False
             ).tolist()
@@ -529,7 +532,7 @@ def run_bo_acquisition_loop(
                 state=transfer_state,
                 config=config,
             )
-            batch_size = min(config.bo.batch_size, len(unevaluated), room)
+            batch_size = min(bo_batch_size, len(unevaluated), room)
             acquisition = config.bo.acquisition
             f_best = state.best_energy if np.isfinite(state.best_energy) else None
             if acquisition in ("ei", "pi") and f_best is None:
@@ -634,255 +637,368 @@ def process_molecule_bayesian(
     debug_sites_step
         Saturation step index for ``debug_write_sites`` filenames (optional).
     """
-    failure_summary: FailureSummary | None = None
-    transfer_info = BOTransferInfo()
-    bo_memory: BOStepMemory | None = None
+    with log_context(
+        molecule=molecule_name,
+        surface_type=surface_type,
+        seed=config.seed,
+    ):
+        failure_summary: FailureSummary | None = None
+        transfer_info = BOTransferInfo()
+        bo_memory: BOStepMemory | None = None
 
-    def _outcome(results: list[ScreeningResult]) -> MoleculeScreenOutcome:
-        return MoleculeScreenOutcome(
-            results=results,
-            failure_summary=failure_summary,
-            bo_memory=bo_memory,
-            transfer_info=transfer_info,
+        def _outcome(results: list[ScreeningResult]) -> MoleculeScreenOutcome:
+            return MoleculeScreenOutcome(
+                results=results,
+                failure_summary=failure_summary,
+                bo_memory=bo_memory,
+                transfer_info=transfer_info,
+            )
+
+        def _bail_outcome(summary: FailureSummary) -> MoleculeScreenOutcome:
+            nonlocal failure_summary
+            failure_summary = summary
+            return _outcome([])
+
+        ctx, early_failure, reference_smiles = _prepare_molecule_screening(
+            ScreeningPrepareRequest(
+                smiles=smiles,
+                molecule_name=molecule_name,
+                slab=slab,
+                calculator=calculator,
+                reference_energies=reference_energies,
+                ts_model=ts_model,
+                config=config,
+                base_slab_for_frozen=base_slab_for_frozen,
+                slab_energy_override=slab_energy_override,
+                symmetry_broken=symmetry_broken,
+                bo_enabled=True,
+                conformers=conformers,
+                conformer_energies=conformer_energies,
+                skip_workload_autotune=skip_workload_autotune,
+                site_context=site_context,
+                surface_type=surface_type,
+                debug_sites_step=debug_sites_step,
+                reference_smiles=reference_smiles,
+            )
         )
+        if ctx is None:
+            if early_failure is None:
+                raise RuntimeError(
+                    "BO screening returned no context and no early failure"
+                )
+            return _bail_outcome(early_failure)
 
-    def _bail_outcome(summary: FailureSummary) -> MoleculeScreenOutcome:
-        nonlocal failure_summary
-        failure_summary = summary
-        return _outcome([])
+        slab = ctx.slab
+        slab_for_sites = ctx.slab_for_sites
+        effective_base_slab_for_frozen = ctx.effective_base_slab_for_frozen
+        conformers = ctx.conformers
+        conformer_energies = ctx.conformer_energies
+        site_context = ctx.site_context
+        config = ctx.config
+        E_slab = ctx.E_slab
+        E_mol = ctx.E_mol
 
-    ctx, early_failure, reference_smiles = _prepare_molecule_screening(
-        ScreeningPrepareRequest(
+        require_resolved_bo_batch_fields(config, context="Bayesian screening")
+        require_num_placements(config, "for Bayesian screening")
+        bo_eval_budget = resolved_bo_eval_budget(config)
+
+        stage = _prepare_bo_pool_stage(
+            conformers=conformers,
+            slab=slab,
+            slab_for_sites=slab_for_sites,
+            config=config,
             smiles=smiles,
             molecule_name=molecule_name,
-            slab=slab,
-            calculator=calculator,
-            reference_energies=reference_energies,
-            ts_model=ts_model,
-            config=config,
-            base_slab_for_frozen=base_slab_for_frozen,
-            slab_energy_override=slab_energy_override,
-            symmetry_broken=symmetry_broken,
-            bo_enabled=True,
-            conformers=conformers,
-            conformer_energies=conformer_energies,
-            skip_workload_autotune=skip_workload_autotune,
-            site_context=site_context,
             surface_type=surface_type,
-            debug_sites_step=debug_sites_step,
-            reference_smiles=reference_smiles,
-        )
-    )
-    if ctx is None:
-        if early_failure is None:
-            raise RuntimeError("BO screening returned no context and no early failure")
-        return _bail_outcome(early_failure)
-
-    slab = ctx.slab
-    slab_for_sites = ctx.slab_for_sites
-    effective_base_slab_for_frozen = ctx.effective_base_slab_for_frozen
-    conformers = ctx.conformers
-    conformer_energies = ctx.conformer_energies
-    site_context = ctx.site_context
-    config = ctx.config
-    E_slab = ctx.E_slab
-    E_mol = ctx.E_mol
-
-    if config.bo.initial_random is None:
-        raise ValueError("config.bo.initial_random must be set for Bayesian screening")
-    if config.bo.batch_size is None:
-        raise ValueError("config.bo.batch_size must be set for Bayesian screening")
-    require_num_placements(config, "for Bayesian screening")
-    bo_eval_budget = resolved_bo_eval_budget(config)
-
-    stage = _prepare_bo_pool_stage(
-        conformers=conformers,
-        slab=slab,
-        slab_for_sites=slab_for_sites,
-        config=config,
-        smiles=smiles,
-        molecule_name=molecule_name,
-        surface_type=surface_type,
-        site_context=site_context,
-        conformer_energies=conformer_energies,
-        pool_prep_fn=prepare_bo_pool,
-    )
-    max_enumerated_specs = stage.max_enumerated_specs
-    grid_info = stage.grid_info
-    if stage.pool is None:
-        if stage.capacity_exhausted or stage.n_candidate_specs == 0:
-            if stage.capacity_exhausted:
-                logger.warning(
-                    "No enumerated placement capacity for BO (max_enumerated_specs=%d)",
-                    max_enumerated_specs,
-                )
-            else:
-                logger.warning("No candidate specs generated for BO")
-            return _bail_outcome(
-                BOPlacementFailure(n_candidate_specs=0, n_valid_pool=0)
-            )
-        logger.warning("BO: no specs produced valid placements; aborting")
-        return _bail_outcome(
-            BOPlacementFailure(
-                n_candidate_specs=stage.n_candidate_specs,
-                n_valid_pool=0,
-            )
-        )
-
-    pool = stage.pool
-    all_specs = pool.all_specs
-    candidate_features = pool.candidate_features
-    valid_spec_indices = pool.valid_spec_indices
-    scaled_candidate_features = pool.scaled_candidate_features
-    materialization_cache = pool.materialization_cache
-    pid_to_pool_position = pool.pid_to_pool_position
-    sigma_scale = pool.sigma_scale
-
-    logger.info(
-        "BO: %d/%d candidate specs, batches=%d (initial=%d, batch=%d, eval_budget=%d, kappa=%.2f)",
-        len(all_specs),
-        max_enumerated_specs,
-        config.bo.total_batches,
-        config.bo.initial_random,
-        config.bo.batch_size,
-        bo_eval_budget,
-        config.bo.ucb_kappa,
-    )
-    if grid_info is not None:
-        log_site_sample(grid_info, bo_eval_budget)
-
-    surface_prefix_atoms = len(slab_for_sites)
-    all_results: list[ScreeningResult] = []
-    # Maps placement_id → index in observed_* for valid batch hits so a later
-    # filter rejection can replace (not double-append) the y label.
-    observed_result_index_by_pid: dict[int, int] = {}
-    bo_failure_events: list[PlacementFailureEvent] = []
-    transfer_state = _TransferRoundState()
-    acq_state = _BOAcquisitionState()
-
-    def _flush_bo_outputs() -> None:
-        nonlocal bo_memory, transfer_info
-        bo_memory, transfer_info = _pack_bo_outputs(acq_state, transfer_state)
-
-    def _failure_penalty(stage: str, reason: str) -> float:
-        overrides = config.bo.failure_penalty_overrides
-        if reason in overrides:
-            return float(overrides[reason])
-        if stage in overrides:
-            return float(overrides[stage])
-        return float(config.bo.failure_penalty_default)
-
-    def _recompute_best_from_observations() -> None:
-        acq_state.best_energy = float("inf")
-        acq_state.best_X_row = None
-        for features, y in zip(
-            acq_state.observed_X_rows, acq_state.observed_y, strict=True
-        ):
-            if y < acq_state.best_energy:
-                acq_state.best_energy = float(y)
-                acq_state.best_X_row = dict(features)
-
-    def _append_penalty_observation(
-        record,
-        stage: str,
-        reason: str,
-        *,
-        replace_pid: int | None = None,
-    ) -> None:
-        """Record a failure penalty; optionally replace a prior valid label.
-
-        When *replace_pid* matches a previously appended valid observation,
-        overwrite that row instead of appending a second contradictory y for
-        the same features (post-filter rejects of otherwise-valid poses).
-        """
-        penalty = _failure_penalty(stage, reason)
-        record.converged = False
-        record.failure_stage = stage
-        record.failure_reason = reason
-        record.is_penalty_label = True
-        record.label_source = "bo_failure_penalty"
-        record.energy_adsorption = penalty
-        features = extract_features(record)
-        idx = (
-            observed_result_index_by_pid.get(replace_pid)
-            if replace_pid is not None
-            else None
-        )
-        if idx is not None:
-            acq_state.observed_X_rows[idx] = features
-            acq_state.observed_y[idx] = penalty
-            if replace_pid is not None:
-                observed_result_index_by_pid.pop(replace_pid, None)
-            _recompute_best_from_observations()
-        else:
-            acq_state.observed_X_rows.append(features)
-            acq_state.observed_y.append(penalty)
-            acq_state.n_independent_trials += 1
-
-    def _run_batch(pool_positions: list[int]) -> None:
-        batch_specs = [all_specs[valid_spec_indices[p]] for p in pool_positions]
-
-        batch_results, batch_failures = _evaluate_placement_batch(
-            batch_specs,
-            conformers,
-            slab,
-            calculator,
-            ts_model,
-            config,
-            smiles,
-            E_slab,
-            E_mol,
-            molecule_name,
             site_context=site_context,
-            base_slab_for_frozen=effective_base_slab_for_frozen,
-            slab_for_sites=slab_for_sites,
-            materialization_cache=materialization_cache,
-            saturation_reuse=saturation_reuse,
-            surface_prefix_atoms=surface_prefix_atoms,
-            capacity=max_enumerated_specs,
+            conformer_energies=conformer_energies,
+            pool_prep_fn=prepare_bo_pool,
+        )
+        max_enumerated_specs = stage.max_enumerated_specs
+        grid_info = stage.grid_info
+        if stage.pool is None:
+            if stage.capacity_exhausted or stage.n_candidate_specs == 0:
+                if stage.capacity_exhausted:
+                    logger.warning(
+                        "No enumerated placement capacity for BO (max_enumerated_specs=%d)",
+                        max_enumerated_specs,
+                    )
+                else:
+                    logger.warning("No candidate specs generated for BO")
+                return _bail_outcome(
+                    BOPlacementFailure(n_candidate_specs=0, n_valid_pool=0)
+                )
+            logger.warning("BO: no specs produced valid placements; aborting")
+            return _bail_outcome(
+                BOPlacementFailure(
+                    n_candidate_specs=stage.n_candidate_specs,
+                    n_valid_pool=0,
+                )
+            )
+
+        pool = stage.pool
+        all_specs = pool.all_specs
+        candidate_features = pool.candidate_features
+        valid_spec_indices = pool.valid_spec_indices
+        scaled_candidate_features = pool.scaled_candidate_features
+        materialization_cache = pool.materialization_cache
+        pid_to_pool_position = pool.pid_to_pool_position
+        sigma_scale = pool.sigma_scale
+
+        logger.info(
+            "BO: %d/%d candidate specs, batches=%d (initial=%d, batch=%d, eval_budget=%d, kappa=%.2f)",
+            len(all_specs),
+            max_enumerated_specs,
+            config.bo.total_batches,
+            config.bo.initial_random,
+            config.bo.batch_size,
+            bo_eval_budget,
+            config.bo.ucb_kappa,
+        )
+        if grid_info is not None:
+            log_site_sample(grid_info, bo_eval_budget)
+
+        surface_prefix_atoms = len(slab_for_sites)
+        all_results: list[ScreeningResult] = []
+        # Maps placement_id → index in observed_* for valid batch hits so a later
+        # filter rejection can replace (not double-append) the y label.
+        observed_result_index_by_pid: dict[int, int] = {}
+        bo_failure_events: list[PlacementFailureEvent] = []
+        transfer_state = _TransferRoundState()
+        acq_state = _BOAcquisitionState()
+
+        def _flush_bo_outputs() -> None:
+            nonlocal bo_memory, transfer_info
+            bo_memory, transfer_info = _pack_bo_outputs(acq_state, transfer_state)
+
+        def _failure_penalty(stage: str, reason: str) -> float:
+            overrides = config.bo.failure_penalty_overrides
+            if reason in overrides:
+                return float(overrides[reason])
+            if stage in overrides:
+                return float(overrides[stage])
+            return float(config.bo.failure_penalty_default)
+
+        def _recompute_best_from_observations() -> None:
+            acq_state.best_energy = float("inf")
+            acq_state.best_X_row = None
+            for features, y in zip(
+                acq_state.observed_X_rows, acq_state.observed_y, strict=True
+            ):
+                if y < acq_state.best_energy:
+                    acq_state.best_energy = float(y)
+                    acq_state.best_X_row = dict(features)
+
+        def _append_penalty_observation(
+            record,
+            stage: str,
+            reason: str,
+            *,
+            replace_pid: int | None = None,
+        ) -> None:
+            """Record a failure penalty; optionally replace a prior valid label.
+
+            When *replace_pid* matches a previously appended valid observation,
+            overwrite that row instead of appending a second contradictory y for
+            the same features (post-filter rejects of otherwise-valid poses).
+            """
+            penalty = _failure_penalty(stage, reason)
+            record.converged = False
+            record.failure_stage = stage
+            record.failure_reason = reason
+            record.is_penalty_label = True
+            record.label_source = "bo_failure_penalty"
+            record.energy_adsorption = penalty
+            features = extract_features(record)
+            idx = (
+                observed_result_index_by_pid.get(replace_pid)
+                if replace_pid is not None
+                else None
+            )
+            if idx is not None:
+                acq_state.observed_X_rows[idx] = features
+                acq_state.observed_y[idx] = penalty
+                if replace_pid is not None:
+                    observed_result_index_by_pid.pop(replace_pid, None)
+                _recompute_best_from_observations()
+            else:
+                acq_state.observed_X_rows.append(features)
+                acq_state.observed_y.append(penalty)
+                acq_state.n_independent_trials += 1
+
+        def _run_batch(pool_positions: list[int]) -> None:
+            batch_specs = [all_specs[valid_spec_indices[p]] for p in pool_positions]
+
+            batch_results, batch_failures = _evaluate_placement_batch(
+                batch_specs,
+                conformers,
+                slab,
+                calculator,
+                ts_model,
+                config,
+                smiles,
+                E_slab,
+                E_mol,
+                molecule_name,
+                site_context=site_context,
+                base_slab_for_frozen=effective_base_slab_for_frozen,
+                slab_for_sites=slab_for_sites,
+                materialization_cache=materialization_cache,
+                saturation_reuse=saturation_reuse,
+                surface_prefix_atoms=surface_prefix_atoms,
+                capacity=max_enumerated_specs,
+            )
+
+            acq_state.evaluated.update(pool_positions)
+            acq_state.total_evaluated += len(pool_positions)
+            all_results.extend(batch_results)
+            bo_failure_events.extend(batch_failures)
+
+            for r in batch_results:
+                pool_pos = pid_to_pool_position.get(r.placement_id)
+                features: dict[str, float]
+                if pool_pos is not None:
+                    features = {
+                        str(k): float(v)
+                        for k, v in candidate_features.iloc[pool_pos].to_dict().items()
+                    }
+                else:
+                    record = PlacementRecord.from_descriptor(
+                        r.placement_descriptor,
+                        molecule=molecule_name,
+                        smiles=smiles,
+                        surface_id=surface_type,
+                        config=config,
+                        material_type=slab.material_type,
+                    )
+                    features = extract_features(record)
+                observed_result_index_by_pid[r.placement_id] = len(
+                    acq_state.observed_X_rows
+                )
+                acq_state.observed_X_rows.append(features)
+                acq_state.observed_y.append(r.energy_adsorption)
+                acq_state.n_independent_trials += 1
+                if r.energy_adsorption < acq_state.best_energy:
+                    acq_state.best_energy = r.energy_adsorption
+                    acq_state.best_X_row = dict(features)
+
+            if config.bo.include_failure_negatives:
+                for event in batch_failures:
+                    pool_pos = pid_to_pool_position.get(event.placement_id)
+                    if pool_pos is None:
+                        continue
+                    spec = all_specs[valid_spec_indices[pool_pos]]
+                    record = (
+                        PlacementRecord.from_descriptor(
+                            event.descriptor,
+                            molecule=molecule_name,
+                            smiles=smiles,
+                            surface_id=surface_type,
+                            config=config,
+                            material_type=slab.material_type,
+                        )
+                        if event.descriptor is not None
+                        else PlacementRecord.from_spec(
+                            spec,
+                            molecule=molecule_name,
+                            smiles=smiles,
+                            surface_id=surface_type,
+                            config=config,
+                            material_type=slab.material_type,
+                        )
+                    )
+                    _append_penalty_observation(record, event.stage, event.reason)
+
+            if batch_results:
+                batch_best = min(r.energy_adsorption for r in batch_results)
+                logger.info(
+                    "BO batch: %d evaluated, %d valid, %d failed, batch_best=%.4f, overall_best=%.4f",
+                    len(pool_positions),
+                    len(batch_results),
+                    len(batch_failures),
+                    batch_best,
+                    acq_state.best_energy,
+                )
+            else:
+                logger.info(
+                    "BO batch: %d evaluated, 0 valid results, %d failed",
+                    len(pool_positions),
+                    len(batch_failures),
+                )
+
+        batches_run = run_bo_acquisition_loop(
+            config=config,
+            candidate_features=candidate_features,
+            scaled_candidate_features=scaled_candidate_features,
+            n_pool=len(valid_spec_indices),
+            molecule_name=molecule_name,
+            slab_atoms=slab.atoms,
+            bo_step_memory_in=bo_step_memory_in,
+            transfer_state=transfer_state,
+            state=acq_state,
+            evaluate_batch=_run_batch,
+            sigma_scale=sigma_scale,
+            log_acquisition_fallback=True,
+            log_empty_selection=True,
         )
 
-        acq_state.evaluated.update(pool_positions)
-        acq_state.total_evaluated += len(pool_positions)
-        all_results.extend(batch_results)
-        bo_failure_events.extend(batch_failures)
+        logger.info(
+            "BO complete: %d total evaluated (%d acquisition batches), %d valid results, best E_ads=%.4f eV",
+            acq_state.total_evaluated,
+            batches_run,
+            len(all_results),
+            acq_state.best_energy
+            if np.isfinite(acq_state.best_energy)
+            else float("nan"),
+        )
+        _summarize_failure_events(
+            bo_failure_events, label=f"{molecule_name} BO evaluation"
+        )
 
-        for r in batch_results:
-            pool_pos = pid_to_pool_position.get(r.placement_id)
-            features: dict[str, float]
-            if pool_pos is not None:
-                features = {
-                    str(k): float(v)
-                    for k, v in candidate_features.iloc[pool_pos].to_dict().items()
-                }
-            else:
-                record = PlacementRecord.from_descriptor(
-                    r.placement_descriptor,
-                    molecule=molecule_name,
-                    smiles=smiles,
-                    surface_id=surface_type,
-                    config=config,
-                    material_type=slab.material_type,
+        if not all_results:
+            _flush_bo_outputs()
+            return _bail_outcome(
+                BOValidationFailure(
+                    n_candidate_specs=len(all_specs),
+                    n_valid_pool=len(valid_spec_indices),
+                    n_evaluated=acq_state.total_evaluated,
+                    n_valid_results=0,
                 )
-                features = extract_features(record)
-            observed_result_index_by_pid[r.placement_id] = len(
-                acq_state.observed_X_rows
             )
-            acq_state.observed_X_rows.append(features)
-            acq_state.observed_y.append(r.energy_adsorption)
-            acq_state.n_independent_trials += 1
-            if r.energy_adsorption < acq_state.best_energy:
-                acq_state.best_energy = r.energy_adsorption
-                acq_state.best_X_row = dict(features)
 
-        if config.bo.include_failure_negatives:
-            for event in batch_failures:
-                pool_pos = pid_to_pool_position.get(event.placement_id)
-                if pool_pos is None:
-                    continue
-                spec = all_specs[valid_spec_indices[pool_pos]]
-                record = (
-                    PlacementRecord.from_descriptor(
+        # BO also builds failure-penalty negatives for rejected non-duplicates.
+        filtered, _, filter_failure, bo_duplicate_results = _finalize_screen_results(
+            all_results,
+            slab_atoms=slab.atoms,
+            reference_smiles=reference_smiles,
+            config=config,
+            material_type=slab.material_type,
+            surface_prefix_atoms=surface_prefix_atoms,
+        )
+        duplicate_result_ids = {id(result) for result in bo_duplicate_results}
+        kept_result_ids = {id(result) for result in filtered}
+        rejected_after_filter = [r for r in all_results if id(r) not in kept_result_ids]
+        rejected_non_duplicate = [
+            r for r in rejected_after_filter if id(r) not in duplicate_result_ids
+        ]
+        if rejected_non_duplicate:
+            filter_failures = [
+                PlacementFailureEvent(
+                    placement_id=r.placement_id,
+                    stage="filter",
+                    reason="filtered_out_postprocessing",
+                    descriptor=r.placement_descriptor,
+                )
+                for r in rejected_non_duplicate
+            ]
+            _summarize_failure_events(
+                filter_failures, label=f"{molecule_name} BO post-filter"
+            )
+            if config.bo.include_failure_negatives:
+                for event in filter_failures:
+                    if event.descriptor is None:
+                        continue
+                    record = PlacementRecord.from_descriptor(
                         event.descriptor,
                         molecule=molecule_name,
                         smiles=smiles,
@@ -890,135 +1006,30 @@ def process_molecule_bayesian(
                         config=config,
                         material_type=slab.material_type,
                     )
-                    if event.descriptor is not None
-                    else PlacementRecord.from_spec(
-                        spec,
-                        molecule=molecule_name,
-                        smiles=smiles,
-                        surface_id=surface_type,
-                        config=config,
-                        material_type=slab.material_type,
+                    _append_penalty_observation(
+                        record,
+                        event.stage,
+                        event.reason,
+                        replace_pid=event.placement_id,
                     )
-                )
-                _append_penalty_observation(record, event.stage, event.reason)
 
-        if batch_results:
-            batch_best = min(r.energy_adsorption for r in batch_results)
-            logger.info(
-                "BO batch: %d evaluated, %d valid, %d failed, batch_best=%.4f, overall_best=%.4f",
-                len(pool_positions),
-                len(batch_results),
-                len(batch_failures),
-                batch_best,
-                acq_state.best_energy,
-            )
-        else:
-            logger.info(
-                "BO batch: %d evaluated, 0 valid results, %d failed",
-                len(pool_positions),
-                len(batch_failures),
-            )
-
-    batches_run = run_bo_acquisition_loop(
-        config=config,
-        candidate_features=candidate_features,
-        scaled_candidate_features=scaled_candidate_features,
-        n_pool=len(valid_spec_indices),
-        molecule_name=molecule_name,
-        slab_atoms=slab.atoms,
-        bo_step_memory_in=bo_step_memory_in,
-        transfer_state=transfer_state,
-        state=acq_state,
-        evaluate_batch=_run_batch,
-        sigma_scale=sigma_scale,
-        log_acquisition_fallback=True,
-        log_empty_selection=True,
-    )
-
-    logger.info(
-        "BO complete: %d total evaluated (%d acquisition batches), %d valid results, best E_ads=%.4f eV",
-        acq_state.total_evaluated,
-        batches_run,
-        len(all_results),
-        acq_state.best_energy if np.isfinite(acq_state.best_energy) else float("nan"),
-    )
-    _summarize_failure_events(bo_failure_events, label=f"{molecule_name} BO evaluation")
-
-    if not all_results:
-        _flush_bo_outputs()
-        return _bail_outcome(
-            BOValidationFailure(
-                n_candidate_specs=len(all_specs),
-                n_valid_pool=len(valid_spec_indices),
-                n_evaluated=acq_state.total_evaluated,
-                n_valid_results=0,
-            )
+        uniqueness = _unique_relaxed_message(
+            n_unique=len(filtered),
+            n_collapsed=len(bo_duplicate_results),
         )
-
-    # BO also builds failure-penalty negatives for rejected non-duplicates.
-    filtered, _, filter_failure, bo_duplicate_results = _finalize_screen_results(
-        all_results,
-        slab_atoms=slab.atoms,
-        reference_smiles=reference_smiles,
-        config=config,
-        material_type=slab.material_type,
-        surface_prefix_atoms=surface_prefix_atoms,
-    )
-    duplicate_result_ids = {id(result) for result in bo_duplicate_results}
-    kept_result_ids = {id(result) for result in filtered}
-    rejected_after_filter = [r for r in all_results if id(r) not in kept_result_ids]
-    rejected_non_duplicate = [
-        r for r in rejected_after_filter if id(r) not in duplicate_result_ids
-    ]
-    if rejected_non_duplicate:
-        filter_failures = [
-            PlacementFailureEvent(
-                placement_id=r.placement_id,
-                stage="filter",
-                reason="filtered_out_postprocessing",
-                descriptor=r.placement_descriptor,
-            )
-            for r in rejected_non_duplicate
-        ]
-        _summarize_failure_events(
-            filter_failures, label=f"{molecule_name} BO post-filter"
+        if not filtered:
+            logger.warning("%s", uniqueness)
+            _flush_bo_outputs()
+            if filter_failure is None:
+                raise RuntimeError(
+                    "BO filtering emptied results without a FilterFailure summary"
+                )
+            return _bail_outcome(filter_failure)
+        logger.info(
+            "%s, E_ads range [%.4f, %.4f]",
+            uniqueness,
+            min(r.energy_adsorption for r in filtered),
+            max(r.energy_adsorption for r in filtered),
         )
-        if config.bo.include_failure_negatives:
-            for event in filter_failures:
-                if event.descriptor is None:
-                    continue
-                record = PlacementRecord.from_descriptor(
-                    event.descriptor,
-                    molecule=molecule_name,
-                    smiles=smiles,
-                    surface_id=surface_type,
-                    config=config,
-                    material_type=slab.material_type,
-                )
-                _append_penalty_observation(
-                    record,
-                    event.stage,
-                    event.reason,
-                    replace_pid=event.placement_id,
-                )
-
-    uniqueness = _unique_relaxed_message(
-        n_unique=len(filtered),
-        n_collapsed=len(bo_duplicate_results),
-    )
-    if not filtered:
-        logger.warning("%s", uniqueness)
         _flush_bo_outputs()
-        if filter_failure is None:
-            raise RuntimeError(
-                "BO filtering emptied results without a FilterFailure summary"
-            )
-        return _bail_outcome(filter_failure)
-    logger.info(
-        "%s, E_ads range [%.4f, %.4f]",
-        uniqueness,
-        min(r.energy_adsorption for r in filtered),
-        max(r.energy_adsorption for r in filtered),
-    )
-    _flush_bo_outputs()
-    return _outcome(filtered)
+        return _outcome(filtered)

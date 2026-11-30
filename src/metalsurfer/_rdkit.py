@@ -14,7 +14,7 @@ try:
 
     Chem = _Chem
 except ImportError:
-    pass
+    logger.debug("RDKit Chem optional import unavailable", exc_info=True)
 
 AllChem: Any = None
 try:

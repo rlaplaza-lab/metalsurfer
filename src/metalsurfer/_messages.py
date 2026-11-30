@@ -1,5 +1,9 @@
 """Shared user-facing message literals."""
 
+import logging
+
+from ._logging import warn_once
+
 RDKIT_INSTALL_HINT = "Install it with: pip install rdkit"
 MISSING_REFERENCE_ENERGY_FMT = "missing reference energy for %s"
 NUM_PLACEMENTS_MUST_BE_SET = "num_placements must be set"
@@ -11,12 +15,19 @@ SKIP_TOPOLOGY_CHECK_WARNING = (
     "skip_topology_check=True: decomposition checks disabled; "
     "results may include decomposed/rearranged structures"
 )
-UNREADABLE_EXISTING_FILE_WARNING = (
+UNREADABLE_EXISTING_FILE_WARNING = "Could not read existing %s (%s)"
+UNREADABLE_EXISTING_FILE_WILL_REPLACE = (
     "Could not read existing %s (%s); it will be replaced"
 )
 EXISTING_CSV_MISSING_KEY_COL_WARNING = (
     "Existing %s has no %r column; it will be replaced"
 )
+NO_RESULTS_TO_SAVE = "No results to save"
+NO_RESULTS_TO_SAVE_FOR_FMT = "No results to save for %s"
+NO_SATURATION_RESULTS_TO_SAVE = "No saturation results to save"
+NO_VALID_PLACEMENTS = "No valid placements"
+NO_VALID_PLACEMENTS_AFTER_VALIDATION = "No valid placements after validation"
+WRITTEN_TO_FMT = "%s written to %s"
 
 
 def missing_required_column(key: str) -> str:
@@ -43,6 +54,11 @@ def could_not_create_from_smiles(molecule_name: str, smiles: str) -> str:
 
 def failed_to_optimise_conformers(molecule_name: str) -> str:
     return f"Failed to optimise any conformers for {molecule_name}"
+
+
+def warn_skip_desorption_check(logger: logging.Logger) -> None:
+    """Emit the skip_desorption_check warning at most once per process."""
+    warn_once(logger, "config.skip_desorption_check", SKIP_DESORPTION_CHECK_WARNING)
 
 
 def _format_optional_distance(value: float | None) -> str:

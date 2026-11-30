@@ -7,6 +7,7 @@ import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -14,13 +15,13 @@ import pandas as pd
 from ase import Atoms
 from ase.neighborlist import primitive_neighbor_list
 
-from .._logging import log_context, log_prefix_context, warn_once
+from .._logging import log_context, log_prefix_context
 from .._messages import (
     MISSING_REFERENCE_ENERGY_FMT,
-    SKIP_DESORPTION_CHECK_WARNING,
     could_not_generate_conformers,
     missing_reference_energy,
     num_placements_must_be_set,
+    warn_skip_desorption_check,
 )
 from .._numeric_defaults import (
     K_B_EV_PER_K,
@@ -33,7 +34,7 @@ from ..config import AdsorptionConfig, resolved_bo_eval_budget
 from ..conformers import create_conformers_from_smiles
 from ..exceptions import OptimizationError
 from ..filters import _adsorbate_surface_min_distance, filter_results
-from ..io_results import _write_debug_site_overlays
+from ..io_results import _read_csv_or_none, _write_debug_site_overlays
 from ..models import (
     BOStepMemory,
     BOTransferInfo,
@@ -470,11 +471,7 @@ def _validate_adsorption(
         return False, "no adsorbate atoms", None
 
     if config.skip_desorption_check:
-        warn_once(
-            logger,
-            "config.skip_desorption_check",
-            SKIP_DESORPTION_CHECK_WARNING,
-        )
+        warn_skip_desorption_check(logger)
         return True, "", float(min_d)
     if min_d > config.binding_distance_threshold:
         return False, f"desorbed ({min_d:.2f} A)", min_d
@@ -1013,26 +1010,22 @@ def resolve_workload_config(
     resolved_bo = replace(config.bo, **bo_updates) if bo_updates else config.bo
     resolved = replace(config, bo=resolved_bo, **updates)
 
+    msg = (
+        f"Autotuned workload: parallel={n_systems}, "
+        f"num_placements={resolved.num_placements}"
+    )
     if bo_enabled:
         eval_budget = resolved_bo_eval_budget(resolved)
-        logger.info(
-            "Autotuned workload: parallel=%d, num_placements=%d, "
-            "bo_initial=%d, bo_batch=%d, bo_batches=%d (eval_budget=%d, scaler=%s)",
-            n_systems,
-            resolved.num_placements,
-            resolved.bo.initial_random,
-            resolved.bo.batch_size,
-            resolved.bo.total_batches,
-            eval_budget,
-            resolved.autobatcher_max_memory_scaler,
+        msg += (
+            f", bo_initial={resolved.bo.initial_random}, "
+            f"bo_batch={resolved.bo.batch_size}, "
+            f"bo_batches={resolved.bo.total_batches} "
+            f"(eval_budget={eval_budget}, "
+            f"scaler={resolved.autobatcher_max_memory_scaler})"
         )
     else:
-        logger.info(
-            "Autotuned workload: parallel=%d, num_placements=%d, scaler=%s",
-            n_systems,
-            resolved.num_placements,
-            resolved.autobatcher_max_memory_scaler,
-        )
+        msg += f", scaler={resolved.autobatcher_max_memory_scaler}"
+    logger.info("%s", msg)
     return resolved
 
 
@@ -1424,7 +1417,7 @@ def warn_empty_molecule_worklist(load_status: str, *, listed_csv: str) -> None:
     """Log when molecule loading produced an empty worklist."""
     msg = empty_molecule_input_message(load_status, listed_csv=listed_csv)
     if msg is not None:
-        logger.warning(msg)
+        logger.warning("%s", msg)
 
 
 def empty_molecule_input_message(
@@ -1436,7 +1429,7 @@ def empty_molecule_input_message(
     if load_status == "all_skipped":
         return (
             f"No molecules to process: all inputs already listed in {listed_csv}. "
-            "Set skip_existing=False or remove that CSV to rerun."
+            "Set skip_existing=False (or skip_saturation_file=False) to rerun."
         )
     if load_status == "empty_file":
         return (
@@ -1605,35 +1598,30 @@ def _select_molecules_for_processing(
     all_smiles: list[str],
     skip_existing: bool,
     skip_saturation_file: bool,
-    results_dir: str,
+    results_dir: Path | str,
 ) -> tuple[list[str], list[str], str]:
     if not all_molecules:
         return [], [], "empty_file"
 
     if skip_existing or skip_saturation_file:
+        results_path = Path(results_dir)
         existing_molecules: set[str] = set()
         summary_columns: tuple[str, ...]
         if skip_saturation_file:
-            summary = f"{results_dir}/{SATURATION_SUMMARY_CSV}"
+            summary = results_path / SATURATION_SUMMARY_CSV
             summary_columns = ("molecules", "molecule")
         else:
-            summary = f"{results_dir}/{ADSORPTION_ENERGIES_DETAILED_CSV}"
+            summary = results_path / ADSORPTION_ENERGIES_DETAILED_CSV
             summary_columns = ("molecule",)
-        try:
-            existing_df = pd.read_csv(summary)
+        existing_df = _read_csv_or_none(summary)
+        if existing_df is None and not summary.is_file():
+            logger.debug("No existing summary at %s", summary)
+        elif existing_df is not None:
             for column in summary_columns:
                 if column in existing_df.columns:
-                    existing_molecules = set(existing_df[column].values)
-                    break
-        except FileNotFoundError:
-            logger.debug("No existing summary at %s", summary)
-        except (
-            OSError,
-            UnicodeDecodeError,
-            pd.errors.EmptyDataError,
-            pd.errors.ParserError,
-        ) as e:
-            logger.warning("Could not read existing summary %s: %s", summary, e)
+                    existing_molecules.update(
+                        str(v) for v in existing_df[column].values
+                    )
 
         molecules = []
         smiles = []
@@ -1643,11 +1631,17 @@ def _select_molecules_for_processing(
                 smiles.append(s)
         if existing_molecules:
             skipped = len(all_molecules) - len(molecules)
+            skip_flag = (
+                "skip_saturation_file=False"
+                if skip_saturation_file
+                else "skip_existing=False"
+            )
             logger.warning(
                 "Skipped %d already-processed molecule(s) listed in %s. "
-                "Set skip_existing=False or remove that CSV to force a fresh run",
+                "Set %s to force a fresh run",
                 skipped,
                 summary,
+                skip_flag,
             )
         if not molecules:
             return [], [], "all_skipped"

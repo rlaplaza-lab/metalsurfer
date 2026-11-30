@@ -285,14 +285,7 @@ def _merge_by_radius(
         pbc=pbc,
         normals=normals,
     )
-    out = [candidates[int(i)] for i in kept_idx]
-    rep_order = _nms_rank_order(
-        np.asarray([c.position for c in out], dtype=float),
-        np.asarray([c.score for c in out], dtype=float),
-        cell,
-        pbc,
-    )
-    return [out[int(i)] for i in rep_order]
+    return [candidates[int(i)] for i in kept_idx]
 
 
 def _best_per_support_key(

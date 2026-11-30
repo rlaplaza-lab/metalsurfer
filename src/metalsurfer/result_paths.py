@@ -13,9 +13,9 @@ SATURATION_DETAILS_CSV = "saturation_details.csv"
 SATURATION_PLACEMENTS_DETAILED_CSV = "saturation_placements_detailed.csv"
 
 
-def results_dir_or_manual(surface_type: str | None) -> str:
+def results_dir_or_manual(surface_type: str | None) -> Path:
     """Return ``results_{surface_type}``, or ``results_manual`` when unset."""
-    return str(results_dir_for(surface_type or "manual"))
+    return results_dir_for(surface_type or "manual")
 
 
 def results_dir_for(surface_type: str) -> Path:

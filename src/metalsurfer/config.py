@@ -887,6 +887,20 @@ def _validate_io(root: "AdsorptionConfig") -> None:
             raise ValueError(f"vasp_kpoints[{i}] must be a positive integer, got {k!r}")
 
 
+def require_resolved_bo_batch_fields(
+    config: "AdsorptionConfig",
+    *,
+    context: str = "BO",
+) -> tuple[int, int]:
+    """Return ``(initial_random, batch_size)`` or raise if still unresolved."""
+    if config.bo.initial_random is None or config.bo.batch_size is None:
+        raise ValueError(
+            f"{context} requires bo.initial_random and bo.batch_size "
+            "to be resolved (not None)"
+        )
+    return int(config.bo.initial_random), int(config.bo.batch_size)
+
+
 def resolved_bo_eval_budget(config: "AdsorptionConfig") -> int:
     """Total BO placement evaluations after auto-resolution of batch sizes.
 
@@ -895,12 +909,10 @@ def resolved_bo_eval_budget(config: "AdsorptionConfig") -> int:
     config
         Adsorption configuration with resolved BO fields.
     """
-    if config.bo.initial_random is None or config.bo.batch_size is None:
-        raise ValueError(
-            "resolved_bo_eval_budget requires bo.initial_random and bo.batch_size "
-            "to be resolved (not None)"
-        )
-    return config.bo.initial_random + config.bo.total_batches * config.bo.batch_size
+    initial, batch = require_resolved_bo_batch_fields(
+        config, context="resolved_bo_eval_budget"
+    )
+    return initial + config.bo.total_batches * batch
 
 
 def bo_eval_schedule(config: "AdsorptionConfig") -> list[int]:
@@ -914,11 +926,10 @@ def bo_eval_schedule(config: "AdsorptionConfig") -> list[int]:
     config
         Adsorption configuration with resolved BO fields.
     """
-    budget = resolved_bo_eval_budget(config)
-    assert config.bo.initial_random is not None
-    assert config.bo.batch_size is not None
-    initial = int(config.bo.initial_random)
-    batch = int(config.bo.batch_size)
+    initial, batch = require_resolved_bo_batch_fields(
+        config, context="bo_eval_schedule"
+    )
+    budget = initial + config.bo.total_batches * batch
     schedule = [initial]
     current = initial
     while current < budget:

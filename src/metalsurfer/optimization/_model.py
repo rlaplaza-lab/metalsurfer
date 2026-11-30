@@ -244,8 +244,6 @@ def setup_torchsim_model(  # pragma: no cover - requires MLIP stack / GPU
                 compute_stress=use_d3,
             )
             _premove_fairchem_predictor_to_device(model, dev)
-            if use_d3:
-                model = _attach_d3(model, require_d3_preset(model_name, task_name))
     except DependencyMissingError:
         raise
     except (
@@ -257,6 +255,8 @@ def setup_torchsim_model(  # pragma: no cover - requires MLIP stack / GPU
         pickle.UnpicklingError,
     ) as exc:
         _raise_fairchem_load_error(exc, model_name)
+    if use_d3:
+        model = _attach_d3(model, require_d3_preset(model_name, task_name))
     logger.info("TorchSim model created successfully")
     return model
 

@@ -82,7 +82,7 @@ def _require_bo_transfer_info(
     molecule_name: str,
 ) -> BOTransferInfo:
     if transfer_info is None:
-        raise RuntimeError(
+        raise ValueError(
             f"Bayesian screening for {molecule_name!r} returned no transfer_info"
         )
     return transfer_info

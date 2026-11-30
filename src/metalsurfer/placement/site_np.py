@@ -14,7 +14,7 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 import numpy as np
-from scipy.spatial import ConvexHull, Delaunay, KDTree, QhullError
+from scipy.spatial import ConvexHull, Delaunay, KDTree
 
 from ._constants import (
     _NP_HULL_SURFACE_EPS,
@@ -52,7 +52,7 @@ def _try_qhull[T](
         return None
     try:
         return builder(pts)
-    except (QhullError, ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError) as exc:
         logger.debug("%s failed (%s)", builder.__name__, exc)
         return None
 

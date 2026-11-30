@@ -416,12 +416,12 @@ def log_substrate_freeze_policy(
             len(moving),
         )
         logger.info(
-            "  frozen (%s): indices %s",
+            "frozen (%s): indices %s",
             _symbol_count_label(frozen, symbols),
             format_atom_index_ranges(frozen),
         )
         logger.info(
-            "  moving (%s): indices %s",
+            "moving (%s): indices %s",
             _symbol_count_label(moving, symbols),
             format_atom_index_ranges(moving),
         )

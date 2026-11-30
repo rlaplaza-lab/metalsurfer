@@ -6,6 +6,7 @@ import time
 from ase import Atoms
 
 from .._logging import log_context
+from .._messages import NO_VALID_PLACEMENTS, NO_VALID_PLACEMENTS_AFTER_VALIDATION
 from ..config import AdsorptionConfig
 from ..io_results import _write_clean_xyz
 from ..models import (
@@ -205,7 +206,7 @@ def process_molecule(
             )
 
         if not all_combined:
-            logger.warning("No valid placements")
+            logger.warning("%s", NO_VALID_PLACEMENTS)
             return _outcome(
                 [],
                 PlacementFailure(
@@ -257,7 +258,7 @@ def process_molecule(
 
         validation_failures = _failure_reason_counts(validation_failure_events)
         for result in results:
-            logger.info(
+            logger.debug(
                 "E_ads = %.4f eV, distance = %.2f A",
                 result.energy_adsorption,
                 result.distance,
@@ -269,7 +270,7 @@ def process_molecule(
         )
 
         if not results:
-            logger.warning("No valid placements after validation")
+            logger.warning("%s", NO_VALID_PLACEMENTS_AFTER_VALIDATION)
             n_optimized = len(all_combined) - n_optimization_failed
             failure: FailureSummary
             if n_optimization_failed == len(all_combined) and len(all_combined) > 0:

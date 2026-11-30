@@ -249,7 +249,7 @@ def test_run_saturation_save_benchmark_dataset(monkeypatch, multi_mol, expected_
 
 
 def test_run_saturation_write_settings_persists_json(workdir, monkeypatch):
-    """write_settings=True must call write_run_metadata_from_out, not pass a dict."""
+    """write_settings=True must persist campaign + timing metadata in one write."""
     import json
 
     run_metadata: dict[str, float] = {}

@@ -928,25 +928,24 @@ def _annotate_candidates(
         vertices, positions, framework_radii, tree, cell, pbc
     )
     normals = np.empty((len(vertices), 3), dtype=float)
+    support_positions: list[np.ndarray] = []
     for i, vert in enumerate(vertices):
         supp_pos = _support_positions_for_candidate(
             supports[i], shifts[i], positions, cell
         )
+        support_positions.append(supp_pos)
         normals[i] = _local_surface_normal(vert, supp_pos, dists[i])
     grads = _batch_tangential_stationarity(
         vertices, normals, tree, framework_radii, n_atoms
     )
     out: list[CandidateSite] = []
     for i, vert in enumerate(vertices):
-        supp_pos = _support_positions_for_candidate(
-            supports[i], shifts[i], positions, cell
-        )
         score = _candidate_geometry_score(
             clearance=float(clearances[i]),
             target_clearance=float(target_clearance),
             gradient=float(grads[i]),
             support_distances=dists[i],
-            support_positions=supp_pos,
+            support_positions=support_positions[i],
         )
         out.append(
             CandidateSite(

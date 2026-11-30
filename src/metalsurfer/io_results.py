@@ -17,7 +17,12 @@ from ase import Atoms
 
 from ._messages import (
     EXISTING_CSV_MISSING_KEY_COL_WARNING,
+    NO_RESULTS_TO_SAVE,
+    NO_RESULTS_TO_SAVE_FOR_FMT,
+    NO_SATURATION_RESULTS_TO_SAVE,
     UNREADABLE_EXISTING_FILE_WARNING,
+    UNREADABLE_EXISTING_FILE_WILL_REPLACE,
+    WRITTEN_TO_FMT,
 )
 from .config import AdsorptionConfig
 from .ml.schema import SCHEMA_VERSION, config_to_context_row
@@ -56,7 +61,90 @@ logger = logging.getLogger(__name__)
 
 def _warn_unreadable_existing(path: Path, exc: BaseException) -> None:
     """Warn that an existing results file could not be read and will be replaced."""
-    logger.warning(UNREADABLE_EXISTING_FILE_WARNING, path.name, exc)
+    logger.warning(UNREADABLE_EXISTING_FILE_WILL_REPLACE, path, exc)
+
+
+def _atomic_replace_write(path: Path, write_fn: Callable[[Path], None]) -> None:
+    """Write via a same-directory temp file, then ``os.replace`` into *path*."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        write_fn(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    """Atomically write *payload* as indented UTF-8 JSON."""
+
+    def _write(tmp: Path) -> None:
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, default=str)
+
+    _atomic_replace_write(path, _write)
+
+
+def _atomic_to_csv(df: pd.DataFrame, path: Path) -> None:
+    """Atomically write *df* as a UTF-8 CSV."""
+
+    def _write(tmp: Path) -> None:
+        df.to_csv(tmp, index=False, encoding="utf-8")
+
+    _atomic_replace_write(path, _write)
+
+
+def _read_csv_or_none(
+    path: Path,
+    *,
+    warn_replace: bool = False,
+) -> pd.DataFrame | None:
+    """Read a CSV, or return ``None`` (with a warning) if missing/unreadable."""
+    if not path.is_file():
+        return None
+    try:
+        return pd.read_csv(path)
+    except (
+        OSError,
+        UnicodeDecodeError,
+        pd.errors.EmptyDataError,
+        pd.errors.ParserError,
+    ) as exc:
+        if warn_replace:
+            _warn_unreadable_existing(path, exc)
+        else:
+            logger.warning(UNREADABLE_EXISTING_FILE_WARNING, path, exc)
+        return None
+
+
+def _link_or_copy_replace(src: Path | str, dst: Path | str) -> None:
+    """Hard-link (or copy) *src* onto *dst* without a visibility gap.
+
+    Links/copies into a same-directory temp name, then ``os.replace``s onto
+    *dst* so readers never observe a missing energy-tagged path mid-write.
+    """
+    src_p = Path(src)
+    dst_p = Path(dst)
+    tmp = dst_p.with_name(f".{dst_p.name}.{os.getpid()}.tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        try:
+            os.link(src_p, tmp)
+        except OSError as exc:
+            if exc.errno in (
+                errno.EXDEV,
+                errno.EPERM,
+                errno.EOPNOTSUPP,
+                getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+            ):
+                shutil.copyfile(src_p, tmp)
+            else:
+                raise
+        os.replace(tmp, dst_p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _build_run_metadata(
@@ -103,14 +191,13 @@ def _write_run_metadata_file(results_dir: Path, metadata: dict[str, Any]) -> Pat
     existing: dict[str, Any] | None = None
     if path.is_file():
         try:
-            with path.open() as f:
+            with path.open(encoding="utf-8") as f:
                 existing = json.load(f)
         except (OSError, json.JSONDecodeError) as exc:
             _warn_unreadable_existing(path, exc)
             existing = None
     merged = _merge_run_metadata(existing, metadata)
-    with path.open("w") as f:
-        json.dump(merged, f, indent=2, default=str)
+    _atomic_write_json(path, merged)
     return path
 
 
@@ -140,7 +227,7 @@ def write_run_settings(
         extra_fields=run_info,
     )
     path = _write_run_metadata_file(results_dir, metadata)
-    logger.info("Run settings written to %s", path)
+    logger.info(WRITTEN_TO_FMT, "Run settings", path)
 
 
 def setup_directories(
@@ -159,10 +246,10 @@ def setup_directories(
     """
     for st in surface_types:
         results_dir = results_dir_for(st)
-        os.makedirs(results_dir, exist_ok=True)
-        os.makedirs(results_dir / "xyz_structures", exist_ok=True)
+        results_dir.mkdir(parents=True, exist_ok=True)
+        (results_dir / "xyz_structures").mkdir(parents=True, exist_ok=True)
         if write_vasp_inputs:
-            os.makedirs(results_dir / "vasp_inputs", exist_ok=True)
+            (results_dir / "vasp_inputs").mkdir(parents=True, exist_ok=True)
 
 
 def _write_placement_artifacts(
@@ -197,7 +284,7 @@ def _write_placement_artifacts(
         )
     if log_save:
         logger.info(
-            "  Saved placement %d: E_ads = %.4f eV -> %s (adsorbate: %s)",
+            "Saved placement %d: E_ads = %.4f eV -> %s (adsorbate: %s)",
             pid,
             entry.energy_adsorption,
             xyz_file,
@@ -232,6 +319,10 @@ def save_molecule_results(
     xyz_dir = molecule_all_xyz_dir(results_dir, molecule_name)
     mol_xyz_dir = molecule_adsorbate_only_dir(results_dir, molecule_name)
     vasp_dir = molecule_all_vasp_dir(results_dir, molecule_name)
+    xyz_dir.mkdir(parents=True, exist_ok=True)
+    mol_xyz_dir.mkdir(parents=True, exist_ok=True)
+    if config.write_vasp_inputs:
+        vasp_dir.mkdir(parents=True, exist_ok=True)
 
     for entry in results:
         _write_placement_artifacts(
@@ -304,7 +395,7 @@ def save_single_molecule_results(
         Whether to write the detailed and summary CSV files.
     """
     if not results:
-        logger.warning("No results to save for %s", molecule_name)
+        logger.warning(NO_RESULTS_TO_SAVE_FOR_FMT, molecule_name)
         return
     save_molecule_results(
         molecule_name,
@@ -371,12 +462,8 @@ def _merge_preserving_existing_molecules(
     other molecule are carried over. Columns are unioned so a schema change
     between runs widens the file instead of misaligning it.
     """
-    if not path.is_file():
-        return new_df
-    try:
-        existing = pd.read_csv(path)
-    except (OSError, pd.errors.EmptyDataError, pd.errors.ParserError) as exc:
-        _warn_unreadable_existing(path, exc)
+    existing = _read_csv_or_none(path, warn_replace=True)
+    if existing is None:
         return new_df
     if key_col not in new_df.columns:
         return new_df
@@ -384,7 +471,7 @@ def _merge_preserving_existing_molecules(
         other_key = "molecules" if key_col == "molecule" else "molecule"
         if other_key in existing.columns:
             return _concat_union_frames(existing, new_df)
-        logger.warning(EXISTING_CSV_MISSING_KEY_COL_WARNING, path.name, key_col)
+        logger.warning(EXISTING_CSV_MISSING_KEY_COL_WARNING, path, key_col)
         return new_df
     retained = existing[~existing[key_col].isin(set(new_df[key_col]))]
     if retained.empty:
@@ -392,7 +479,7 @@ def _merge_preserving_existing_molecules(
     logger.info(
         "Merging %d new row(s) into %s, preserving %d row(s) from previous runs",
         len(new_df),
-        path.name,
+        path,
         len(retained),
     )
     return _concat_union_frames(retained, new_df)
@@ -445,14 +532,14 @@ def save_summary_results(
             row["schema_version"] = SCHEMA_VERSION
             all_rows.append(row)
     if not all_rows:
-        logger.warning("No results to save")
+        logger.warning("%s", NO_RESULTS_TO_SAVE)
         return
 
-    os.makedirs(results_dir, exist_ok=True)
+    results_dir.mkdir(parents=True, exist_ok=True)
 
     detailed_path = results_dir / ADSORPTION_ENERGIES_DETAILED_CSV
     df = _merge_preserving_existing_molecules(detailed_path, pd.DataFrame(all_rows))
-    df.to_csv(detailed_path, index=False)
+    _atomic_to_csv(df, detailed_path)
 
     summary_rows: list[dict[str, Any]] = []
     for rr in run_results:
@@ -465,7 +552,7 @@ def save_summary_results(
         sdf = _merge_preserving_existing_molecules(
             summary_path, pd.DataFrame(summary_rows)
         )
-        sdf.to_csv(summary_path, index=False)
+        _atomic_to_csv(sdf, summary_path)
 
     logger.info("Saved summary results to %s", results_dir)
 
@@ -475,7 +562,7 @@ def _saturation_results_dirs(
 ) -> tuple[str, str | None]:
     """Return ``(results_dir, vasp_base_or_None)``, creating results_dir."""
     results_dir = results_dir_for(surface_type)
-    os.makedirs(results_dir, exist_ok=True)
+    results_dir.mkdir(parents=True, exist_ok=True)
     vasp_base = results_dir / "vasp_inputs" if write_vasp else None
     return (
         results_dir.as_posix(),
@@ -503,7 +590,7 @@ def _write_saturation_csv_bundle(
         new_df = pd.DataFrame(rows)
         key_col = "molecules" if "molecules" in new_df.columns else "molecule"
         merged = _merge_preserving_existing_molecules(path, new_df, key_col=key_col)
-        merged.to_csv(path, index=False)
+        _atomic_to_csv(merged, path)
 
     if detail_rows:
         _write(f"{results_dir}/{SATURATION_DETAILS_CSV}", detail_rows)
@@ -512,7 +599,8 @@ def _write_saturation_csv_bundle(
             f"{results_dir}/{SATURATION_PLACEMENTS_DETAILED_CSV}",
             placement_rows,
         )
-    _write(f"{results_dir}/{SATURATION_SUMMARY_CSV}", summary_rows)
+    if summary_rows:
+        _write(f"{results_dir}/{SATURATION_SUMMARY_CSV}", summary_rows)
 
 
 def _write_saturation_step_bundle(
@@ -828,7 +916,7 @@ def save_saturation_results(
         ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
     """
     if not saturation_results:
-        logger.warning("No saturation results to save")
+        logger.warning("%s", NO_SATURATION_RESULTS_TO_SAVE)
         return
 
     singles: list[SaturationRunResult] = []
@@ -1015,6 +1103,35 @@ def write_run_metadata_from_out(
     )
 
 
+def _timing_extra_fields(
+    *,
+    smiles_file: str,
+    n_molecules: int,
+    total_configs: int,
+    t_ref_s: float,
+    t_total_s: float,
+) -> dict[str, Any]:
+    """Build the input/timing/results block used by :func:`write_run_metadata`."""
+    mol_per_s = n_molecules / t_total_s if t_total_s > 0 else 0.0
+    cfg_per_s = total_configs / t_total_s if t_total_s > 0 else 0.0
+    return {
+        "input": {
+            "smiles_file": smiles_file,
+            "n_molecules": n_molecules,
+        },
+        "timing": {
+            "reference_energies_s": round(t_ref_s, 3),
+            "total_wall_clock_s": round(t_total_s, 3),
+            "molecules_per_second": round(mol_per_s, 4),
+            "configs_per_second": round(cfg_per_s, 4),
+        },
+        "results": {
+            "total_molecules": n_molecules,
+            "total_configurations": total_configs,
+        },
+    }
+
+
 def write_run_metadata(
     surface_type: str,
     config: AdsorptionConfig,
@@ -1047,32 +1164,19 @@ def write_run_metadata(
         Total wall-clock time in seconds.
     """
     results_dir = results_dir_for(surface_type)
-
-    mol_per_s = n_molecules / t_total_s if t_total_s > 0 else 0.0
-    cfg_per_s = total_configs / t_total_s if t_total_s > 0 else 0.0
-
     metadata = _build_run_metadata(
         surface_type=surface_type,
         config=config,
-        extra_fields={
-            "input": {
-                "smiles_file": smiles_file,
-                "n_molecules": n_molecules,
-            },
-            "timing": {
-                "reference_energies_s": round(t_ref_s, 3),
-                "total_wall_clock_s": round(t_total_s, 3),
-                "molecules_per_second": round(mol_per_s, 4),
-                "configs_per_second": round(cfg_per_s, 4),
-            },
-            "results": {
-                "total_molecules": n_molecules,
-                "total_configurations": total_configs,
-            },
-        },
+        extra_fields=_timing_extra_fields(
+            smiles_file=smiles_file,
+            n_molecules=n_molecules,
+            total_configs=total_configs,
+            t_ref_s=t_ref_s,
+            t_total_s=t_total_s,
+        ),
     )
     path = _write_run_metadata_file(results_dir, metadata)
-    logger.info("Run metadata written to %s", path)
+    logger.info(WRITTEN_TO_FMT, "Run metadata", path)
 
 
 def _write_vasp_inputs(
@@ -1083,8 +1187,9 @@ def _write_vasp_inputs(
     *,
     config: AdsorptionConfig,
 ) -> None:
-    os.makedirs(vasp_dir, exist_ok=True)
-    atoms.write(f"{vasp_dir}/POSCAR", format="vasp", vasp5=True, direct=True)
+    vasp_path = Path(vasp_dir)
+    vasp_path.mkdir(parents=True, exist_ok=True)
+    atoms.write(str(vasp_path / "POSCAR"), format="vasp", vasp5=True, direct=True)
 
     incar = (
         f"SYSTEM = {molecule_name} on {system_name or 'surface'}\n"
@@ -1094,13 +1199,11 @@ def _write_vasp_inputs(
         "LREAL = Auto\nALGO = Normal\nPREC = Normal\n"
         "LWAVE = .FALSE.\nLCHARG = .FALSE.\n"
     )
-    with open(f"{vasp_dir}/INCAR", "w") as f:
-        f.write(incar)
+    (vasp_path / "INCAR").write_text(incar, encoding="utf-8")
 
     kp = config.vasp_kpoints
     kpoints = f"Automatic mesh\n0\nGamma\n{kp[0]} {kp[1]} {kp[2]}\n0 0 0\n"
-    with open(f"{vasp_dir}/KPOINTS", "w") as f:
-        f.write(kpoints)
+    (vasp_path / "KPOINTS").write_text(kpoints, encoding="utf-8")
 
 
 def _clean_atoms_for_xyz(atoms: Atoms) -> Atoms:
@@ -1166,20 +1269,6 @@ def _write_saturation_step_xyz(best: ScreeningResult, mol_dir: str, step: int) -
     primary = paths["step_structure_path"]
     energy_path = paths["step_structure_energy_path"]
     _write_clean_xyz(best.atoms, primary)
-    Path(energy_path).unlink(missing_ok=True)
-    try:
-        os.link(primary, energy_path)
-    except OSError as exc:
-        if exc.errno == errno.EEXIST and Path(energy_path).exists():
-            pass
-        elif exc.errno in (
-            errno.EXDEV,
-            errno.EPERM,
-            errno.EOPNOTSUPP,
-            getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
-        ):
-            shutil.copyfile(primary, energy_path)
-        else:
-            raise
+    _link_or_copy_replace(primary, energy_path)
     adsorbate = best.atoms[best.slab_size :]
     _write_clean_xyz(adsorbate, paths["step_adsorbate_path"])

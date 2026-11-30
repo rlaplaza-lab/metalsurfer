@@ -19,8 +19,9 @@ from typing import Literal
 import numpy as np
 from ase import Atoms
 
+from .._logging import log_context
 from .._messages import missing_reference_energy
-from ..config import AdsorptionConfig
+from ..config import AdsorptionConfig, require_resolved_bo_batch_fields
 from ..ml.features import extract_features
 from ..ml.schema import PlacementRecord
 from ..models import (
@@ -714,199 +715,203 @@ def process_joint_tuplet_bayesian(
     activity_by_molecule: Mapping[str, float] | None = None,
 ) -> JointTupletScreenOutcome:
     """BO-guided joint n-adsorbate screening (single adsorbate species)."""
-    if activity_by_molecule is None:
-        activity_by_molecule = {molecule_name: 1.0}
-
-    n = config.saturation_molecules_per_step
-    temperature = config.saturation_temperature
-    pressure = config.saturation_pressure
-
-    ctx, early_failure, _ = _prepare_molecule_screening(
-        ScreeningPrepareRequest(
-            smiles=smiles,
-            molecule_name=molecule_name,
-            slab=slab,
-            calculator=calculator,
-            reference_energies=reference_energies,
-            ts_model=ts_model,
-            config=config,
-            base_slab_for_frozen=base_slab_for_frozen,
-            slab_energy_override=slab_energy_override,
-            symmetry_broken=symmetry_broken,
-            bo_enabled=True,
-            conformers=conformers,
-            conformer_energies=conformer_energies,
-            skip_workload_autotune=skip_workload_autotune,
-            site_context=site_context,
-            surface_type=surface_type,
-            debug_sites_step=debug_sites_step,
-        )
-    )
-    if ctx is None:
-        if early_failure is None:
-            raise RuntimeError(
-                "joint tuplet screening returned no context and no early failure"
-            )
-        return JointTupletScreenOutcome(
-            [],
-            [],
-            failure_summary=early_failure,
-            transfer_info=BOTransferInfo(),
-        )
-
-    slab = ctx.slab
-    slab_for_sites = ctx.slab_for_sites
-    effective_base_slab_for_frozen = ctx.effective_base_slab_for_frozen
-    conformers = ctx.conformers
-    conformer_energies = ctx.conformer_energies
-    site_context = ctx.site_context
-    config = ctx.config
-    E_slab = ctx.E_slab
-    E_mol = ctx.E_mol
-    if site_context is None:
-        raise RuntimeError("joint BO screening requires a resolved site_context")
-
-    if config.bo.initial_random is None or config.bo.batch_size is None:
-        raise ValueError("bo.initial_random and bo.batch_size required for joint BO")
-    require_num_placements(config, "for joint BO")
-
-    stage = _prepare_bo_pool_stage(
-        conformers=conformers,
-        slab=slab,
-        slab_for_sites=slab_for_sites,
-        config=config,
-        smiles=smiles,
-        molecule_name=molecule_name,
+    with log_context(
+        molecule=molecule_name,
         surface_type=surface_type,
-        site_context=site_context,
-        conformer_energies=conformer_energies,
-        pool_prep_fn=prepare_bo_pool,
-    )
-    if stage.pool is None:
-        return JointTupletScreenOutcome(
-            [],
-            [],
-            failure_summary=BOPlacementFailure(
-                n_candidate_specs=stage.n_candidate_specs,
-                n_valid_pool=0,
-            ),
-            transfer_info=BOTransferInfo(),
-        )
-    max_enumerated_specs = stage.max_enumerated_specs
-    grid_info = stage.grid_info
-    pool = stage.pool
-    all_specs = pool.all_specs
-    candidate_features = pool.candidate_features
-    valid_spec_indices = pool.valid_spec_indices
-    scaled_candidate_features = pool.scaled_candidate_features
-    materialization_cache = pool.materialization_cache
-    sigma_scale = pool.sigma_scale
-    logger.info(
-        "Joint BO: %d/%d candidate specs",
-        len(all_specs),
-        max_enumerated_specs,
-    )
-    if grid_info is not None:
-        log_site_sample(grid_info, len(all_specs), specs=all_specs)
+        seed=config.seed,
+    ):
+        if activity_by_molecule is None:
+            activity_by_molecule = {molecule_name: 1.0}
 
-    valid_configs: list[list[ScreeningResult]] = []
-    rng = bo_exploration_rng(config.seed, len(slab.atoms), molecule=molecule_name)
-    transfer_state = _TransferRoundState()
-    acq_state = _BOAcquisitionState()
-    base_slab = (
-        effective_base_slab_for_frozen
-        if effective_base_slab_for_frozen is not None
-        else slab.atoms
-    )
+        n = config.saturation_molecules_per_step
+        temperature = config.saturation_temperature
+        pressure = config.saturation_pressure
 
-    def _record_group(group: Sequence[ScreeningResult]) -> None:
-        label = joint_config_ranking_energy(
-            group,
-            activity_by_molecule=activity_by_molecule,
-            temperature=temperature,
-            pressure=pressure,
-        ) / len(group)
-        for row in group:
-            features = extract_features(
-                PlacementRecord.from_descriptor(
-                    row.placement_descriptor,
-                    molecule=molecule_name,
-                    smiles=smiles,
-                    surface_id=surface_type,
-                    config=config,
-                    material_type=slab.material_type,
-                )
+        ctx, early_failure, _ = _prepare_molecule_screening(
+            ScreeningPrepareRequest(
+                smiles=smiles,
+                molecule_name=molecule_name,
+                slab=slab,
+                calculator=calculator,
+                reference_energies=reference_energies,
+                ts_model=ts_model,
+                config=config,
+                base_slab_for_frozen=base_slab_for_frozen,
+                slab_energy_override=slab_energy_override,
+                symmetry_broken=symmetry_broken,
+                bo_enabled=True,
+                conformers=conformers,
+                conformer_energies=conformer_energies,
+                skip_workload_autotune=skip_workload_autotune,
+                site_context=site_context,
+                surface_type=surface_type,
+                debug_sites_step=debug_sites_step,
             )
-            acq_state.observed_X_rows.append(features)
-            acq_state.observed_y.append(label)
-            if label < acq_state.best_energy:
-                acq_state.best_energy = label
-                acq_state.best_X_row = dict(features)
-        acq_state.n_independent_trials += 1
+        )
+        if ctx is None:
+            if early_failure is None:
+                raise RuntimeError(
+                    "joint tuplet screening returned no context and no early failure"
+                )
+            return JointTupletScreenOutcome(
+                [],
+                [],
+                failure_summary=early_failure,
+                transfer_info=BOTransferInfo(),
+            )
 
-    def _eval_anchor_batch(anchor_positions: list[int]) -> None:
-        fresh = [p for p in anchor_positions if p not in acq_state.evaluated]
-        if not fresh:
-            return
-        groups, pool_sets = _assemble_bo_joint_groups_from_specs(
-            fresh,
-            all_specs=all_specs,
-            valid_spec_indices=valid_spec_indices,
-            materialization_cache=materialization_cache,
+        slab = ctx.slab
+        slab_for_sites = ctx.slab_for_sites
+        effective_base_slab_for_frozen = ctx.effective_base_slab_for_frozen
+        conformers = ctx.conformers
+        conformer_energies = ctx.conformer_energies
+        site_context = ctx.site_context
+        config = ctx.config
+        E_slab = ctx.E_slab
+        E_mol = ctx.E_mol
+        if site_context is None:
+            raise RuntimeError("joint BO screening requires a resolved site_context")
+
+        require_resolved_bo_batch_fields(config, context="joint BO")
+        require_num_placements(config, "for joint BO")
+
+        stage = _prepare_bo_pool_stage(
             conformers=conformers,
             slab=slab,
-            calculator=calculator,
+            slab_for_sites=slab_for_sites,
             config=config,
             smiles=smiles,
             molecule_name=molecule_name,
+            surface_type=surface_type,
             site_context=site_context,
-            slab_for_sites=slab_for_sites,
-            E_slab=E_slab,
-            E_mol=E_mol,
-            n_per_config=n,
-            n_substrate=len(base_slab),
-            blocked=acq_state.evaluated,
-            capacity=max_enumerated_specs,
+            conformer_energies=conformer_energies,
+            pool_prep_fn=prepare_bo_pool,
         )
-        acq_state.evaluated.update(fresh)
-        for pool_set in pool_sets:
-            acq_state.evaluated.update(pool_set)
-        acq_state.total_evaluated += len(fresh)
-        if not groups:
-            return
-        for group in evaluate_composite_batch(
-            groups,
-            slab_atoms=slab.atoms,
-            base_slab=base_slab,
-            ts_model=ts_model,
+        if stage.pool is None:
+            return JointTupletScreenOutcome(
+                [],
+                [],
+                failure_summary=BOPlacementFailure(
+                    n_candidate_specs=stage.n_candidate_specs,
+                    n_valid_pool=0,
+                ),
+                transfer_info=BOTransferInfo(),
+            )
+        max_enumerated_specs = stage.max_enumerated_specs
+        grid_info = stage.grid_info
+        pool = stage.pool
+        all_specs = pool.all_specs
+        candidate_features = pool.candidate_features
+        valid_spec_indices = pool.valid_spec_indices
+        scaled_candidate_features = pool.scaled_candidate_features
+        materialization_cache = pool.materialization_cache
+        sigma_scale = pool.sigma_scale
+        logger.info(
+            "Joint BO: %d/%d candidate specs",
+            len(all_specs),
+            max_enumerated_specs,
+        )
+        if grid_info is not None:
+            log_site_sample(grid_info, len(all_specs), specs=all_specs)
+
+        valid_configs: list[list[ScreeningResult]] = []
+        rng = bo_exploration_rng(config.seed, len(slab.atoms), molecule=molecule_name)
+        transfer_state = _TransferRoundState()
+        acq_state = _BOAcquisitionState()
+        base_slab = (
+            effective_base_slab_for_frozen
+            if effective_base_slab_for_frozen is not None
+            else slab.atoms
+        )
+
+        def _record_group(group: Sequence[ScreeningResult]) -> None:
+            label = joint_config_ranking_energy(
+                group,
+                activity_by_molecule=activity_by_molecule,
+                temperature=temperature,
+                pressure=pressure,
+            ) / len(group)
+            for row in group:
+                features = extract_features(
+                    PlacementRecord.from_descriptor(
+                        row.placement_descriptor,
+                        molecule=molecule_name,
+                        smiles=smiles,
+                        surface_id=surface_type,
+                        config=config,
+                        material_type=slab.material_type,
+                    )
+                )
+                acq_state.observed_X_rows.append(features)
+                acq_state.observed_y.append(label)
+                if label < acq_state.best_energy:
+                    acq_state.best_energy = label
+                    acq_state.best_X_row = dict(features)
+            acq_state.n_independent_trials += 1
+
+        def _eval_anchor_batch(anchor_positions: list[int]) -> None:
+            fresh = [p for p in anchor_positions if p not in acq_state.evaluated]
+            if not fresh:
+                return
+            groups, pool_sets = _assemble_bo_joint_groups_from_specs(
+                fresh,
+                all_specs=all_specs,
+                valid_spec_indices=valid_spec_indices,
+                materialization_cache=materialization_cache,
+                conformers=conformers,
+                slab=slab,
+                calculator=calculator,
+                config=config,
+                smiles=smiles,
+                molecule_name=molecule_name,
+                site_context=site_context,
+                slab_for_sites=slab_for_sites,
+                E_slab=E_slab,
+                E_mol=E_mol,
+                n_per_config=n,
+                n_substrate=len(base_slab),
+                blocked=acq_state.evaluated,
+                capacity=max_enumerated_specs,
+            )
+            acq_state.evaluated.update(fresh)
+            for pool_set in pool_sets:
+                acq_state.evaluated.update(pool_set)
+            acq_state.total_evaluated += len(fresh)
+            if not groups:
+                return
+            for group in evaluate_composite_batch(
+                groups,
+                slab_atoms=slab.atoms,
+                base_slab=base_slab,
+                ts_model=ts_model,
+                config=config,
+                material_type=slab.material_type,
+                E_slab=E_slab,
+                topology_check=topology_check,
+                log_prefix="Joint BO | ",
+            ).valid:
+                valid_configs.append(group)
+                _record_group(group)
+
+        run_bo_acquisition_loop(
             config=config,
-            material_type=slab.material_type,
-            E_slab=E_slab,
-            topology_check=topology_check,
-            log_prefix="Joint BO | ",
-        ).valid:
-            valid_configs.append(group)
-            _record_group(group)
+            candidate_features=candidate_features,
+            scaled_candidate_features=scaled_candidate_features,
+            n_pool=len(valid_spec_indices),
+            molecule_name=molecule_name,
+            slab_atoms=slab.atoms,
+            bo_step_memory_in=bo_step_memory_in,
+            transfer_state=transfer_state,
+            state=acq_state,
+            evaluate_batch=_eval_anchor_batch,
+            sigma_scale=sigma_scale,
+            rng=rng,
+        )
 
-    run_bo_acquisition_loop(
-        config=config,
-        candidate_features=candidate_features,
-        scaled_candidate_features=scaled_candidate_features,
-        n_pool=len(valid_spec_indices),
-        molecule_name=molecule_name,
-        slab_atoms=slab.atoms,
-        bo_step_memory_in=bo_step_memory_in,
-        transfer_state=transfer_state,
-        state=acq_state,
-        evaluate_batch=_eval_anchor_batch,
-        sigma_scale=sigma_scale,
-        rng=rng,
-    )
-
-    bo_memory, transfer_info = _pack_bo_outputs(acq_state, transfer_state)
-    return JointTupletScreenOutcome(
-        valid_configs=valid_configs,
-        flat_results=_flatten_configs(valid_configs),
-        bo_memory=bo_memory,
-        transfer_info=transfer_info,
-    )
+        bo_memory, transfer_info = _pack_bo_outputs(acq_state, transfer_state)
+        return JointTupletScreenOutcome(
+            valid_configs=valid_configs,
+            flat_results=_flatten_configs(valid_configs),
+            bo_memory=bo_memory,
+            transfer_info=transfer_info,
+        )
