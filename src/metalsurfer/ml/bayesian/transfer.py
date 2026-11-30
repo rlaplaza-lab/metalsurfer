@@ -337,16 +337,13 @@ def _transfer_trust_gate(
             )
             transfer_pred[test_idx] = np.asarray(transfer_fold.predict(X_te)).ravel()
     except (ValueError, RuntimeError) as exc:
-        logger.debug(
-            "Out-of-fold transfer trust gate failed (%s); using in-sample MAE", exc
+        logger.warning(
+            "Out-of-fold transfer trust gate failed (%s); rejecting transfer",
+            exc,
         )
-        transfer_model = _fit_full_transfer()
         base = _get_baseline()
         base_mae = float(np.mean(np.abs(base.predict(X_current) - y_current)))
-        transfer_mae = float(
-            np.mean(np.abs(transfer_model.predict(X_current) - y_current))
-        )
-        return base_mae, transfer_mae, transfer_model, False
+        return base_mae, base_mae, None, False
 
     base_mae = float(np.mean(np.abs(base_pred - y_current)))
     transfer_mae = float(np.mean(np.abs(transfer_pred - y_current)))

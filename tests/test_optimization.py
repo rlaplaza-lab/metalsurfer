@@ -1,6 +1,7 @@
 """Tests for optimization package: pure CPU helpers, TorchSimCalculator, setup_single_model."""
 
 import gc
+import logging
 import threading
 import warnings
 from typing import Any
@@ -182,6 +183,17 @@ def test_resolve_device_cuda_falls_back_when_unavailable(
     torch_stub.cuda.is_available.return_value = False
     monkeypatch.setattr(_deps, "torch", torch_stub)
     assert _validation._resolve_device("cuda") == "cpu"
+
+
+def test_resolve_device_cuda_probe_failure_falls_back_with_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog
+):
+    torch_stub = MagicMock()
+    torch_stub.cuda.is_available.side_effect = RuntimeError("driver failure")
+    monkeypatch.setattr(_deps, "torch", torch_stub)
+    with caplog.at_level(logging.WARNING):
+        assert _validation._resolve_device("cuda") == "cpu"
+    assert "CUDA probe failed" in caplog.text
 
 
 def test_resolve_device_cuda_kept_when_available(monkeypatch: pytest.MonkeyPatch):
@@ -1809,7 +1821,7 @@ def test_estimate_parallel_relaxation_capacity_runtime_error_falls_back(
         frozen_indices=[],
     )
     assert capacity.n_systems == 1
-    assert capacity.max_memory_scaler is None
+    assert capacity.max_memory_scaler == float(max(1, len(atoms)))
     cache_key = _validation._parallel_capacity_cache_key(
         ts_model, len(atoms), config, frozen_indices=[]
     )
@@ -2090,6 +2102,49 @@ def test_get_inflight_autobatcher_propagates_dependency_missing(
     monkeypatch.setattr(_deps, "InFlightAutoBatcher", _raise_dep)
     with pytest.raises(DependencyMissingError, match="InFlightAutoBatcher"):
         _cache._get_inflight_autobatcher(object(), 100)
+    _cache._AUTOBATCHER_CACHE.clear()
+
+
+def test_get_inflight_autobatcher_construction_error_raises_on_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """CUDA construction RuntimeError must not soft-fall back to a null pair."""
+    from metalsurfer.exceptions import OptimizationError
+    from metalsurfer.optimization import _cache, _deps
+
+    _cache._AUTOBATCHER_CACHE.clear()
+    monkeypatch.setattr(_deps, "ts", object())
+
+    class _CudaModel:
+        device = "cuda:0"
+
+    def _raise_runtime(*_a, **_k):
+        raise RuntimeError("cuda allocator failed")
+
+    monkeypatch.setattr(_deps, "InFlightAutoBatcher", _raise_runtime)
+    with pytest.raises(OptimizationError, match="InFlightAutoBatcher on CUDA"):
+        _cache._get_inflight_autobatcher(_CudaModel(), 100)
+    _cache._AUTOBATCHER_CACHE.clear()
+
+
+def test_get_inflight_autobatcher_construction_error_soft_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """CPU construction RuntimeError keeps the null-pair contract."""
+    from metalsurfer.optimization import _cache, _deps
+
+    _cache._AUTOBATCHER_CACHE.clear()
+    monkeypatch.setattr(_deps, "ts", object())
+
+    class _CpuModel:
+        device = "cpu"
+
+    def _raise_runtime(*_a, **_k):
+        raise RuntimeError("allocator failed")
+
+    monkeypatch.setattr(_deps, "InFlightAutoBatcher", _raise_runtime)
+    ab, key = _cache._get_inflight_autobatcher(_CpuModel(), 100)
+    assert ab is None and key is None
     _cache._AUTOBATCHER_CACHE.clear()
 
 

@@ -35,7 +35,6 @@ from ..exceptions import (
 )
 from ..io_results import _write_clean_xyz
 from ..placement._constants import (
-    _SURFACE_COVALENT_RADIUS_FALLBACK,
     _SURFACE_NORMAL_FALLBACK_NORM_EPS,
 )
 from ..placement._material import (
@@ -1162,7 +1161,11 @@ def deposit_adatoms(
 
     if min_adatom_separation is None:
         sym_r = _get_covalent_radius(adatom_symbol)
-        sym_r = sym_r if sym_r is not None else _SURFACE_COVALENT_RADIUS_FALLBACK
+        if sym_r is None:
+            raise GeometryValidationError(
+                f"Unknown covalent radius for adatom symbol {adatom_symbol!r}; "
+                "pass min_adatom_separation explicitly"
+            )
         min_adatom_separation = 2.0 * float(sym_r)
     min_adatom_separation = float(min_adatom_separation)
 
@@ -1211,6 +1214,12 @@ def deposit_adatoms(
             if n_accepted >= n_place:
                 break
         accepted = accepted_buf[:n_accepted]
+        if n_accepted == 0:
+            raise GeometryValidationError(
+                "deposit_adatoms: could not place any adatoms at min separation "
+                f"{min_adatom_separation:.2f} A "
+                f"(requested {n_place} of {len(candidate_sites)} candidate sites)"
+            )
         if n_accepted < n_place:
             logger.warning(
                 "deposit_adatoms: achieved coverage %d/%d sites at min separation "

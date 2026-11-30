@@ -1185,6 +1185,43 @@ def test_transfer_gate_rejects_a_misleading_prior():
     assert not result.transfer_used_this_round
 
 
+def test_transfer_trust_gate_oof_failure_rejects_transfer(monkeypatch):
+    """OOF gate failures must reject transfer, not fall back to in-sample MAE."""
+    from metalsurfer.ml.bayesian import build_transfer_surrogate
+    from metalsurfer.ml.bayesian import transfer as transfer_mod
+
+    rng = np.random.default_rng(11)
+    X_current = pd.DataFrame(
+        rng.normal(size=(12, len(_BO_FEATURES))), columns=_BO_FEATURES
+    )
+    y_current = np.asarray(X_current["x"] - 0.2 * X_current["y"], dtype=float)
+    X_prior = pd.DataFrame(
+        rng.normal(size=(20, len(_BO_FEATURES))), columns=_BO_FEATURES
+    )
+    y_prior = np.asarray(X_prior["x"] - 0.2 * X_prior["y"], dtype=float)
+
+    class _BoomSplit:
+        def split(self, *_a, **_k):
+            raise RuntimeError("fold boom")
+
+    monkeypatch.setattr(
+        transfer_mod, "_residual_oof_kfold", lambda *_a, **_k: _BoomSplit()
+    )
+    result = build_transfer_surrogate(
+        X_current,
+        y_current,
+        X_prior,
+        y_prior,
+        surrogate="ridge",
+        min_similarity=0.0,
+        mae_tolerance=0.05,
+        trust_patience=1,
+    )
+    assert not result.transfer_used_this_round
+    assert result.transfer_mae_delta == 0.0
+    assert not result.transfer_disabled
+
+
 def test_transfer_gate_accepts_a_consistent_prior():
     from metalsurfer.ml.bayesian import build_transfer_surrogate
 

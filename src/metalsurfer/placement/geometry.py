@@ -444,7 +444,7 @@ def occupied_neighbor_counts(
     if site_types is None:
         return counts
     for origin, shell in spacing.items():
-        if origin in occupied_ids or counts.get(origin, 0) > 0:
+        if origin in occupied_ids or counts[origin] > 0:
             continue
         origin_type = str(site_types.get(origin, "none"))
         origin_xyz = np.asarray(positions[origin], dtype=float)
@@ -452,9 +452,7 @@ def occupied_neighbor_counts(
         for other in occupied_ids:
             if str(site_types.get(other, "none")) == origin_type:
                 continue
-            other_xyz = positions.get(other)
-            if other_xyz is None:
-                continue
+            other_xyz = positions[other]
             dist = mic_point_distance(
                 origin_xyz, np.asarray(other_xyz, dtype=float), cell, pbc
             )
@@ -934,11 +932,10 @@ def detect_vdw_overlaps(
             slab_scratch=slab_scratch,
         )
     )
-    min_distance = float(np.min(dists)) if dists.size else float("inf")
-
     if dists.size == 0:
-        return [], min_distance
+        return [], float("inf")
 
+    min_distance = float(np.min(dists))
     mol_radii = tabulated_radii(mol_syms, kind="vdw")
     slab_radii = radii_or_cached(
         slab_syms,

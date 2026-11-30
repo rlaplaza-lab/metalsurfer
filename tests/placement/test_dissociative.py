@@ -528,6 +528,30 @@ def test_dissociative_placement_on_slab_separates_and_clears_surface():
     )
 
 
+def test_dissociative_site_context_does_not_reenumerate(monkeypatch):
+    """A provided site_context must not silently widen via get_unified_sites."""
+    from metalsurfer.placement.site_context import SiteContext
+
+    slab = make_slab()
+    config = AdsorptionConfig(enable_dissociative_placement=True)
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    ctx = SiteContext(sites=[], use_sites=True, source="test")
+
+    def _boom(*_a, **_k):
+        raise AssertionError("must not re-enumerate when site_context is provided")
+
+    monkeypatch.setattr("metalsurfer.placement.dissociative.get_unified_sites", _boom)
+    monkeypatch.setattr(
+        "metalsurfer.placement.dissociative.get_hollow_sites_for_adatoms", _boom
+    )
+    assert (
+        _resolve_dissociative_site_entries(
+            slab, config, site_context=ctx, cell_arr=cell, material_type="slab"
+        )
+        == []
+    )
+
+
 def test_porous_wall_hollows_pair_when_dissociative_enabled():
     """With the flag on, wall hollows on a porous cell form pairs; pores do not."""
     from metalsurfer.placement.dissociative import _filter_hollow_pore_sites

@@ -18,7 +18,10 @@ from .._csv_coerce import (
     parse_bool as _parse_bool,
 )
 from .._csv_coerce import (
-    parse_float_pair as _parse_float_pair,
+    parse_bool_strict as _parse_bool_strict,
+)
+from .._csv_coerce import (
+    parse_float_pair_strict as _parse_float_pair_strict,
 )
 from .._csv_coerce import (
     require_key as _require_row_key,
@@ -112,8 +115,8 @@ def _parse_context_field(spec: _ContextField, value: Any) -> Any:
     if spec.kind == "float":
         return float(value)
     if spec.kind == "bool":
-        return _parse_bool(value, default=True)
-    return _parse_float_pair(value, default=DEFAULT_PLACEMENT_Z_RANGE)
+        return _parse_bool_strict(value)
+    return _parse_float_pair_strict(value)
 
 
 def _require_descriptor_pose(
@@ -426,9 +429,16 @@ class PlacementRecord:
         self.descriptor = _normalized_descriptor(
             self.descriptor, placement_index=self.placement_id
         )
-        quat_w, quat_x, quat_y, quat_z, *_ = _require_descriptor_pose(self.descriptor)
         q = normalize_quaternion(
-            np.array([quat_w, quat_x, quat_y, quat_z], dtype=float)
+            np.array(
+                [
+                    self.descriptor.quat_w,
+                    self.descriptor.quat_x,
+                    self.descriptor.quat_y,
+                    self.descriptor.quat_z,
+                ],
+                dtype=float,
+            )
         )
         self.descriptor.quat_w = float(q[0])
         self.descriptor.quat_x = float(q[1])

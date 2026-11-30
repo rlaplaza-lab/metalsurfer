@@ -14,7 +14,9 @@ from metalsurfer._csv_coerce import (
     int_or_none,
     is_missing,
     parse_bool,
+    parse_bool_strict,
     parse_float_pair,
+    parse_float_pair_strict,
     parse_fragment_positions,
 )
 from metalsurfer._utils import is_finite_number, require_unique_molecule_names
@@ -105,6 +107,24 @@ def test_parse_float_pair_covers_all_branches():
     assert parse_float_pair("1.0", (9.0, 9.0)) == (9.0, 9.0)
     assert parse_float_pair("1.0, foo", (9.0, 9.0)) == (9.0, 9.0)
     assert parse_float_pair(("1.0", "bar"), (9.0, 9.0)) == (9.0, 9.0)
+
+
+def test_parse_bool_strict_rejects_junk():
+    assert parse_bool_strict(True) is True
+    assert parse_bool_strict("yes") is True
+    assert parse_bool_strict(0) is False
+    with pytest.raises(ValueError, match="unrecognised boolean"):
+        parse_bool_strict("junk")
+    with pytest.raises(ValueError, match="missing boolean"):
+        parse_bool_strict(None)
+
+
+def test_parse_float_pair_strict_rejects_malformed():
+    assert parse_float_pair_strict("1.0, 2.0") == (1.0, 2.0)
+    with pytest.raises(ValueError, match="malformed float pair"):
+        parse_float_pair_strict("garbage")
+    with pytest.raises(ValueError, match="missing float pair"):
+        parse_float_pair_strict(None)
 
 
 def test_parse_fragment_positions_covers_all_branches():

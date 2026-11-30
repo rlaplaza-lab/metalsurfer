@@ -43,7 +43,7 @@ from .._numeric_defaults import (
     SATURATION_AUTOBATCHER_REUSE_GROWTH_FRACTION,
 )
 from ..config import AdsorptionConfig
-from ..exceptions import DependencyMissingError
+from ..exceptions import DependencyMissingError, OptimizationError
 from . import _deps
 from ._validation import _device_is_cuda, _device_key
 
@@ -298,6 +298,13 @@ def _get_inflight_autobatcher(
     except DependencyMissingError:
         raise
     except RuntimeError as exc:
+        device = getattr(ts_model, "device", None)
+        if device is None and config is not None:
+            device = config.device
+        if _device_is_cuda(device):
+            raise OptimizationError(
+                f"Failed to create InFlightAutoBatcher on CUDA device {device!r}: {exc}"
+            ) from exc
         logger.warning(
             "Failed to create InFlightAutoBatcher (%s): %s",
             type(exc).__name__,

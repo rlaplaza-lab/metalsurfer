@@ -429,8 +429,7 @@ def prepare_substrate(
             align=should_align,
         )
     else:
-        if bulk_id is None:
-            raise ValueError("bulk_id is required when slab_file is not provided")
+        assert bulk_id is not None
         slab_container = create_slab_from_bulk(
             bulk_id=bulk_id,
             miller_indices=miller_indices,

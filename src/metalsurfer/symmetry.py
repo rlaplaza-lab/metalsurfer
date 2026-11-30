@@ -372,7 +372,7 @@ class SymmetryAnalyzer:
 
         if planar is None:
             zs = np.array([float(s.z) for s in sites], dtype=float)
-            planar = bool(zs.size > 0 and float(np.ptp(zs)) < self.symmetry_tolerance)
+            planar = bool(float(np.ptp(zs)) < self.symmetry_tolerance)
 
         # Cap BLAS/OpenMP workers: after PyTorch/CUDA init, threaded norms on
         # orbit distance buffers can deadlock or thrash.

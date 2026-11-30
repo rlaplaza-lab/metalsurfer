@@ -184,7 +184,8 @@ def setup_single_model(  # pragma: no cover - requires MLIP stack / GPU
     ts_model = setup_torchsim_model(
         model_name, device, task_name=task_name, dispersion=dispersion
     )
-    resolved_device = _resolve_device(device) or device
+    resolved_device = _resolve_device(device)
+    assert resolved_device is not None
     calculator = TorchSimCalculator(
         ts_model,
         model_name=model_name,
@@ -486,14 +487,21 @@ def estimate_parallel_relaxation_capacity(
     except _deps._CAPACITY_PROBE_ERRORS as exc:
         # Soft-fallback for state/setup RuntimeError/MemoryError/OSError so
         # autotune can serialize; PBC failures raise ValueError and propagate.
-        logger.warning(
-            "Parallel capacity probe failed (%s); using capacity=%d (not cached). "
-            "Autotune will serialize relaxations; set autobatcher_max_memory_scaler "
-            "or fix the probe environment if throughput matters.",
-            exc,
-            fallback.n_systems,
+        # Seed scaler=max_n_atoms (same heuristic as the inner probe-fail path).
+        serial = ParallelCapacity(
+            n_systems=1,
+            max_memory_scaler=float(max(1, max_n_atoms)),
         )
-        return fallback
+        logger.warning(
+            "Parallel capacity probe failed (%s); using capacity=%d with "
+            "scaler=max_n_atoms=%d (not cached). Autotune will serialize "
+            "relaxations; set autobatcher_max_memory_scaler or fix the probe "
+            "environment if throughput matters.",
+            exc,
+            serial.n_systems,
+            max_n_atoms,
+        )
+        return serial
 
 
 def batch_static(

@@ -67,14 +67,13 @@ def _timing_kwargs_from_run_metadata(
     molecules: list[tuple[str, str]] | str,
 ) -> dict[str, Any]:
     """Return timing kwargs for :func:`_write_campaign_run_settings`, or ``{}``."""
-    required_keys = ("n_molecules", "total_configs", "t_ref_s", "t_total_s")
-    if not run_metadata:
-        return {}
+    required_keys = ("total_configs", "t_ref_s", "t_total_s")
     if not all(key in run_metadata for key in required_keys):
-        logger.warning(
-            "Skipping timing metadata: incomplete run_metadata keys %s",
-            sorted(run_metadata.keys()),
-        )
+        if run_metadata:
+            logger.warning(
+                "Skipping timing metadata: incomplete run_metadata keys %s",
+                sorted(run_metadata.keys()),
+            )
         return {}
     smiles_file = molecules if isinstance(molecules, str) else "<inline-molecules>"
     return {
@@ -106,12 +105,10 @@ def _write_campaign_run_settings(
     }
     if n_configurations is not None:
         run_info["n_configurations"] = n_configurations
-    if (
-        smiles_file is not None
-        and total_configs is not None
-        and t_ref_s is not None
-        and t_total_s is not None
-    ):
+    if smiles_file is not None:
+        assert (
+            total_configs is not None and t_ref_s is not None and t_total_s is not None
+        )
         run_info.update(
             _timing_extra_fields(
                 smiles_file=smiles_file,

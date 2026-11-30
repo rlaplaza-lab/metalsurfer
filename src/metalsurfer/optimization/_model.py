@@ -220,8 +220,7 @@ def setup_torchsim_model(  # pragma: no cover - requires MLIP stack / GPU
         ) from exc
 
     resolved_device = _resolve_device(device)
-    if resolved_device is None:
-        raise ValueError("device must be set for TorchSim model initialization")
+    assert resolved_device is not None
     device = resolved_device
     _ensure_torch_checkpoint_safe_globals()
     _ensure_scipy_sph_harm()
@@ -343,9 +342,9 @@ class TorchSimCalculator:
             return False
         if self._dispersion != dispersion:
             return False
-        resolved = _resolve_device(device)
-        if resolved is None or self._device is None:
+        if self._device is None:
             return False
+        resolved = _resolve_device(device)
         return _device_key(self._device) == _device_key(resolved)
 
     def calculate(

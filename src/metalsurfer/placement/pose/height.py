@@ -732,7 +732,7 @@ def _resolve_surface_ref(
             ),
             True,
         )
-    # No site: Cartesian / radial fallback (stale site_index is the usual cause).
+    # No site: Cartesian / radial fallback (intentional no-site generators).
     if cell_has_volume(cell_arr):
         return (
             float(np.max(_height_along_slab_normal(pos, cell_arr))),
@@ -741,7 +741,7 @@ def _resolve_surface_ref(
     com = np.mean(pos, axis=0)
     logger.debug(
         "Resolving surface reference for %s without a site; using radial "
-        "distance from COM (stale or out-of-range site_index is the likely cause)",
+        "distance from COM",
         mat_type,
     )
     return (

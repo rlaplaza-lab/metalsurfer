@@ -166,16 +166,18 @@ def _resolve_dissociative_site_entries(
             cell_arr,
             tolerance=config.site_equivalence_tolerance,
         )
-    elif site_context is not None and site_context.clustered_sites is not None:
-        site_entries = list(site_context.clustered_sites)
-    elif site_context is not None and site_context.raw_unclustered is not None:
-        site_entries = _cluster_equivalent_sites(
-            list(site_context.raw_unclustered),
-            cell_arr,
-            tolerance=config.site_equivalence_tolerance,
-        )
-    elif site_context is not None and site_context.sites:
-        site_entries = list(site_context.sites)
+    elif site_context is not None:
+        # Stay within the provided catalog; do not re-enumerate/widen.
+        if site_context.clustered_sites is not None:
+            site_entries = list(site_context.clustered_sites)
+        elif site_context.raw_unclustered is not None:
+            site_entries = _cluster_equivalent_sites(
+                list(site_context.raw_unclustered),
+                cell_arr,
+                tolerance=config.site_equivalence_tolerance,
+            )
+        else:
+            site_entries = list(site_context.sites or [])
     elif material_type == "slab":
         return get_hollow_sites_for_adatoms(
             sites_slab,

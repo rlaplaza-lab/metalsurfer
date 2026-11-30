@@ -329,6 +329,28 @@ def test_load_molecules_skip_saturation_file_unknown_schema_fails_open(workdir):
     assert status == "ok"
 
 
+def test_load_molecules_skip_unreadable_summary_reprocesses_all(workdir, caplog):
+    csv_path = workdir / "smiles.csv"
+    csv_path.write_text("O,water\nCCO,ethanol\n")
+    results_dir = workdir / "results_manual"
+    results_dir.mkdir(exist_ok=True)
+    # Empty file triggers EmptyDataError (unlike null-byte text, which pandas can parse).
+    (results_dir / "saturation_summary.csv").write_text("")
+
+    with caplog.at_level(logging.WARNING):
+        molecules, smiles, status = load_molecules(
+            str(csv_path),
+            skip_existing=True,
+            skip_saturation_file=True,
+            surface_type="manual",
+        )
+
+    assert molecules == ["water", "ethanol"]
+    assert smiles == ["O", "CCO"]
+    assert status == "ok"
+    assert "Skip list ignored for unreadable summary" in caplog.text
+
+
 def test_load_molecules_empty_input_with_skip_returns_empty_file(workdir):
     csv_path = workdir / "smiles.csv"
     csv_path.write_text("")

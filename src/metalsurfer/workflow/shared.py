@@ -557,10 +557,7 @@ def _evaluate_optimized_candidate(
         )
 
     slab_size = len(slab_atoms)
-    if min_d is None:
-        raise RuntimeError(
-            "validation invariant: min_d missing after ok adsorption check"
-        )
+    assert min_d is not None
     dist = float(min_d)
     result_atoms = _copy_with_material_pbc(opt_atoms, material_type)
     result = ScreeningResult(
@@ -636,10 +633,7 @@ def _optimize_and_evaluate_placements(
                     surface_prefix_atoms=surface_prefix_atoms,
                 )
             if result is None:
-                if failure_event is None:
-                    raise RuntimeError(
-                        f"evaluation returned no result or failure for placement_id={pid}"
-                    )
+                assert failure_event is not None
                 validation_failure_events.append(failure_event)
                 continue
             results.append(result)
@@ -1616,7 +1610,12 @@ def _select_molecules_for_processing(
         existing_df = _read_csv_or_none(summary)
         if existing_df is None and not summary.exists():
             logger.debug("No existing summary at %s", summary)
-        elif existing_df is not None:
+        elif existing_df is None:
+            logger.warning(
+                "Skip list ignored for unreadable summary %s; will reprocess all molecules",
+                summary,
+            )
+        else:
             for column in summary_columns:
                 if column in existing_df.columns:
                     existing_molecules.update(

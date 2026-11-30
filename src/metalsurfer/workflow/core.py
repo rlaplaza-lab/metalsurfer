@@ -138,10 +138,6 @@ def process_molecule(
             )
         )
         if ctx is None:
-            if early_failure is None:
-                raise RuntimeError(
-                    "molecule screening returned no context and no early failure"
-                )
             return _outcome([], early_failure)
 
         slab = ctx.slab

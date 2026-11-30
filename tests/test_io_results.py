@@ -107,6 +107,18 @@ def test_merge_falls_back_when_existing_file_is_corrupt(tmp_path):
     assert set(merged["molecule"]) == {"C"}
 
 
+def test_merge_warns_when_existing_lacks_key_column(tmp_path, caplog):
+    path = tmp_path / "summary.csv"
+    pd.DataFrame([{"label": "A", "E_ads": -1.0}, {"label": "B", "E_ads": -2.0}]).to_csv(
+        path, index=False
+    )
+    new = pd.DataFrame([{"molecule": "C", "E_ads": -3.0}])
+    with caplog.at_level(logging.WARNING):
+        merged = _merge_preserving_existing_molecules(path, new)
+    assert set(merged["molecule"]) == {"C"}
+    assert "dropping 2 prior row(s)" in caplog.text
+
+
 def test_write_run_metadata_replaces_corrupt_json(tmp_path, caplog):
     """Truncated run_metadata.json must not crash the final metadata write."""
     path = tmp_path / "run_metadata.json"

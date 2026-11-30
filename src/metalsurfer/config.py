@@ -584,7 +584,6 @@ def _validate_strict_contact_window(root: "AdsorptionConfig") -> None:
 def _validate_placement(root: "AdsorptionConfig") -> None:
     _check_positive("max_closest_approach", root.max_closest_approach)
     _check_positive_int("min_contact_atoms", root.min_contact_atoms)
-    _check_positive("contact_covalent_scale", root.contact_covalent_scale)
     _check_in_range("contact_covalent_scale", root.contact_covalent_scale, 0.5, 2.0)
 
     if root.num_placements is not None:
@@ -837,6 +836,11 @@ def _validate_bo(root: "AdsorptionConfig") -> None:
         allowed=BO_SURROGATE_OPTIONS,
     )
     _check_positive_int("bo.n_estimators", bo.n_estimators)
+    if not isinstance(bo.transfer, BOTransferConfig):
+        raise ValueError(
+            f"bo.transfer must be a BOTransferConfig, got {type(bo.transfer).__name__}"
+        )
+    _validate_bo_transfer(bo.transfer)
     if bo.transfer.enabled and bo.surrogate not in BO_TRANSFER_CAPABLE_SURROGATES:
         raise ValueError(
             "bo.transfer.enabled requires a surrogate that supports "
@@ -863,11 +867,6 @@ def _validate_bo(root: "AdsorptionConfig") -> None:
             f"bo.failure_penalty_overrides[{penalty_key!r}]",
             penalty_value,
         )
-    if not isinstance(bo.transfer, BOTransferConfig):
-        raise ValueError(
-            f"bo.transfer must be a BOTransferConfig, got {type(bo.transfer).__name__}"
-        )
-    _validate_bo_transfer(bo.transfer)
 
 
 def _validate_io(root: "AdsorptionConfig") -> None:

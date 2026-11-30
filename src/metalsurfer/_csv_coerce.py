@@ -91,6 +91,41 @@ def parse_bool(value: Any, default: bool = False) -> bool:
     return default
 
 
+def parse_bool_strict(value: Any) -> bool:
+    """Parse a required CSV boolean cell; raise on missing or unrecognised tokens."""
+    if is_missing(value):
+        raise ValueError(f"missing boolean value: {value!r}")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if value not in (0, 1, 0.0, 1.0):
+            raise ValueError(f"unrecognised boolean value: {value!r}")
+        return bool(value)
+    text = _normalized_cell_text(value)
+    if text in _BOOL_TRUE_TOKENS:
+        return True
+    if text in _BOOL_FALSE_TOKENS:
+        return False
+    raise ValueError(f"unrecognised boolean value: {value!r}")
+
+
+def _try_parse_float_pair(value: Any) -> tuple[float, float] | None:
+    """Return a float pair when *value* parses, else ``None``."""
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        try:
+            return float(value[0]), float(value[1])
+        except (TypeError, ValueError):
+            return None
+    text = str(value).strip().strip("[]()")
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    if len(parts) != 2:
+        return None
+    try:
+        return float(parts[0]), float(parts[1])
+    except ValueError:
+        return None
+
+
 def parse_float_pair(value: Any, default: tuple[float, float]) -> tuple[float, float]:
     """Parse a CSV cell as a pair of floats.
 
@@ -103,19 +138,18 @@ def parse_float_pair(value: Any, default: tuple[float, float]) -> tuple[float, f
     """
     if is_missing(value):
         return default
-    if isinstance(value, (list, tuple)) and len(value) == 2:
-        try:
-            return float(value[0]), float(value[1])
-        except (TypeError, ValueError):
-            return default
-    text = str(value).strip().strip("[]()")
-    parts = [p.strip() for p in text.split(",") if p.strip()]
-    if len(parts) == 2:
-        try:
-            return float(parts[0]), float(parts[1])
-        except ValueError:
-            return default
-    return default
+    parsed = _try_parse_float_pair(value)
+    return default if parsed is None else parsed
+
+
+def parse_float_pair_strict(value: Any) -> tuple[float, float]:
+    """Parse a required CSV float pair; raise on missing or malformed cells."""
+    if is_missing(value):
+        raise ValueError(f"missing float pair: {value!r}")
+    parsed = _try_parse_float_pair(value)
+    if parsed is None:
+        raise ValueError(f"malformed float pair: {value!r}")
+    return parsed
 
 
 def parse_fragment_positions(

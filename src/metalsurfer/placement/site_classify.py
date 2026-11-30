@@ -767,7 +767,7 @@ def _classify_vertices(
                 if (
                     site_type == "pore"
                     and not provided_atoms[i]
-                    and fw_nn_by_i.get(i, float("inf")) <= float(pore_threshold)
+                    and fw_nn_by_i[i] <= float(pore_threshold)
                 ):
                     site_type, neigh = _classify_voronoi_site_from_neighbors(
                         ctx.class_dists[i],

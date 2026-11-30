@@ -61,7 +61,6 @@ from .shared import (
     _PreparedBOPool,
     _summarize_failure_events,
     _unique_relaxed_message,
-    require_num_placements,
 )
 
 logger = logging.getLogger(__name__)
@@ -682,10 +681,7 @@ def process_molecule_bayesian(
             )
         )
         if ctx is None:
-            if early_failure is None:
-                raise RuntimeError(
-                    "BO screening returned no context and no early failure"
-                )
+            assert early_failure is not None
             return _bail_outcome(early_failure)
 
         slab = ctx.slab
@@ -699,7 +695,6 @@ def process_molecule_bayesian(
         E_mol = ctx.E_mol
 
         require_resolved_bo_batch_fields(config, context="Bayesian screening")
-        require_num_placements(config, "for Bayesian screening")
         bo_eval_budget = resolved_bo_eval_budget(config)
 
         stage = _prepare_bo_pool_stage(
@@ -1020,10 +1015,7 @@ def process_molecule_bayesian(
         if not filtered:
             logger.warning("%s", uniqueness)
             _flush_bo_outputs()
-            if filter_failure is None:
-                raise RuntimeError(
-                    "BO filtering emptied results without a FilterFailure summary"
-                )
+            assert filter_failure is not None
             return _bail_outcome(filter_failure)
         logger.info(
             "%s, E_ads range [%.4f, %.4f]",

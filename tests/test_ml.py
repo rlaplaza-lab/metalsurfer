@@ -748,3 +748,19 @@ def test_from_flat_dict_rejects_incomplete_ctx_columns():
     del flat["ctx_model_name"]
     with pytest.raises(ValueError, match="Rich CSV row incomplete"):
         PlacementRecord.from_flat_dict(flat)
+
+
+def test_from_flat_dict_rejects_malformed_ctx_float_pair():
+    r = make_placement_record(0)
+    flat = r.to_flat_dict(include_provenance=True)
+    flat["ctx_placement_z_range"] = "not-a-pair"
+    with pytest.raises(ValueError, match="malformed float pair"):
+        PlacementRecord.from_flat_dict(flat)
+
+
+def test_from_flat_dict_rejects_malformed_ctx_bool():
+    r = make_placement_record(0)
+    flat = r.to_flat_dict(include_provenance=True)
+    flat["ctx_placement_z_scale_by_covalent_radius"] = "maybe"
+    with pytest.raises(ValueError, match="unrecognised boolean"):
+        PlacementRecord.from_flat_dict(flat)

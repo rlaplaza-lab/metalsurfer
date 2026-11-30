@@ -471,7 +471,9 @@ def _merge_preserving_existing_molecules(
         other_key = "molecules" if key_col == "molecule" else "molecule"
         if other_key in existing.columns:
             return _concat_union_frames(existing, new_df)
-        logger.warning(EXISTING_CSV_MISSING_KEY_COL_WARNING, path, key_col)
+        logger.warning(
+            EXISTING_CSV_MISSING_KEY_COL_WARNING, path, key_col, len(existing)
+        )
         return new_df
     retained = existing[~existing[key_col].isin(set(new_df[key_col]))]
     if retained.empty:

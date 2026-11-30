@@ -397,10 +397,7 @@ def _commit_joint_step(
         temperature=temperature,
         pressure=pressure,
     )
-    if best is None:
-        raise RuntimeError(
-            "commit_best_joint_config returned no best config for non-empty valid_configs"
-        )
+    assert best is not None
     return best, committed, ranked_group
 
 

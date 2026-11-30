@@ -534,7 +534,6 @@ def test_negative_int_rejected(field):
         "saturation_temperature",
         "saturation_pressure",
         "max_closest_approach",
-        "contact_covalent_scale",
         "symmetry_tolerance",
         "site_equivalence_tolerance",
         "voronoi_probe_radius",
@@ -553,7 +552,6 @@ def test_zero_positive_float_rejected(field):
         "top_layer_tolerance",
         "planar_z_variance_threshold",
         "max_closest_approach",
-        "contact_covalent_scale",
         "symmetry_tolerance",
         "site_equivalence_tolerance",
         "voronoi_probe_radius",
@@ -1194,6 +1192,14 @@ def test_bo_transfer_config_validation():
     assert c.bo.transfer.weight_cap == 0.25
     assert c.bo.transfer.proximity_lengthscale == 0.5
     assert c.bo.transfer.proximity_floor == 0.1
+
+
+def test_bo_transfer_wrong_type_raises_value_error():
+    """Malformed transfer must raise ValueError, not AttributeError on .enabled."""
+    with pytest.raises(ValueError, match="bo.transfer must be a BOTransferConfig"):
+        AdsorptionConfig(
+            bo=BOConfig(transfer="not_a_config"),  # type: ignore[arg-type]
+        )
 
 
 def test_bo_transfer_requires_weighted_surrogate():

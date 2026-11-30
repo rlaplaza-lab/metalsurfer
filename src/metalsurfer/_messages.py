@@ -19,9 +19,7 @@ UNREADABLE_EXISTING_FILE_WARNING = "Could not read existing %s (%s)"
 UNREADABLE_EXISTING_FILE_WILL_REPLACE = (
     "Could not read existing %s (%s); it will be replaced"
 )
-EXISTING_CSV_MISSING_KEY_COL_WARNING = (
-    "Existing %s has no %r column; it will be replaced"
-)
+EXISTING_CSV_MISSING_KEY_COL_WARNING = "Existing %s has no %r column; dropping %d prior row(s) and writing new results only"
 NO_RESULTS_TO_SAVE = "No results to save"
 NO_RESULTS_TO_SAVE_FOR_FMT = "No results to save for %s"
 NO_SATURATION_RESULTS_TO_SAVE = "No saturation results to save"

@@ -347,7 +347,6 @@ def screen_joint_tuplet_homogeneous(
     log_prefix: str = "",
 ) -> JointTupletScreenOutcome:
     """CPU placement + batched joint relaxation for one adsorbate species."""
-    require_num_placements(config)
     if ref_step.get_molecule_energy(molecule_name) is None:
         raise ValueError(missing_reference_energy(molecule_name))
 
@@ -433,7 +432,7 @@ def screen_joint_tuplet_multi(
 
     pools: dict[str, list[ScreeningResult]] = {}
     for mol in active_molecules:
-        slots = slots_by_mol.get(mol, 0)
+        slots = slots_by_mol[mol]
         if slots <= 0:
             pools[mol] = []
             continue
@@ -749,10 +748,7 @@ def process_joint_tuplet_bayesian(
             )
         )
         if ctx is None:
-            if early_failure is None:
-                raise RuntimeError(
-                    "joint tuplet screening returned no context and no early failure"
-                )
+            assert early_failure is not None
             return JointTupletScreenOutcome(
                 [],
                 [],
@@ -769,11 +765,8 @@ def process_joint_tuplet_bayesian(
         config = ctx.config
         E_slab = ctx.E_slab
         E_mol = ctx.E_mol
-        if site_context is None:
-            raise RuntimeError("joint BO screening requires a resolved site_context")
 
         require_resolved_bo_batch_fields(config, context="joint BO")
-        require_num_placements(config, "for joint BO")
 
         stage = _prepare_bo_pool_stage(
             conformers=conformers,

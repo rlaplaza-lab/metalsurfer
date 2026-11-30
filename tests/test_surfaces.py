@@ -863,6 +863,21 @@ class TestDepositAdatoms(_ModifierTestBase):
 
         assert any(isinstance(c, FixAtoms) for c in result.atoms.constraints)
 
+    def test_unknown_adatom_symbol_requires_explicit_separation(self, tmp_path):
+        slab = self._make_substrate()
+        with (
+            _scratch(tmp_path) as tmpdir,
+            pytest.raises(GeometryValidationError, match="Unknown covalent radius"),
+        ):
+            deposit_adatoms(
+                slab,
+                "Xx",
+                coverage_fraction=0.2,
+                seed=0,
+                config=self._NO_RELAX_CFG,
+                results_dir=tmpdir,
+            )
+
     def test_adatoms_respect_minimum_separation(self, tmp_path):
         # Plan item 10: adatoms must not be packed on top of each other.
         from ase.geometry import get_distances

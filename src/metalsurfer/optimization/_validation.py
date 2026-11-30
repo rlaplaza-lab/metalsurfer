@@ -91,7 +91,11 @@ def _resolve_device(device: str | None) -> str | None:
         if not torch.cuda.is_available():
             logger.info("CUDA requested but not available; using CPU")
             return "cpu"
-    except (RuntimeError, AttributeError):
+    except (RuntimeError, AttributeError) as exc:
+        logger.warning(
+            "CUDA probe failed (%s); falling back to CPU",
+            exc,
+        )
         return "cpu"
     return device
 

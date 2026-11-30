@@ -528,7 +528,7 @@ def check_decomposition(
                 "coordination fingerprint", ref_coord, actual_coord, as_dict=False
             )
 
-    if ref_formula is None and ref_bonds is None and ref_coord is None:
+    if ref_mol is None:
         return (
             False,
             f"unparseable reference SMILES {reference_smiles!r}; "
