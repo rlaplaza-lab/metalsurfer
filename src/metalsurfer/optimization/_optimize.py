@@ -24,7 +24,7 @@ from .._numeric_defaults import (
     DEFAULT_TASK_NAME,
 )
 from ..config import AdsorptionConfig
-from ..exceptions import OptimizationError
+from ..exceptions import DependencyMissingError, OptimizationError
 from ..surface_prep.freeze import frozen_indices_from_constraints
 from . import _deps
 from ._cache import (
@@ -410,72 +410,90 @@ def estimate_parallel_relaxation_capacity(
         )
         return fallback
 
-    _validate_model_pbc(
-        representative_atoms,
-        context="estimate_parallel_relaxation_capacity",
-    )
-    model_device = _resolve_model_device(ts_model, config)
-
-    with torchsim_output_capture():
-        state = _make_state_with_frozen_constraint(
+    try:
+        _validate_model_pbc(
             representative_atoms,
-            frozen_indices,
-            ts_model,
-            model_device,
+            context="estimate_parallel_relaxation_capacity",
         )
+        model_device = _resolve_model_device(ts_model, config)
 
-    memory_scales_with = "n_atoms"
-    first_metric = float(_deps.calculate_memory_scalers(state, memory_scales_with)[0])
-    padding = config.autobatcher_max_memory_padding
-
-    if first_metric <= 0 or not np.isfinite(first_metric):
-        raise OptimizationError(
-            f"Invalid memory scaler metric from probe: {first_metric!r}"
-        )
-
-    if config.autobatcher_max_memory_scaler is not None:
-        n_systems = max(
-            1,
-            int(config.autobatcher_max_memory_scaler * padding // first_metric),
-        )
-        scaler = float(config.autobatcher_max_memory_scaler)
-    else:
-        resolved_max_atoms_to_try, _ = _resolve_autobatcher_max_atoms_to_try(
-            max_n_atoms=max_n_atoms,
-            n_systems=1,
-            config=config,
-        )
-        try:
-            probed = _deps.determine_max_batch_size(
-                state,
+        with torchsim_output_capture():
+            state = _make_state_with_frozen_constraint(
+                representative_atoms,
+                frozen_indices,
                 ts_model,
-                max_atoms=resolved_max_atoms_to_try,
+                model_device,
             )
-        except _deps._CAPACITY_PROBE_ERRORS as probe_exc:
-            logger.warning(
-                "determine_max_batch_size failed (%s); using single-system "
-                "capacity with scaler=max_n_atoms=%d (not cached)",
-                probe_exc,
-                max_n_atoms,
-            )
-            return ParallelCapacity(
-                n_systems=1,
-                max_memory_scaler=float(max(1, max_n_atoms)),
-            )
-        n_systems = max(1, int(probed * padding))
-        scaler = float(n_systems) * first_metric
 
-    capacity = ParallelCapacity(n_systems=n_systems, max_memory_scaler=scaler)
-    capacity_cache_set(cache_key, capacity)
-    logger.info(
-        "Probed parallel relaxation capacity=%d (max_n_atoms=%d, "
-        "padding=%.2f, scaler=%.3g)",
-        n_systems,
-        max_n_atoms,
-        padding,
-        scaler,
-    )
-    return capacity
+        memory_scales_with = "n_atoms"
+        first_metric = float(
+            _deps.calculate_memory_scalers(state, memory_scales_with)[0]
+        )
+        padding = config.autobatcher_max_memory_padding
+
+        if first_metric <= 0 or not np.isfinite(first_metric):
+            raise OptimizationError(
+                f"Invalid memory scaler metric from probe: {first_metric!r}"
+            )
+
+        if config.autobatcher_max_memory_scaler is not None:
+            n_systems = max(
+                1,
+                int(config.autobatcher_max_memory_scaler * padding // first_metric),
+            )
+            scaler = float(config.autobatcher_max_memory_scaler)
+        else:
+            resolved_max_atoms_to_try, _ = _resolve_autobatcher_max_atoms_to_try(
+                max_n_atoms=max_n_atoms,
+                n_systems=1,
+                config=config,
+            )
+            try:
+                probed = _deps.determine_max_batch_size(
+                    state,
+                    ts_model,
+                    max_atoms=resolved_max_atoms_to_try,
+                )
+            except _deps._CAPACITY_PROBE_ERRORS as probe_exc:
+                logger.warning(
+                    "determine_max_batch_size failed (%s); using single-system "
+                    "capacity with scaler=max_n_atoms=%d (not cached)",
+                    probe_exc,
+                    max_n_atoms,
+                )
+                return ParallelCapacity(
+                    n_systems=1,
+                    max_memory_scaler=float(max(1, max_n_atoms)),
+                )
+            n_systems = max(1, int(probed * padding))
+            scaler = float(n_systems) * first_metric
+
+        capacity = ParallelCapacity(n_systems=n_systems, max_memory_scaler=scaler)
+        capacity_cache_set(cache_key, capacity)
+        logger.info(
+            "Probed parallel relaxation capacity=%d (max_n_atoms=%d, "
+            "padding=%.2f, scaler=%.3g)",
+            n_systems,
+            max_n_atoms,
+            padding,
+            scaler,
+        )
+        return capacity
+    except OptimizationError:
+        raise
+    except DependencyMissingError:
+        raise
+    except _deps._CAPACITY_PROBE_ERRORS as exc:
+        # Soft-fallback for state/setup RuntimeError/MemoryError/OSError so
+        # autotune can serialize; PBC failures raise ValueError and propagate.
+        logger.warning(
+            "Parallel capacity probe failed (%s); using capacity=%d (not cached). "
+            "Autotune will serialize relaxations; set autobatcher_max_memory_scaler "
+            "or fix the probe environment if throughput matters.",
+            exc,
+            fallback.n_systems,
+        )
+        return fallback
 
 
 def batch_static(

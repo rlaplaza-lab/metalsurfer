@@ -425,7 +425,7 @@ def test_load_molecules_broken_saturation_summary_warns(workdir, caplog, break_s
     else:
         summary.mkdir()
 
-    with caplog.at_level(logging.WARNING, logger="metalsurfer.workflow.shared"):
+    with caplog.at_level(logging.WARNING):
         molecules, smiles, status = load_molecules(
             str(csv_path),
             skip_existing=False,
@@ -437,8 +437,7 @@ def test_load_molecules_broken_saturation_summary_warns(workdir, caplog, break_s
     assert smiles == ["O"]
     assert status == "ok"
     assert any(
-        "Could not read existing summary" in record.getMessage()
-        for record in caplog.records
+        "Could not read existing" in record.getMessage() for record in caplog.records
     )
 
 

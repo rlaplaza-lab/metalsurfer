@@ -101,7 +101,7 @@ def _read_csv_or_none(
     warn_replace: bool = False,
 ) -> pd.DataFrame | None:
     """Read a CSV, or return ``None`` (with a warning) if missing/unreadable."""
-    if not path.is_file():
+    if not path.exists():
         return None
     try:
         return pd.read_csv(path)

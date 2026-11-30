@@ -1614,7 +1614,7 @@ def _select_molecules_for_processing(
             summary = results_path / ADSORPTION_ENERGIES_DETAILED_CSV
             summary_columns = ("molecule",)
         existing_df = _read_csv_or_none(summary)
-        if existing_df is None and not summary.is_file():
+        if existing_df is None and not summary.exists():
             logger.debug("No existing summary at %s", summary)
         elif existing_df is not None:
             for column in summary_columns:
