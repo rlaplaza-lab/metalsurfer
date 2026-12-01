@@ -41,6 +41,9 @@ jobs:
             --cov=src/metalsurfer --cov-report=term-missing \
             --tb=short -q
 
+      - name: Enforce coverage gate
+        run: coverage report
+
   publish:
     needs: test
     if: github.event.inputs.confirm == 'publish'

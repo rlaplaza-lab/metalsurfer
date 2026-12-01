@@ -168,7 +168,7 @@ Publishing
 Release builds are uploaded manually via the **Publish to PyPI** GitHub Actions
 workflow (``workflow_dispatch``).
 
-1. Bump ``version`` in ``pyproject.toml`` and ``src/metalsurfer/__init__.py``
+1. Bump ``version`` in ``pyproject.toml`` and ``src/metalsurfer/_version.py``
    (``docs/conf.py`` reads the installed package version automatically).
 2. Merge to ``main`` and wait for CI to pass.
 3. On PyPI (and TestPyPI if used), configure a **trusted publisher** for this repo:

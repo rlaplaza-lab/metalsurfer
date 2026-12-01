@@ -47,7 +47,6 @@ from ._numeric_defaults import (
     STANDARD_PRESSURE_BAR,
     STANDARD_TEMPERATURE_K,
 )
-from ._version import __version__
 from .models import PlacementSpec
 from .reporting import BO_FAILURE_PENALTY_STAGES, FailureStage
 from .site_plugin_ids import (
@@ -182,8 +181,10 @@ _BO_TOP_FIELDS: frozenset[str] = frozenset(
     f.name for f in fields(BOConfig) if f.name != "transfer"
 )
 
-# Keys renamed in 0.10.0, with the version that introduced the new name.
-_BO_RENAMED_KEYS: dict[str, str] = {"total_budget": "total_batches"}
+# Keys renamed in a past release: new name and the version that introduced it.
+_BO_RENAMED_KEYS: dict[str, tuple[str, str]] = {
+    "total_budget": ("total_batches", "0.10.0"),
+}
 
 
 def _format_unknown_key(
@@ -191,10 +192,13 @@ def _format_unknown_key(
     allowed: Iterable[str] = (),
     *,
     renamed_to: str | None = None,
+    renamed_in: str | None = None,
 ) -> str:
     """Format one unknown key with a rename / close-match hint."""
     if renamed_to is not None:
-        return f"{key!r} (renamed to {renamed_to!r} in {__version__})"
+        if renamed_in is None:
+            raise ValueError("renamed_in is required when renamed_to is set")
+        return f"{key!r} (renamed to {renamed_to!r} in {renamed_in})"
     if allowed:
         suggestion = difflib.get_close_matches(key, sorted(allowed), n=1, cutoff=0.6)
         if suggestion:
@@ -239,8 +243,10 @@ def _bo_config_from_mapping(data: Mapping[str, Any] | None) -> BOConfig:
         payload,
         _BO_TOP_FIELDS,
         context="bo",
-        format_unknown=lambda key: _format_unknown_key(
-            key, renamed_to=_BO_RENAMED_KEYS.get(key)
+        format_unknown=lambda key: (
+            _format_unknown_key(key, renamed_to=rename[0], renamed_in=rename[1])
+            if (rename := _BO_RENAMED_KEYS.get(key)) is not None
+            else _format_unknown_key(key)
         ),
         transfer=transfer,
     )
