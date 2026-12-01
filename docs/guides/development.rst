@@ -42,22 +42,10 @@ Mypy is configured in ``pyproject.toml`` and run on the library only:
 
 .. code-block:: bash
 
-   python - <<'PY'
-   import pathlib
-   import shutil
-   import site
-
-   for root in site.getsitepackages():
-       stubs = pathlib.Path(root) / "rdkit-stubs"
-       if stubs.is_dir():
-           shutil.rmtree(stubs)
-   PY
    mypy src/metalsurfer
 
-RDKit wheels bundle a broken ``rdkit-stubs/`` tree; CI removes it before mypy.
-
-The package ships a ``py.typed`` marker. Tests, scripts, and examples are not
-gated in CI; focus is on ``src/metalsurfer``.
+RDKit wheels ship a broken ``rdkit-stubs/`` tree; delete it from site-packages
+before mypy (CI does this). Only ``src/metalsurfer`` is type-checked.
 
 Logging
 -------
@@ -122,16 +110,9 @@ CI parity
 Kaggle GPU CI
 -------------
 
-The ``Kaggle GPU tests`` workflow uploads a private source dataset
-``rlaplaza/metalsurfercisrc``, hardcoded in ``.github/workflows/kaggle-gpu.yml``
-and ``.github/scripts/kaggle_gpu_runner.template.py``. It launches a private
-T4 script kernel and scrapes the log. Defaults:
-
-- **smoke** (cron + dispatch default): ``gpu_smoke`` via ``run_gpu_tests.sh``
-- **full** (manual): entire GPU suite with VRAM-isolated phases
-- **examples** (manual): ``scripts/run_all_examples.sh``
-
-Requires repository secrets ``KAGGLE_API_TOKEN`` and ``HF_TOKEN`` (gated UMA).
+``kaggle-gpu.yml`` (needs ``KAGGLE_API_TOKEN`` + ``HF_TOKEN``): weekly
+**smoke**, manual **full** GPU suite, or **examples**
+(``scripts/run_all_examples.sh``).
 
 Documentation
 -------------

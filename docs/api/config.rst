@@ -201,10 +201,12 @@ Site detection
 
    Face filter for ``adaptive_grid`` and ``rolling_probe`` on **2D (slab) PBC
    only** (also keyed in the site cache for those plugins). ``"positive"`` /
-   ``"negative"`` keep one face along the open axis; ``"all"`` keeps both.
-   On 3D masks (nanoparticle / porous) this knob is ignored — nanoparticles
-   keep the outward exterior and porous frameworks keep every wall. The value
-   is never remapped from the PBC count. Topology / Voronoi ignore this knob.
+   ``"negative"`` keep one face along the open axis; ``"all"`` keeps both
+   (and, when rolling-probe applies a non-zero alignment threshold, requires
+   that much face alignment). ``"external"`` applies no slab face filter —
+   useful when rolling-probe contact normals are noisy. On nanoparticles and
+   porous frameworks the knob is ignored (NP keeps COM-outward sites; porous
+   keeps every wall). Topology / Voronoi ignore this knob.
 
 ``adaptive_grid_spacing``
    **Type:** ``float`` · **Default:** ``0.70`` (Å)

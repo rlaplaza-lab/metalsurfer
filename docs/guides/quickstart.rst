@@ -16,48 +16,25 @@ Four campaign functions cover the usual workflows:
 - :func:`~metalsurfer.run_saturation` — sequential coverage
 - :func:`~metalsurfer.run_saturation_bo` — Bayesian saturation
 
-``material_type`` is required on the substrate and must match ASE PBC
-(``slab`` → ``[T,T,F]``, ``nanoparticle`` → ``[F,F,F]``, ``porous`` →
-``[T,T,T]``). ``surface_type`` on ``run_*`` is only the results folder name
-(``results_{surface_type}/``).
+``material_type`` is required on the substrate and must match ASE PBC —
+see :doc:`configuration`. ``surface_type`` on ``run_*`` is only the results
+folder name.
 
 
 Installation
 ------------
 
-Requires **Python 3.12 or newer**.
+Requires **Python 3.12+**.
 
-From PyPI (core library; MLIP stack for campaigns)::
+.. code-block:: bash
 
    pip install metalsurfer
-   pip install "metalsurfer[mlip]"
+   pip install "metalsurfer[mlip]"          # campaigns / examples
+   pip install -e ".[mlip]"                # editable clone
+   pip install -e ".[mlip,dev]"            # + ruff/mypy/pytest
+   pip install -e ".[docs]"                # Sphinx
 
-Editable install from a clone (core dependencies only — library import and
-CPU-only workflow tests):
-
-.. code-block:: bash
-
-   pip install -e .
-
-**Running examples, scripts, or any ``run_*`` campaign requires the MLIP stack:**
-
-.. code-block:: bash
-
-   pip install -e ".[mlip]"
-
-For TorchSim/FairChem-backed relaxation plus the developer toolchain:
-
-.. code-block:: bash
-
-   pip install -e ".[mlip,dev]"
-
-See :doc:`development` for linting, type checking, and CI parity.
-
-To also install the documentation build dependencies:
-
-.. code-block:: bash
-
-   pip install -e ".[docs]"
+See :doc:`development` for linting, tests, and CI parity.
 
 Then build HTML locally with::
 

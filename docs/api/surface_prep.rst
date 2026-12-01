@@ -161,7 +161,9 @@ Layout, PBC, constraints, validation
 - :func:`~metalsurfer.surface_prep.coerce_substrate`
 
 ``finalize_substrate`` runs full ``validate_substrate`` and marks the
-:class:`~metalsurfer.surface_prep.Substrate` as ``finalized``. Campaign
+:class:`~metalsurfer.surface_prep.Substrate` as ``finalized``.
+``material_type`` is optional when the input is already a ``Substrate``
+(it is read from the object) and required for bare ASE ``Atoms``. Campaign
 bootstrap then uses ``accept_substrate_for_api``, which only re-checks API
 invariants for finalized substrates (no second full vacuum/cell pass).
 Conformer sizing stays in screening prep after resize.

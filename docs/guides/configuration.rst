@@ -15,16 +15,17 @@ substrate ASE PBC mask exactly (metalsurfer does not rewrite mismatched
 flags or infer the type from vacuum gaps):
 
 ``slab`` → ``pbc=[True, True, False]``
-   Flat crystal surface (2D). Sites keep one face along the open axis
-   (``side_policy``, default ``positive``) and ignore the other.
+   Flat crystal surface (2D). For ``adaptive_grid`` / ``rolling_probe``,
+   ``side_policy`` (default ``positive``) picks the vacuum face;
+   ``negative`` / ``all`` / ``external`` (no face filter) are the other
+   options. Topology / Voronoi ignore the knob.
 
 ``nanoparticle`` → ``pbc=[False, False, False]``
-   Finite cluster (3D closed surface). The whole exterior is eligible;
-   ``side_policy`` is ignored.
+   Finite cluster. Exterior sites only; ``side_policy`` is ignored.
 
 ``porous`` → ``pbc=[True, True, True]``
-   Fully periodic framework (MOFs, zeolites). Every wall is eligible;
-   ``side_policy`` is ignored.
+   Fully periodic framework. Every wall is eligible; ``side_policy`` is
+   ignored.
 
 ``surface_type`` on ``run_*`` is only the results folder name
 (``results_{surface_type}/``). Physics come from the substrate
@@ -171,109 +172,43 @@ Covering a surface
 
 Call :func:`~metalsurfer.run_saturation` or
 :func:`~metalsurfer.run_saturation_bo`. Each step screens the current slab,
-commits the placements that still bind, appends them to the slab, and
-repeats. Ranking and the stop use the reservoir score
+commits still-binding placements, appends them, and repeats. Ranking and the
+stop use
 
 .. math::
 
    \Omega = E_\mathrm{ads} - k_B T \ln(a_i p / p^\circ)
 
-with defaults 298.15 K, 1 bar, and activity 1, so :math:`\Omega` matches
-:math:`E_\mathrm{ads}` until the reservoir changes. A step commits while
-:math:`\Omega < 0`. It stops when the best remaining placement is at or above
-zero, the pool is empty, or ``saturation_max_steps`` is reached. Written
-energies stay :math:`E_\mathrm{ads}`.
+(defaults 298.15 K, 1 bar, activity 1 → :math:`\Omega = E_\mathrm{ads}`).
+A step commits while :math:`\Omega < 0` and stops when the best remaining
+placement is unbound, the pool is empty, or ``saturation_max_steps`` is hit.
+Stored energies stay :math:`E_\mathrm{ads}`.
 
-**One adsorbate after another.** With ``multi_molecule_saturation=False``
-(the default), each molecule in the list covers the surface on its own, in
-order.
+- **Sequential** (default): each molecule covers the surface alone, in order.
+- **Competitive** (``multi_molecule_saturation=True``): every adsorbate is
+  screened each step; lowest :math:`\Omega` wins (ignored for a one-molecule
+  list).
+- **n-tuplet** (``saturation_molecules_per_step > 1``): each trial places
+  exactly *n* adsorbates together (CPU pack + joint TorchSim relax). Stored
+  ``energy_adsorption`` is per molecule; the stop uses
+  :math:`\Omega_\mathrm{tuplet}`. Joint BO is single-species only. Details:
+  :doc:`architecture`.
+- **BO transfer** (``run_saturation_bo``, on by default): the next coverage
+  step reuses prior evaluations for that molecule
+  (``bo.transfer.prior_step_window``, default 2). Leave
+  ``bo.transfer.mode="weighted"``. Set ``enabled=False`` to fit each step
+  alone. New poses must stay disconnected from adsorbates already on the
+  slab (``connectivity_multiplier``, default 1.3).
 
-**Molecules competing.** ``multi_molecule_saturation=True`` screens every
-adsorbate on the same slab each step and advances the one with the lowest
-:math:`\Omega`. With one molecule in the list the flag is ignored and the
-single-molecule loop runs.
+``saturation_omega_shift`` (:math:`\delta`, eV) ranks/stops on
+:math:`\Omega - \delta` without changing stored energies. Positive
+:math:`\delta` continues past the default cutoff; negative stops while
+adsorption is still favorable. Change ``saturation_temperature`` /
+``saturation_pressure`` / ``saturation_activities`` when the reservoir
+itself differs. ``saturation_save_all_placements=False`` keeps only the
+committed structure each step.
 
-**n-tuplet mode.** ``saturation_molecules_per_step`` (default ``1``) is how
-many adsorbates one step places together. Above 1, each trial is one initial
-structure with exactly that many adsorbates: CPU placement builds clash-free
-packs (``num_placements`` joint configs), TorchSim relaxes every pack with all
-members together, and the step commits the best binding config. Later members
-of a pack round-robin by how many already chosen sites of the same type sit
-within two steps on that type's neighbor graph. A ratio at or below
-``connectivity_multiplier`` is rejected. There is no
-single-adsorbate MLIP screen and no partial-tuplet or single-winner fallback.
-Overlapping packs are rejected when ``placement_clash_descent`` is off;
-otherwise near-misses are rescued by clash descent (substrate contacts use
-the covalent crash floor
-``max(min_initial_distance, min_contact_ratio * (r_i + r_j))``; packed
-adsorbates use ``connectivity_multiplier`` on the covalent radius sum, then
-re-checked with the shared disconnect gate). Stored
-``energy_adsorption`` is **per molecule**
-(:math:`E_\mathrm{ads,total}/n`); composite totals stay on
-``energy_adslab`` / ``energy_adsorbate``. The stop uses
-:math:`\Omega_\mathrm{tuplet}` (equivalently :math:`\Omega/n` at default
-reservoir conditions). Once ``num_placements`` is known it is divided by the
-tuplet size, as are ``bo.initial_random`` and ``bo.batch_size`` (each eval is
-an *n*-body relax). With BO on a single adsorbate, acquisition still scores
-single-site features but labels use :math:`\Omega/n` from each joint eval.
-Competitive multi-molecule n-tuplet enumerates every species composition of
-size *n*, funds each species' pure pack first then mixed packs
-(largest-remainder shares; a short ``num_placements`` can leave mixtures
-unfunded), and ranks packs by :math:`\Omega_\mathrm{tuplet}`; joint BO is
-single-species only and raises if combined with ``multi_molecule_saturation``.
-
-**How Bayesian search uses earlier placements.**
-:func:`~metalsurfer.run_saturation_bo` ranks with :math:`\Omega`. Sequential
-saturation trains the surrogate on electronic :math:`E_\mathrm{ads}`; joint
-n-tuplet BO (single adsorbate) labels with :math:`\Omega/n`. Failed poses enter
-as penalties when ``bo.include_failure_negatives`` is on (the default).
-``bo.transfer`` is on by default, so the next coverage step starts from
-evaluations already made for that molecule:
-
-- The last ``bo.transfer.prior_step_window`` steps are reused (default 2).
-  Set it to ``None`` to keep the full history. Older steps inside that
-  window count less (``bo.transfer.recency_lengthscale``).
-- Candidates near a molecule already on the slab get larger predictive
-  ``sigma`` from the same ``connectivity_multiplier`` clash cutoff used by
-  placement and n-tuplet packing, so EI/LCB sample the legal interaction
-  shell without evaluating doomed overlaps.
-- Each molecule keeps its own history. When the transferred model fits the
-  current step worse than a fit on that step alone, transfer turns off for
-  the rest of the step.
-
-Leave ``bo.transfer.mode="weighted"``. ``"cumulative_refit"`` retrains on the
-pooled history when every retained step should enter the fit.
-``bo.transfer.enabled=False`` fits each step on the poses evaluated in that
-step. New poses must stay disconnected from adsorbates already on the slab
-(``connectivity_multiplier``, default 1.3 — lenient enough for lateral
-contacts outside the covalent shell; in-plane site clearance uses
-``min_adsorbate_separation``, default 1.5 Å).
-
-**Moving the stop line.** Coverage ends at :math:`\Omega \ge 0`.
-``saturation_omega_shift`` (:math:`\delta`, eV) ranks and stops on
-:math:`\Omega' = \Omega - \delta` and leaves the stored
-:math:`E_\mathrm{ads}` unchanged.
-
-- A positive :math:`\delta` continues the run past the default cutoff. With
-  ``saturation_omega_shift=0.15`` a placement still commits while
-  :math:`\Omega` is below +0.15 eV.
-- A negative :math:`\delta` stops the run while adsorption is still
-  favorable. With ``saturation_omega_shift=-0.10`` the step stops once the
-  best :math:`\Omega` is −0.10 eV or higher.
-- One number applies to every molecule. A sequence follows the molecule
-  list, so one species can keep adsorbing after another has stopped.
-
-Change ``saturation_temperature``, ``saturation_pressure``, and
-``saturation_activities`` when the reservoir itself is different (higher
-temperature, pressure, or activity makes :math:`\Omega` more negative). Use
-the shift when you want a fixed energy offset on an otherwise unchanged
-reservoir. ``None`` or ``0`` leaves the zero threshold in place.
-
-**Disk.** ``saturation_save_all_placements=False`` keeps the committed
-structure each step and skips the full placement dump.
-
-Competitive water + OH⁻ on rutile TiO₂(110), including activities:
-``examples/water_oh_rutile_saturation.py``.
+Demo: ``examples/water_oh_rutile_saturation.py``.
 
 Which energy model?
 -------------------

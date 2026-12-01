@@ -64,16 +64,7 @@ Key                Required
                    fingerprint clustering, and reservoir / Ω-shift settings)
 ================== ============================================================
 
-``campaign`` selects the runner:
-
-================== ==========================================
-``campaign`` value Python entry point
-================== ==========================================
-``adsorption``     :func:`~metalsurfer.run_adsorption`
-``adsorption_bo``  :func:`~metalsurfer.run_adsorption_bo`
-``saturation``     :func:`~metalsurfer.run_saturation`
-``saturation_bo``  :func:`~metalsurfer.run_saturation_bo`
-================== ==========================================
+``campaign`` selects the runner (table in :doc:`../api/campaigns`).
 
 Substrate
 ~~~~~~~~~

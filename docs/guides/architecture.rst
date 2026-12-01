@@ -1,17 +1,12 @@
 Architecture
 ============
 
-This page is the thorough technical reference: public API layers, data flow,
-site detection, placement, TorchSim batching, Bayesian screening, saturation,
-validation, typed outputs, and positioning vs AdsorbML / BOSS.
-
-For a one-page mental model (dual slab/spec/freeze rules and where to look in
-the tree), see
+Technical reference for data flow, site detection, placement, TorchSim
+batching, Bayesian screening, and saturation. Config recipes:
+:doc:`configuration`. Substrate prep: :doc:`surface_engineering`. One-page
+tree map:
 `CORE_SYSTEM_EXPLANATION.md
-<https://github.com/rlaplaza-lab/metalsurfer/blob/main/CORE_SYSTEM_EXPLANATION.md>`_
-in the repository root. Config recipes:
-:doc:`configuration`. Substrate prep:
-:doc:`surface_engineering`.
+<https://github.com/rlaplaza-lab/metalsurfer/blob/main/CORE_SYSTEM_EXPLANATION.md>`_.
 
 
 Public API layers
@@ -22,37 +17,18 @@ Lazy re-exports in ``metalsurfer.__init__`` load heavy modules on first access.
 1. Run-mode APIs
 ~~~~~~~~~~~~~~~~
 
-- :func:`~metalsurfer.run_adsorption` — multi-molecule screening from an
-  in-memory ``(smiles, name)`` list **or** CSV path; returns
-  :class:`~metalsurfer.BindingCampaignResult`.
-- :func:`~metalsurfer.run_adsorption_bo` — BO-guided screening; same return type.
-- :func:`~metalsurfer.run_saturation` — sequential saturation (**requires**
-  explicit ``molecules``); returns
-  :class:`~metalsurfer.SaturationCampaignResult` (per-molecule or multi-mol
-  via ``.runs``).
-- :func:`~metalsurfer.run_saturation_bo` — saturation with BO placement
-  selection and step-to-step transfer.
+- :func:`~metalsurfer.run_adsorption` / :func:`~metalsurfer.run_adsorption_bo`
+  — screening; return :class:`~metalsurfer.BindingCampaignResult`.
+- :func:`~metalsurfer.run_saturation` / :func:`~metalsurfer.run_saturation_bo`
+  — sequential coverage (**requires** ``molecules``); return
+  :class:`~metalsurfer.SaturationCampaignResult`.
 
-Prefer ``run_*_bo`` when you want Bayesian selection. BO mode is chosen by the
-entry point (or YAML ``campaign: adsorption_bo`` / ``saturation_bo``);
-:class:`~metalsurfer.AdsorptionConfig` holds ``bo`` / ``bo.transfer``
-hyperparameters only (nested — flat ``bo_*`` keys are rejected).
-
-All four accept a prepared ``Substrate`` (bare ASE ``Atoms`` are rejected),
-``molecules``, :class:`~metalsurfer.AdsorptionConfig`, and ``surface_type``
-(results folder label only). ``material_type`` lives on the substrate.
-
-With ``save_results=True`` (default):
-
-- **Binding** — ``save_single_molecule_results`` per molecule,
-  ``save_summary_results`` for campaign CSVs.
-- **Saturation** — ``save_saturation_results``; optional flatten to
-  ``adsorption_energies_detailed.csv`` when ``save_benchmark_dataset=True``.
-
-``skip_existing=True`` (default) skips molecules already in
-``adsorption_energies_detailed.csv`` (binding) or ``saturation_summary.csv``
-(saturation). Delete the results directory or pass ``skip_existing=False``
-to force a fresh run.
+BO mode is the entry point (or YAML ``campaign: *_bo``), not a config flag.
+``AdsorptionConfig.bo`` / ``bo.transfer`` hold hyperparameters only (flat
+``bo_*`` keys are rejected). All four take a prepared ``Substrate``,
+``molecules``, config, and ``surface_type`` (results folder label).
+``material_type`` lives on the substrate. ``save_results=True`` (default)
+writes the usual CSVs; ``skip_existing=True`` skips molecules already present.
 
 2. Surface preparation
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -272,10 +248,9 @@ The only adsorbate lift is the contact solve in pose.
        retained. Covers slab faces, NP exterior, and MOF **pore walls** (not
        free-volume pore centres). Catalog density matches default
        ``adaptive_grid`` NMS. Uses ``side_policy`` on 2D (slab) PBC only
-       (default ``positive`` keeps the vacuum face); 3D masks keep the whole
-       surface / all walls without remapping. A three-sphere contact uses the
-       straight separation of the chosen image coordinates. Selectable in
-       config / YAML; **not** chosen by ``auto``.
+       (default ``positive``; ``external`` skips the face filter when contact
+       normals are noisy); 3D masks ignore the knob. Selectable in config /
+       YAML; **not** chosen by ``auto``.
 
 Generation follows the slab normal (``a × b``) and the surface plane — not
 Cartesian ``z``.
@@ -407,12 +382,13 @@ Key knobs: ``site_generator`` (``auto`` / ``topology`` / ``voronoi`` /
        wall-near support atoms for fingerprints (pores keep empty supports)
    * - adaptive_grid
      - Shell / refine chunks via ``n_jobs``; density via ``adaptive_grid_*`` and
-       ``side_policy`` (2D slab face filter only). No material_type branches,
-       no atop inject / height mask
+       ``side_policy`` (2D slab face filter: ``positive`` / ``negative`` /
+       ``all`` / ``external``). No material_type branches, no atop inject /
+       height mask
    * - rolling_probe
-     - Contact enumeration via ``n_jobs``; ``side_policy`` on 2D PBC only
-       (ignored on 3D; never remapped). Wall-near only; no public spacing
-       knob (shares default adaptive_grid NMS density)
+     - Contact enumeration via ``n_jobs``; same 2D ``side_policy`` as
+       adaptive_grid (``external`` = no face filter). Wall-near only; no
+       public spacing knob (shares default adaptive_grid NMS density)
 
 .. list-table:: Which site-generator knobs apply where
    :header-rows: 1
@@ -429,29 +405,21 @@ Key knobs: ``site_generator`` (``auto`` / ``topology`` / ``voronoi`` /
    * - ``adaptive_grid_spacing``, ``adaptive_grid_refine_levels``, ``adaptive_grid_nms_framework_scale``
      - ``adaptive_grid`` only
    * - ``side_policy``
-     - ``adaptive_grid`` and ``rolling_probe`` (packed into the site-cache key for those plugins)
+     - ``adaptive_grid`` / ``rolling_probe`` on 2D slabs only (``external`` =
+       no face filter; ignored on NP/porous; site-cache key for those plugins)
    * - ``n_jobs``
      - ``adaptive_grid`` shells / refine; ``rolling_probe`` contacts; Voronoi ridge enrich (and rough topology-slab enrich). Topology NP is serial (hull + NN graph) by design
    * - ``site_classification_method``, ``site_equivalence_tolerance``, ``symmetry_tolerance``
      - Shared post-process after every plugin
 
-Default conclusions from the site A/B + GPU-full binding demos
-(``examples/compare_adaptive_grid_ab.py``; H₂/Ru, H₂/Pt₁₃, CO₂/MOF,
-ethene/Ru₅₅, camphor/Cu(111) BO):
+Demo takeaways (``examples/compare_adaptive_grid_ab.py``):
 
-- Keep ``auto`` (topology for slab/NP, Voronoi for porous) as the production
-  default. ``adaptive_grid`` and ``rolling_probe`` give comparable best E_ads
-  on metals / MOF walls; neither replaces Voronoi for pore-centre screening.
-- Keep one global adaptive_grid default set: ``adaptive_grid_spacing=0.70``,
-  ``adaptive_grid_refine_levels=0``, ``adaptive_grid_nms_framework_scale=0.25``,
-  ``side_policy="positive"``. Finer spacing or refine>0 inflate MOF/metal
-  wall-near counts and wall time; larger NMS floors over-merge flat metal
-  catalogs.
-- Keep ``voronoi_site_enrichment=True``: on RUBTAK01 enrich roughly doubles
-  non-pore sites at nearly the same wall time while preserving pore count.
-- Set ``site_generator="adaptive_grid"`` or ``"rolling_probe"`` only when you
-  explicitly want a uniform wall-near path (e.g. stepped/rough slabs or MOF
-  pore **walls**). Do **not** use either for MOF pore-centre screening.
+- Keep ``auto`` for production. Use ``adaptive_grid`` / ``rolling_probe`` only
+  for uniform wall-near paths (stepped slabs, MOF **walls**) — not MOF
+  pore centres.
+- Stick to the adaptive_grid defaults (``spacing=0.70``, ``refine_levels=0``,
+  ``nms_framework_scale=0.25``, ``side_policy="positive"``) and
+  ``voronoi_site_enrichment=True``.
 
 **Intentional asymmetries** (not unfinished ports): top-layer mesh + topology
 on slabs (pure Voronoi floods the batch with weak candidates); hull +
@@ -800,75 +768,24 @@ sharing). Pair with ``saturation_autobatcher_reuse`` for deep coverage.
 Run modes
 ---------
 
-Standard screening
-~~~~~~~~~~~~~~~~~~
-``adsorption`` — enumerate, relax every sampled candidate, return survivors.
+User-facing recipes: :doc:`configuration`. Internals:
 
-Bayesian screening
-~~~~~~~~~~~~~~~~~~
-``adsorption_bo`` — surrogate-guided loop over the discrete pool with
-geometry-aware features (see above).
-
-Sequential saturation
-~~~~~~~~~~~~~~~~~~~~~
-``saturation`` — screen → optional topology guard → commit best
-``Ω < 0`` → refresh slab → repeat until unbound or no placements.
-``Ω = E_ads − k_B T ln(a_i p / p°)`` (SATP defaults recover ``E_ads``; see
-:doc:`configuration`). ``multi_molecule_saturation=True``: all molecules
-compete each step; lowest ``Ω`` wins. ``saturation_molecules_per_step > 1``:
-screen exact-*n* joint configs (CPU place, TorchSim relax all *n* together;
-``workflow/joint_tuplet.py``); commit the best binding pack; stop uses
-``Ω_tuplet`` with per-molecule stored ``E_ads``. Competitive multi-molecule
-n-tuplet enumerates every species composition of size *n*, funds pure packs
-before mixtures (largest-remainder shares), and ranks packs by
-``Ω_tuplet``. Demo: ``examples/water_oh_rutile_saturation.py``.
-
-BO saturation
-~~~~~~~~~~~~~
-``saturation_bo`` — same loop with BO placement selection and optional
-transfer. Reservoir ``Ω`` ranking is on the shared commit/stop path;
-sequential ``observed_y`` is electronic ``E_ads``, while joint n-tuplet BO
-(single adsorbate) labels with ``Ω/n``. Competitive multi-molecule n-tuplet
-raises if BO is requested.
-
-Stop conditions: empty commit (including n-tuplet with no valid joint
-config); committed ``Ω ≥ 0`` (``Ω_tuplet`` for multi-winner steps); no valid
-placements; ``saturation_max_steps``.
-
-Compare structures to **post-adatom** substrate files when adatoms were
-deposited during prep. The saturation ``symmetry_broken`` latch still follows
-the *substrate prefix* space group / operation fingerprint vs the clean
-reference (adsorbate atoms are stripped before that check). Independently,
-once an adsorbate suffix is present, molecular sampling uses the full
-clustered lattice and occupancy-prunes occupied vertices.
+- ``adsorption`` / ``adsorption_bo`` — enumerate or BO-guide over the discrete
+  pool (geometry-aware features above).
+- ``saturation`` / ``saturation_bo`` — screen → commit best ``Ω < 0`` →
+  refresh → repeat. n-tuplet and competitive modes live in
+  ``workflow/joint_tuplet.py`` / ``workflow/saturation.py``. Stop on empty
+  commit, ``Ω ≥ 0``, no placements, or ``saturation_max_steps``.
+- Compare structures to **post-adatom** substrate files when adatoms were
+  deposited. ``symmetry_broken`` still fingerprints the substrate prefix
+  (adsorbates stripped); once a suffix is present, sampling occupancy-prunes
+  occupied vertices.
 
 
 Typed data model
 ----------------
 
-See :doc:`../api/models`. Highlights:
-``ReferenceEnergies``, ``PlacementSpec`` / ``PlacementDescriptor``,
-``ScreeningResult``, ``ScreeningRunResult``, ``SaturationStepResult``
-(with embedded ``transfer: BOTransferInfo | None``),
-``SaturationRunResult``, ``MultiMolSaturation*``, campaign wrappers,
-``BOStepMemory``, ``MoleculeCampaignSummary``, and
-workflow ``MoleculeScreenOutcome``.
-
-
-Configuration defaults (spot-check)
------------------------------------
-
-Full field docs: :doc:`../api/config` and :doc:`configuration`.
-Representative defaults (verify in ``config.py`` when debugging):
-
-- ``model_name="uma-s-1p2"``, ``task_name="oc25"``, ``dispersion="none"``,
-  ``num_placements=None`` (GPU autotune)
-- ``placement_distance_recovery=True``, ``placement_clash_descent=True``
-  (Packmol-style salvage; discrete XY ±0.5 Å only when clash is off)
-- ``voronoi_auto_widen=True``, ``adaptive_parallel_fraction=True``
-- ``bo.surrogate="gradient_boost"``, ``bo.initial_sampling="spread_xyz"``,
-  ``bo.total_batches=18``, ``bo.transfer.mode="weighted"``
-- ``saturation_autobatcher_reuse=True``, ``min_pbc_image_separation=8.0`` Å
+See :doc:`../api/models`. Field defaults: :doc:`../api/config`.
 
 
 Output structure

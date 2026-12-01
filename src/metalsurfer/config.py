@@ -990,7 +990,8 @@ class AdsorptionConfig:
     # ``auto`` → topology (slab/NP) or Voronoi (porous); never chosen by auto: adaptive_grid / rolling_probe.
     site_generator: SiteGeneratorSetting = "auto"
     # Slab (2D) face filter for adaptive_grid / rolling_probe; ignored on 3D.
-    # positive = vacuum-richer face; negative = opposite; all = both.
+    # positive = vacuum-richer face; negative = opposite; all = both;
+    # external = no face filter (rolling-probe contact normals may be noisy).
     side_policy: SidePolicy = "positive"
     # Absolute shell increment (Å) for ``adaptive_grid`` (wall-near, not pores).
     adaptive_grid_spacing: float = ADAPTIVE_GRID_DEFAULT_SPACING
