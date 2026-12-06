@@ -820,6 +820,8 @@ def prepare_substrate_for_screening(
     conformers: list[Atoms],
     base_slab_for_frozen: Atoms | None,
     config: AdsorptionConfig,
+    *,
+    base_slab_for_sites: Atoms | None = None,
 ) -> SubstrateRefState:
     """Resolve placement and freeze references without modifying the substrate.
 
@@ -833,15 +835,23 @@ def prepare_substrate_for_screening(
         Base slab for freeze constraints.
     config
         Adsorption configuration.
+    base_slab_for_sites
+        Optional site/occupancy prefix reference. When set, its length defines
+        the substrate prefix for site enumeration; freeze still comes from
+        *base_slab_for_frozen*. When omitted, *base_slab_for_frozen* keeps the
+        historical dual role (site cut + freeze).
     """
     validate_substrate_conformer_sizing(
         slab.atoms,
         conformers=conformers,
         config=config,
     )
+    site_ref = (
+        base_slab_for_sites if base_slab_for_sites is not None else base_slab_for_frozen
+    )
     slab_for_sites = _build_surface_reference_slab(
         slab.atoms,
-        base_slab_for_frozen,
+        site_ref,
         material_type=slab.material_type,
     )
     effective_base_slab_for_frozen = (
@@ -1238,6 +1248,7 @@ class ScreeningPrepareRequest:
     ts_model: Any
     config: AdsorptionConfig
     base_slab_for_frozen: Atoms | None = None
+    base_slab_for_sites: Atoms | None = None
     slab_energy_override: float | None = None
     symmetry_broken: bool = False
     bo_enabled: bool = False
@@ -1332,6 +1343,7 @@ def _prepare_molecule_screening(
         conformers,
         request.base_slab_for_frozen,
         request.config,
+        base_slab_for_sites=request.base_slab_for_sites,
     )
     slab_for_sites = substrate_ref.slab_for_sites
     effective_base_slab_for_frozen = substrate_ref.effective_base_slab_for_frozen

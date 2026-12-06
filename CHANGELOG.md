@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Saturation ``process_kwargs`` can set an explicit site-base cut via
+  ``base_slab_for_sites_n`` or ``base_slab_for_sites``, resolved by
+  ``resolve_saturation_slab_refs`` / ``SaturationSlabRefs``. Campaign helpers
+  ``run_saturation`` and ``run_saturation_bo`` forward the same dict.
+- Screening and joint paths accept optional ``base_slab_for_sites`` so the
+  site/occupancy prefix can differ from the freeze reference.
+
+### Changed
+
+- Saturation freeze defaults to the full prepared covered substrate
+  (``FixAtoms`` on that structure). The site cut is independent and defaults
+  to the full prepared substrate (bare-slab parity). Passing only
+  ``base_slab_for_frozen`` still sets both roles (adsorption-style dual use).
+
+### Fixed
+
+- Pre-adsorbed permanent suffix atoms are no longer treated as surface when
+  an explicit site-base cut is provided, so occupancy and dissociative hollow
+  pairs recover on covered slabs.
+- Dissociative placement logs a clearer error when hollow site pairs are
+  empty, pointing at a likely wrong site-base cut.
+
 ## [0.11.0] - 2026-12-01
 
 ### Changed

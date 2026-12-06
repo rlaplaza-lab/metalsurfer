@@ -446,12 +446,15 @@ Placement
 
 Surface reference under coverage
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-``_build_surface_reference_slab`` prefers a **prefix** of length
-``len(base_slab_for_frozen)`` (saturation appends adsorbates as a suffix).
-Symbol-set stripping is only a fallback when the covered slab is shorter than
-the freeze reference. Site enumeration and substrate distance checks use this
-substrate-only view; the full slab is relaxed. Prefix length keeps
-same-element adatoms from being treated as substrate.
+``_build_surface_reference_slab`` prefers a **prefix** whose length is the
+site-base reference (saturation ``base_slab_for_sites`` /
+``base_slab_for_sites_n``, or ``base_slab_for_frozen`` when that object still
+plays the dual site+freeze role). Saturation appends adsorbates as a suffix
+beyond the permanent covered slab; atoms between the site-base cut and the
+permanent length are occupancy. Site enumeration and substrate distance
+checks use the site-base view; the full slab is relaxed. Freeze defaults to
+``FixAtoms`` on the prepared covered substrate and is independent of the site
+cut.
 
 Occupancy pruning
 ~~~~~~~~~~~~~~~~~
@@ -697,8 +700,10 @@ PBC so calculator TTT cannot invent vacuum wraps.
 
 **Prep vs adsorption relaxation:** prep uses ASE
 ``slab_relaxation_mode``. Adsorption freeze masks come from ASE ``FixAtoms``
-on the substrate reference. Saturation pins ``base_slab_for_frozen`` so
-indices ≥ original substrate length may relax. Size in-plane during prep
+on the substrate reference. Saturation freezes from the prepared covered
+slab by default (or an explicit ``base_slab_for_frozen`` override) so
+indices ≥ that permanent length may relax; the site-base cut is a separate
+``process_kwargs`` knob. Size in-plane during prep
 (``auto_resize_substrate_for_molecule`` / ``resize_substrate_for_molecule``).
 
 

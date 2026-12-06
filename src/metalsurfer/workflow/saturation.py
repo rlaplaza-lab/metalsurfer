@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, NamedTuple
 
+import numpy as np
 from ase import Atoms
 
 from .._logging import log_context, log_prefix_context
@@ -36,6 +37,7 @@ from ..placement.site_context import SiteContext, site_context_for_sampling
 from ..reporting import ConformerFailure, FailureSummary
 from ..result_paths import SATURATION_SUMMARY_CSV, results_dir_for
 from ..surface_prep import Substrate, apply_material_pbc
+from ..surface_prep.freeze import frozen_indices_from_constraints
 from ..symmetry import SymmetryAnalysisError, SymmetryAnalyzer
 from .bayesian import process_molecule_bayesian
 from .core import process_molecule
@@ -66,6 +68,135 @@ from .shared import (
 )
 
 logger = logging.getLogger(__name__)
+
+_SITE_BASE_PREFIX_ATOL_ANG = 1e-4
+
+
+@dataclass(frozen=True)
+class SaturationSlabRefs:
+    """Growing start, site/occupancy cut, and freeze references for saturation."""
+
+    initial_slab: Atoms
+    site_base: Atoms
+    freeze_ref: Atoms
+
+
+def _require_prefix_len(n: int, n_initial: int, label: str) -> None:
+    if n <= 0 or n > n_initial:
+        raise ValueError(f"{label}={n} must be in [1, {n_initial}] (len(substrate))")
+
+
+def _require_site_base_prefix_match(
+    initial_slab: Atoms,
+    site_atoms: Atoms,
+    *,
+    atol: float = _SITE_BASE_PREFIX_ATOL_ANG,
+) -> None:
+    """Raise if *site_atoms* is not a positional prefix of *initial_slab*."""
+    n = len(site_atoms)
+    prefix = np.array(initial_slab.get_positions()[:n], dtype=float, copy=True)
+    got = np.array(site_atoms.get_positions(), dtype=float, copy=True)
+    if prefix.shape != got.shape or not np.allclose(prefix, got, atol=atol, rtol=0.0):
+        raise ValueError(
+            "base_slab_for_sites positions must match "
+            f"substrate.atoms[:{n}] within {atol} Å"
+        )
+
+
+def resolve_saturation_slab_refs(
+    initial_slab: Atoms,
+    process_kwargs: dict[str, Any] | None,
+) -> SaturationSlabRefs:
+    """Resolve site-base cut and freeze ref from saturation ``process_kwargs``.
+
+    Recognized keys (index-explicit only):
+
+    - ``base_slab_for_sites_n``: int prefix length ``N``
+    - ``base_slab_for_sites``: ``Atoms`` whose length is the site cut
+    - ``base_slab_for_frozen``: freeze override; dual-use site cut when no
+      site-cut keys are set
+
+    Default (no overrides): site base and freeze ref are copies of *initial_slab*.
+    """
+    kwargs = dict(process_kwargs or {})
+    site_atoms = kwargs.pop("base_slab_for_sites", None)
+    site_n = kwargs.pop("base_slab_for_sites_n", None)
+    freeze_override = kwargs.pop("base_slab_for_frozen", None)
+    if kwargs:
+        logger.warning(
+            "Ignoring unrecognized saturation process_kwargs keys: %s",
+            sorted(kwargs),
+        )
+
+    n_initial = len(initial_slab)
+    has_site_cut = site_atoms is not None or site_n is not None
+
+    if site_n is not None:
+        if type(site_n) is not int:
+            raise ValueError(
+                f"base_slab_for_sites_n must be an int, got {type(site_n)!r}"
+            )
+        _require_prefix_len(site_n, n_initial, "base_slab_for_sites_n")
+
+    if freeze_override is not None and not isinstance(freeze_override, Atoms):
+        raise ValueError(
+            f"base_slab_for_frozen must be ASE Atoms, got {type(freeze_override)!r}"
+        )
+
+    if site_atoms is not None:
+        if not isinstance(site_atoms, Atoms):
+            raise ValueError(
+                f"base_slab_for_sites must be ASE Atoms, got {type(site_atoms)!r}"
+            )
+        n_site = len(site_atoms)
+        _require_prefix_len(n_site, n_initial, "len(base_slab_for_sites)")
+        _require_site_base_prefix_match(initial_slab, site_atoms)
+        if site_n is not None and site_n != n_site:
+            raise ValueError(
+                f"base_slab_for_sites length ({n_site}) must equal "
+                f"base_slab_for_sites_n ({site_n})"
+            )
+        site_base = site_atoms.copy()
+    elif site_n is not None:
+        site_base = initial_slab[:site_n].copy()
+    elif freeze_override is not None:
+        n_freeze = len(freeze_override)
+        _require_prefix_len(n_freeze, n_initial, "len(base_slab_for_frozen)")
+        _require_site_base_prefix_match(initial_slab, freeze_override)
+        site_base = freeze_override.copy()
+    else:
+        site_base = initial_slab.copy()
+
+    freeze_ref = (
+        freeze_override.copy() if freeze_override is not None else initial_slab.copy()
+    )
+
+    frozen = frozen_indices_from_constraints(freeze_ref)
+    if frozen and max(frozen) >= n_initial:
+        raise ValueError(
+            "FixAtoms on base_slab_for_frozen includes index "
+            f"{max(frozen)} >= len(substrate)={n_initial}"
+        )
+    if frozen and len(freeze_ref) == n_initial and max(frozen) < n_initial - 1:
+        logger.warning(
+            "FixAtoms on freeze reference stop at index %d; atoms in the "
+            "permanent covered slab beyond that index (through %d) will relax",
+            max(frozen),
+            n_initial - 1,
+        )
+
+    if has_site_cut:
+        logger.info(
+            "Saturation site base length=%d (permanent substrate length=%d)",
+            len(site_base),
+            n_initial,
+        )
+
+    return SaturationSlabRefs(
+        initial_slab=initial_slab.copy(),
+        site_base=site_base,
+        freeze_ref=freeze_ref,
+    )
 
 
 def _record_saturation_failure(
@@ -673,7 +804,9 @@ def _screen_saturation_molecule(
     ts_model: object,
     config: AdsorptionConfig,
     surface_type: str,
-    base_slab: Atoms,
+    freeze_ref: Atoms,
+    site_base: Atoms,
+    permanent_slab_len: int,
     E_slab: float,
     failure_summary_out: dict[str, FailureSummary] | None,
     symmetry_broken: bool,
@@ -693,7 +826,8 @@ def _screen_saturation_molecule(
         "config": config,
         "surface_type": surface_type,
         "reference_smiles": smiles,
-        "base_slab_for_frozen": base_slab,
+        "base_slab_for_frozen": freeze_ref,
+        "base_slab_for_sites": site_base,
         "slab_energy_override": E_slab,
         "symmetry_broken": symmetry_broken,
         "conformers": conformers,
@@ -729,7 +863,7 @@ def _screen_saturation_molecule(
 
     filtered = _filter_saturation_topology_results(
         list(outcome.results),
-        base_slab_len=len(base_slab),
+        base_slab_len=permanent_slab_len,
         reference_unit_smiles=reference_unit_smiles,
         config=config,
         material_type=current_slab.material_type,
@@ -931,7 +1065,9 @@ def _run_single_molecule_saturation(
     *,
     smiles: str,
     molecule: str,
-    base_slab: Atoms,
+    initial_slab: Atoms,
+    site_base: Atoms,
+    freeze_ref: Atoms,
     calculator: object,
     ts_model: object,
     ref: ReferenceEnergies,
@@ -946,6 +1082,7 @@ def _run_single_molecule_saturation(
     """Coverage loop for one adsorbate until unbound or max steps."""
     temperature = config.saturation_temperature
     pressure = config.saturation_pressure
+    permanent_slab_len = len(initial_slab)
     pack = _resolve_conformer_pack(
         smiles=smiles,
         molecule=molecule,
@@ -964,7 +1101,7 @@ def _run_single_molecule_saturation(
         return None
     cached_conformers, cached_conformer_energies = pack
 
-    current_slab = Substrate(base_slab.copy(), material_type=material_type)
+    current_slab = Substrate(initial_slab.copy(), material_type=material_type)
     steps: list[SaturationStepResult] = []
     bo_state = _BoMemoryState()
     # SMILES per committed adsorbate unit already on the slab.
@@ -979,7 +1116,7 @@ def _run_single_molecule_saturation(
         nonlocal config
         symmetry_broken = preamble.symmetry_broken
         slab_for_sites = _build_surface_reference_slab(
-            slab.atoms, base_slab, material_type=slab.material_type
+            slab.atoms, site_base, material_type=slab.material_type
         )
         config = _resolve_step_workload_config(
             config,
@@ -989,7 +1126,7 @@ def _run_single_molecule_saturation(
             slab_atoms=slab.atoms,
             slab_for_sites=slab_for_sites,
             smiles=smiles,
-            base_slab_for_frozen=base_slab,
+            base_slab_for_frozen=freeze_ref,
             symmetry_broken=symmetry_broken,
             material_type=slab.material_type,
         )
@@ -999,7 +1136,7 @@ def _run_single_molecule_saturation(
         if n_tuplet:
             ref_units = list(units_on_slab)
             topology_check = _joint_topology_check(
-                base_slab=base_slab,
+                base_slab=initial_slab,
                 reference_unit_smiles=ref_units,
                 smiles_by_molecule={molecule: smiles},
                 config=config,
@@ -1015,7 +1152,8 @@ def _run_single_molecule_saturation(
                     ts_model=ts_model,
                     config=config,
                     surface_type=surface_type,
-                    base_slab_for_frozen=base_slab,
+                    base_slab_for_frozen=freeze_ref,
+                    base_slab_for_sites=site_base,
                     slab_energy_override=preamble.E_slab,
                     symmetry_broken=symmetry_broken,
                     bo_step_memory_in=_bo_transfer_memory_in(config, bo_state),
@@ -1039,7 +1177,7 @@ def _run_single_molecule_saturation(
                     ref_step=preamble.ref_step,
                     ts_model=ts_model,
                     config=config,
-                    base_slab=base_slab,
+                    base_slab=freeze_ref,
                     E_slab=preamble.E_slab,
                     symmetry_broken=symmetry_broken,
                     conformers=cached_conformers,
@@ -1047,6 +1185,7 @@ def _run_single_molecule_saturation(
                     site_context=None,
                     topology_check=topology_check,
                     log_prefix=f"Saturation for {molecule} | step {step} | ",
+                    site_base=site_base,
                 )
             _record_saturation_failure(
                 failure_summary_out, molecule, joint_out.failure_summary
@@ -1076,7 +1215,9 @@ def _run_single_molecule_saturation(
                 ts_model=ts_model,
                 config=config,
                 surface_type=surface_type,
-                base_slab=base_slab,
+                freeze_ref=freeze_ref,
+                site_base=site_base,
+                permanent_slab_len=permanent_slab_len,
                 E_slab=preamble.E_slab,
                 failure_summary_out=failure_summary_out,
                 symmetry_broken=symmetry_broken,
@@ -1150,7 +1291,7 @@ def _run_single_molecule_saturation(
     final_atoms = _run_saturation_steps(
         config=config,
         current_slab=current_slab,
-        reference_slab_for_symmetry=base_slab.copy(),
+        reference_slab_for_symmetry=site_base.copy(),
         calculator=calculator,
         ref=ref,
         log_prefix=f"Saturation for {molecule}",
@@ -1179,7 +1320,9 @@ def _run_single_molecule_saturation(
 def _run_multi_molecule_saturation(
     smiles_list: list[str],
     molecules: list[str],
-    base_slab: Atoms,
+    initial_slab: Atoms,
+    site_base: Atoms,
+    freeze_ref: Atoms,
     calculator: object,
     ts_model: object,
     ref: ReferenceEnergies,
@@ -1201,6 +1344,7 @@ def _run_multi_molecule_saturation(
         )
     temperature = config.saturation_temperature
     pressure = config.saturation_pressure
+    permanent_slab_len = len(initial_slab)
     conformer_cache: dict[str, tuple[list[Atoms], list[float]]] = {}
 
     for smi, mol in zip(smiles_list, molecules, strict=True):
@@ -1241,7 +1385,7 @@ def _run_multi_molecule_saturation(
             molecules=molecules,
             steps=[],
             n_molecules_at_saturation=0,
-            final_slab_atoms=base_slab.copy(),
+            final_slab_atoms=initial_slab.copy(),
             molecule_counts={},
         )
 
@@ -1256,7 +1400,7 @@ def _run_multi_molecule_saturation(
         key=lambda m: len(conformer_cache[m][0][0]),
     )
 
-    current_slab = Substrate(base_slab.copy(), material_type=material_type)
+    current_slab = Substrate(initial_slab.copy(), material_type=material_type)
     steps: list[MultiMolSaturationStepResult] = []
     molecule_counts: dict[str, int] = {mol: 0 for mol in active_molecules}
     bo_states: dict[str, _BoMemoryState] = {
@@ -1276,7 +1420,7 @@ def _run_multi_molecule_saturation(
         ref_step = preamble.ref_step
 
         slab_for_sites = _build_surface_reference_slab(
-            slab.atoms, base_slab, material_type=slab.material_type
+            slab.atoms, site_base, material_type=slab.material_type
         )
         largest_conformers, _ = conformer_cache[largest_mol]
         shared_site_context = site_context_for_sampling(
@@ -1294,7 +1438,7 @@ def _run_multi_molecule_saturation(
             slab_atoms=slab.atoms,
             slab_for_sites=slab_for_sites,
             smiles=active_smiles[largest_mol],
-            base_slab_for_frozen=base_slab,
+            base_slab_for_frozen=freeze_ref,
             symmetry_broken=symmetry_broken,
             material_type=slab.material_type,
             site_context=shared_site_context,
@@ -1344,18 +1488,19 @@ def _run_multi_molecule_saturation(
                 ref_step=ref_step,
                 ts_model=ts_model,
                 config=step_config,
-                base_slab=base_slab,
+                base_slab=freeze_ref,
                 E_slab=E_slab,
                 site_context=shared_site_context,
                 symmetry_broken=symmetry_broken,
                 topology_check=_joint_topology_check(
-                    base_slab=base_slab,
+                    base_slab=initial_slab,
                     reference_unit_smiles=ref_units,
                     smiles_by_molecule=active_smiles,
                     config=step_config,
                     material_type=slab.material_type,
                 ),
                 log_prefix=f"Multi-mol saturation | step {step} | ",
+                site_base=site_base,
             )
             for mol in active_molecules:
                 _record_saturation_failure(
@@ -1436,7 +1581,9 @@ def _run_multi_molecule_saturation(
                 ts_model=ts_model,
                 config=mol_config,
                 surface_type=surface_type,
-                base_slab=base_slab,
+                freeze_ref=freeze_ref,
+                site_base=site_base,
+                permanent_slab_len=permanent_slab_len,
                 E_slab=E_slab,
                 failure_summary_out=failure_summary_out,
                 symmetry_broken=symmetry_broken,
@@ -1554,7 +1701,7 @@ def _run_multi_molecule_saturation(
     final_atoms = _run_saturation_steps(
         config=config,
         current_slab=current_slab,
-        reference_slab_for_symmetry=base_slab.copy(),
+        reference_slab_for_symmetry=site_base.copy(),
         calculator=calculator,
         ref=ref,
         log_prefix="Multi-mol saturation",
@@ -1588,6 +1735,7 @@ def run_saturation_screening(
     run_metadata_out: dict[str, Any] | None = None,
     *,
     bo_enabled: bool = False,
+    process_kwargs: dict[str, Any] | None = None,
 ) -> list[SaturationRunResult] | list[MultiMolSaturationRunResult]:
     """Sequential saturation until ranking energy Ω ≥ 0 (E_ads at SATP).
 
@@ -1613,6 +1761,16 @@ def run_saturation_screening(
     bo_enabled
         When True, each step uses Bayesian placement selection. Prefer
         :func:`~metalsurfer.run_saturation_bo` at the campaign layer.
+    process_kwargs
+        Optional saturation overrides. Recognized keys:
+
+        - ``base_slab_for_sites_n`` (int): site/occupancy prefix length
+        - ``base_slab_for_sites`` (Atoms): site/occupancy prefix
+        - ``base_slab_for_frozen`` (Atoms): freeze override; also sets the
+          site cut when no site-cut key is provided
+
+        Freeze defaults to the prepared covered substrate. Site cut defaults
+        to the full prepared substrate (bare-slab parity).
 
     Notes
     -----
@@ -1650,7 +1808,8 @@ def run_saturation_screening(
             omega_shifts=config.saturation_omega_shift,
             temperature=config.saturation_temperature,
         )
-        base_slab = slab.atoms.copy()
+        initial_slab = slab.atoms.copy()
+        slab_refs = resolve_saturation_slab_refs(initial_slab, process_kwargs)
         process_fn = process_molecule_bayesian if bo_enabled else process_molecule
 
         if config.multi_molecule_saturation and len(molecule_names) > 1:
@@ -1661,7 +1820,9 @@ def run_saturation_screening(
             multi_result = _run_multi_molecule_saturation(
                 smiles_list=smiles_list,
                 molecules=molecule_names,
-                base_slab=base_slab,
+                initial_slab=slab_refs.initial_slab,
+                site_base=slab_refs.site_base,
+                freeze_ref=slab_refs.freeze_ref,
                 calculator=calculator,
                 ts_model=ts_model,
                 ref=ref,
@@ -1706,7 +1867,9 @@ def run_saturation_screening(
             run_result = _run_single_molecule_saturation(
                 smiles=smi,
                 molecule=mol,
-                base_slab=base_slab,
+                initial_slab=slab_refs.initial_slab,
+                site_base=slab_refs.site_base,
+                freeze_ref=slab_refs.freeze_ref,
                 calculator=calculator,
                 ts_model=ts_model,
                 ref=ref,

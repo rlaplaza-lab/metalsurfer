@@ -260,11 +260,13 @@ def _materialize_pose_pool(
     E_slab: float,
     E_mol: float,
     pool_size: int,
+    site_base: Atoms | None = None,
 ) -> list[ScreeningResult]:
+    site_ref = site_base if site_base is not None else base_slab
     fill = fill_materialized_placements(
         conformers=conformers,
         slab_for_sites=_build_surface_reference_slab(
-            slab.atoms, base_slab, material_type=slab.material_type
+            slab.atoms, site_ref, material_type=slab.material_type
         ),
         config=replace(config, num_placements=pool_size),
         smiles=smiles,
@@ -309,6 +311,7 @@ def _relax_groups(
     topology_check: TopologyCheck | None,
     log_prefix: str,
     slots_by_molecule: dict[str, int] | None = None,
+    site_base: Atoms | None = None,
 ) -> JointTupletScreenOutcome:
     batch = evaluate_composite_batch(
         groups,
@@ -320,6 +323,7 @@ def _relax_groups(
         E_slab=E_slab,
         topology_check=topology_check,
         log_prefix=log_prefix,
+        site_base=site_base,
     )
     return JointTupletScreenOutcome(
         valid_configs=batch.valid,
@@ -345,6 +349,7 @@ def screen_joint_tuplet_homogeneous(
     site_context: SiteContext | None,
     topology_check: TopologyCheck | None = None,
     log_prefix: str = "",
+    site_base: Atoms | None = None,
 ) -> JointTupletScreenOutcome:
     """CPU placement + batched joint relaxation for one adsorbate species."""
     if ref_step.get_molecule_energy(molecule_name) is None:
@@ -367,6 +372,7 @@ def screen_joint_tuplet_homogeneous(
         log_prefix=log_prefix,
         empty_pool_failure=True,
         assemble="exact",
+        site_base=site_base,
     )
 
 
@@ -388,6 +394,7 @@ def screen_joint_tuplet_multi(
     log_prefix: str = "",
     empty_pool_failure: bool = False,
     assemble: Literal["quota", "exact"] = "quota",
+    site_base: Atoms | None = None,
 ) -> JointTupletScreenOutcome:
     """Joint screening over every species composition of size *n*.
 
@@ -400,9 +407,13 @@ def screen_joint_tuplet_multi(
 
     ``assemble="exact"`` uses :func:`assemble_joint_config_groups` (homogeneous
     path). Mixed campaigns keep the default ``"quota"`` assembler.
+
+    *base_slab* is the freeze / permanent-substrate reference. Optional
+    *site_base* sets the site/occupancy prefix; defaults to *base_slab*.
     """
+    site_ref = site_base if site_base is not None else base_slab
     slab_for_sites = _build_surface_reference_slab(
-        current_slab.atoms, base_slab, material_type=current_slab.material_type
+        current_slab.atoms, site_ref, material_type=current_slab.material_type
     )
     site_context = site_context_for_sampling(
         slab_for_sites,
@@ -455,6 +466,7 @@ def screen_joint_tuplet_multi(
             E_slab=E_slab,
             E_mol=E_mol,
             pool_size=pool_size,
+            site_base=site_ref,
         )
 
     if empty_pool_failure and all(not pools.get(mol) for mol in active_molecules):
@@ -524,6 +536,7 @@ def screen_joint_tuplet_multi(
         topology_check=topology_check,
         log_prefix=log_prefix,
         slots_by_molecule=dict(slots_by_mol),
+        site_base=site_ref,
     )
 
 
@@ -702,6 +715,7 @@ def process_joint_tuplet_bayesian(
     config: AdsorptionConfig,
     surface_type: str = "manual",
     base_slab_for_frozen: Atoms | None = None,
+    base_slab_for_sites: Atoms | None = None,
     slab_energy_override: float | None = None,
     symmetry_broken: bool = False,
     bo_step_memory_in: BOStepMemory | None = None,
@@ -736,6 +750,7 @@ def process_joint_tuplet_bayesian(
                 ts_model=ts_model,
                 config=config,
                 base_slab_for_frozen=base_slab_for_frozen,
+                base_slab_for_sites=base_slab_for_sites,
                 slab_energy_override=slab_energy_override,
                 symmetry_broken=symmetry_broken,
                 bo_enabled=True,
@@ -811,10 +826,13 @@ def process_joint_tuplet_bayesian(
         rng = bo_exploration_rng(config.seed, len(slab.atoms), molecule=molecule_name)
         transfer_state = _TransferRoundState()
         acq_state = _BOAcquisitionState()
-        base_slab = (
+        freeze_ref = (
             effective_base_slab_for_frozen
             if effective_base_slab_for_frozen is not None
             else slab.atoms
+        )
+        site_ref = (
+            base_slab_for_sites if base_slab_for_sites is not None else freeze_ref
         )
 
         def _record_group(group: Sequence[ScreeningResult]) -> None:
@@ -862,7 +880,7 @@ def process_joint_tuplet_bayesian(
                 E_slab=E_slab,
                 E_mol=E_mol,
                 n_per_config=n,
-                n_substrate=len(base_slab),
+                n_substrate=len(freeze_ref),
                 blocked=acq_state.evaluated,
                 capacity=max_enumerated_specs,
             )
@@ -875,13 +893,14 @@ def process_joint_tuplet_bayesian(
             for group in evaluate_composite_batch(
                 groups,
                 slab_atoms=slab.atoms,
-                base_slab=base_slab,
+                base_slab=freeze_ref,
                 ts_model=ts_model,
                 config=config,
                 material_type=slab.material_type,
                 E_slab=E_slab,
                 topology_check=topology_check,
                 log_prefix="Joint BO | ",
+                site_base=site_ref,
             ).valid:
                 valid_configs.append(group)
                 _record_group(group)

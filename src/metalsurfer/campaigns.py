@@ -421,6 +421,7 @@ def _run_saturation_campaign(
     write_settings: bool,
     skip_existing: bool,
     run_metadata_out: dict[str, Any] | None,
+    process_kwargs: dict[str, Any] | None = None,
 ) -> SaturationCampaignResult:
     run_metadata: dict[str, Any] = (
         run_metadata_out if run_metadata_out is not None else {}
@@ -437,6 +438,7 @@ def _run_saturation_campaign(
             failure_summary_out=failure_summary,
             run_metadata_out=run_metadata,
             bo_enabled=(mode == "bo"),
+            process_kwargs=process_kwargs,
         )
         runs = cast(
             list[SaturationRunResult | MultiMolSaturationRunResult],
@@ -505,6 +507,7 @@ def run_saturation(
     write_settings: bool = True,
     skip_existing: bool = True,
     run_metadata_out: dict[str, Any] | None = None,
+    process_kwargs: dict[str, Any] | None = None,
 ) -> SaturationCampaignResult:
     """Sequential saturation (non-BO) until ranking energy Ω ≥ 0 or no valid placements.
 
@@ -532,6 +535,10 @@ def run_saturation(
         Skip molecules already listed in ``SATURATION_SUMMARY_CSV``.
     run_metadata_out:
         Optional dict populated with timing and count metadata.
+    process_kwargs:
+        Optional saturation overrides forwarded to
+        :func:`~metalsurfer.workflow.run_saturation_screening`. Recognized keys:
+        ``base_slab_for_sites_n``, ``base_slab_for_sites``, ``base_slab_for_frozen``.
 
     Notes
     -----
@@ -549,6 +556,7 @@ def run_saturation(
         write_settings=write_settings,
         skip_existing=skip_existing,
         run_metadata_out=run_metadata_out,
+        process_kwargs=process_kwargs,
     )
 
 
@@ -562,6 +570,7 @@ def run_saturation_bo(
     write_settings: bool = True,
     skip_existing: bool = True,
     run_metadata_out: dict[str, Any] | None = None,
+    process_kwargs: dict[str, Any] | None = None,
 ) -> SaturationCampaignResult:
     """Run saturation with BO-guided placement selection.
 
@@ -586,6 +595,8 @@ def run_saturation_bo(
         Skip molecules already listed in ``SATURATION_SUMMARY_CSV``.
     run_metadata_out
         Optional dict populated with timing and count metadata.
+    process_kwargs
+        Optional saturation overrides (see :func:`run_saturation`).
     """
     return _run_saturation_campaign(
         substrate=substrate,
@@ -597,6 +608,7 @@ def run_saturation_bo(
         write_settings=write_settings,
         skip_existing=skip_existing,
         run_metadata_out=run_metadata_out,
+        process_kwargs=process_kwargs,
     )
 
 

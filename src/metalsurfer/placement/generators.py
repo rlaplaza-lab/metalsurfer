@@ -63,6 +63,16 @@ from .site_types import Site
 logger = logging.getLogger(__name__)
 
 
+def _log_empty_hollow_site_pairs() -> None:
+    logger.error(
+        "Dissociative placement found 0 hollow site pairs on the site "
+        "reference. The site-base cut is likely wrong (permanent "
+        "pre-adsorbed atoms included in the site prefix). Pass an "
+        "explicit site base via process_kwargs "
+        "base_slab_for_sites_n or base_slab_for_sites."
+    )
+
+
 def generate_placements_from_specs(
     specs: Sequence[PlacementSpec],
     conformers: list[Atoms],
@@ -1013,6 +1023,7 @@ def enumerate_placement_specs(
     )
     if info.is_dissociative:
         if info.n_hollow_pairs < 1:
+            _log_empty_hollow_site_pairs()
             return []
     elif not info.site_indices:
         # Occupancy pruned all sites (empty list) — do not fall back to random XY.
@@ -1115,6 +1126,7 @@ def estimate_placement_spec_capacity(
     )
     if info.is_dissociative:
         if info.n_hollow_pairs < 1:
+            _log_empty_hollow_site_pairs()
             return 0
     elif not info.site_indices:
         return 0

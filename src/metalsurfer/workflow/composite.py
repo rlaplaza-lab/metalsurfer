@@ -887,6 +887,7 @@ def _validate_relaxed_composite(
     config: AdsorptionConfig,
     material_type: str,
     topology_check: Callable[[Atoms, list[str]], tuple[bool, str]] | None,
+    site_base: Atoms | None = None,
 ) -> tuple[list[float], str]:
     """Return per-unit surface distances or ``([], reason)`` on failure."""
     ok, reason = check_frozen_substrate_displacement(
@@ -905,12 +906,13 @@ def _validate_relaxed_composite(
         logger.debug("composite geometry fail: %s", reason)
         return [], f"geometry: {reason}"
 
+    surface_prefix = site_base if site_base is not None else base_slab
     unit_distances = _per_unit_surface_distances(
         opt_atoms,
         n_substrate=len(slab_atoms),
         unit_sizes=_unit_suffix_bounds(winners),
         material_type=material_type,
-        surface_prefix_atoms=len(base_slab),
+        surface_prefix_atoms=len(surface_prefix),
     )
     if not config.skip_desorption_check:
         for k, dist in enumerate(unit_distances):
@@ -944,6 +946,7 @@ def _finalize_relaxed_composite(
     material_type: str,
     E_slab: float,
     topology_check: Callable[[Atoms, list[str]], tuple[bool, str]] | None,
+    site_base: Atoms | None = None,
 ) -> tuple[list[ScreeningResult], str]:
     """Validate + rewrite one relaxed composite; ``([], reason)`` on failure."""
     if opt_atoms is None:
@@ -956,6 +959,7 @@ def _finalize_relaxed_composite(
         config=config,
         material_type=material_type,
         topology_check=topology_check,
+        site_base=site_base,
     )
     if failure:
         return [], failure
@@ -997,8 +1001,13 @@ def evaluate_composite_batch(
     E_slab: float,
     topology_check: Callable[[Atoms, list[str]], tuple[bool, str]] | None = None,
     log_prefix: str = "",
+    site_base: Atoms | None = None,
 ) -> CompositeBatchResult:
-    """Relax and validate many joint configs."""
+    """Relax and validate many joint configs.
+
+    *base_slab* supplies freeze constraints and drift reference. Optional
+    *site_base* sets the desorption surface prefix; defaults to *base_slab*.
+    """
     if not config_groups:
         return CompositeBatchResult(valid=[], failures=[])
     composites = [
@@ -1026,6 +1035,7 @@ def evaluate_composite_batch(
                 material_type=material_type,
                 E_slab=E_slab,
                 topology_check=topology_check,
+                site_base=site_base,
             )
             if rewritten:
                 valid.append(rewritten)

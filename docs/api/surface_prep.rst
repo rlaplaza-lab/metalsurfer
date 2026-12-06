@@ -277,9 +277,13 @@ Orchestration reference
 
 Prep writes reference structures under ``results_dir`` (for example
 ``clean_slab.xyz`` before adatoms and ``clean_slab_Au20.xyz`` after 20\%
-coverage). Saturation uses the post-prep slab as ``base_slab_for_frozen``;
-compare placement-relaxed geometries to the file that matches that state, not
-an earlier prep snapshot.
+coverage). By default saturation freezes from the post-prep slab
+(``FixAtoms`` on that structure). When the prepared substrate already includes
+a permanent pre-adsorbed suffix, pass an explicit site-base cut via
+``process_kwargs`` (``base_slab_for_sites_n`` or ``base_slab_for_sites``) so
+site/occupancy logic does not treat that suffix as surface; freeze still
+defaults to the full post-prep slab. Compare placement-relaxed geometries to
+the file that matches the freeze reference, not an earlier prep snapshot.
 
 Building-block reference
 ------------------------

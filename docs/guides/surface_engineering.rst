@@ -366,10 +366,37 @@ Symbol-specific freeze
 (``freeze_symbols=[...]``): only listed elements are
 frozen; layer policy is ignored.
 
-Saturation stores ``base_slab`` once after ``prepare_substrate``; indices on that
-reference stay fixed as adsorbates accumulate. Earlier adsorbate units may relax
-in later steps. After adatom deposition, compare structures to the post-adatom
-reference (e.g. ``clean_slab_Au20``), not ``clean_slab`` from before deposition.
+Saturation stores the prepared covered slab once as the growing start and the
+default freeze reference; ``FixAtoms`` indices on that structure stay fixed as
+later saturation adsorbates accumulate. Earlier committed saturation units may
+relax in later steps. After adatom deposition, compare structures to the
+post-adatom reference (e.g. ``clean_slab_Au20``), not ``clean_slab`` from before
+deposition.
+
+Site cut vs freeze (pre-covered substrates)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Site/occupancy/topology use a **site-base prefix**; freeze uses the prepared
+substrate by default. These are separate:
+
+.. code-block:: python
+
+   covered = prepare_substrate(
+       slab=covered_atoms,
+       config=config,
+       slab_relaxation_mode="none",
+   )
+   # Prep already attached FixAtoms on the full covered slab.
+   run_saturation(
+       substrate=covered,
+       molecules=[("HH", "H2")],
+       config=config,
+       process_kwargs={"base_slab_for_sites_n": n_terrace},  # or base_slab_for_sites=prefix
+   )
+
+``base_slab_for_sites_n`` / ``base_slab_for_sites`` set only the site cut
+(index-explicit; no element heuristics). Optional ``base_slab_for_frozen``
+overrides freeze constraints; when it is the only key, its length is also the
+site cut (adsorption-style dual use).
 
 See :ref:`large-adsorbates-in-plane-sizing` for when and how to expand the
 in-plane cell for wide adsorbates.

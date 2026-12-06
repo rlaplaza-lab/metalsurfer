@@ -51,6 +51,7 @@ def process_molecule(
     surface_type: str = "manual",
     reference_smiles: str | None = None,
     base_slab_for_frozen: Atoms | None = None,
+    base_slab_for_sites: Atoms | None = None,
     slab_energy_override: float | None = None,
     saturation_reuse: bool = False,
     symmetry_broken: bool = False,
@@ -84,6 +85,9 @@ def process_molecule(
         SMILES used for reference energy lookup.
     base_slab_for_frozen
         Base slab for freeze constraints.
+    base_slab_for_sites
+        Optional site/occupancy prefix (length defines the cut). When omitted,
+        *base_slab_for_frozen* keeps the dual site+freeze role.
     slab_energy_override
         Override slab reference energy.
     saturation_reuse
@@ -125,6 +129,7 @@ def process_molecule(
                 ts_model=ts_model,
                 config=config,
                 base_slab_for_frozen=base_slab_for_frozen,
+                base_slab_for_sites=base_slab_for_sites,
                 slab_energy_override=slab_energy_override,
                 symmetry_broken=symmetry_broken,
                 bo_enabled=False,
