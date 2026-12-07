@@ -553,7 +553,7 @@ def inject_atop_sites(
         # Porous: inject for atoms with no wall site within ~1 bond.
         atom_normals = None
         atop_covered = {int(s[0]) for s in atoms if len(s) == 1}
-        wall_arr = np.asarray(
+        wall_arr: np.ndarray = np.asarray(
             [vertices[i] for i, support in enumerate(atoms) if support],
             dtype=float,
         ).reshape(-1, 3)

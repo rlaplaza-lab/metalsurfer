@@ -216,8 +216,7 @@ def _pose_from_spec(
     family_key = _height_interval_family_key(spec)
     interval: _HeightInterval | None = None
     # family_key omits suffix geometry; do not cache against a ligand-bearing slab.
-    use_height_interval_cache = pose_cache is not None and not has_ligand_suffix
-    if use_height_interval_cache:
+    if pose_cache is not None and not has_ligand_suffix:
         with pose_cache.height_lock:
             interval = pose_cache.height_intervals.get(family_key)
     if interval is None:
@@ -232,7 +231,7 @@ def _pose_from_spec(
             pbc=pbc,
             config=config,
         )
-        if use_height_interval_cache and interval is not None:
+        if pose_cache is not None and not has_ligand_suffix and interval is not None:
             with pose_cache.height_lock:
                 interval = pose_cache.height_intervals.setdefault(family_key, interval)
     if interval is None:

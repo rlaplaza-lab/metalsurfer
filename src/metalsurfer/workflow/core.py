@@ -34,6 +34,7 @@ from .shared import (
     _prepare_molecule_screening,
     _summarize_failure_events,
     _unique_relaxed_message,
+    require_num_placements,
 )
 
 logger = logging.getLogger(__name__)
@@ -211,7 +212,7 @@ def process_molecule(
             return _outcome(
                 [],
                 PlacementFailure(
-                    n_placements_attempted=config.num_placements,
+                    n_placements_attempted=require_num_placements(config),
                     n_initial_placements=0,
                     generation_failures=_failure_reason_counts(
                         placement_failure_events, stage="generation"
