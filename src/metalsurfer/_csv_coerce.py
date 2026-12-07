@@ -126,22 +126,6 @@ def _try_parse_float_pair(value: Any) -> tuple[float, float] | None:
         return None
 
 
-def parse_float_pair(value: Any, default: tuple[float, float]) -> tuple[float, float]:
-    """Parse a CSV cell as a pair of floats.
-
-    Parameters
-    ----------
-    value
-        Cell value to parse.
-    default
-        Fallback when *value* is missing or malformed.
-    """
-    if is_missing(value):
-        return default
-    parsed = _try_parse_float_pair(value)
-    return default if parsed is None else parsed
-
-
 def parse_float_pair_strict(value: Any) -> tuple[float, float]:
     """Parse a required CSV float pair; raise on missing or malformed cells."""
     if is_missing(value):

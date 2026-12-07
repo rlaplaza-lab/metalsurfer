@@ -41,7 +41,12 @@ def _validate_model_pbc(atoms: Atoms, *, context: str) -> None:
 
 
 def _positions_cell_hash(atoms: Atoms) -> int:
-    """Fast content hash of positions + cell + atomic numbers for cache invalidation."""
+    """Fast content hash of positions + cell + atomic numbers for cache invalidation.
+
+    PBC is deliberately excluded: result atoms are handed back with the
+    material-aware PBC after a calculation that ran with promoted PBC, and a
+    PBC-sensitive hash would force a (rejected) mixed-PBC recompute.
+    """
     return hash(pack_atoms_geometry_bytes(atoms))
 
 
@@ -118,11 +123,7 @@ def _is_cuda_oom_error(exc: BaseException) -> bool:
         if oom_type is not None and isinstance(exc, oom_type):
             return True
     message = str(exc).lower()
-    return (
-        "out of memory" in message
-        or "cuda oom" in message
-        or "cuda out of memory" in message
-    )
+    return "out of memory" in message or "cuda oom" in message
 
 
 def _is_batcher_capacity_error(exc: BaseException) -> bool:
@@ -172,6 +173,12 @@ def _parallel_capacity_cache_key(
     """
     dev = getattr(ts_model, "device", None)
     frozen_key = tuple(sorted(int(i) for i in (frozen_indices or [])))
+    # The capacity probe resolves its cap with n_systems=1; key on that value.
+    resolved_max_atoms_to_try, _ = _resolve_autobatcher_max_atoms_to_try(
+        max_n_atoms=max_n_atoms,
+        n_systems=1,
+        config=config,
+    )
     return (
         id(ts_model),
         _device_key(dev),
@@ -179,5 +186,5 @@ def _parallel_capacity_cache_key(
         frozen_key,
         config.autobatcher_max_memory_padding,
         config.autobatcher_max_memory_scaler,
-        config.autobatcher_max_atoms_to_try,
+        resolved_max_atoms_to_try,
     )

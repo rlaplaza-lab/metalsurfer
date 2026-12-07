@@ -1008,7 +1008,12 @@ def merge_bo_step_memories(
         step_age = n_eligible - 1 - index
         rows.extend(mem.observed_X_rows)
         ys.extend(float(v) for v in mem.observed_y)
-        ages.extend([step_age] * len(mem.observed_X_rows))
+        n_obs = len(mem.observed_y)
+        if mem.step_ages is not None and len(mem.step_ages) == n_obs:
+            # Already-merged memory: keep its internal ages, shifted by distance.
+            ages.extend(int(a) + step_age for a in mem.step_ages)
+        else:
+            ages.extend([step_age] * n_obs)
         if mem.best_energy is not None:
             best = (
                 float(mem.best_energy)

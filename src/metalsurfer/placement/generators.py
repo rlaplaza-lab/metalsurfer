@@ -173,7 +173,6 @@ class _SpecGridInfo:
     flat_aromatic: bool
     n_hollow_pairs: int
     clearances: np.ndarray | None = None
-    conformer_clearances: np.ndarray | None = None
     site_source: str = "no_sites"
     n_clustered: int = 0
     # None on a bare surface, so the bins stay site_type.
@@ -402,13 +401,7 @@ def _spec_grid_info(
             connectivity_multiplier=float(config.connectivity_multiplier),
         )
 
-    footprint_scale = float(config.occupancy_footprint_scale)
-    conf_radii = [
-        incoming_inplane_radius(conf, footprint_scale=footprint_scale)
-        for conf in conformers
-    ]
     clearances: np.ndarray | None = None
-    conformer_clearances: np.ndarray | None = None
     occupied_ids: frozenset[int] | None = None
 
     if use_sites and unique_sites:
@@ -416,11 +409,14 @@ def _spec_grid_info(
             site_indices = list(range(len(unique_sites)))
             clearances = np.full(len(unique_sites), np.inf, dtype=float)
         else:
-            need_footprint = (
-                config.occupancy_use_footprint
-                and occupancy_radii is not None
-                and any(r > 0.0 for r in conf_radii)
-            )
+            conf_radii: list[float] = []
+            if config.occupancy_use_footprint and occupancy_radii is not None:
+                footprint_scale = float(config.occupancy_footprint_scale)
+                conf_radii = [
+                    incoming_inplane_radius(conf, footprint_scale=footprint_scale)
+                    for conf in conformers
+                ]
+            need_footprint = any(r > 0.0 for r in conf_radii)
             anchor_mask, min_dists, mic_vecs = _sites_clearance_and_anchor_mask(
                 unique_sites,
                 occupancy_pos,
@@ -439,7 +435,10 @@ def _spec_grid_info(
                 if any(int(idx) >= n_sub for idx in site.slab_indices):
                     anchor_ok.add(i)
             if need_footprint:
-                assert occupancy_radii is not None
+                if occupancy_radii is None:
+                    raise ValueError(
+                        "occupancy_radii required for footprint clearance ranking"
+                    )
                 # Best per-conformer disk ranks the site. Negative clearance
                 # does not reject; clash handles residual packing.
                 per_conf_clear: list[np.ndarray] = []
@@ -457,8 +456,7 @@ def _spec_grid_info(
                             )
                         )
                 site_indices = sorted(anchor_ok)
-                conformer_clearances = np.stack(per_conf_clear, axis=0)
-                clearances = np.max(conformer_clearances, axis=0)
+                clearances = np.max(np.stack(per_conf_clear, axis=0), axis=0)
             else:
                 site_indices = sorted(anchor_ok)
                 clearances = min_dists
@@ -548,7 +546,6 @@ def _spec_grid_info(
         flat_aromatic=flat_aromatic,
         n_hollow_pairs=n_hollow_pairs,
         clearances=clearances,
-        conformer_clearances=conformer_clearances,
         site_source=_ctx.source,
         n_clustered=n_clustered,
         occupied_neighbor_counts=neighbor_counts,

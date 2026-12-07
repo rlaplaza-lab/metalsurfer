@@ -336,7 +336,7 @@ def _optimize_inflight_from_iterator(  # pragma: no cover - requires MLIP stack 
     optimizer-inited (FIRE/LBFGS/…).
     """
     ts = _deps.ts
-    autobatcher.max_iterations = max_steps // steps_between_swaps
+    autobatcher.max_iterations = max(1, max_steps // steps_between_swaps)
 
     with torchsim_output_capture():
         autobatcher.load_states(systems_iter)
@@ -633,7 +633,8 @@ def _batch_energies_to_numpy(energies) -> np.ndarray | None:
         try:
             return np.asarray(energies.detach().cpu().numpy(), dtype=float).reshape(-1)
         except (TypeError, ValueError, AttributeError, RuntimeError):
-            return None
+            # Fall through to the per-element conversion below.
+            pass
     try:
         out: list[float] = []
         for e in energies:
@@ -758,7 +759,7 @@ def optimize_isolated_molecules_batched(  # pragma: no cover - requires MLIP sta
         max_n_atoms = 0
         resolved_max_atoms_to_try = 0
         if not config.optimize_isolated_sequentially and _device_is_cuda(
-            getattr(ts_model, "device", None) or "cpu"
+            _resolve_model_device(ts_model, config)
         ):
             setup = _setup_inflight_autobatcher(
                 conformers,

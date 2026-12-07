@@ -41,7 +41,6 @@ from .placement.geometry import (
     _mol_slab_pairwise_distances,
     calculate_min_distance,
 )
-from .placement.occupancy import lateral_contact_shell as lateral_contact_shell
 
 logger = logging.getLogger(__name__)
 
@@ -132,20 +131,24 @@ def _bonded_matrix(dist_matrix: np.ndarray, threshold_matrix: np.ndarray) -> np.
 
 
 def _adjacency_mask(
-    dist_matrix: np.ndarray, threshold_matrix: np.ndarray
+    dist_matrix: np.ndarray,
+    threshold_matrix: np.ndarray,
+    bonded: np.ndarray | None = None,
 ) -> np.ndarray:
     """Upper-triangle boolean mask where distance <= threshold."""
-    return np.triu(_bonded_matrix(dist_matrix, threshold_matrix), k=1)
+    if bonded is None:
+        bonded = _bonded_matrix(dist_matrix, threshold_matrix)
+    return np.triu(bonded, k=1)
 
 
 def _bond_counts_from_dist(
     syms: np.ndarray,
     dist_matrix: np.ndarray,
     threshold: np.ndarray,
+    bonded: np.ndarray | None = None,
 ) -> Counter:
     """Count bonds (by element-pair) from a precomputed distance matrix."""
-    bonded = _adjacency_mask(dist_matrix, threshold)
-    pairs_i, pairs_j = np.nonzero(bonded)
+    pairs_i, pairs_j = np.nonzero(_adjacency_mask(dist_matrix, threshold, bonded))
 
     bonds: Counter = Counter()
     for i, j in zip(pairs_i, pairs_j, strict=True):
@@ -161,17 +164,13 @@ _UNPARSED_REFERENCE = _UnparsedReference()
 
 
 def _mol_from_smiles(smiles: str):
-    """Parse SMILES to an RDKit mol with Hs, or None if rdkit missing or parse fails."""
+    """Parse SMILES to an RDKit mol with Hs; ``None`` only if missing/unparseable."""
     if Chem is None:
         return None
-    try:
-        mol = Chem.MolFromSmiles(smiles)
-        if mol is None:
-            return None
-        return Chem.AddHs(mol)
-    except (ValueError, TypeError, RuntimeError) as e:
-        logger.debug("Failed to parse SMILES: %s", e)
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
         return None
+    return Chem.AddHs(mol)
 
 
 def _bond_counts_from_mol(mol) -> Counter:
@@ -187,14 +186,6 @@ def _bond_counts_from_mol(mol) -> Counter:
 def _formula_from_mol(mol) -> Counter:
     """Return the molecular formula as a Counter of element symbols."""
     return Counter(atom.GetSymbol() for atom in mol.GetAtoms())
-
-
-def _formula_from_smiles(smiles: str) -> Counter | None:
-    """Return the molecular formula as a Counter of element symbols."""
-    mol = _mol_from_smiles(smiles)
-    if mol is None:
-        return None
-    return _formula_from_mol(mol)
 
 
 def _formula_from_atoms(
@@ -213,9 +204,12 @@ def _coordination_fingerprint_from_dist(
     syms: np.ndarray,
     dist_matrix: np.ndarray,
     threshold: np.ndarray,
+    bonded: np.ndarray | None = None,
 ) -> dict[str, list[int]]:
     """Per-element sorted coordination numbers from a distance matrix."""
-    coord_counts = _bonded_matrix(dist_matrix, threshold).sum(axis=1).astype(int)
+    if bonded is None:
+        bonded = _bonded_matrix(dist_matrix, threshold)
+    coord_counts = bonded.sum(axis=1).astype(int)
 
     fingerprint: dict[str, list[int]] = {}
     for i, s in enumerate(syms):
@@ -404,11 +398,13 @@ def _is_molecule_connected_from_dist(
     syms: np.ndarray,
     dist_matrix: np.ndarray,
     threshold: np.ndarray,
+    bonded: np.ndarray | None = None,
 ) -> bool:
     """Return ``True`` if atoms form a single connected fragment."""
     if len(syms) <= 1:
         return True
-    bonded = _bonded_matrix(dist_matrix, threshold)
+    if bonded is None:
+        bonded = _bonded_matrix(dist_matrix, threshold)
     n_components, _ = connected_components(bonded, directed=False)
     return n_components == 1
 
@@ -485,7 +481,8 @@ def check_decomposition(
         connectivity_multiplier,
         material_type=material_type,
     )
-    if not _is_molecule_connected_from_dist(syms, dist_matrix, threshold):
+    bonded = _bonded_matrix(dist_matrix, threshold)
+    if not _is_molecule_connected_from_dist(syms, dist_matrix, threshold, bonded):
         return False, f"adsorbate not connected (multiplier={connectivity_multiplier})"
 
     if reference_smiles is None:
@@ -515,14 +512,16 @@ def check_decomposition(
             )
 
     if ref_bonds is not None:
-        actual_bonds = _bond_counts_from_dist(syms, dist_matrix, threshold)
+        actual_bonds = _bond_counts_from_dist(syms, dist_matrix, threshold, bonded)
         if actual_bonds != ref_bonds:
             return False, _mismatch_reason(
                 "bond pattern", ref_bonds, actual_bonds, as_dict=True
             )
 
     if ref_coord is not None:
-        actual_coord = _coordination_fingerprint_from_dist(syms, dist_matrix, threshold)
+        actual_coord = _coordination_fingerprint_from_dist(
+            syms, dist_matrix, threshold, bonded
+        )
         if actual_coord != ref_coord:
             return False, _mismatch_reason(
                 "coordination fingerprint", ref_coord, actual_coord, as_dict=False

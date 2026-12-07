@@ -18,7 +18,7 @@ def _pack_optional_float(value: float | None) -> bytes:
     ``None`` and ``NaN`` both pack to a distinguishable sentinel so that cache
     keys treat "unset" consistently regardless of how the caller represents it.
     """
-    if value is None:
+    if value is None or np.isnan(value):
         return b"\x00" + struct.pack("<d", float("nan"))
     return b"\x01" + struct.pack("<d", float(value))
 

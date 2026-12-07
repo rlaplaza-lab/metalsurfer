@@ -16,6 +16,26 @@ from .._numeric_defaults import DEFAULT_N_JOBS, DEFAULT_SEED
 ModelType = Literal["ridge", "gradient_boost"]
 TreeSurrogateKind = Literal["random_forest", "extra_trees"]
 
+_TREE_KWARGS = frozenset({"min_samples_leaf", "max_depth"})
+_ESTIMATOR_KWARGS: dict[str, frozenset[str]] = {
+    "ridge": frozenset({"alpha"}),
+    "gradient_boost": frozenset(
+        {"max_iter", "max_depth", "learning_rate", "min_samples_leaf"}
+    ),
+}
+
+
+def _reject_unknown_kwargs(
+    owner: str, kwargs: dict[str, Any], allowed: frozenset[str]
+) -> None:
+    """Raise ``TypeError`` for keyword arguments the estimator does not use."""
+    unknown = sorted(set(kwargs) - allowed)
+    if unknown:
+        raise TypeError(
+            f"{owner} got unexpected keyword argument(s) {unknown}; "
+            f"supported: {sorted(allowed)}"
+        )
+
 
 def tree_regressor_for_bayesian_surrogate(
     kind: TreeSurrogateKind,
@@ -42,6 +62,9 @@ def tree_regressor_for_bayesian_surrogate(
     **kwargs
         Additional keyword arguments passed to the regressor.
     """
+    _reject_unknown_kwargs(
+        "tree_regressor_for_bayesian_surrogate", kwargs, _TREE_KWARGS
+    )
     params: dict[str, Any] = {
         "n_estimators": n_estimators,
         "min_samples_leaf": kwargs.get("min_samples_leaf", 2),
@@ -60,6 +83,10 @@ def _build_estimator(
     **kwargs: Any,
 ) -> Pipeline:
     """Build a scikit-learn pipeline for the selected regressor."""
+    if model_type in _ESTIMATOR_KWARGS:
+        _reject_unknown_kwargs(
+            f"_build_estimator({model_type!r})", kwargs, _ESTIMATOR_KWARGS[model_type]
+        )
     if model_type == "ridge":
         estimator = Ridge(alpha=kwargs.get("alpha", 1.0), random_state=random_state)
         return Pipeline([("scaler", StandardScaler()), ("regressor", estimator)])

@@ -79,7 +79,7 @@ def _working_set_cap(n_desired: int, n_total: int | None = None) -> int:
     """Seeded working-set size, optionally clamped to the legal product."""
     cap = min(
         _GRID_BUILD_CAP,
-        max(int(n_desired) * _EARLY_CAP_WORKING_SET_MULTIPLIER, int(n_desired)),
+        int(n_desired) * _EARLY_CAP_WORKING_SET_MULTIPLIER,
     )
     if n_total is None:
         return cap

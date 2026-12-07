@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``run_saturation`` and ``run_saturation_bo`` forward the same dict.
 - Screening and joint paths accept optional ``base_slab_for_sites`` so the
   site/occupancy prefix can differ from the freeze reference.
+- Scheduled/manual ``slow`` pytest workflow
+  (``.github/workflows/slow.yml``) for porous-catalog and edge-chemistry
+  coverage outside the PR quick path.
 
 ### Changed
 
@@ -30,6 +33,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pairs recover on covered slabs.
 - Dissociative placement logs a clearer error when hollow site pairs are
   empty, pointing at a likely wrong site-base cut.
+- Pose height-interval cache skips ligand-suffix slabs so growing coverage
+  cannot reuse stale ``com_lo``/``com_nominal``/``com_hi``.
+- Degenerate ``site.normal`` orients and lifts along the same slab outward
+  normal (tilted slabs no longer mix +z orientation with a tilted lift).
+- ``extract_features_from_dataset`` keeps ``X`` on ``df.index`` so label-aligned
+  joins with ``y`` cannot silently mispair rows.
+- Transfer OOF trust gating recomputes prior weights from each fold's train
+  anchors only (no held-out feature leakage into ``transfer_mae``).
+- ``prepare_substrate(top_layer_tolerance=...)`` threads the override into
+  alloy substitution and adatom deposition, not only finalize.
+- Isolated-molecule autobatching uses ``_resolve_model_device`` (falls back to
+  ``config.device``) like the slab path.
+- Unreadable existing results CSVs raise instead of being treated as missing
+  and overwritten.
+- Site classify no longer overwrites plugin/Voronoi labels from raw support
+  counts; RDKit parse treats only ``MolFromSmiles is None`` as unparseable.
+- Cumulative-refit ``proximity_floor`` default matches
+  ``bo.transfer.proximity_floor`` (``0.0``).
+
+### Removed
+
+- Unused ``write_run_metadata_from_out`` helper and the unreachable saturation
+  stop branch that claimed Ω ≥ 0 after a non-empty commit.
 
 ## [0.11.0] - 2026-12-01
 
@@ -82,8 +108,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Config fields and helper kwarg defaults share one value per knob.
   Cumulative-refit library defaults stay
   ``BO_CUMULATIVE_REFIT_WEIGHT_CAP_DEFAULT`` (``0.5``) and
-  ``BO_CUMULATIVE_REFIT_PROXIMITY_FLOOR_DEFAULT`` (``0.05``). Campaigns pass
-  ``bo.transfer`` (weight cap ``0.35``, proximity floor ``0.0``) instead.
+  ``BO_CUMULATIVE_REFIT_PROXIMITY_FLOOR_DEFAULT`` (``0.0``, aligned with
+  ``bo.transfer.proximity_floor``).
 - An empty adsorption campaign worklist emits a ``UserWarning`` only.
   Saturation still logs the same message with ``logger.warning``.
 - Unknown campaign ``config:`` keys are reported together in one error, each

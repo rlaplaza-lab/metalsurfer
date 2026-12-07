@@ -755,7 +755,10 @@ def test_issue6_ni55_and_ni13_expose_atop_bridge_hollow():
     from metalsurfer.placement.site_coords import (
         median_nn_or_fallback as _median_nn_or_fallback,
     )
-    from metalsurfer.placement.site_np import _hull_signed_distances
+    from metalsurfer.placement.site_np import (
+        _convex_hull_surface_mask,
+        _hull_signed_distances,
+    )
 
     for name, atoms in (
         ("Ni55", Octahedron("Ni", 5, 2)),
@@ -771,10 +774,12 @@ def test_issue6_ni55_and_ni13_expose_atop_bridge_hollow():
         pos = np.asarray(atoms.get_positions(), dtype=float)
         hull = ConvexHull(pos)
         com = np.mean(pos, axis=0)
+        surface_idx = np.nonzero(_convex_hull_surface_mask(pos, hull=hull))[0]
+        ref_pos = pos[surface_idx] if len(surface_idx) >= 2 else pos
 
         metal_nn = _median_nn_or_fallback(
             np.empty(0, dtype=float),
-            reference_positions=pos,
+            reference_positions=ref_pos,
             cell=np.asarray(atoms.get_cell(), dtype=float),
             pbc=np.array([False, False, False], dtype=bool),
         )

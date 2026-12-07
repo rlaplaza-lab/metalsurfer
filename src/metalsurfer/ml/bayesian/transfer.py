@@ -15,7 +15,9 @@ from sklearn.preprocessing import StandardScaler
 from ..._numeric_defaults import (
     BO_CUMULATIVE_REFIT_PROXIMITY_FLOOR_DEFAULT,
     BO_CUMULATIVE_REFIT_WEIGHT_CAP_DEFAULT,
+    BO_TRANSFER_MAE_TOLERANCE_DEFAULT,
     BO_TRANSFER_MIN_SIMILARITY_DEFAULT,
+    BO_TRANSFER_RECENCY_LENGTHSCALE_DEFAULT,
     BO_TRANSFER_TRUST_PATIENCE_DEFAULT,
     BO_TRANSFER_WEIGHT_CAP_DEFAULT,
     DEFAULT_BO_SIMILARITY_LENGTHSCALE,
@@ -93,6 +95,12 @@ def _min_feature_distances(
 def _align_to_columns(df: pd.DataFrame, ref: pd.DataFrame) -> pd.DataFrame:
     """Reindex ``df`` to ``ref``'s columns, padding missing features with 0.0."""
     return df.reindex(columns=ref.columns, fill_value=0.0)
+
+
+_TransferWeightBuilder = Callable[
+    [pd.DataFrame, np.ndarray, pd.DataFrame, np.ndarray],
+    tuple[pd.DataFrame, np.ndarray, np.ndarray, float] | None,
+]
 
 
 def prior_similarity_to_current(
@@ -258,6 +266,9 @@ def _transfer_trust_gate(
     random_state: int,
     mae_tolerance: float = 0.0,
     n_jobs: int = DEFAULT_N_JOBS,
+    build_fold_transfer_weights: _TransferWeightBuilder,
+    X_prev_raw: pd.DataFrame,
+    y_prev_raw: np.ndarray,
 ) -> tuple[float, float, Pipeline | None, bool]:
     """Compare baseline vs transfer MAE; fit the full transfer model only if useful.
 
@@ -268,6 +279,10 @@ def _transfer_trust_gate(
 
     *fit_baseline* is called lazily only for the small-n path or the in-sample
     exception fallback (OOF gating does not need a full-data baseline).
+
+    OOF folds recompute prior weights from train-row anchors only via
+    *build_fold_transfer_weights*; full-data *transfer_weights* are used for the
+    post-gate fit.
     """
     n_current = len(X_current)
     baseline: Any | None = None
@@ -318,16 +333,20 @@ def _transfer_trust_gate(
             )
             base_pred[test_idx] = np.asarray(base_fold.predict(X_te)).ravel()
 
+            fold_weighted = build_fold_transfer_weights(
+                X_prev_raw, y_prev_raw, X_tr, y_tr
+            )
+            if fold_weighted is None:
+                transfer_pred[test_idx] = base_pred[test_idx]
+                continue
+            X_prev_fold, y_prev_fold, fold_prior_weights, _ = fold_weighted
             fold_weight = np.concatenate(
-                [
-                    np.ones(len(train_idx), dtype=float),
-                    transfer_weights * (len(train_idx) / max(n_current, 1)),
-                ],
+                [np.ones(len(train_idx), dtype=float), fold_prior_weights],
                 axis=0,
             )
             transfer_fold = train_surrogate(
-                pd.concat([X_tr, X_prev], ignore_index=True),
-                np.concatenate([y_tr, y_prev], axis=0),
+                pd.concat([X_tr, X_prev_fold], ignore_index=True),
+                np.concatenate([y_tr, y_prev_fold], axis=0),
                 surrogate=surrogate,
                 n_estimators=n_estimators,
                 random_state=random_state,
@@ -407,12 +426,6 @@ def _finalize_transfer_trust(
         transfer_mae_delta=mae_delta,
         transfer_bad_rounds=bad_rounds,
     )
-
-
-_TransferWeightBuilder = Callable[
-    [pd.DataFrame, np.ndarray, pd.DataFrame, np.ndarray],
-    tuple[pd.DataFrame, np.ndarray, np.ndarray, float] | None,
-]
 
 
 def _similarity_transfer_weights(
@@ -569,6 +582,8 @@ def _run_transfer_round(
                 ", ".join(sorted(current_columns - raw_columns)),
             )
 
+    X_prev_raw = X_prev
+    y_prev_raw = y_prev
     weighted = build_transfer_weights(X_prev, y_prev, X_current, y_current_arr)
     if weighted is None:
         return _no_transfer(_fit_baseline(), transfer_bad_rounds)
@@ -586,6 +601,9 @@ def _run_transfer_round(
         random_state=random_state,
         mae_tolerance=mae_tolerance,
         n_jobs=n_jobs,
+        build_fold_transfer_weights=build_transfer_weights,
+        X_prev_raw=X_prev_raw,
+        y_prev_raw=y_prev_raw,
     )
     return _finalize_transfer_trust(
         fit_baseline=_fit_baseline,
@@ -612,12 +630,11 @@ def build_transfer_surrogate(
     weight_cap: float = BO_TRANSFER_WEIGHT_CAP_DEFAULT,
     similarity_lengthscale: float = DEFAULT_BO_SIMILARITY_LENGTHSCALE,
     min_similarity: float = BO_TRANSFER_MIN_SIMILARITY_DEFAULT,
-    mae_tolerance: float = 0.0,
+    mae_tolerance: float = BO_TRANSFER_MAE_TOLERANCE_DEFAULT,
     transfer_bad_rounds: int = 0,
     trust_patience: int = BO_TRANSFER_TRUST_PATIENCE_DEFAULT,
-    proximity_lengthscale: float | None = None,
     prior_step_ages: list[int] | None = None,
-    recency_lengthscale: float | None = None,
+    recency_lengthscale: float | None = BO_TRANSFER_RECENCY_LENGTHSCALE_DEFAULT,
     n_jobs: int = DEFAULT_N_JOBS,
 ) -> TransferSurrogateResult:
     """Train baseline or transfer-weighted surrogate with production trust gating.
@@ -653,8 +670,6 @@ def build_transfer_surrogate(
         Number of consecutive bad transfer rounds so far.
     trust_patience
         Maximum allowed consecutive bad rounds before disabling transfer.
-    proximity_lengthscale
-        Unused alias kept for call-site compatibility; similarity drives gating.
     prior_step_ages
         Ages of prior observations for recency decay.
     recency_lengthscale
@@ -662,8 +677,6 @@ def build_transfer_surrogate(
     n_jobs
         CPU workers forwarded to every surrogate fit (joblib convention).
     """
-    # proximity_lengthscale is accepted for API stability; similarity gates rows.
-    _ = proximity_lengthscale
     weight_builder = partial(
         _similarity_transfer_weights,
         similarity_lengthscale=similarity_lengthscale,
@@ -700,7 +713,7 @@ def build_cumulative_refit_surrogate(
     weight_cap: float = BO_CUMULATIVE_REFIT_WEIGHT_CAP_DEFAULT,
     proximity_lengthscale: float = 1.0,
     proximity_floor: float = BO_CUMULATIVE_REFIT_PROXIMITY_FLOOR_DEFAULT,
-    mae_tolerance: float = 0.0,
+    mae_tolerance: float = BO_TRANSFER_MAE_TOLERANCE_DEFAULT,
     transfer_bad_rounds: int = 0,
     trust_patience: int = BO_TRANSFER_TRUST_PATIENCE_DEFAULT,
     n_jobs: int = DEFAULT_N_JOBS,

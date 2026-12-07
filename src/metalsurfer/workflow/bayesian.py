@@ -117,22 +117,20 @@ def _evaluate_placement_batch(
     if not all_combined:
         return [], failures
 
-    results, validation_failure_events, _n_optimization_failed = (
-        _optimize_and_evaluate_placements(
-            all_combined,
-            placement_ids,
-            placement_descriptors,
-            slab=slab.atoms,
-            ts_model=ts_model,
-            config=config,
-            material_type=slab.material_type,
-            energies=(E_slab, E_mol),
-            molecule_name=molecule_name,
-            base_slab_for_frozen=base_slab_for_frozen,
-            saturation_reuse=saturation_reuse,
-            log_prefix="BO batch ",
-            surface_prefix_atoms=surface_prefix_atoms,
-        )
+    results, validation_failure_events, _ = _optimize_and_evaluate_placements(
+        all_combined,
+        placement_ids,
+        placement_descriptors,
+        slab=slab.atoms,
+        ts_model=ts_model,
+        config=config,
+        material_type=slab.material_type,
+        energies=(E_slab, E_mol),
+        molecule_name=molecule_name,
+        base_slab_for_frozen=base_slab_for_frozen,
+        saturation_reuse=saturation_reuse,
+        log_prefix="BO batch ",
+        surface_prefix_atoms=surface_prefix_atoms,
     )
     failures.extend(validation_failure_events)
     return results, failures
@@ -404,7 +402,6 @@ def _build_round_surrogate(
             mae_tolerance=transfer.mae_tolerance,
             transfer_bad_rounds=state.bad_rounds,
             trust_patience=transfer.trust_patience,
-            proximity_lengthscale=transfer.proximity_lengthscale,
             prior_step_ages=transfer_memory.step_ages,
             recency_lengthscale=transfer.recency_lengthscale,
         )

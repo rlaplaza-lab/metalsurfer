@@ -470,6 +470,7 @@ def prepare_substrate(
             enforce_top_layer_fraction=enforce_top_layer_fraction,
             config=config,
             results_dir=results_dir,
+            top_layer_tolerance=top_layer_tolerance,
         )
 
     if adatom_symbol and adatom_coverage > 0:
@@ -480,6 +481,7 @@ def prepare_substrate(
             calculator=calculator,
             config=config,
             results_dir=results_dir,
+            top_layer_tolerance=top_layer_tolerance,
             **adatom_relax.as_kwargs(),
         )
 

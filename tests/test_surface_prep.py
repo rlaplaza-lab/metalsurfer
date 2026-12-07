@@ -137,6 +137,8 @@ def test_prepare_substrate_passes_adatom_relaxation_options(monkeypatch):
         relaxation_optimizer=None,
         relaxation_fmax=None,
         relaxation_steps=None,
+        top_layer_tolerance=None,
+        **_kwargs,
     ):
         captured["kwargs"] = {
             "calculator": calculator,
@@ -144,6 +146,7 @@ def test_prepare_substrate_passes_adatom_relaxation_options(monkeypatch):
             "relaxation_optimizer": relaxation_optimizer,
             "relaxation_fmax": relaxation_fmax,
             "relaxation_steps": relaxation_steps,
+            "top_layer_tolerance": top_layer_tolerance,
         }
         return slab
 

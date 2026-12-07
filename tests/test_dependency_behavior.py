@@ -86,7 +86,6 @@ class TestMissingRDKit:
         import metalsurfer.filters as fmod
 
         with _reload_with_missing_rdkit(fmod):
-            assert fmod._formula_from_smiles("O") is None
             assert fmod._mol_from_smiles("O") is None
 
     def test_check_decomposition_raises_when_rdkit_missing(self):

@@ -26,7 +26,7 @@ from metalsurfer.filters import (
     _coordination_fingerprint_from_dist,
     _coordination_fingerprint_from_mol,
     _formula_from_atoms,
-    _formula_from_smiles,
+    _formula_from_mol,
     _is_molecule_connected_from_dist,
     _mic_pairwise_distances,
     _mol_from_smiles,
@@ -157,6 +157,11 @@ def _make_acetic_acid():
 # ---------------------------------------------------------------------------
 # SMILES-derived reference helpers
 # ---------------------------------------------------------------------------
+
+
+def _formula_from_smiles(smiles):
+    mol = _mol_from_smiles(smiles)
+    return None if mol is None else _formula_from_mol(mol)
 
 
 @pytest.mark.parametrize(

@@ -124,7 +124,7 @@ def _dissociative_pair_cache_key(
     *,
     material_type: str,
 ) -> str:
-    geometry_bytes = pack_atoms_geometry_bytes(slab_for_sites, include_pbc=False)
+    geometry_bytes = pack_atoms_geometry_bytes(slab_for_sites, include_pbc=True)
     cfg_bytes = pack_voronoi_site_config_bytes(
         config,
         material_type,

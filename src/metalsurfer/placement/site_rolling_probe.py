@@ -566,6 +566,8 @@ def generate_rolling_probe_sites(
         if _is_3d_pbc(pbc)
         else int(_ADAPTIVE_GRID_EXPOSURE_N_STEPS)
     )
+    # Slab faces are filtered once below with the stricter rolling-probe dot_min.
+    slab_face_mask = _periodic_axis_count(pbc) == 2 and cell_has_volume(cell)
     keep = _exposure_mask(
         verts,
         normals,
@@ -577,6 +579,7 @@ def generate_rolling_probe_sites(
         side_policy=side_policy,
         positions=positions,
         n_steps=n_steps,
+        apply_side_policy=not slab_face_mask,
     )
     candidates = [c for c, k in zip(candidates, keep, strict=True) if k]
     if not candidates:

@@ -35,7 +35,7 @@ from ..placement.generators import (
 )
 from ..placement.site_context import SiteContext, site_context_for_sampling
 from ..reporting import ConformerFailure, FailureSummary
-from ..result_paths import SATURATION_SUMMARY_CSV, results_dir_for
+from ..result_paths import SATURATION_SUMMARY_CSV
 from ..surface_prep import Substrate, apply_material_pbc
 from ..surface_prep.freeze import frozen_indices_from_constraints
 from ..symmetry import SymmetryAnalysisError, SymmetryAnalyzer
@@ -58,13 +58,13 @@ from .shared import (
     _missing_molecule_reference,
     _normalize_molecules_input,
     adsorption_ranking_energy,
+    empty_worklist_early_exit,
     joint_config_ranking_energy,
     needs_workload_autotune,
     require_num_placements,
     require_saturation_activity,
     resolve_saturation_activities,
     resolve_saturation_step_workload_config,
-    warn_empty_molecule_worklist,
 )
 
 logger = logging.getLogger(__name__)
@@ -350,6 +350,11 @@ def _commit_bo_memory_state(
     """Advance per-adsorbate BO memory after a screening call."""
     if new_memory is not None:
         state.prior_step_memories.append(new_memory)
+        window = config.bo.transfer.prior_step_window
+        if window is not None:
+            del state.prior_step_memories[
+                : max(0, len(state.prior_step_memories) - max(window, 0))
+            ]
     if config.bo.transfer.enabled and config.bo.transfer.mode == "cumulative_refit":
         state.prior_cumulative_memory = merge_bo_step_memories(
             [state.prior_cumulative_memory, new_memory]
@@ -873,27 +878,16 @@ def _screen_saturation_molecule(
 
 def _saturation_should_stop(
     *,
-    best_energy: float,
     n_committed: int,
     step: int,
     config: AdsorptionConfig,
     log_prefix: str,
 ) -> bool:
-    """Stop when the step commits nothing, Ω is non-negative, or max steps.
-
-    Empty commit is always terminal. For bound steps, ``best_energy`` is the
-    committed winner's (or tuplet's) Ω.
-    """
+    """Stop on empty commit or max steps (bound steps already require Ω < 0)."""
     with log_prefix_context(log_prefix):
         if n_committed == 0:
             logger.info(
                 "slab saturated at step %d (no placements committed)",
-                step,
-            )
-            return True
-        if best_energy >= 0:
-            logger.info(
-                "slab saturated at step %d (Ω >= 0)",
                 step,
             )
             return True
@@ -990,7 +984,6 @@ def _run_saturation_steps(
         _StepScreenOutcome | None,
     ],
     record_step: Callable[[int, int, _StepScreenOutcome], None],
-    activity_by_molecule: Mapping[str, float],
 ) -> Atoms:
     """Shared coverage loop; single/multi differ only via screen/record callbacks.
 
@@ -1007,8 +1000,6 @@ def _run_saturation_steps(
     )
     step = 0
     n_on_slab = 0
-    temperature = config.saturation_temperature
-    pressure = config.saturation_pressure
     while True:
         step += 1
         log_step_start(step, n_on_slab)
@@ -1043,14 +1034,7 @@ def _run_saturation_steps(
             )
         n_on_slab += len(outcome.committed)
 
-        ranking_energy = joint_config_ranking_energy(
-            outcome.committed,
-            activity_by_molecule=activity_by_molecule,
-            temperature=temperature,
-            pressure=pressure,
-        )
         if _saturation_should_stop(
-            best_energy=ranking_energy,
             n_committed=len(outcome.committed),
             step=step,
             config=config,
@@ -1304,7 +1288,6 @@ def _run_single_molecule_saturation(
         make_log_label=lambda step: f"Saturation step {step} for {molecule}",
         screen_step=screen_step,
         record_step=record_step,
-        activity_by_molecule=activity_by_molecule,
     )
 
     if not steps:
@@ -1713,7 +1696,6 @@ def _run_multi_molecule_saturation(
         make_log_label=lambda step: f"Multi-mol saturation step {step}",
         screen_step=screen_step,
         record_step=record_step,
-        activity_by_molecule=activity_by_molecule,
     )
 
     return MultiMolSaturationRunResult(
@@ -1787,11 +1769,12 @@ def run_saturation_screening(
             surface_type=surface_type,
             skip_saturation_file=skip_existing,
         )
-        if not molecule_pairs:
-            listed_csv = (
-                results_dir_for(surface_type) / SATURATION_SUMMARY_CSV
-            ).as_posix()
-            warn_empty_molecule_worklist(load_status, listed_csv=listed_csv)
+        if empty_worklist_early_exit(
+            molecule_pairs,
+            load_status,
+            surface_type=surface_type,
+            listed_csv_name=SATURATION_SUMMARY_CSV,
+        ):
             return []
 
         bootstrap = _bootstrap_screening_run(substrate, molecule_pairs, config)

@@ -504,9 +504,12 @@ class TestSubstituteAlloy(_ModifierTestBase):
 
     def test_no_host_atoms_raises(self, tmp_path):
         slab = Substrate(make_slab(symbol="Cu"), material_type="slab")
-        with _scratch(tmp_path) as tmpdir:
-            # Trying to replace "Ru" atoms in a pure Cu slab → 0 replacements
-            result = substitute_alloy(
+        # Trying to replace "Ru" atoms in a pure Cu slab → 0 replacements
+        with (
+            _scratch(tmp_path) as tmpdir,
+            pytest.raises(ValueError, match="rounds to 0 replacements"),
+        ):
+            substitute_alloy(
                 slab,
                 "Ru",
                 "Sn",
@@ -514,7 +517,18 @@ class TestSubstituteAlloy(_ModifierTestBase):
                 results_dir=tmpdir,
                 config=AdsorptionConfig(),
             )
-            # guest_fraction of 0 host atoms = 0 replacements → returns base
+
+    def test_zero_guest_fraction_returns_base(self, tmp_path):
+        slab = Substrate(make_slab(symbol="Cu"), material_type="slab")
+        with _scratch(tmp_path) as tmpdir:
+            result = substitute_alloy(
+                slab,
+                "Cu",
+                "Sn",
+                guest_fraction=0.0,
+                results_dir=tmpdir,
+                config=AdsorptionConfig(),
+            )
             assert all(s == "Cu" for s in result.atoms.get_chemical_symbols())
 
     def test_propagates_optimization_error_without_rewrapping(

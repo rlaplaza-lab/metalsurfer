@@ -143,8 +143,10 @@ def _premove_fairchem_predictor_to_device(model: Any, dev: Any) -> None:
         if predictor is None or target is None or inner is None:
             return
         # ``dev`` may be torch.device("cuda") while the predictor resolves to
-        # "cuda:0"; treat any cuda target as the intended device.
-        if str(target) != str(dev) and not str(target).startswith("cuda"):
+        # "cuda:0"; two CUDA devices count as a match for ``.to``.
+        target_str, dev_str = str(target), str(dev)
+        both_cuda = target_str.startswith("cuda") and dev_str.startswith("cuda")
+        if target_str != dev_str and not both_cuda:
             return
         inner.to(target)
         # Task normalizers / element references live outside ``model``.

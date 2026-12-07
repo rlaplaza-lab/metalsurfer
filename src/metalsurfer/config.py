@@ -4,6 +4,7 @@ import difflib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from math import isfinite
+from numbers import Real
 from typing import Any, Literal, cast, get_args
 
 from ._numeric_defaults import (
@@ -12,7 +13,9 @@ from ._numeric_defaults import (
     ADAPTIVE_GRID_NMS_FRAMEWORK_SCALE,
     AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT,
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
+    BO_TRANSFER_MAE_TOLERANCE_DEFAULT,
     BO_TRANSFER_MIN_SIMILARITY_DEFAULT,
+    BO_TRANSFER_RECENCY_LENGTHSCALE_DEFAULT,
     BO_TRANSFER_TRUST_PATIENCE_DEFAULT,
     BO_TRANSFER_WEIGHT_CAP_DEFAULT,
     CONTACT_COVALENT_SCALE_DEFAULT,
@@ -145,12 +148,12 @@ class BOTransferConfig:
     similarity_lengthscale: float = DEFAULT_BO_SIMILARITY_LENGTHSCALE
     min_similarity: float = BO_TRANSFER_MIN_SIMILARITY_DEFAULT
     trust_patience: int = BO_TRANSFER_TRUST_PATIENCE_DEFAULT
-    mae_tolerance: float = 0.05
+    mae_tolerance: float = BO_TRANSFER_MAE_TOLERANCE_DEFAULT
     exploration_fraction: float = DEFAULT_TRANSFER_EXPLORATION_FRACTION
     proximity_lengthscale: float = 1.0
     proximity_floor: float = 0.0
     prior_step_window: int | None = 2
-    recency_lengthscale: float = 4.0
+    recency_lengthscale: float = BO_TRANSFER_RECENCY_LENGTHSCALE_DEFAULT
 
 
 @dataclass
@@ -271,12 +274,20 @@ def fold_bo_config(config_data: dict[str, Any]) -> BOConfig:
     return _bo_config_from_mapping(config_data.pop("bo", None))
 
 
+def _require_real(name: str, value: Any) -> None:
+    """Raise ``ValueError`` (not ``TypeError``) for non-numeric values."""
+    if not isinstance(value, Real):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+
+
 def _check_positive(name: str, value: float) -> None:
+    _require_real(name, value)
     if not isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be positive, got {value!r}")
 
 
 def _check_non_negative(name: str, value: float) -> None:
+    _require_real(name, value)
     if not isfinite(value) or value < 0:
         raise ValueError(f"{name} must be finite and non-negative, got {value!r}")
 
@@ -301,6 +312,7 @@ def _check_in_range(
     high_inclusive: bool = True,
 ) -> None:
     """Require *value* in ``[low, high]`` (inclusivity controlled by flags)."""
+    _require_real(name, value)
     low_ok = value >= low if low_inclusive else value > low
     high_ok = value <= high if high_inclusive else value < high
     if not isfinite(value) or not low_ok or not high_ok:
@@ -559,6 +571,7 @@ def _check_unit_interval(
     exclusive_upper: bool = False,
     mention_finite: bool = True,
 ) -> None:
+    _require_real(name, value)
     upper_ok = value < 1.0 if exclusive_upper else value <= 1.0
     if not isfinite(value) or not value >= 0.0 or not upper_ok:
         bound = "[0.0, 1.0)" if exclusive_upper else "[0.0, 1.0]"
@@ -1016,7 +1029,7 @@ class AdsorptionConfig:
     site_equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE
     planar_z_variance_threshold: float = DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD
     min_interatomic_distance: float = 0.5
-    max_force_convergence: float = 0.05
+    max_force_convergence: float = DEFAULT_FMAX
     binding_distance_threshold: float = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM
     strict_initial_placement: bool = False
     # Also reject d <= vdw_overlap_scale * (R_i + R_j) on van der Waals radii.

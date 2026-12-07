@@ -129,15 +129,15 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
             Fitted self.
         """
         self.members_ = []
+        if sample_weight is not None and "gaussian_process" in self.member_surrogates:
+            raise ValueError(
+                "sample_weight is not supported by the gaussian_process ensemble "
+                "member; drop it from member_surrogates to fit weighted"
+            )
         for spec in self.member_surrogates:
             if spec == "ensemble":
                 raise ValueError("EnsembleRegressor cannot nest another ensemble")
-            weight = (
-                sample_weight
-                if spec in ("random_forest", "extra_trees", "ridge", "gradient_boost")
-                and sample_weight is not None
-                else None
-            )
+            weight = sample_weight
             self.members_.append(
                 train_surrogate(
                     X,
@@ -214,6 +214,9 @@ def _tree_pipeline_fit_kwargs(
 
 _RESIDUAL_STD_FLOOR = 1e-3
 
+# Lower bound on the median-NN lengthscale (distinct from the residual-σ floor).
+_NN_LENGTHSCALE_FLOOR = 1e-3
+
 _RESIDUAL_STD_RELATIVE_FLOOR = 0.05
 
 _RESIDUAL_OOF_MIN_SAMPLES = 4
@@ -238,7 +241,7 @@ def _median_nn_lengthscale(points: np.ndarray, *, use_kdtree: bool = False) -> f
     else:
         nn_dist, _ = NearestNeighbors(n_neighbors=2).fit(arr).kneighbors(arr)
         nn_dist = nn_dist[:, 1]
-    return max(float(np.median(nn_dist)), _RESIDUAL_STD_FLOOR)
+    return max(float(np.median(nn_dist)), _NN_LENGTHSCALE_FLOOR)
 
 
 def _format_residual_std(pipeline: Pipeline) -> str:

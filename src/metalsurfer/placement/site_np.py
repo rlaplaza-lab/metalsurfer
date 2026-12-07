@@ -162,10 +162,12 @@ def _generate_nanoparticle_topology_sites(
     cell: np.ndarray,
     pbc: np.ndarray,
     symbols: list[str],
+    hull: ConvexHull | None = None,
 ) -> _NPTopologyResult:
     """Atop / bridge / hollow sites on the outer hull skin.
 
     Returns empty when a hull cannot be built; the caller may then inject atops.
+    Pass a precomputed *hull* to avoid a second Qhull build.
     """
     empty = _NPTopologyResult(
         np.empty((0, 3), dtype=float),
@@ -178,7 +180,8 @@ def _generate_nanoparticle_topology_sites(
     if len(positions) == 0:
         return empty
 
-    hull = _try_convex_hull(positions)
+    if hull is None:
+        hull = _try_convex_hull(positions)
     if hull is None:
         return empty
 

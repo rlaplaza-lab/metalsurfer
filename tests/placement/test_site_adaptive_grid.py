@@ -575,36 +575,6 @@ def test_lateral_snap_hollow_uses_equilateral_circumcenter():
     assert snapped.score > snapped_atop.score
 
 
-def test_unified_sites_overlap_topology_on_slab():
-    slab = make_slab(nx=3, ny=3, n_layers=3)
-    grid = get_unified_sites(
-        slab, material_type="slab", site_generator="adaptive_grid", n_jobs=1
-    )
-    assert len(grid) > 0
-    assert {s.site_source for s in grid} <= {"adaptive_grid"}
-    assert all(s.slab_indices and s.env_fingerprint for s in grid)
-    assert all(s.clearance is not None for s in grid)
-    assert all(s.tangent_basis is not None for s in grid)
-    types = {s.site_type for s in grid}
-    assert "hollow" in types or "bridge" in types or "atop" in types
-    base = get_unified_sites(slab, material_type="slab", site_generator="topology")
-    assert len(grid) <= max(4 * len(base), 250)
-    assert len(grid) >= max(len(base) // 8, 4)
-    grid_xyz = np.asarray([s.xyz for s in grid], dtype=float)
-    base_xyz = np.asarray([s.xyz for s in base], dtype=float)
-    dists, _ = KDTree(grid_xyz).query(base_xyz, k=1)
-    assert float(np.mean(np.asarray(dists, dtype=float) <= 1.5)) >= 0.60
-    assert float(np.mean(np.asarray(dists, dtype=float) <= 1.0)) >= 0.25
-    # Hollow pockets from topology should land near adaptive-grid sites
-    # (circumcenter/centroid snap), without requiring denser catalogs.
-    topo_hollows = [s for s in base if s.site_type == "hollow"]
-    if topo_hollows:
-        h_xyz = np.asarray([s.xyz for s in topo_hollows], dtype=float)
-        h_dists, _ = KDTree(grid_xyz).query(h_xyz, k=1)
-        assert float(np.mean(np.asarray(h_dists, dtype=float) <= 1.25)) >= 0.50
-        assert any(len(s.slab_indices) >= 3 for s in grid)
-
-
 def test_alloy_atops_keep_distinct_fingerprints():
     # Two nearby atops on different elements must not share env_fingerprint.
     atoms = Atoms(

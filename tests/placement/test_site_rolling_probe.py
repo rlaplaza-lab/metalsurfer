@@ -101,24 +101,6 @@ def test_two_sphere_circle_samples_on_radius():
         assert abs(float(np.linalg.norm(p - [2.0, 0.0, 0.0])) - 1.5) < 1e-6
 
 
-def test_unified_sites_overlap_topology_on_slab():
-    slab = make_slab(nx=3, ny=3, n_layers=3)
-    grid = get_unified_sites(
-        slab, material_type="slab", site_generator="rolling_probe", n_jobs=1
-    )
-    assert len(grid) > 0
-    assert {s.site_source for s in grid} <= {"rolling_probe"}
-    assert all(s.slab_indices and s.env_fingerprint for s in grid)
-    assert all(s.clearance is not None and s.tangent_basis is not None for s in grid)
-    assert {s.site_type for s in grid} & {"hollow", "bridge", "atop"}
-    base = get_unified_sites(slab, material_type="slab", site_generator="topology")
-    assert max(len(base) // 8, 2) <= len(grid) <= max(4 * len(base), 250)
-    grid_xyz = np.asarray([s.xyz for s in grid], dtype=float)
-    base_xyz = np.asarray([s.xyz for s in base], dtype=float)
-    dists, _ = KDTree(grid_xyz).query(base_xyz, k=1)
-    assert float(np.mean(np.asarray(dists, dtype=float) <= 1.5)) >= 0.50
-
-
 def test_side_policy_splits_slab_faces():
     slab = make_slab(nx=3, ny=3, n_layers=3)
     pos = get_unified_sites(

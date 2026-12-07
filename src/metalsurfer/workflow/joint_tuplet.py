@@ -392,7 +392,7 @@ def screen_joint_tuplet_multi(
     symmetry_broken: bool = False,
     topology_check: TopologyCheck | None = None,
     log_prefix: str = "",
-    empty_pool_failure: bool = False,
+    empty_pool_failure: bool = True,
     assemble: Literal["quota", "exact"] = "quota",
     site_base: Atoms | None = None,
 ) -> JointTupletScreenOutcome:

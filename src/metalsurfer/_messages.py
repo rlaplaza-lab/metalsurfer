@@ -15,7 +15,6 @@ SKIP_TOPOLOGY_CHECK_WARNING = (
     "skip_topology_check=True: decomposition checks disabled; "
     "results may include decomposed/rearranged structures"
 )
-UNREADABLE_EXISTING_FILE_WARNING = "Could not read existing %s (%s)"
 UNREADABLE_EXISTING_FILE_WILL_REPLACE = (
     "Could not read existing %s (%s); it will be replaced"
 )

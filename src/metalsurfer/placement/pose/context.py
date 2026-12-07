@@ -26,9 +26,7 @@ class _PlacementContext:
     site: Site | None
     mat_type: str
     surface_ref: float
-    is_local_ref: bool
     source: str
-    canonical_pos: np.ndarray
     use_sites: bool
     rotated_pos: np.ndarray
     normal: np.ndarray

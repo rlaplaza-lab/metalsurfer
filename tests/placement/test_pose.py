@@ -4,7 +4,12 @@ import numpy as np
 import pytest
 from ase import Atoms
 
-from metalsurfer._geom_pbc import cart_to_frac, slab_normal, slab_plane_projectors
+from metalsurfer._geom_pbc import (
+    cart_to_frac,
+    slab_normal,
+    slab_outward_normal,
+    slab_plane_projectors,
+)
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.ml.features import (
     FEATURE_NAMES,
@@ -35,7 +40,11 @@ from metalsurfer.placement.pose import (
     _contact_frame,
     _contact_shell_indices,
     _feasible_height_interval,
+    _height_interval_family_key,
+    _HeightInterval,
     _PlacementContext,
+    _pose_from_spec,
+    _PoseBatchCache,
     _validate_posed_adsorbate,
     _z_fraction_from_com_height,
     generate_placement_from_pose,
@@ -659,9 +668,7 @@ def test_apply_lateral_offset_near_x_normal_stays_finite():
         site=None,
         mat_type="nanoparticle",
         surface_ref=0.0,
-        is_local_ref=False,
         source="test",
-        canonical_pos=np.zeros((1, 3)),
         use_sites=False,
         rotated_pos=np.zeros((1, 3)),
         normal=n_hat,
@@ -705,9 +712,7 @@ def test_lateral_offset_on_triclinic_slab_preserves_slab_normal_height():
         site=None,
         mat_type="slab",
         surface_ref=0.0,
-        is_local_ref=False,
         source="test",
-        canonical_pos=np.zeros((1, 3)),
         use_sites=False,
         rotated_pos=np.zeros((1, 3)),
         normal=n_hat,
@@ -1030,9 +1035,7 @@ def test_analytic_height_recovery_z_fraction_replays_nudged_com(monkeypatch):
         ),
         mat_type="slab",
         surface_ref=4.0,
-        is_local_ref=True,
         source="test",
-        canonical_pos=np.zeros((1, 3)),
         use_sites=True,
         rotated_pos=np.zeros((1, 3)),
         normal=n_hat,
@@ -1199,7 +1202,6 @@ def test_contact_height_uses_support_atoms_not_lifted_site_vertex(source):
     site_h = float(np.dot(np.asarray(site.xyz, dtype=float), n_hat))
     assert site_h == pytest.approx(support_h, abs=1e-6)
     # Local surface_ref and contact share the framework plane (never a lift).
-    assert ctx.is_local_ref
     assert float(ctx.surface_ref) == pytest.approx(support_h, abs=1e-9)
     surface_symbol = slab.get_chemical_symbols()[int(site.slab_indices[0])]
     gate = min_pair_clearance_angstrom(
@@ -1539,3 +1541,95 @@ def test_contact_shell_ignores_far_atoms_and_uses_near_ones():
         )
 
     assert abs(_h(closer) - _h(near)) > 1e-4
+
+
+def test_height_interval_cache_bypassed_with_ligand_suffix():
+    """Ligand-bearing slabs must not reuse substrate-only height intervals."""
+    slab = make_slab()
+    water = make_water()
+    config = AdsorptionConfig(seed=0)
+    ctx_sites = _get_unique_sites_for_specs(slab, config, material_type="slab")
+    site_index = next(
+        (i for i, s in enumerate(ctx_sites.sites) if s.site_type == "atop"),
+        0,
+    )
+    site = ctx_sites.sites[site_index]
+    spec = PlacementSpec(
+        conformer_index=0,
+        orientation_type="flat",
+        face_flip=False,
+        en_atom_index=None,
+        site_index=site_index,
+        site_type=str(site.site_type),
+        tilt_deg=0.0,
+        azimuth_deg=0.0,
+        azimuth_in_plane_deg=0.0,
+        z_fraction=0.5,
+        placement_index=0,
+    )
+    pose_cache = _PoseBatchCache()
+    stale = _HeightInterval(
+        com_lo=-999.0,
+        com_nominal=-998.0,
+        com_hi=-997.0,
+        contact_atoms_ok=True,
+    )
+    pose_cache.height_intervals[_height_interval_family_key(spec)] = stale
+    grown = slab + Atoms("C", positions=[[0.0, 0.0, 8.0]])
+    ctx, fail = _pose_from_spec(
+        water,
+        spec,
+        grown,
+        config,
+        "O",
+        site_context=ctx_sites,
+        material_type="slab",
+        pose_cache=pose_cache,
+        slab_for_sites=slab,
+    )
+    assert fail is None and ctx is not None
+    assert float(ctx.pose.z_abs) != pytest.approx(stale.com_nominal, abs=1.0)
+
+
+def test_degenerate_site_normal_uses_slab_outward_for_orientation():
+    """Degenerate site.normal must orient and lift along the same slab axis."""
+    slab = make_slab()
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    cell[2] = np.array([0.5, 0.0, cell[2, 2]], dtype=float)
+    slab.set_cell(cell, scale_atoms=False)
+    water = make_water()
+    config = AdsorptionConfig(seed=0)
+    ctx_sites = _get_unique_sites_for_specs(slab, config, material_type="slab")
+    assert ctx_sites.sites
+    site0 = ctx_sites.sites[0]
+    object.__setattr__(site0, "normal", np.zeros(3, dtype=float))
+    pose_cache = _PoseBatchCache()
+    n_hat = slab_outward_normal(
+        slab.get_positions(), np.asarray(slab.get_cell(), dtype=float)
+    )
+    pose_cache.n_hat = n_hat / np.linalg.norm(n_hat)
+    spec = PlacementSpec(
+        conformer_index=0,
+        orientation_type="flat",
+        face_flip=False,
+        en_atom_index=None,
+        site_index=0,
+        site_type=str(site0.site_type),
+        tilt_deg=0.0,
+        azimuth_deg=0.0,
+        azimuth_in_plane_deg=0.0,
+        z_fraction=0.5,
+        placement_index=0,
+    )
+    ctx, fail = _pose_from_spec(
+        water,
+        spec,
+        slab,
+        config,
+        "O",
+        site_context=ctx_sites,
+        material_type="slab",
+        pose_cache=pose_cache,
+    )
+    assert fail is None and ctx is not None
+    assert np.allclose(ctx.normal, pose_cache.n_hat, atol=1e-6)

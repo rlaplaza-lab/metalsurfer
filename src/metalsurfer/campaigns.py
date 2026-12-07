@@ -25,7 +25,7 @@ from .models import (
     ScreeningResult,
 )
 from .reporting import FailureSummary
-from .result_paths import ADSORPTION_ENERGIES_DETAILED_CSV, results_dir_for
+from .result_paths import ADSORPTION_ENERGIES_DETAILED_CSV
 from .surface_prep import Substrate, prepare_substrate
 from .workflow import (
     process_molecule,
@@ -35,7 +35,7 @@ from .workflow import (
 from .workflow.shared import (
     _bootstrap_screening_run,
     _normalize_molecules_input,
-    warn_empty_molecule_worklist,
+    empty_worklist_early_exit,
 )
 
 logger = logging.getLogger(__name__)
@@ -153,11 +153,12 @@ def _run_binding_campaign(
         skip_existing=skip_existing,
         surface_type=surface_type,
     )
-    if not molecule_pairs:
-        listed_csv = (
-            results_dir_for(surface_type) / ADSORPTION_ENERGIES_DETAILED_CSV
-        ).as_posix()
-        warn_empty_molecule_worklist(load_status, listed_csv=listed_csv)
+    if empty_worklist_early_exit(
+        molecule_pairs,
+        load_status,
+        surface_type=surface_type,
+        listed_csv_name=ADSORPTION_ENERGIES_DETAILED_CSV,
+    ):
         return BindingCampaignResult(
             mode=mode,
             surface_type=surface_type,

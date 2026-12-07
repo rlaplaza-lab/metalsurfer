@@ -683,10 +683,14 @@ def _classify_vertices(
     provided_atoms = list(atom_indices) if has_plugin_atoms else [() for _ in range(n)]
     pbc = np.asarray(ctx.pbc, dtype=bool)
     # Framework atom spacing — not plugin vertex clearances / Voronoi nn_dists.
+    # Reuse the top-layer subset when Delaunay supplies it (as topology_slab does).
+    reference_positions = positions
+    if ctx.delaunay is not None and len(ctx.delaunay.top_atom_indices) >= 2:
+        reference_positions = positions[ctx.delaunay.top_atom_indices]
     median_nn = float(
         median_nn_or_fallback(
             np.empty(0, dtype=float),
-            reference_positions=positions,
+            reference_positions=reference_positions,
             cell=cell,
             pbc=pbc,
         )
@@ -834,8 +838,6 @@ def _classify_vertices(
     )
     for row, (i, site_type, support, support_idx) in enumerate(prepared_meta):
         xyz = prepared_xyz[row]
-        if support:
-            site_type = _site_type_from_support_count(len(support))
         if site_type == "pore" or support_idx is None or support_idx.size == 0:
             normal = np.asarray(prepared_normals[row], dtype=float).reshape(3)
             nrm = float(np.linalg.norm(normal))

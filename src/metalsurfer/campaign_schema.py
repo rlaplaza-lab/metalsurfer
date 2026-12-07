@@ -119,7 +119,7 @@ def _parse_campaign_kind(raw: Any) -> CampaignKind:
 
 def _validate_config_keys(config_raw: dict[str, Any]) -> None:
     """Reject unknown ``config:`` keys with a helpful "did you mean" hint."""
-    allowed = _CONFIG_KEYS | {"bo"}
+    allowed = _CONFIG_KEYS
     _reject_unknown_keys(
         config_raw,
         allowed,

@@ -202,7 +202,7 @@ class TestRemoveDuplicateConformers:
         assert len(result_c) == 1
 
     def test_different_geometry_kept(self):
-        """Genuinely different geometry (not just a translation) must survive dedup."""
+        """Two non-equivalent conformers must both survive dedup (QC #4)."""
         c1 = Atoms(
             "OH2", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.24], [-0.24, 0.93, 0.24]]
         )
@@ -257,19 +257,3 @@ class TestRemoveDuplicateConformers:
             [c1, c2], [e1, 0.0], distance_threshold=0.5, energy_threshold=0.1
         )
         assert len(result_c) == 1
-
-    def test_genuinely_different_conformers_kept(self):
-        """Two non-equivalent conformers must both survive dedup (QC #4)."""
-        c1 = Atoms(
-            "OH2",
-            positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.24], [-0.24, 0.93, 0.24]],
-        )
-        # Stretched water: clearly different O-H / H-H distances from c1.
-        c2 = Atoms(
-            "OH2",
-            positions=[[0.0, 0.0, 0.0], [1.8, 0.0, 0.0], [-1.8, 0.0, 0.0]],
-        )
-        result_c, _ = remove_duplicate_conformers(
-            [c1, c2], [0.0, 0.0], distance_threshold=0.5, energy_threshold=0.1
-        )
-        assert len(result_c) == 2

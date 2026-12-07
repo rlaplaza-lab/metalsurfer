@@ -216,6 +216,7 @@ def extract_features_from_dataset(
             "quat_z": quat_values[:, 3],
         },
         columns=FEATURE_NAMES,
+        index=df.index,
     )
     y = pd.to_numeric(df[target_column], errors="coerce")
     if y.isna().any() or not np.all(np.isfinite(y.to_numpy(dtype=float))):

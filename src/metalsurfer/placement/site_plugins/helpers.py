@@ -553,31 +553,37 @@ def inject_atop_sites(
         # Porous: inject for atoms with no wall site within ~1 bond.
         atom_normals = None
         atop_covered = {int(s[0]) for s in atoms if len(s) == 1}
-        wall_verts = [
-            np.asarray(vertices[i], dtype=float)
-            for i, support in enumerate(atoms)
-            if support
-        ]
+        wall_arr = np.asarray(
+            [vertices[i] for i, support in enumerate(atoms) if support],
+            dtype=float,
+        ).reshape(-1, 3)
         cover_radius = max(
             CONTACT_COVALENT_SCALE_DEFAULT * float(_SURFACE_COVALENT_RADIUS_FALLBACK),
             0.55 * float(median_nn),
         )
-        uncovered: list[int] = []
-        use_mic = bool(np.any(pbc) and cell_has_volume(cell))
-        for ai in range(len(positions)):
-            if ai in atop_covered:
-                continue
-            atom_pos = np.asarray(positions[ai], dtype=float)
-            near = False
-            for wv in wall_verts:
-                delta = wv - atom_pos
-                if use_mic:
-                    delta = _minimum_image_cartesian_delta(delta, cell, pbc)
-                if float(np.linalg.norm(delta)) <= cover_radius:
-                    near = True
-                    break
-            if not near:
-                uncovered.append(ai)
+        candidate_ids = np.asarray(
+            [ai for ai in range(len(positions)) if ai not in atop_covered],
+            dtype=int,
+        )
+        if len(wall_arr) == 0 or len(candidate_ids) == 0:
+            uncovered = [int(ai) for ai in candidate_ids]
+        else:
+            if bool(np.any(pbc) and cell_has_volume(cell)):
+                # Periodic images stand in for the per-pair minimum-image delta.
+                wall_arr = np.vstack(
+                    [
+                        wall_arr + off
+                        for off in _periodic_image_offsets(cell, pbc, cover_radius)
+                    ]
+                )
+            near_dist, _ = KDTree(wall_arr).query(
+                np.asarray(positions, dtype=float)[candidate_ids], k=1
+            )
+            uncovered = [
+                int(ai)
+                for ai, d in zip(candidate_ids, near_dist, strict=True)
+                if float(d) > cover_radius
+            ]
         top_atom_indices = np.asarray(uncovered, dtype=int)
         if len(top_atom_indices) == 0:
             return vertices, nn_dists, source_hints, atoms, normals, clearances

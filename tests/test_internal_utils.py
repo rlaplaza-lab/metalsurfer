@@ -15,7 +15,6 @@ from metalsurfer._csv_coerce import (
     is_missing,
     parse_bool,
     parse_bool_strict,
-    parse_float_pair,
     parse_float_pair_strict,
     parse_fragment_positions,
 )
@@ -97,16 +96,16 @@ def test_parse_bool_covers_all_branches():
     assert parse_bool("junk", default=True) is True
 
 
-def test_parse_float_pair_covers_all_branches():
-    assert parse_float_pair(None, (0.0, 0.0)) == (0.0, 0.0)
-    assert parse_float_pair((1.0, 2.0), (0.0, 0.0)) == (1.0, 2.0)
-    assert parse_float_pair([1.0, 2.0], (0.0, 0.0)) == (1.0, 2.0)
-    assert parse_float_pair("1.0, 2.0", (0.0, 0.0)) == (1.0, 2.0)
-    assert parse_float_pair("[3.0, 4.0]", (0.0, 0.0)) == (3.0, 4.0)
-    assert parse_float_pair("garbage", (9.0, 9.0)) == (9.0, 9.0)
-    assert parse_float_pair("1.0", (9.0, 9.0)) == (9.0, 9.0)
-    assert parse_float_pair("1.0, foo", (9.0, 9.0)) == (9.0, 9.0)
-    assert parse_float_pair(("1.0", "bar"), (9.0, 9.0)) == (9.0, 9.0)
+def test_parse_float_pair_strict_covers_all_branches():
+    assert parse_float_pair_strict((1.0, 2.0)) == (1.0, 2.0)
+    assert parse_float_pair_strict([1.0, 2.0]) == (1.0, 2.0)
+    assert parse_float_pair_strict("1.0, 2.0") == (1.0, 2.0)
+    assert parse_float_pair_strict("[3.0, 4.0]") == (3.0, 4.0)
+    for bad in ("garbage", "1.0", "1.0, foo", ("1.0", "bar")):
+        with pytest.raises(ValueError, match="malformed float pair"):
+            parse_float_pair_strict(bad)
+    with pytest.raises(ValueError, match="missing float pair"):
+        parse_float_pair_strict(None)
 
 
 def test_parse_bool_strict_rejects_junk():

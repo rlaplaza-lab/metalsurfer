@@ -99,12 +99,15 @@ def test_merge_replaces_rows_for_recomputed_molecules(tmp_path):
     assert merged.loc[merged["molecule"] == "B", "E_ads"].tolist() == [-2.0]
 
 
-def test_merge_falls_back_when_existing_file_is_corrupt(tmp_path):
+def test_merge_raises_when_existing_file_is_corrupt(tmp_path):
     path = tmp_path / "summary.csv"
-    path.write_text("not,a,valid\ncsv\x00row\n")
+    # Truncated quoted field → ParserError (null-byte text can still parse).
+    corrupt = 'a,b\n"unterminated,water\n'
+    path.write_text(corrupt)
     new = pd.DataFrame([{"molecule": "C", "E_ads": -3.0}])
-    merged = _merge_preserving_existing_molecules(path, new)
-    assert set(merged["molecule"]) == {"C"}
+    with pytest.raises(OSError, match="unreadable"):
+        _merge_preserving_existing_molecules(path, new)
+    assert path.read_text() == corrupt
 
 
 def test_merge_warns_when_existing_lacks_key_column(tmp_path, caplog):

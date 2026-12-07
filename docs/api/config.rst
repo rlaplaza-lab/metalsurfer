@@ -864,9 +864,9 @@ Used by :func:`~metalsurfer.run_adsorption_bo` and
 ``bo.transfer.proximity_floor``
    **Type:** ``float`` · **Default:** ``0.0``
 
-   Minimum sample weight for prior rows after proximity decay. Campaigns pass
-   this value (default ``0.0``). ``build_cumulative_refit_surrogate`` without
-   it uses ``BO_CUMULATIVE_REFIT_PROXIMITY_FLOOR_DEFAULT`` (``0.05``).
+   Minimum sample weight for prior rows after proximity decay. Campaigns and
+   ``build_cumulative_refit_surrogate`` share
+   ``BO_CUMULATIVE_REFIT_PROXIMITY_FLOOR_DEFAULT`` (``0.0``).
 
 ``bo.transfer.prior_step_window``
    **Type:** ``int | None`` · **Default:** ``2``

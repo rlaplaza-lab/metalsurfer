@@ -668,7 +668,6 @@ def _run_replay(
                         mae_tolerance=float(xfer_kw["mae_tolerance"]),
                         transfer_bad_rounds=transfer_bad_rounds,
                         trust_patience=int(xfer_kw["trust_patience"]),
-                        proximity_lengthscale=float(xfer_kw["proximity_lengthscale"]),
                         prior_step_ages=prior.step_ages,
                         recency_lengthscale=float(xfer_kw["recency_lengthscale"]),
                     )

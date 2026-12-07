@@ -20,7 +20,6 @@ from metalsurfer._numeric_defaults import (
 )
 from metalsurfer.config import AdsorptionConfig, BOConfig, BOTransferConfig
 from metalsurfer.io_results import (
-    _saturation_molecule_label,
     save_multi_mol_saturation_results,
     save_saturation_results,
     setup_directories,
@@ -33,6 +32,7 @@ from metalsurfer.models import (
     SaturationRunResult,
     SaturationStepResult,
     _saturation_step_eads_xyz_name,
+    saturation_molecule_label,
 )
 from metalsurfer.placement import (
     distribute_placement_budget,
@@ -329,7 +329,7 @@ def test_load_molecules_skip_saturation_file_unknown_schema_fails_open(workdir):
     assert status == "ok"
 
 
-def test_load_molecules_skip_unreadable_summary_reprocesses_all(workdir, caplog):
+def test_load_molecules_skip_unreadable_summary_raises(workdir):
     csv_path = workdir / "smiles.csv"
     csv_path.write_text("O,water\nCCO,ethanol\n")
     results_dir = workdir / "results_manual"
@@ -337,18 +337,13 @@ def test_load_molecules_skip_unreadable_summary_reprocesses_all(workdir, caplog)
     # Empty file triggers EmptyDataError (unlike null-byte text, which pandas can parse).
     (results_dir / "saturation_summary.csv").write_text("")
 
-    with caplog.at_level(logging.WARNING):
-        molecules, smiles, status = load_molecules(
+    with pytest.raises(OSError, match="unreadable"):
+        load_molecules(
             str(csv_path),
             skip_existing=True,
             skip_saturation_file=True,
             surface_type="manual",
         )
-
-    assert molecules == ["water", "ethanol"]
-    assert smiles == ["O", "CCO"]
-    assert status == "ok"
-    assert "Skip list ignored for unreadable summary" in caplog.text
 
 
 def test_load_molecules_empty_input_with_skip_returns_empty_file(workdir):
@@ -436,7 +431,7 @@ def test_load_molecules_without_skip_flags_ignores_summary(workdir):
 
 
 @pytest.mark.parametrize("break_summary", ["truncated", "directory"])
-def test_load_molecules_broken_saturation_summary_warns(workdir, caplog, break_summary):
+def test_load_molecules_broken_saturation_summary_raises(workdir, break_summary):
     csv_path = workdir / "smiles.csv"
     csv_path.write_text("O,water\n")
     results_dir = workdir / "results_manual"
@@ -447,20 +442,13 @@ def test_load_molecules_broken_saturation_summary_warns(workdir, caplog, break_s
     else:
         summary.mkdir()
 
-    with caplog.at_level(logging.WARNING):
-        molecules, smiles, status = load_molecules(
+    with pytest.raises(OSError, match="unreadable"):
+        load_molecules(
             str(csv_path),
             skip_existing=False,
             skip_saturation_file=True,
             surface_type="manual",
         )
-
-    assert molecules == ["water"]
-    assert smiles == ["O"]
-    assert status == "ok"
-    assert any(
-        "Could not read existing" in record.getMessage() for record in caplog.records
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1956,7 +1944,7 @@ def test_save_multi_mol_saturation_results_writes_csv(workdir):
     output_dir = workdir / "results_multi_mol_io_test"
     summary_path = output_dir / "saturation_summary.csv"
     details_path = output_dir / "saturation_details.csv"
-    mol_label = _saturation_molecule_label(["water", "CO2"])
+    mol_label = saturation_molecule_label(["water", "CO2"])
     assert_paths_exist(
         output_dir,
         [
@@ -2031,7 +2019,7 @@ def test_save_multi_mol_saturation_results_writes_csv(workdir):
     summary_after = pd.read_csv(summary_path)
     labels = set(summary_after["molecules"].astype(str))
     assert mol_label in labels
-    assert _saturation_molecule_label(["ethanol", "methanol"]) in labels
+    assert saturation_molecule_label(["ethanol", "methanol"]) in labels
     assert len(summary_after) == 2
 
 
@@ -2095,7 +2083,7 @@ def test_save_saturation_results_persists_mixed_sequence(workdir):
         if col in summary.columns:
             labels.update(summary[col].dropna().astype(str))
     assert "water" in labels
-    assert _saturation_molecule_label(["ethanol", "methanol"]) in labels
+    assert saturation_molecule_label(["ethanol", "methanol"]) in labels
 
 
 # ---------------------------------------------------------------------------

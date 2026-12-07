@@ -20,7 +20,6 @@ from ._messages import (
     NO_RESULTS_TO_SAVE,
     NO_RESULTS_TO_SAVE_FOR_FMT,
     NO_SATURATION_RESULTS_TO_SAVE,
-    UNREADABLE_EXISTING_FILE_WARNING,
     UNREADABLE_EXISTING_FILE_WILL_REPLACE,
     WRITTEN_TO_FMT,
 )
@@ -95,12 +94,8 @@ def _atomic_to_csv(df: pd.DataFrame, path: Path) -> None:
     _atomic_replace_write(path, _write)
 
 
-def _read_csv_or_none(
-    path: Path,
-    *,
-    warn_replace: bool = False,
-) -> pd.DataFrame | None:
-    """Read a CSV, or return ``None`` (with a warning) if missing/unreadable."""
+def _read_csv_or_none(path: Path) -> pd.DataFrame | None:
+    """Read a CSV, or ``None`` if missing. Raises ``OSError`` if unreadable."""
     if not path.exists():
         return None
     try:
@@ -111,11 +106,7 @@ def _read_csv_or_none(
         pd.errors.EmptyDataError,
         pd.errors.ParserError,
     ) as exc:
-        if warn_replace:
-            _warn_unreadable_existing(path, exc)
-        else:
-            logger.warning(UNREADABLE_EXISTING_FILE_WARNING, path, exc)
-        return None
+        raise OSError(f"Existing results CSV is unreadable ({path}): {exc}") from exc
 
 
 def _link_or_copy_replace(src: Path | str, dst: Path | str) -> None:
@@ -462,7 +453,7 @@ def _merge_preserving_existing_molecules(
     other molecule are carried over. Columns are unioned so a schema change
     between runs widens the file instead of misaligning it.
     """
-    existing = _read_csv_or_none(path, warn_replace=True)
+    existing = _read_csv_or_none(path)
     if existing is None:
         return new_df
     if key_col not in new_df.columns:
@@ -1064,47 +1055,6 @@ def save_multi_mol_saturation_results(
     )
 
 
-def write_run_metadata_from_out(
-    run_metadata_out: dict[str, Any],
-    *,
-    surface_type: str,
-    config: AdsorptionConfig,
-    molecules: list[tuple[str, str]] | str,
-) -> None:
-    """Persist run metadata from a populated ``run_metadata_out`` dict.
-
-    Parameters
-    ----------
-    run_metadata_out
-        Dict populated with timing and count metadata.
-    surface_type
-        Campaign surface type label.
-    config
-        Adsorption configuration.
-    molecules
-        In-memory molecule list or path to a CSV file.
-    """
-    if not run_metadata_out:
-        return
-    required_keys = ("n_molecules", "total_configs", "t_ref_s", "t_total_s")
-    if not all(key in run_metadata_out for key in required_keys):
-        logger.warning(
-            "Skipping run metadata write: incomplete run_metadata_out keys %s",
-            sorted(run_metadata_out.keys()),
-        )
-        return
-    smiles_file = molecules if isinstance(molecules, str) else "<inline-molecules>"
-    write_run_metadata(
-        surface_type=surface_type,
-        config=config,
-        smiles_file=smiles_file,
-        n_molecules=int(run_metadata_out["n_molecules"]),
-        total_configs=int(run_metadata_out["total_configs"]),
-        t_ref_s=float(run_metadata_out["t_ref_s"]),
-        t_total_s=float(run_metadata_out["t_total_s"]),
-    )
-
-
 def _timing_extra_fields(
     *,
     smiles_file: str,
@@ -1258,9 +1208,6 @@ def _write_debug_site_overlays(
     out = Path(xyz_dir)
     _write_site_overlay_xyz(slab, plugin_xyz, out / f"sites_plugin{suffix}.xyz")
     _write_site_overlay_xyz(slab, final_xyz, out / f"sites_final{suffix}.xyz")
-
-
-_saturation_molecule_label = saturation_molecule_label
 
 
 def _write_saturation_step_xyz(best: ScreeningResult, mol_dir: str, step: int) -> None:

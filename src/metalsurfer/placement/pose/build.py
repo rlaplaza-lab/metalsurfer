@@ -162,7 +162,7 @@ def _pose_from_spec(
 
     ref_slab = reference
     zf = float(spec.z_fraction)
-    mat_type, surface_ref, is_local_ref, normal = _resolve_placement_frame(
+    mat_type, surface_ref, _, normal = _resolve_placement_frame(
         material_type=material_type,
         site=site,
         reference=ref_slab,
@@ -182,16 +182,16 @@ def _pose_from_spec(
                     np.asarray(ref_slab.get_cell(), dtype=float),
                 )
             )
+        normal = place_normal
 
     base = np.asarray(site.xyz, dtype=float)
     base_h = float(np.dot(base, place_normal))
-    # Ligand supports index the full slab. A suffix must be in the clearance
-    # cloud and in the support-plane positions; the substrate prefix matches.
+    # Ligand suffix: support/clearance use the full growing slab.
     has_ligand_suffix = slab_for_sites is not None and len(slab) > len(ref_slab)
     if has_ligand_suffix:
         pos_for_support = np.asarray(slab.get_positions(), dtype=float)
         clear_symbols = list(slab.get_chemical_symbols())
-        surface_ref, is_local_ref = _resolve_surface_ref(
+        surface_ref, _ = _resolve_surface_ref(
             site,
             slab,
             mat_type,
@@ -215,7 +215,9 @@ def _pose_from_spec(
     quat = oriented.quat
     family_key = _height_interval_family_key(spec)
     interval: _HeightInterval | None = None
-    if pose_cache is not None:
+    # family_key omits suffix geometry; do not cache against a ligand-bearing slab.
+    use_height_interval_cache = pose_cache is not None and not has_ligand_suffix
+    if use_height_interval_cache:
         with pose_cache.height_lock:
             interval = pose_cache.height_intervals.get(family_key)
     if interval is None:
@@ -230,7 +232,7 @@ def _pose_from_spec(
             pbc=pbc,
             config=config,
         )
-        if pose_cache is not None and interval is not None:
+        if use_height_interval_cache and interval is not None:
             with pose_cache.height_lock:
                 interval = pose_cache.height_intervals.setdefault(family_key, interval)
     if interval is None:
@@ -287,9 +289,7 @@ def _pose_from_spec(
             site=site,
             mat_type=mat_type,
             surface_ref=float(surface_ref),
-            is_local_ref=is_local_ref,
             source=ctx.source,
-            canonical_pos=canonical_pos,
             use_sites=True,
             rotated_pos=rotated_pos,
             z_base_lo=float(ctx_z_lo),
@@ -334,7 +334,7 @@ def _context_from_pose(
     site = None
     if ctx.use_sites and 0 <= pose.site_index < len(ctx.sites):
         site = ctx.sites[pose.site_index]
-    mat_type, surface_ref, is_local_ref, normal = _resolve_placement_frame(
+    mat_type, surface_ref, _, normal = _resolve_placement_frame(
         material_type=material_type,
         site=site,
         reference=reference,
@@ -354,9 +354,7 @@ def _context_from_pose(
         site=site,
         mat_type=mat_type,
         surface_ref=float(surface_ref),
-        is_local_ref=is_local_ref,
         source=ctx.source if ctx.use_sites else "no_sites",
-        canonical_pos=canonical_pos,
         use_sites=ctx.use_sites,
         rotated_pos=rotated_pos,
         normal=normal,

@@ -907,6 +907,12 @@ def substitute_alloy(
     ]
     n_replace = int(round(len(host_indices) * guest_fraction))
 
+    if n_replace == 0 and guest_fraction > 0.0:
+        raise ValueError(
+            f"guest_fraction={guest_fraction} rounds to 0 replacements for "
+            f"{len(host_indices)} {host_symbol!r} host atoms; "
+            "increase guest_fraction or use guest_fraction=0 for no substitution"
+        )
     if n_replace == 0:
         logger.info(
             "Guest_fraction=%.2f yields 0 replacements; returning base slab",
@@ -1046,6 +1052,7 @@ def deposit_adatoms(
     relaxation_optimizer: SLAB_RELAXATION_OPTIMIZER | None = None,
     relaxation_fmax: float | None = None,
     relaxation_steps: int | None = None,
+    top_layer_tolerance: float | None = None,
 ) -> Substrate:
     """Place *adatom_symbol* atoms at hollow sites above the top layer.
 
@@ -1112,7 +1119,7 @@ def deposit_adatoms(
             slab.atoms.copy(),
             material_type=slab.material_type,
         )
-        return Substrate(frozen, material_type=slab.material_type)
+        return Substrate(frozen, material_type=slab.material_type, finalized=False)
     if mode != "none" and calculator is None:
         raise ValueError(
             f"deposit_adatoms relaxation mode={mode!r} requires a calculator"
@@ -1124,7 +1131,11 @@ def deposit_adatoms(
     base = slab.atoms.copy()
     positions = base.get_positions()
     cell = np.asarray(base.get_cell(), dtype=float)
-    top_tol = config.top_layer_tolerance
+    top_tol = (
+        top_layer_tolerance
+        if top_layer_tolerance is not None
+        else config.top_layer_tolerance
+    )
 
     top_indices = np.asarray(
         top_layer_indices_by_height(positions, cell, float(top_tol)), dtype=int

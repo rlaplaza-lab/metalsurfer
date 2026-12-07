@@ -501,6 +501,16 @@ class TestFeatureExtraction:
         assert "face_flip" not in X.columns
         assert "z_fraction" not in X.columns
 
+    def test_extract_from_dataset_preserves_dataframe_index(self):
+        records = make_random_placement_records(5, variant="ml")
+        df = _records_dataframe(records)
+        df.index = [10, 20, 30, 40, 50]
+        X, y = extract_features_from_dataset(df)
+        assert X.index.equals(y.index)
+        assert X.index.equals(df.index)
+        assigned = X.assign(target=y)["target"]
+        assert assigned.tolist() == y.tolist()
+
     def test_extract_features_uses_absolute_geometry_only(self):
         r = make_placement_record()
         r.descriptor.x = 99.0
@@ -639,10 +649,12 @@ class TestAcquisitionMinimization:
     """LCB / EI / PI for minimisation (lower binding energy is better)."""
 
     def test_lcb_scores(self):
+        from metalsurfer._numeric_defaults import DEFAULT_UCB_KAPPA
+
         mu = np.array([0.0, 1.0])
         sig = np.array([1.0, 2.0])
-        out = lcb_scores(mu, sig, kappa=1.0)
-        assert_allclose(out, mu - sig)
+        out = lcb_scores(mu, sig)
+        assert_allclose(out, mu - DEFAULT_UCB_KAPPA * sig)
 
     def test_ei_scores_sigma_zero_no_improvement(self):
         mu = np.array([-1.0])

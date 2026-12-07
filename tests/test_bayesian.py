@@ -180,7 +180,6 @@ class TestSurrogate:
             ("random_forest", {"n_estimators": 10}, True, 20),
             ("extra_trees", {"n_estimators": 10}, True, 20),
             ("gradient_boost", {}, True, 20),
-            ("ensemble", {"n_estimators": 5}, False, 20),
         ],
     )
     def test_train_surrogate_accepts_sample_weights(
@@ -198,6 +197,27 @@ class TestSurrogate:
         assert sigma.shape == (n_samples,)
         if expect_sigma_gt0:
             assert np.all(sigma > 0)
+
+    def test_ensemble_with_gp_member_rejects_sample_weight(self):
+        X, y = _make_synthetic_training_data(20)
+        with pytest.raises(ValueError, match="gaussian_process"):
+            train_surrogate(
+                X,
+                y,
+                surrogate="ensemble",
+                n_estimators=5,
+                sample_weight=np.ones(20, dtype=float),
+            )
+
+    def test_ensemble_without_gp_member_accepts_sample_weight(self):
+        from metalsurfer.ml.bayesian.surrogate import EnsembleRegressor
+
+        X, y = _make_synthetic_training_data(20)
+        reg = EnsembleRegressor(
+            member_surrogates=("random_forest", "ridge"), n_estimators=5
+        )
+        reg.fit(X, y, sample_weight=np.ones(20, dtype=float))
+        assert reg.predict(X).shape == (20,)
 
     @pytest.mark.parametrize("surrogate", ["random_forest", "extra_trees", "ensemble"])
     def test_train_surrogate_n_jobs_reaches_forests(self, surrogate):
@@ -378,11 +398,13 @@ class TestAcquisition:
         assert float(np.max(d_in_sample)) < 1e-6
 
     def test_lcb_scores_shape(self):
+        from metalsurfer._numeric_defaults import DEFAULT_UCB_KAPPA
+
         mu = np.array([1.0, 2.0, 3.0])
         sigma = np.array([0.5, 0.5, 0.5])
-        scores = lcb_scores(mu, sigma, kappa=1.0)
+        scores = lcb_scores(mu, sigma)
         assert scores.shape == (3,)
-        np.testing.assert_array_almost_equal(scores, [0.5, 1.5, 2.5])
+        np.testing.assert_array_almost_equal(scores, mu - DEFAULT_UCB_KAPPA * sigma)
 
     def test_lcb_lower_is_better(self):
         mu = np.array([-2.0, 0.0, 1.0])
@@ -1220,6 +1242,45 @@ def test_transfer_trust_gate_oof_failure_rejects_transfer(monkeypatch):
     assert not result.transfer_used_this_round
     assert result.transfer_mae_delta == 0.0
     assert not result.transfer_disabled
+
+
+def test_transfer_trust_gate_oof_weights_use_train_anchors_only(monkeypatch):
+    """Held-out current rows must not enter prior-weight similarity during OOF."""
+    from metalsurfer.ml.bayesian import build_transfer_surrogate
+    from metalsurfer.ml.bayesian import transfer as transfer_mod
+
+    rng = np.random.default_rng(19)
+    n_current = 8
+    X_current = pd.DataFrame(
+        rng.normal(size=(n_current, len(_BO_FEATURES))), columns=_BO_FEATURES
+    )
+    y_current = np.asarray(X_current["x"] - 0.2 * X_current["y"], dtype=float)
+    X_prior = pd.DataFrame(
+        rng.normal(size=(15, len(_BO_FEATURES))), columns=_BO_FEATURES
+    )
+    y_prior = np.asarray(X_prior["x"] - 0.2 * X_prior["y"], dtype=float)
+
+    seen_anchor_sizes: list[int] = []
+    real_builder = transfer_mod._similarity_transfer_weights
+
+    def _tracking_builder(X_p, y_p, X_anchor, y_anchor, **kwargs):
+        seen_anchor_sizes.append(len(X_anchor))
+        return real_builder(X_p, y_p, X_anchor, y_anchor, **kwargs)
+
+    monkeypatch.setattr(transfer_mod, "_similarity_transfer_weights", _tracking_builder)
+    build_transfer_surrogate(
+        X_current,
+        y_current,
+        X_prior,
+        y_prior,
+        surrogate="ridge",
+        min_similarity=0.0,
+        mae_tolerance=0.05,
+        trust_patience=1,
+    )
+    # One full-data call plus one per OOF fold; no fold may see all current rows.
+    assert seen_anchor_sizes[0] == n_current
+    assert all(size < n_current for size in seen_anchor_sizes[1:])
 
 
 def test_transfer_gate_accepts_a_consistent_prior():

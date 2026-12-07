@@ -211,9 +211,7 @@ def process_molecule(
             return _outcome(
                 [],
                 PlacementFailure(
-                    n_placements_attempted=(
-                        0 if config.num_placements is None else config.num_placements
-                    ),
+                    n_placements_attempted=config.num_placements,
                     n_initial_placements=0,
                     generation_failures=_failure_reason_counts(
                         placement_failure_events, stage="generation"
@@ -274,7 +272,7 @@ def process_molecule(
             logger.warning("%s", NO_VALID_PLACEMENTS_AFTER_VALIDATION)
             n_optimized = len(all_combined) - n_optimization_failed
             failure: FailureSummary
-            if n_optimization_failed == len(all_combined) and len(all_combined) > 0:
+            if n_optimization_failed == len(all_combined):
                 failure = OptimizationFailure(
                     n_placements_attempted=len(placement_ids),
                     n_initial_placements=len(all_combined),

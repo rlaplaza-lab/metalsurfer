@@ -275,8 +275,9 @@ def mic_nn_distances(
     tree = KDTree(ext)
     k = min(len(ext), len(offsets) + 1)
     dists, idxs = tree.query(pts, k=k)
-    dists = np.atleast_2d(np.asarray(dists, dtype=float))
-    idxs = np.atleast_2d(np.asarray(idxs))
+    # ``query`` drops the k axis for k == 1; keep (n, k) so the self-pair is masked.
+    dists = np.asarray(dists, dtype=float).reshape(n, -1)
+    idxs = np.asarray(idxs).reshape(n, -1)
     valid = (idxs % n) != np.arange(n)[:, None]
     return np.where(valid, dists, np.inf).min(axis=1)
 

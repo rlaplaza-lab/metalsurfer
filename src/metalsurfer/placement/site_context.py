@@ -295,12 +295,16 @@ def attach_ligand_sites(
         return ctx
     cell = np.asarray(full_slab.get_cell(), dtype=float)
     pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
-    extra = drop_sites_near_catalog(extra, list(ctx.sites), cell=cell, pbc=pbc)
-    if not extra:
-        return ctx
     clustered = list(
         ctx.clustered_sites if ctx.clustered_sites is not None else ctx.sites
     )
+    # One extra list for both catalogs: dedupe against the sampling and the full
+    # clustered base so ``sites`` and ``clustered_sites`` gain the same ligand sites.
+    extra = drop_sites_near_catalog(
+        extra, list(ctx.sites) + clustered, cell=cell, pbc=pbc
+    )
+    if not extra:
+        return ctx
     return SiteContext(
         sites=list(ctx.sites) + extra,
         use_sites=True,

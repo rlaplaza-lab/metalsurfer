@@ -1426,6 +1426,21 @@ def warn_empty_molecule_worklist(load_status: str, *, listed_csv: str) -> None:
         logger.warning("%s", msg)
 
 
+def empty_worklist_early_exit(
+    molecule_pairs: Sequence[tuple[str, str]],
+    load_status: str,
+    *,
+    surface_type: str,
+    listed_csv_name: str,
+) -> bool:
+    """Warn and return ``True`` when the worklist is empty (binding and saturation)."""
+    if molecule_pairs:
+        return False
+    listed_csv = (results_dir_for(surface_type) / listed_csv_name).as_posix()
+    warn_empty_molecule_worklist(load_status, listed_csv=listed_csv)
+    return True
+
+
 def empty_molecule_input_message(
     load_status: str,
     *,
@@ -1620,13 +1635,8 @@ def _select_molecules_for_processing(
             summary = results_path / ADSORPTION_ENERGIES_DETAILED_CSV
             summary_columns = ("molecule",)
         existing_df = _read_csv_or_none(summary)
-        if existing_df is None and not summary.exists():
+        if existing_df is None:
             logger.debug("No existing summary at %s", summary)
-        elif existing_df is None:
-            logger.warning(
-                "Skip list ignored for unreadable summary %s; will reprocess all molecules",
-                summary,
-            )
         else:
             for column in summary_columns:
                 if column in existing_df.columns:

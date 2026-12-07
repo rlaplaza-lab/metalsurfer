@@ -291,14 +291,30 @@ def _fractional_bin_keys(
     return keys
 
 
-def _wrap_dedup(points: np.ndarray, cell: np.ndarray, pbc: np.ndarray) -> np.ndarray:
+def _wrap_dedup_mask(
+    points: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    inv_cell: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     if len(points) == 0:
-        return points
-    inv = np.linalg.inv(cell) if np.any(pbc) else None
+        return points, np.ones(0, dtype=bool)
+    inv = inv_cell
+    if inv is None and np.any(pbc):
+        inv = np.linalg.inv(cell)
     wrapped = _wrap_cartesian(points, cell, pbc, inv_cell=inv)
-    return wrapped[
-        _deduplicate_points(wrapped, _VORONOI_DEDUP_TOLERANCE, cell=cell, pbc=pbc)
-    ]
+    keep = _deduplicate_points(wrapped, _VORONOI_DEDUP_TOLERANCE, cell=cell, pbc=pbc)
+    return wrapped, keep
+
+
+def _wrap_dedup(
+    points: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    inv_cell: np.ndarray | None = None,
+) -> np.ndarray:
+    wrapped, keep = _wrap_dedup_mask(points, cell, pbc, inv_cell)
+    return wrapped[keep]
 
 
 def _exact_pbc_union(
@@ -306,13 +322,14 @@ def _exact_pbc_union(
     b: np.ndarray,
     cell: np.ndarray,
     pbc: np.ndarray,
+    inv_cell: np.ndarray | None = None,
 ) -> np.ndarray:
     """Union of two point sets with numerical PBC deduplication."""
     if len(a) == 0:
-        return _wrap_dedup(b, cell, pbc) if len(b) else a
+        return _wrap_dedup(b, cell, pbc, inv_cell) if len(b) else a
     if len(b) == 0:
-        return _wrap_dedup(a, cell, pbc)
-    return _wrap_dedup(np.vstack([a, b]), cell, pbc)
+        return _wrap_dedup(a, cell, pbc, inv_cell)
+    return _wrap_dedup(np.vstack([a, b]), cell, pbc, inv_cell)
 
 
 def _shell_offsets(radius: float, spacing: float, *, r_min: float = 0.0) -> np.ndarray:
@@ -718,8 +735,13 @@ def _exposure_mask(
     side_policy: SidePolicy = "positive",
     positions: np.ndarray | None = None,
     n_steps: int = _ADAPTIVE_GRID_EXPOSURE_N_STEPS,
+    apply_side_policy: bool = True,
 ) -> np.ndarray:
-    """Ray exposure along local normals plus side-policy half-space filter."""
+    """Ray exposure along local normals plus side-policy half-space filter.
+
+    Pass ``apply_side_policy=False`` when the caller applies a stricter side
+    filter afterwards (rolling-probe slab face mask).
+    """
     n = len(vertices)
     if n == 0:
         return np.ones(0, dtype=bool)
@@ -731,14 +753,15 @@ def _exposure_mask(
         n_atoms,
         n_steps=int(n_steps),
     )
-    keep &= _side_policy_mask(
-        normals,
-        cell=cell,
-        pbc=pbc,
-        side_policy=side_policy,
-        vertices=vertices,
-        positions=positions,
-    )
+    if apply_side_policy:
+        keep &= _side_policy_mask(
+            normals,
+            cell=cell,
+            pbc=pbc,
+            side_policy=side_policy,
+            vertices=vertices,
+            positions=positions,
+        )
     return keep
 
 
@@ -1121,6 +1144,7 @@ def generate_adaptive_grid_sites(
     empty = setup.empty
     if n_atoms == 0:
         return empty
+    inv_cell = np.linalg.inv(cell) if np.any(pbc) else None
 
     shell_outer = float(max_clearance) + float(np.max(framework_radii))
     shell_inner = max(0.0, float(min_clearance) + float(np.min(framework_radii)))
@@ -1128,7 +1152,7 @@ def generate_adaptive_grid_sites(
     if len(offsets) == 0:
         return empty
 
-    raw_verts, _ = _parallel_shell_filter(
+    raw_verts, shell_clearances = _parallel_shell_filter(
         positions,
         offsets,
         tree,
@@ -1142,12 +1166,12 @@ def generate_adaptive_grid_sites(
         positions=positions,
         n_jobs=n_jobs,
     )
-    vertices = _wrap_dedup(raw_verts, cell, pbc)
-    if len(vertices) == 0:
+    if len(raw_verts) == 0:
         return empty
-    vertices, clearances, _ = _filter_accessible_clearance(
-        vertices, tree, framework_radii, n_atoms, min_clearance, max_clearance
-    )
+    # Keep shell clearances aligned through wrap/dedup (no second KDTree pass).
+    wrapped, keep = _wrap_dedup_mask(raw_verts, cell, pbc, inv_cell)
+    vertices = wrapped[keep]
+    clearances = np.asarray(shell_clearances, dtype=float)[keep]
     if len(vertices) == 0:
         return empty
 
@@ -1246,7 +1270,7 @@ def generate_adaptive_grid_sites(
             positions=positions,
             n_jobs=n_jobs,
         )
-        child_verts = _wrap_dedup(raw_verts, cell, pbc)
+        child_verts = _wrap_dedup(raw_verts, cell, pbc, inv_cell)
         child_verts, child_clear, _ = _filter_accessible_clearance(
             child_verts,
             tree,
@@ -1292,6 +1316,7 @@ def generate_adaptive_grid_sites(
             else np.empty((0, 3), dtype=float),
             cell,
             pbc,
+            inv_cell,
         )
         union_verts, union_clear, _ = _filter_accessible_clearance(
             union_verts,

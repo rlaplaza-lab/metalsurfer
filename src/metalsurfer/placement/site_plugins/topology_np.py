@@ -9,7 +9,11 @@ from scipy.spatial import KDTree
 
 from .._constants import _ATOP_INJECTION_HEIGHT_FACTOR
 from ..site_coords import median_nn_or_fallback
-from ..site_np import _generate_nanoparticle_topology_sites
+from ..site_np import (
+    _convex_hull_surface_mask,
+    _generate_nanoparticle_topology_sites,
+    _try_convex_hull,
+)
 from .base import SiteCandidateBatch, SiteGenerationContext
 from .helpers import (
     candidate_enrichment_frames,
@@ -35,9 +39,17 @@ class TopologyNPGenerator:
         cell = ctx.cell
         pbc = ctx.pbc
         local_tree = KDTree(positions)
+        hull = _try_convex_hull(positions)
+        if hull is not None:
+            surface_idx = np.nonzero(_convex_hull_surface_mask(positions, hull=hull))[0]
+            ref_positions = (
+                positions[surface_idx] if len(surface_idx) >= 2 else positions
+            )
+        else:
+            ref_positions = positions
         metal_nn = median_nn_or_fallback(
             np.empty(0, dtype=float),
-            reference_positions=positions,
+            reference_positions=ref_positions,
             cell=cell,
             pbc=pbc,
         )
@@ -53,6 +65,7 @@ class TopologyNPGenerator:
             cell=cell,
             pbc=pbc,
             symbols=list(ctx.symbols),
+            hull=hull,
         )
         topo_vertices = topo.vertices
         topo_dists = topo.nn_dists

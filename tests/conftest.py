@@ -4,6 +4,7 @@ import contextlib
 import functools
 import multiprocessing
 import os
+import re
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -66,9 +67,23 @@ GPU_AUTOBATCH = {
 }
 
 
+def _markexpr_tokens(expr: str) -> set[str]:
+    """Split a pytest ``-m`` expression into identifier tokens."""
+    return {tok for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr) if tok}
+
+
 def pytest_configure(config: pytest.Config) -> None:
     expr = (getattr(config.option, "markexpr", None) or "").strip()
-    _session_flags.mlip_probe_enabled = expr not in _NO_MLIP_PROBE_MARKEXPRS
+    if not expr:
+        _session_flags.mlip_probe_enabled = True
+        return
+    tokens = _markexpr_tokens(expr)
+    boolean_ops = {"not", "and", "or"}
+    skip_probe = expr in _NO_MLIP_PROBE_MARKEXPRS or (
+        bool(tokens & _NO_MLIP_PROBE_MARKEXPRS)
+        and tokens <= (_NO_MLIP_PROBE_MARKEXPRS | boolean_ops)
+    )
+    _session_flags.mlip_probe_enabled = not skip_probe
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
