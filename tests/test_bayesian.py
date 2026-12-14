@@ -1,5 +1,7 @@
 """Tests for Bayesian optimisation placement selection pipeline."""
 
+from typing import Any, cast
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -12,6 +14,7 @@ from metalsurfer._numeric_defaults import ACQUISITION_SIGMA_FLOOR
 from metalsurfer.config import AdsorptionConfig, BOConfig, BOTransferConfig
 from metalsurfer.ml.bayesian import (
     EnsembleRegressor,
+    SurrogateType,
     _capped_prior_weights,
     build_spec_features_geometry_aware,
     build_transfer_surrogate,
@@ -198,20 +201,28 @@ class TestSurrogate:
         if expect_sigma_gt0:
             assert np.all(sigma > 0)
 
-    def test_ensemble_with_gp_member_rejects_sample_weight(self):
+    def test_ensemble_with_default_members_drops_gp_under_sample_weight(self):
         X, y = _make_synthetic_training_data(20)
+        model = train_surrogate(
+            X,
+            y,
+            surrogate="ensemble",
+            n_estimators=5,
+            sample_weight=np.ones(20, dtype=float),
+        )
+        reg = model.named_steps["regressor"]
+        assert isinstance(reg, EnsembleRegressor)
+        assert "gaussian_process" not in reg.active_member_surrogates_
+        mu, sigma = predict_with_uncertainty(model, X)
+        assert mu.shape == (20,)
+        assert sigma.shape == (20,)
+        assert np.all(sigma > 0.0)
+
+        gp_only = EnsembleRegressor(member_surrogates=("gaussian_process",))
         with pytest.raises(ValueError, match="gaussian_process"):
-            train_surrogate(
-                X,
-                y,
-                surrogate="ensemble",
-                n_estimators=5,
-                sample_weight=np.ones(20, dtype=float),
-            )
+            gp_only.fit(X, y, sample_weight=np.ones(20, dtype=float))
 
     def test_ensemble_without_gp_member_accepts_sample_weight(self):
-        from metalsurfer.ml.bayesian.surrogate import EnsembleRegressor
-
         X, y = _make_synthetic_training_data(20)
         reg = EnsembleRegressor(
             member_surrogates=("random_forest", "ridge"), n_estimators=5
@@ -220,13 +231,15 @@ class TestSurrogate:
         assert reg.predict(X).shape == (20,)
 
     @pytest.mark.parametrize("surrogate", ["random_forest", "extra_trees", "ensemble"])
-    def test_train_surrogate_n_jobs_reaches_forests(self, surrogate):
+    def test_train_surrogate_n_jobs_reaches_forests(
+        self, surrogate: SurrogateType
+    ) -> None:
         """The n_jobs knob must reach the forest estimators (and ensemble members)."""
         X, y = _make_synthetic_training_data(20)
         model = train_surrogate(
             X,
             y,
-            surrogate=surrogate,  # type: ignore[arg-type]
+            surrogate=surrogate,
             n_estimators=5,
             random_state=0,
             n_jobs=2,
@@ -309,7 +322,7 @@ class TestSurrogate:
         assert reg.bo_residual_std_ > 0
 
         resid = y.to_numpy(dtype=float) - model.predict(X)
-        dof = max(len(y) - X.shape[1] - 1, 1)
+        dof = max(len(y) - 1, 1)
         expected = float(np.sqrt(np.sum(np.square(resid)) / dof))
         floor = max(1e-3, 0.05 * float(np.std(y.to_numpy(dtype=float))))
         assert reg.bo_residual_std_ == pytest.approx(max(expected, floor))
@@ -563,7 +576,7 @@ class TestExplorationSplicing:
             pool_size=6,
             exploration_fraction=0.0,
         )
-        empty_chosen = []
+        empty_chosen: list[int] = []
         empty_result = splice_exploration_picks(
             rng,
             empty_chosen,
@@ -636,7 +649,7 @@ class TestFeatureBuilding:
         specs = enumerate_placement_specs(
             conformers, slab, config, "O", n_desired=8, material_type="slab"
         )
-        cache: dict = {}
+        cache: dict[int, tuple[Atoms, PlacementDescriptor]] = {}
         X, valid_indices = build_spec_features_geometry_aware(
             specs,
             conformers,
@@ -795,7 +808,7 @@ class TestTransferSmoke:
         assert result.surrogate is not None
         assert result.transfer_weight_share > 0.0
 
-    def test_build_transfer_surrogate_warns_on_schema_mismatch(self, caplog):
+    def test_build_transfer_surrogate_warns_on_schema_mismatch(self):
         X, y = _make_synthetic_training_data(20)
         X_current = X.iloc[:8].copy()
         y_current = y.iloc[:8].to_numpy()
@@ -839,7 +852,7 @@ class TestTransferSmoke:
                 y.iloc[:8].to_numpy(),
                 X.iloc[:10],
                 y.iloc[:10].to_numpy(),
-                surrogate="gaussian_process",  # type: ignore[arg-type]
+                surrogate=cast(Any, "gaussian_process"),
             )
 
     def test_windowed_bo_step_memories_keeps_recent_steps(self):
@@ -870,27 +883,44 @@ class TestTransferSmoke:
         assert near_s[0] > far_s[0]
 
     def test_prior_proximity_weights_smoke(self):
-        X, _ = _make_synthetic_training_data(5)
-        near = X.iloc[[0]].copy()
-        near.iloc[0, X.columns.get_loc("x")] = float(X.iloc[0]["x"]) + 0.05
-        far = X.iloc[[4]].copy()
-        far.iloc[0, X.columns.get_loc("x")] = float(X.iloc[0]["x"]) + 5.0
-        near_w = prior_proximity_weights(near, X.iloc[[0]], lengthscale=0.02, floor=0.0)
-        far_w = prior_proximity_weights(far, X.iloc[:1], lengthscale=10.0, floor=0.0)
-        assert near_w[0] < far_w[0]
+        current = _feature_frame(
+            [
+                _feature_row(x=0.0, y=0.0, z=2.0),
+                _feature_row(x=1.5, y=1.0, z=2.2),
+                _feature_row(x=3.0, y=2.0, z=2.4),
+            ]
+        )
+        exact = _feature_frame([_feature_row(x=0.0, y=0.0, z=2.0)])
+        near = _feature_frame([_feature_row(x=0.05, y=0.0, z=2.0)])
+        far = _feature_frame([_feature_row(x=12.0, y=12.0, z=5.0)])
+        exact_w = prior_proximity_weights(exact, current, lengthscale=1.0, floor=0.0)
+        near_w = prior_proximity_weights(near, current, lengthscale=1.0, floor=0.0)
+        far_w = prior_proximity_weights(far, current, lengthscale=1.0, floor=0.0)
+        assert exact_w[0] == pytest.approx(1.0)
+        assert near_w[0] > far_w[0]
+        assert near_w[0] > 0.9
 
     def test_transfer_similarity_ignores_conformer_index_vs_translation(self):
         """Same pose, Δconformer must not look as far as a multi-Å translation."""
-        base = _feature_row(x=0.0, y=0.0, z=2.0, conformer_index=0.0)
-        current = _feature_frame([base])
-        same_pose_diff_conf = _feature_frame([{**base, "conformer_index": 5.0}])
-        translated = _feature_frame([{**base, "x": 5.0}])
-        sim_conf = prior_similarity_to_current(
-            same_pose_diff_conf, current, lengthscale=4.0
+        current = _feature_frame(
+            [
+                _feature_row(x=0.0, y=0.0, z=2.0, conformer_index=0.0),
+                _feature_row(x=1.0, y=0.5, z=2.1, conformer_index=1.0),
+                _feature_row(x=2.0, y=1.0, z=2.2, conformer_index=2.0),
+            ]
         )
-        sim_trans = prior_similarity_to_current(translated, current, lengthscale=4.0)
+        same_pose_diff_conf = _feature_frame(
+            [_feature_row(x=0.0, y=0.0, z=2.0, conformer_index=5.0)]
+        )
+        translated = _feature_frame(
+            [_feature_row(x=8.0, y=6.0, z=2.0, conformer_index=0.0)]
+        )
+        sim_conf = prior_similarity_to_current(
+            same_pose_diff_conf, current, lengthscale=1.0
+        )
+        sim_trans = prior_similarity_to_current(translated, current, lengthscale=1.0)
+        assert sim_conf[0] == pytest.approx(1.0)
         assert sim_conf[0] > sim_trans[0]
-        assert sim_conf[0] > 0.9
 
 
 class TestTransferTolerance:
@@ -926,10 +956,12 @@ class TestTransferTolerance:
             Xc, yc, Xp, yp, mae_tolerance=0.05, random_state=42
         )
         # The prior genuinely makes the transferred model a touch worse.
+        assert strict.transfer_mae_delta is not None
         assert strict.transfer_mae_delta > 0.0
         # Old strict tolerance (0.0) counts any positive delta as a bad round.
         assert strict.transfer_bad_rounds == 1
         # Widened tolerance (0.05 eV) absorbs this tiny delta -> no bad round.
+        assert tolerant.transfer_mae_delta is not None
         assert tolerant.transfer_mae_delta < 0.05
         assert tolerant.transfer_bad_rounds == 0
         assert tolerant.transfer_disabled is False
@@ -946,6 +978,7 @@ class TestTransferTolerance:
         result = build_transfer_surrogate(
             Xc, y_current, Xp, y_prior, mae_tolerance=0.05, random_state=42
         )
+        assert result.transfer_mae_delta is not None
         assert result.transfer_mae_delta > 0.05
         assert result.transfer_bad_rounds == 1
         assert result.transfer_used_this_round is False
@@ -1158,16 +1191,23 @@ def test_expected_improvement_is_not_identically_zero(surrogate):
 
 
 def test_residual_sigma_uses_a_scaler_shared_with_predict_time():
-    """The NN-distance term must be computed in one consistent feature space."""
+    """The NN-distance term must be computed in one consistent pose-metric space."""
     X, y = _bo_training_data()
     model = train_surrogate(X, y, surrogate="gradient_boost")
     regressor = model.named_steps["regressor"]
 
     assert hasattr(regressor, "bo_sigma_scaler_")
     scaled = regressor.bo_X_train_scaled_
-    # Standardised: zero mean, unit variance per column.
-    np.testing.assert_allclose(scaled.mean(axis=0), 0.0, atol=1e-8)
-    np.testing.assert_allclose(scaled.std(axis=0), 1.0, atol=1e-8)
+    assert scaled.shape == (len(X), 13)
+    # Leading 4 spatial/conformer columns are standardized; trailing 9 are R(q)/2.
+    np.testing.assert_allclose(scaled[:, :4].mean(axis=0), 0.0, atol=1e-8)
+    np.testing.assert_allclose(scaled[:, :4].std(axis=0), 1.0, atol=1e-8)
+    np.testing.assert_allclose(
+        np.linalg.norm(scaled[:, 4:], axis=1), np.sqrt(3.0) / 2.0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        regressor.bo_sigma_scaler_.transform(X), scaled, atol=1e-12
+    )
 
 
 def test_transfer_gate_rejects_a_misleading_prior():
@@ -1202,8 +1242,10 @@ def test_transfer_gate_rejects_a_misleading_prior():
         mae_tolerance=0.05,
         trust_patience=1,
     )
+    assert result.transfer_mae_delta is not None
     assert result.transfer_mae_delta > 0.05
     assert result.transfer_disabled
+    assert result.transfer_disabled_reason == "trust_degraded_on_current_step_residuals"
     assert not result.transfer_used_this_round
 
 
@@ -1389,15 +1431,13 @@ def test_occupancy_sigma_scale_peaks_at_bond_cutoff():
 
 def test_occupancy_sigma_scales_requires_materialized_pose_under_coverage():
     """Missing cache under coverage must not silently score as far away."""
-    from types import SimpleNamespace
-
     from metalsurfer.workflow.bayesian import _occupancy_sigma_scales
 
     with pytest.raises(ValueError, match="materialized geometry"):
         _occupancy_sigma_scales(
             candidate_features=pd.DataFrame([{"x": 0.0}]),
             valid_spec_indices=[0],
-            all_specs=[SimpleNamespace(placement_index=7)],
+            all_specs=[_placement_spec(7)],
             materialization_cache={},
             occupied=Atoms("H", positions=[[0.0, 0.0, 0.0]]),
             cell=np.eye(3) * 20.0,
@@ -1431,8 +1471,12 @@ def test_cumulative_refit_oof_gate_uses_baseline_on_bad_round():
             ),
         ),
     )
+    prior_rows: list[dict[str, float]] = [
+        {str(k): float(v) for k, v in row.items()}
+        for row in X_prior.to_dict(orient="records")
+    ]
     memory = BOStepMemory(
-        observed_X_rows=X_prior.to_dict(orient="records"),
+        observed_X_rows=prior_rows,
         observed_y=y_prior.tolist(),
     )
     state = _TransferRoundState()
@@ -1488,7 +1532,6 @@ def test_acquisition_loop_warmup_uses_independent_trials(monkeypatch):
                 state.observed_y.append(-1.0)
             state.n_independent_trials += 1
             state.best_energy = -1.0
-            state.best_X_row = dict(state.observed_X_rows[-1])
 
     def _fake_score_and_select(*_a, **_k):
         model_batches.append(1)
@@ -1517,6 +1560,7 @@ def test_acquisition_loop_warmup_uses_independent_trials(monkeypatch):
         evaluate_batch=_eval,
     )
     assert state.n_independent_trials >= 3
+    assert state.best_energy == -1.0
     assert model_batches
     assert len(state.observed_y) >= 9
 
@@ -1550,7 +1594,6 @@ def test_acquisition_loop_caps_the_last_batch_at_the_eval_budget():
         else:
             state.total_evaluated += len(positions)
         state.best_energy = -1.0
-        state.best_X_row = dict(state.observed_X_rows[-1])
 
     run_bo_acquisition_loop(
         config=config,
@@ -1566,3 +1609,157 @@ def test_acquisition_loop_caps_the_last_batch_at_the_eval_budget():
     )
     assert batch_sizes == [1, 1]
     assert state.total_evaluated == budget
+    assert state.best_energy == -1.0
+
+
+@pytest.mark.parametrize("n_samples", [4, 6, 8])
+def test_small_n_gradient_boost_does_not_collapse_to_constant_mean(
+    n_samples: int,
+) -> None:
+    """Dynamic small-N leaf clamping lets HGB split informatively for N <= 9."""
+    X = _feature_frame(
+        [_feature_row(x=float(i), y=float(i) * 0.5, z=2.0) for i in range(n_samples)]
+    )
+    y = np.array([-0.5 * float(i) for i in range(n_samples)], dtype=float)
+    model = train_surrogate(X, y, surrogate="gradient_boost", random_state=0)
+    mu, sigma = predict_with_uncertainty(model, X)
+    assert float(np.ptp(mu)) > 0.1
+    assert np.all(sigma > 0.0)
+
+
+def test_ensemble_surrogate_with_transfer_enabled_fits_and_predicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EnsembleRegressor supports weighted transfer fits and fast .predict()."""
+    X, y = _make_synthetic_training_data(16)
+    X_curr = X.iloc[:8].copy()
+    y_curr = y.iloc[:8].to_numpy(dtype=float)
+    X_prev = X.iloc[8:].copy()
+    y_prev = y.iloc[8:].to_numpy(dtype=float)
+
+    result = build_transfer_surrogate(
+        X_curr,
+        y_curr,
+        X_prev,
+        y_prev,
+        surrogate="ensemble",
+        n_estimators=5,
+        min_similarity=0.0,
+        mae_tolerance=2.0,
+        random_state=0,
+    )
+    assert result.transfer_used_this_round
+    assert result.transfer_weight_share > 0.0
+    mu, sigma = predict_with_uncertainty(result.surrogate, X_curr)
+    assert mu.shape == (8,)
+    assert sigma.shape == (8,)
+
+    # Verify EnsembleRegressor.predict averages member means without calling
+    # EnsembleRegressor.predict_with_uncertainty.
+    ens = result.surrogate.named_steps["regressor"]
+    assert isinstance(ens, EnsembleRegressor)
+
+    def _boom(_X: pd.DataFrame | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        raise AssertionError("predict() must not call predict_with_uncertainty()")
+
+    monkeypatch.setattr(ens, "predict_with_uncertainty", _boom)
+    fast_mu = ens.predict(X_curr)
+    np.testing.assert_allclose(fast_mu, mu, atol=1e-12)
+
+
+def test_transfer_skip_preserves_bad_rounds_and_zero_weight_share() -> None:
+    """Skipping transfer (e.g. n_current < 4) must not reset bad_rounds or report share > 0."""
+    X, y = _make_synthetic_training_data(10)
+    result = build_transfer_surrogate(
+        X.iloc[:3],
+        y.iloc[:3].to_numpy(dtype=float),
+        X.iloc[3:],
+        y.iloc[3:].to_numpy(dtype=float),
+        surrogate="ridge",
+        min_similarity=0.0,
+        transfer_bad_rounds=2,
+        trust_patience=5,
+    )
+    assert not result.transfer_used_this_round
+    assert result.transfer_bad_rounds == 2
+    assert result.transfer_weight_share == 0.0
+
+
+def test_weighted_residual_uncertainty_resists_downweighted_prior_shift() -> None:
+    """Heavily downweighted shifted prior rows must not blow up bo_residual_std_."""
+    X_curr = _feature_frame([_feature_row(x=float(i), z=2.0) for i in range(8)])
+    y_curr = np.array([-0.2 * float(i) for i in range(8)], dtype=float)
+    X_prior = _feature_frame([_feature_row(x=float(i), z=2.5) for i in range(40)])
+    y_prior = np.full(40, 50.0, dtype=float)
+
+    X_all = pd.concat([X_curr, X_prior], ignore_index=True)
+    y_all = np.concatenate([y_curr, y_prior])
+    weights = np.concatenate([np.ones(8), np.full(40, 1e-4)])
+
+    model = train_surrogate(
+        X_all, y_all, surrogate="ridge", sample_weight=weights, random_state=0
+    )
+    reg = model.named_steps["regressor"]
+    assert reg.bo_residual_std_ < 2.0
+    assert len(reg.bo_X_train_scaled_) == 8
+
+
+def test_acquisition_sigma_scale_nan_guard_empty_pool_and_stratified_spread() -> None:
+    """Validate sigma_scale pre-slice checks, NaN score handling, empty pool, and stratified fill."""
+    X, y = _make_synthetic_training_data(12)
+    model = train_surrogate(X, y, n_estimators=5, random_state=0)
+
+    # Wrong-length and non-finite sigma_scale must raise even when evaluated covers tail rows.
+    with pytest.raises(ValueError, match="sigma_scale length"):
+        score_and_select(
+            model,
+            X,
+            batch_size=2,
+            evaluated_indices=set(range(2, 12)),
+            sigma_scale=np.ones(4),
+        )
+    bad_scale = np.ones(12)
+    bad_scale[11] = float("nan")
+    with pytest.raises(ValueError, match="non-negative finite"):
+        score_and_select(
+            model,
+            X,
+            batch_size=2,
+            evaluated_indices={11},
+            sigma_scale=bad_scale,
+        )
+
+    # NaN scores sort behind finite scores in both select_candidates and batch-diverse.
+    scores = np.array([float("nan"), 0.5, 0.9, float("nan"), 0.2])
+    assert select_candidates(scores, batch_size=3, higher_is_better=True) == [2, 1, 4]
+    diverse = select_candidates_batch_diverse(
+        scores, X.iloc[:5], batch_size=3, higher_is_better=True
+    )
+    assert set(diverse) == {1, 2, 4}
+
+    # Empty spec pool returns an empty DataFrame with FEATURE_NAMES columns.
+    empty_df, valid_idx = build_spec_features_geometry_aware(
+        [],
+        [make_water()],
+        make_slab(nx=2, ny=2, n_layers=2),
+        AdsorptionConfig(),
+        material_type="slab",
+        smiles="O",
+    )
+    assert list(empty_df.columns) == FEATURE_NAMES
+    assert empty_df.empty
+    assert valid_idx == []
+
+    # Stratified sampling with n_pick > n_conformers spread-fills spatial extremes.
+    strat_df = _feature_frame(
+        [
+            _feature_row(x=float(v), conformer_index=float(i % 2))
+            for i, v in enumerate(np.linspace(0.0, 10.0, 11))
+        ]
+    )
+    picked = select_initial_bo_indices(
+        strat_df, 4, sampling="stratified", random_state=1
+    )
+    assert len(picked) == 4
+    assert len(set(strat_df.iloc[picked]["conformer_index"].astype(int))) == 2
+    assert 0 in picked or 10 in picked

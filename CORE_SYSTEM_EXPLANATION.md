@@ -75,7 +75,9 @@ flowchart LR
 Step by step, for a single molecule:
 
 1. **Prepare the substrate.** The material — a slab, a nanoparticle, or a porous
-   framework — is cleaned up and, optionally, lightly relaxed. Site *finding*
+   framework — is cleaned up and, by default, equilibrated via TorchSim
+   `ts.optimize()` (including single-batch multi-variant relaxation when
+   `deposit_adatoms` is used). Site *finding*
    always looks at the bare substrate atoms (where the surface geometry lives).
    Once molecules are already on the surface, *sampling* still uses that same
    site list: every remaining equivalent copy of a site is considered, and
@@ -98,8 +100,9 @@ Step by step, for a single molecule:
    *placement* is therefore one concrete candidate structure: a specific
    conformer, at a specific site, in a specific orientation, at a specific
    height. (See §4.)
-6. **Relax.** All candidates are relaxed together in one batch using a
-   machine-learned potential (UMA via TorchSim by default: model
+6. **Relax.** All candidates are relaxed together in one batch via TorchSim
+   0.7+'s native `ts.optimize()` (`InFlightAutoBatcher`) using a
+   machine-learned potential (UMA via FairChem by default: model
    `uma-s-1p2`, task head `oc25`, dispersion off — configurable on
    `AdsorptionConfig` as `model_name` / `task_name` / `dispersion`).
    Opt-in checkpoints are `uma-s-1p2p1` (same heads), `uma-s-1p2p1-ft-d4rev`
@@ -145,9 +148,10 @@ the code keeps deliberately separate:
 3. **Prep freeze vs adsorption freeze**
    During surface preparation the bare substrate may be allowed to equilibrate
    (`slab_relaxation_mode`). During adsorbate relaxation, the substrate atoms
-   that are frozen come from ASE `FixAtoms` attached back at prep time. In
-   saturation the original substrate length is preserved so newly added
-   adsorbate atoms are free to move.
+   that are frozen come from ASE `FixAtoms` attached back at prep time and are
+   preserved on relaxed `Atoms` and saturation outputs (`final_slab_atoms` and
+   VASP `POSCAR`). In saturation the original substrate length is preserved so
+   newly added adsorbate atoms are free to move.
 
 ## 3. System types: how sites are found
 
@@ -208,7 +212,9 @@ and explicitly constructs:
   the support plane for the catalog);
 - **bridge** candidates, at the midpoint of every top-layer edge (so cross-cell
   edges are not missed);
-- **hollow** candidates, at the centroid of every top-layer triangle.
+- **hollow** candidates, at the centroid of every top-layer 3-fold triangle (or
+  4-fold square on `(100)` lattices, where cocircular right-triangle pairs merge
+  and suppress their shared diagonal pseudo-bridge).
 
 Plugin lift / clearance snap is probe-only: after classify, wall-near
 ``Site.xyz`` is the support-plane anchor; pore / free-volume vertices stay at
@@ -355,11 +361,12 @@ without contact-solve).
 
 1. Fix the lateral seed at the catalog ``Site.xyz`` (support-plane anchor) and
    the oriented molecule frame.
-2. Solve the smallest COM height along the site normal such that **every**
-   nearby adsorbate–substrate atom pair meets the same clearance gate used by
-   validation (``max(min_initial_distance, covalent_sum * min_contact_ratio)``,
-   plus the VDW-sum floor when `reject_vdw_overlaps` is on). A 1e-6 Å pad
-   keeps rigid poses off the ``dists < allowed`` edge under MIC wrap noise.
+2. Solve the lowest cleared COM height interval along the site normal such that
+   **every** nearby adsorbate–substrate atom pair meets the same clearance gate
+   used by validation (`max(min_initial_distance, covalent_sum * min_contact_ratio)`,
+   plus the VDW-sum floor when `reject_vdw_overlaps` is on), while remaining
+   below any opposite pore wall in 3D periodic frameworks. A 1e-6 Å pad keeps
+   rigid poses off the `dists < allowed` edge under MIC wrap noise.
 3. On walls and dissociative poses, ``z_fraction`` 0.5, 0.7, and 0.9 are the
    covalent contact, the halfway height, and the van der Waals standoff (at
    least 0.8 Å above the contact). Values below 0.5 repeat the contact. Void

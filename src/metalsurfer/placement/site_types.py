@@ -53,13 +53,14 @@ class Site:
 
     def __post_init__(self) -> None:
         """Coerce array and sequence fields after initialization."""
-        object.__setattr__(
-            self, "xyz", np.asarray(self.xyz, dtype=float).reshape(3).copy()
-        )
+        xyz = np.asarray(self.xyz, dtype=float).reshape(3).copy()
+        xyz.flags.writeable = False
+        object.__setattr__(self, "xyz", xyz)
         normal = np.asarray(self.normal, dtype=float).reshape(3).copy()
         nrm = float(np.linalg.norm(normal))
         if nrm > _VECTOR_NORM_EPS:
             normal /= nrm
+        normal.flags.writeable = False
         object.__setattr__(self, "normal", normal)
         object.__setattr__(
             self, "slab_indices", tuple(int(i) for i in self.slab_indices)
@@ -72,6 +73,7 @@ class Site:
             )
         if self.tangent_basis is not None:
             tb = np.asarray(self.tangent_basis, dtype=float).reshape(2, 3).copy()
+            tb.flags.writeable = False
             object.__setattr__(self, "tangent_basis", tb)
         if self.kind is None:
             object.__setattr__(

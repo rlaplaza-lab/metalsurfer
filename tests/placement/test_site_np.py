@@ -1,7 +1,8 @@
-"""Regression tests for the shared NumPy topology helpers."""
+"""Regression tests for the shared nanoparticle topology helpers."""
 
 import numpy as np
 import pytest
+from ase import Atoms
 from ase.build import fcc111
 
 from metalsurfer.placement import get_unified_sites
@@ -49,3 +50,38 @@ def test_get_unified_sites_three_atom_top_layer_has_bridge_and_hollow():
     sources = {s.site_source for s in sites}
     assert "topology_bridge" in sources
     assert "topology_hollow" in sources
+
+
+def test_nanoparticle_faceted_nanorod_preserves_hull_facet_normals() -> None:
+    """Elongated nanorod side-wall sites use facet normals, not radial site - com."""
+    a = 2.7
+    coords = [
+        [ix * a, iy * a, iz * a]
+        for ix in range(2)
+        for iy in range(2)
+        for iz in range(6)
+    ]
+    rod = Atoms(
+        ["Pt"] * len(coords),
+        positions=coords,
+        cell=[30.0, 30.0, 40.0],
+        pbc=False,
+    )
+    rod.center()
+    sites = get_unified_sites(
+        rod, material_type="nanoparticle", site_generator="topology"
+    )
+    assert sites
+    com = np.mean(rod.get_positions(), axis=0)
+    # Side-wall 4-fold hollow near the top/bottom end of the rod: facet normal
+    # lies strictly in the xy plane (|n_z| == 0), whereas site - com is tilted >60°.
+    side_hollows = [
+        s
+        for s in sites
+        if s.site_type == "hollow"
+        and abs(float(s.xyz[2] - com[2])) > 3.5
+        and max(abs(float(s.xyz[0] - com[0])), abs(float(s.xyz[1] - com[1]))) > 1.0
+    ]
+    assert side_hollows
+    for s in side_hollows:
+        assert abs(float(s.normal[2])) < 1e-6

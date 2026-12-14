@@ -4,8 +4,8 @@ import contextlib
 import functools
 import multiprocessing
 import os
-import re
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -19,7 +19,7 @@ from metalsurfer.config import AdsorptionConfig
 from metalsurfer.models import PlacementDescriptor, ScreeningResult
 from metalsurfer.placement.dissociative import _DISSOCIATIVE_PAIR_CACHE
 from metalsurfer.placement.site_context import _SITE_CONTEXT_CACHE
-from metalsurfer.surface_prep import Substrate, apply_surface_constraints
+from metalsurfer.surface_prep import apply_surface_constraints
 
 from . import _session_flags
 
@@ -27,16 +27,6 @@ from . import _session_flags
 if os.environ.get("METALSURFER_MP_SPAWN") == "1":
     with contextlib.suppress(RuntimeError):
         multiprocessing.set_start_method("spawn", force=True)
-
-# These sessions never import the MLIP stack at collection.
-_NO_MLIP_PROBE_MARKEXPRS = frozenset(
-    {
-        "quick",
-        "docs",
-        "integration",
-        "slow",
-    }
-)
 
 # Energy-identity tolerances: stub arithmetic vs MLIP noise.
 # The E_ads identity (e_adslab - e_slab - e_adsorbate) is evaluated by the
@@ -67,23 +57,36 @@ GPU_AUTOBATCH = {
 }
 
 
-def _markexpr_tokens(expr: str) -> set[str]:
-    """Split a pytest ``-m`` expression into identifier tokens."""
-    return {tok for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr) if tok}
+def _profile_matches(compiled: Any, profile: frozenset[str]) -> bool:
+    def _matcher(ident: str, **_kw: str | int | bool | None) -> bool:
+        return ident in profile
+
+    return bool(compiled.evaluate(_matcher))
+
+
+def _markexpr_can_select_mlip(expr: str) -> bool:
+    """Return True when pytest ``-m`` *expr* can match an ``mlip``/``gpu`` test."""
+    from _pytest.mark.expression import Expression
+
+    try:
+        compiled = Expression.compile(expr)
+    except Exception:
+        return True
+    mlip_profiles = (
+        frozenset({"mlip", "cpu"}),
+        frozenset({"mlip", "gpu", "no_fork"}),
+        frozenset({"mlip", "gpu", "no_fork", "gpu_smoke"}),
+    )
+    return any(_profile_matches(compiled, profile) for profile in mlip_profiles)
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    clear_placement_caches()
     expr = (getattr(config.option, "markexpr", None) or "").strip()
     if not expr:
         _session_flags.mlip_probe_enabled = True
         return
-    tokens = _markexpr_tokens(expr)
-    boolean_ops = {"not", "and", "or"}
-    skip_probe = expr in _NO_MLIP_PROBE_MARKEXPRS or (
-        bool(tokens & _NO_MLIP_PROBE_MARKEXPRS)
-        and tokens <= (_NO_MLIP_PROBE_MARKEXPRS | boolean_ops)
-    )
-    _session_flags.mlip_probe_enabled = not skip_probe
+    _session_flags.mlip_probe_enabled = _markexpr_can_select_mlip(expr)
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -118,7 +121,6 @@ def clear_placement_caches() -> None:
 
 @pytest.fixture(autouse=True)
 def _reset_placement_caches():
-    clear_placement_caches()
     yield
     clear_placement_caches()
 
@@ -150,26 +152,9 @@ def workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def adsorption_config_factory(**overrides: object) -> AdsorptionConfig:
+def adsorption_config_factory(**overrides: Any) -> AdsorptionConfig:
     """Build AdsorptionConfig with compact test overrides."""
     return AdsorptionConfig(**overrides)
-
-
-def make_substrate(
-    atoms: Atoms | None = None,
-    *,
-    material_type: str = "slab",
-    finalized: bool = False,
-) -> Substrate:
-    """Wrap atoms as :class:`~metalsurfer.surface_prep.Substrate` for tests."""
-    if atoms is None:
-        if material_type == "nanoparticle":
-            atoms = make_nanoparticle()
-        elif material_type == "porous":
-            atoms = make_porous_framework()
-        else:
-            atoms = make_slab()
-    return Substrate(atoms, material_type=material_type, finalized=finalized)
 
 
 def water_conformers() -> list[Atoms]:
@@ -334,10 +319,10 @@ def make_placement_descriptor(
     y: float = 0.0,
     z_offset: float = 2.5,
     shape: str = "round",
-    **kwargs: object,
+    **kwargs: Any,
 ) -> PlacementDescriptor:
     """Minimal PlacementDescriptor for tests. Override any field via kwargs."""
-    defaults: dict[str, object] = {
+    defaults: dict[str, Any] = {
         "conformer_index": conformer_index,
         "orientation_type": orientation_type,
         "face_flip": False,
@@ -367,6 +352,12 @@ def make_placement_descriptor(
     return PlacementDescriptor(**defaults)
 
 
+@functools.lru_cache(maxsize=1)
+def _default_screening_atoms_template() -> tuple[Atoms, int]:
+    slab = make_slab()
+    return place_molecule_on_slab(slab, make_water()), len(slab)
+
+
 def make_screening_result(
     molecule: str = "water",
     placement_id: int = 0,
@@ -377,13 +368,13 @@ def make_screening_result(
     slab_size: int | None = None,
     distance: float = 2.5,
     placement_descriptor: PlacementDescriptor | None = None,
-    **kwargs: object,
+    **kwargs: Any,
 ) -> ScreeningResult:
     """Build a compact ScreeningResult. ``slab_size`` is required with ``atoms``."""
     if atoms is None:
-        slab = make_slab()
-        result_atoms = place_molecule_on_slab(slab, make_water())
-        result_slab_size = len(slab) if slab_size is None else slab_size
+        tmpl_atoms, tmpl_slab_len = _default_screening_atoms_template()
+        result_atoms = tmpl_atoms.copy()
+        result_slab_size = tmpl_slab_len if slab_size is None else slab_size
     else:
         if slab_size is None:
             raise ValueError("slab_size is required when atoms is provided")
@@ -394,7 +385,7 @@ def make_screening_result(
         if placement_descriptor is not None
         else make_placement_descriptor(placement_id=placement_id)
     )
-    defaults: dict[str, object] = {
+    defaults: dict[str, Any] = {
         "molecule": molecule,
         "placement_id": placement_id,
         "energy_adslab": energy_slab + energy_adsorbate + energy_adsorption,
@@ -587,7 +578,9 @@ def make_nanoparticle() -> Atoms:
 @functools.lru_cache(maxsize=1)
 def _porous_framework_template() -> Atoms:
     cif_path = Path(__file__).parent / "test_files" / "SiO2.cif"
-    return read(str(cif_path))
+    loaded = read(str(cif_path))
+    assert isinstance(loaded, Atoms)
+    return loaded
 
 
 def make_porous_framework() -> Atoms:

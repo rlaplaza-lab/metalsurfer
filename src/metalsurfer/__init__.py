@@ -102,11 +102,16 @@ _LAZY_MODULES = {
 }
 
 
+_LAZY_EXPORT_TO_MODULE: dict[str, str] = {
+    name: mod for mod, names in _LAZY_MODULES.items() for name in names
+}
+
+
 def __getattr__(name: str):
     # Intentional lazy import: heavy/optional submodules loaded on first access.
-    for mod, names in _LAZY_MODULES.items():
-        if name in names:
-            return getattr(importlib.import_module(f".{mod}", __name__), name)
+    mod = _LAZY_EXPORT_TO_MODULE.get(name)
+    if mod is not None:
+        return getattr(importlib.import_module(f".{mod}", __name__), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

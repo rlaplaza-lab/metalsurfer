@@ -11,14 +11,22 @@ import numpy as np
 import pytest
 
 from metalsurfer._csv_coerce import (
+    float_or_none,
     int_or_none,
     is_missing,
     parse_bool,
     parse_bool_strict,
     parse_float_pair_strict,
+    parse_float_strict,
     parse_fragment_positions,
+    parse_int_strict,
 )
-from metalsurfer._utils import is_finite_number, require_unique_molecule_names
+from metalsurfer._utils import (
+    is_finite_number,
+    require_unique_molecule_names,
+    union_find_cluster,
+)
+from metalsurfer.result_paths import validate_safe_path_label
 
 
 def test_require_unique_molecule_names_rejects_duplicates():
@@ -72,8 +80,28 @@ def test_int_or_none_parses_or_returns_none():
     assert int_or_none("nan") is None
     assert int_or_none("NaN") is None
     assert int_or_none("42") == 42
+    assert int_or_none("42.0") == 42
     assert int_or_none(42) == 42
-    assert int_or_none(3.9) == 3
+    assert int_or_none(2.0) == 2
+    with pytest.raises(ValueError, match="expected exact integer"):
+        int_or_none(3.9)
+    with pytest.raises(ValueError, match="expected exact integer"):
+        parse_int_strict("3.9")
+    with pytest.raises(ValueError, match="must not be bool"):
+        parse_int_strict(True)
+
+
+def test_float_or_none_and_parse_float_strict():
+    assert float_or_none(None) is None
+    assert float_or_none("nan") is None
+    assert float_or_none("1.25") == pytest.approx(1.25)
+    assert parse_float_strict(3) == pytest.approx(3.0)
+    with pytest.raises(ValueError, match="must not be bool"):
+        float_or_none(True)
+    with pytest.raises(ValueError, match="must be finite"):
+        float_or_none(float("inf"))
+    with pytest.raises(ValueError, match="must be finite"):
+        parse_float_strict("inf")
 
 
 def test_parse_bool_covers_all_branches():
@@ -101,7 +129,16 @@ def test_parse_float_pair_strict_covers_all_branches():
     assert parse_float_pair_strict([1.0, 2.0]) == (1.0, 2.0)
     assert parse_float_pair_strict("1.0, 2.0") == (1.0, 2.0)
     assert parse_float_pair_strict("[3.0, 4.0]") == (3.0, 4.0)
-    for bad in ("garbage", "1.0", "1.0, foo", ("1.0", "bar")):
+    for bad in (
+        "garbage",
+        "1.0",
+        "1.0, foo",
+        "1.0, , 2.0",
+        ("1.0", "bar"),
+        [(1.0, 2.0)],
+        (True, 2.0),
+        (float("inf"), 2.0),
+    ):
         with pytest.raises(ValueError, match="malformed float pair"):
             parse_float_pair_strict(bad)
     with pytest.raises(ValueError, match="missing float pair"):
@@ -118,14 +155,6 @@ def test_parse_bool_strict_rejects_junk():
         parse_bool_strict(None)
 
 
-def test_parse_float_pair_strict_rejects_malformed():
-    assert parse_float_pair_strict("1.0, 2.0") == (1.0, 2.0)
-    with pytest.raises(ValueError, match="malformed float pair"):
-        parse_float_pair_strict("garbage")
-    with pytest.raises(ValueError, match="missing float pair"):
-        parse_float_pair_strict(None)
-
-
 def test_parse_fragment_positions_covers_all_branches():
     assert parse_fragment_positions(None) is None
     assert parse_fragment_positions("nan") is None
@@ -138,6 +167,10 @@ def test_parse_fragment_positions_covers_all_branches():
         TypeError, match="fragment_positions must be a sequence or JSON list"
     ):
         parse_fragment_positions(42)
+    with pytest.raises(ValueError, match="3-element coordinate sequence"):
+        parse_fragment_positions(["123"])
+    with pytest.raises(ValueError, match="must not be bool"):
+        parse_fragment_positions([[1.0, True, 3.0]])
 
 
 def test_cell_has_volume_accepts_left_handed_cells():
@@ -159,6 +192,8 @@ def test_cell_has_volume_accepts_left_handed_cells():
     assert not cell_has_volume(np.zeros((3, 3)))
     assert not cell_has_volume(np.diag([4.0, 4.0, 0.0]))
     assert not cell_has_volume(np.zeros((2, 2)))
+    assert not cell_has_volume(np.diag([float("inf"), 1.0, 1.0]))
+    assert not cell_has_volume(np.diag([float("nan"), 1.0, 1.0]))
 
 
 def test_left_handed_cell_keeps_periodic_distances():
@@ -210,3 +245,24 @@ def test_minimum_image_cartesian_delta_batched_tie_and_ase_parity():
         np.array([5.0, 0.0, 0.0]), left, np.array([True, True, False])
     )
     assert float(np.linalg.norm(d_left)) == pytest.approx(1.0, abs=1e-6)
+
+    # Highly skewed 2D + tilted-c mixed-PBC cell where simple fractional rounding fails.
+    tilted = np.array(
+        [[4.0, 0.0, 0.0], [7.8, 2.2, 0.0], [2.5, 1.8, 15.0]],
+        dtype=float,
+    )
+    pbc_slab = np.array([True, True, False])
+    query = 2.0 * tilted[0] - 1.0 * tilted[1] + np.array([0.3, -0.2, 4.5])
+    got = minimum_image_cartesian_delta(query, tilted, pbc_slab)
+    ref, _ = find_mic(query.reshape(1, 3), tilted, pbc=pbc_slab.tolist())
+    np.testing.assert_allclose(got, ref[0], atol=1e-8)
+
+
+def test_validate_safe_path_label_and_union_find():
+    assert validate_safe_path_label("Cu111_step-1") == "Cu111_step-1"
+    for bad in ("", "  ", ".", "..", "../escape", "a/b", r"a\b", "bad\x00name"):
+        with pytest.raises(ValueError):
+            validate_safe_path_label(bad, field_name="surface_type")
+
+    clusters = union_find_cluster(4, [(0, 2), (2, 3)])
+    assert clusters == [[0, 2, 3], [1]]

@@ -151,11 +151,17 @@ def test_docs_do_not_revive_slabcontainer_or_config_material_type():
 # v0.10.0 renamed-API guards
 # ---------------------------------------------------------------------------
 
-_RUNNER_NAMES = ("adsorption", "adsorption_bo", "saturation", "saturation_bo")
 _RUNNER_CALL = re.compile(
     r"run_(?:adsorption_bo|adsorption|saturation_bo|saturation)\s*\("
 )
-_STALE_CONFIG_KEYS = ("total_budget", "contact_distance_threshold")
+_STALE_CONFIG_KEYS = (
+    "total_budget",
+    "contact_distance_threshold",
+    "optimize_isolated_sequentially",
+    "saturation_autobatcher_reuse",
+    "saturation_autobatcher_reuse_growth_atoms",
+    "saturation_autobatcher_reuse_growth_fraction",
+)
 # scripts/benchmark_bo.py writes a report column literally named
 # "total_budget" for its evaluation-count budget — a different concept from
 # the removed ``bo.total_budget`` config key, so it is carved out.

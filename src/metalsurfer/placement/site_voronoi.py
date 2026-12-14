@@ -25,6 +25,7 @@ from ._parallel import DEFAULT_N_JOBS, parallel_map, resolve_materialize_workers
 from .site_coords import (
     _build_periodic_images,
     _deduplicate_points,
+    _deduplicate_points_with_mapping,
     _derive_voronoi_distance_window,
     _minimum_image_cartesian_delta,
     _periodic_image_offsets,
@@ -34,7 +35,7 @@ from .site_coords import (
     _wrap_cartesian,
     derive_pore_threshold,
 )
-from .site_np import try_delaunay
+from .site_np import _is_planar_quad, try_delaunay
 
 logger = logging.getLogger(__name__)
 
@@ -75,41 +76,175 @@ def _iter_unique_simplex_sites(
     simplices: np.ndarray,
     origin_local: list[int],
     base_points: np.ndarray,
+    *,
+    points_3d: np.ndarray | None = None,
+    max_edge_length: float | None = None,
 ) -> Iterator[tuple[str, tuple[int, ...], np.ndarray]]:
     """Yield unique bridge midpoints and hollow centroids over Delaunay simplices.
 
     Yields ``(kind, local_ids, point)`` where *kind* is ``"bridge"`` or
     ``"hollow"``, *local_ids* are the origin-cell indices contributing to the
-    candidate, and *point* is computed from *base_points* (callers apply any
-    height offsets themselves — a constant shift cannot change which candidates
-    collide). Edges whose endpoints map to the same origin atom are skipped;
-    repeats across adjacent simplices and periodic-image copies are emitted once.
+    candidate, and *point* is computed from *base_points*. Long chords exceeding
+    the nearest-neighbour bond cutoff are filtered out, and cocircular ``(100)``
+    square right-triangle pairs are merged into 4-fold hollows while suppressing
+    the shared diagonal pseudo-bridge.
     """
-    seen_edges: set[tuple] = set()
-    seen_tris: set[tuple] = set()
-    for simplex in np.asarray(simplices, dtype=int):
-        for e0, e1 in ((0, 1), (1, 2), (0, 2)):
-            i_exp, j_exp = int(simplex[e0]), int(simplex[e1])
-            li = origin_local[i_exp]
-            lj = origin_local[j_exp]
-            if li == lj:
-                continue
-            pair = (min(li, lj), max(li, lj))
-            mid = 0.5 * (base_points[i_exp] + base_points[j_exp])
-            edge_key = (pair, tuple(round(float(v), 5) for v in mid))
-            if edge_key in seen_edges:
-                continue
-            seen_edges.add(edge_key)
-            yield "bridge", pair, mid
+    simp_arr = np.asarray(simplices, dtype=int)
+    if len(simp_arr) == 0:
+        return
+    base_arr = np.asarray(base_points, dtype=float)
+    pts_metric = (
+        np.asarray(points_3d, dtype=float) if points_3d is not None else base_arr
+    )
+    edge_cutoff = float(max_edge_length) if max_edge_length is not None else None
+    if edge_cutoff is None and len(pts_metric) >= 2:
+        dim = pts_metric.shape[1] if pts_metric.ndim == 2 else 3
+        nn_raw, _ = KDTree(pts_metric).query(
+            np.asarray(pts_metric, dtype=np.float64).reshape(-1, dim), k=2
+        )
+        nn1 = np.asarray(nn_raw, dtype=float).reshape(len(pts_metric), -1)[:, -1]
+        pos_nn = nn1[np.isfinite(nn1) & (nn1 > 1e-8)]
+        if len(pos_nn) > 0:
+            edge_cutoff = 1.65 * float(np.median(pos_nn))
 
-        local_ids = tuple(sorted({origin_local[int(k)] for k in simplex}))
-        if len(local_ids) != 3:
+    def _metric_dist(a: int, b: int) -> float:
+        return float(np.linalg.norm(pts_metric[a] - pts_metric[b]))
+
+    def _edge_vec_key(a: int, b: int) -> tuple[int, int, tuple[float, ...]]:
+        oa, ob = int(origin_local[a]), int(origin_local[b])
+        vec = base_arr[b] - base_arr[a]
+        return (oa, ob, tuple(round(float(v), 4) for v in vec))
+
+    valid_edges: dict[tuple[int, int], float] = {}
+    valid_tris: list[tuple[int, int, int]] = []
+    edge_to_tris: dict[tuple[int, int], list[tuple[int, int]]] = {}
+
+    for raw_s in simp_arr:
+        u, v, w = int(raw_s[0]), int(raw_s[1]), int(raw_s[2])
+        if len({u, v, w}) != 3:
             continue
-        centroid = np.mean(base_points[list(simplex)], axis=0)
-        tri_key = (local_ids, tuple(round(float(v), 5) for v in centroid))
-        if tri_key in seen_tris:
+        tri_edges = (
+            ((min(u, v), max(u, v)), w),
+            ((min(v, w), max(v, w)), u),
+            ((min(u, w), max(u, w)), v),
+        )
+        all_short = True
+        for (ea, eb), _opp in tri_edges:
+            d_e = valid_edges.get((ea, eb))
+            if d_e is None:
+                d_e = _metric_dist(ea, eb)
+                if edge_cutoff is None or d_e <= edge_cutoff:
+                    valid_edges[(ea, eb)] = d_e
+                else:
+                    all_short = False
+                    continue
+            elif edge_cutoff is not None and d_e > edge_cutoff:
+                all_short = False
+        if not all_short:
             continue
-        seen_tris.add(tri_key)
+        t_idx = len(valid_tris)
+        valid_tris.append((u, v, w))
+        for e_pair, opp in tri_edges:
+            edge_to_tris.setdefault(e_pair, []).append((t_idx, opp))
+
+    merged_tris: set[int] = set()
+    suppressed_diagonals: set[tuple[int, int]] = set()
+    suppressed_diag_vecs: set[tuple[int, int, tuple[float, ...]]] = set()
+    merged_quads: list[tuple[int, int, int, int]] = []
+
+    shared_candidates = [
+        (valid_edges[edge], edge, adj)
+        for edge, adj in edge_to_tris.items()
+        if len(adj) == 2
+    ]
+    shared_candidates.sort(key=lambda item: (-item[0], item[1]))
+
+    for d_uv, edge, adj in shared_candidates:
+        (t1, w1), (t2, w2) = adj
+        if t1 in merged_tris or t2 in merged_tris or w1 == w2:
+            continue
+        u, v = edge
+        perim = (
+            _metric_dist(u, w1),
+            _metric_dist(w1, v),
+            _metric_dist(v, w2),
+            _metric_dist(w2, u),
+        )
+        p_min = min(perim)
+        p_max = max(perim)
+        p_mean = 0.25 * sum(perim)
+        if p_min <= 1e-8 or p_max / p_min > 1.20:
+            continue
+        d_w = _metric_dist(w1, w2)
+        d_diag_max = max(d_uv, d_w)
+        if d_uv < 1.25 * p_mean or d_uv > 1.58 * p_mean:
+            continue
+        if abs(d_uv - d_w) > 0.12 * d_diag_max:
+            continue
+        if pts_metric.shape[1] == 3:
+            quad_3d = np.stack(
+                [pts_metric[u], pts_metric[w1], pts_metric[v], pts_metric[w2]]
+            )
+            if not _is_planar_quad(quad_3d, tol=0.20 * p_mean):
+                continue
+        merged_tris.add(t1)
+        merged_tris.add(t2)
+        suppressed_diagonals.add(edge)
+        suppressed_diag_vecs.add(_edge_vec_key(u, v))
+        suppressed_diag_vecs.add(_edge_vec_key(v, u))
+        merged_quads.append((u, w1, v, w2))
+
+    seen_edges: set[tuple[tuple[int, ...], tuple[float, ...]]] = set()
+    seen_hollows: set[tuple[tuple[int, ...], tuple[float, ...]]] = set()
+
+    for i_exp, j_exp in sorted(valid_edges):
+        if (i_exp, j_exp) in suppressed_diagonals:
+            continue
+        if _edge_vec_key(i_exp, j_exp) in suppressed_diag_vecs:
+            continue
+        li = origin_local[i_exp]
+        lj = origin_local[j_exp]
+        pair: tuple[int, ...] = (li,) if li == lj else (min(li, lj), max(li, lj))
+        mid = 0.5 * (base_arr[i_exp] + base_arr[j_exp])
+        edge_key = (pair, tuple(round(float(v), 5) for v in mid))
+        if edge_key in seen_edges:
+            continue
+        seen_edges.add(edge_key)
+        yield "bridge", pair, mid
+
+    for t_idx, (u, v, w) in enumerate(valid_tris):
+        if t_idx in merged_tris:
+            continue
+        if (
+            _edge_vec_key(u, v) in suppressed_diag_vecs
+            or _edge_vec_key(v, w) in suppressed_diag_vecs
+            or _edge_vec_key(u, w) in suppressed_diag_vecs
+        ):
+            continue
+        local_ids = tuple(sorted({origin_local[u], origin_local[v], origin_local[w]}))
+        centroid = (base_arr[u] + base_arr[v] + base_arr[w]) / 3.0
+        tri_key = (local_ids, tuple(round(float(v_c), 5) for v_c in centroid))
+        if tri_key in seen_hollows:
+            continue
+        seen_hollows.add(tri_key)
+        yield "hollow", local_ids, centroid
+
+    for u, w1, v, w2 in merged_quads:
+        local_ids = tuple(
+            sorted(
+                {
+                    origin_local[u],
+                    origin_local[w1],
+                    origin_local[v],
+                    origin_local[w2],
+                }
+            )
+        )
+        centroid = 0.25 * (base_arr[u] + base_arr[w1] + base_arr[v] + base_arr[w2])
+        quad_key = (local_ids, tuple(round(float(v_c), 5) for v_c in centroid))
+        if quad_key in seen_hollows:
+            continue
+        seen_hollows.add(quad_key)
         yield "hollow", local_ids, centroid
 
 
@@ -131,24 +266,23 @@ def _voronoi_primary_supports(
 ) -> list[tuple[int, ...]]:
     """Primary-cell support atoms per vertex (empty for pore centres)."""
     n = len(vertices)
-    if n == 0 or n_origin <= 0:
+    n_tree = len(np.asarray(framework_tree.data))
+    if n == 0 or n_origin <= 0 or n_tree == 0:
         return []
-    k = min(_SITE_CLASSIFICATION_NEIGHBOURS, n_origin)
-    dists, idx = framework_tree.query(vertices, k=k)
-    dists_arr = np.asarray(dists, dtype=float)
-    idx_arr = np.asarray(idx, dtype=int)
-    if dists_arr.ndim == 1:
-        dists_arr = dists_arr.reshape(-1, 1)
-        idx_arr = idx_arr.reshape(-1, 1)
+    k = min(_SITE_CLASSIFICATION_NEIGHBOURS, n_tree)
+    dists, idx = framework_tree.query(
+        np.asarray(vertices, dtype=np.float64).reshape(-1, 3), k=k
+    )
+    dists_arr = np.asarray(dists, dtype=float).reshape(n, -1)
+    idx_arr = np.asarray(idx, dtype=int).reshape(n, -1)
     out: list[tuple[int, ...]] = []
     for i in range(n):
-        primary = np.asarray(idx_arr[i], dtype=int) % int(n_origin)
         _site_type, support = _classify_voronoi_site_from_neighbors(
             dists_arr[i],
-            primary,
+            idx_arr[i],
             pore_threshold=pore_threshold,
         )
-        out.append(tuple(int(j) for j in support))
+        out.append(tuple(dict.fromkeys(int(j) % int(n_origin) for j in support)))
     return out
 
 
@@ -169,8 +303,19 @@ def _voronoi_sites(
     primary-cell support atoms for fingerprints; pore centres keep empty
     supports so distance-ratio typing can still label them ``pore``.
     """
-    if len(positions) < 4:
+    positions = np.asarray(positions, dtype=float)
+    if len(positions) == 0:
         return _empty_voronoi_result()
+
+    cell = np.asarray(cell, dtype=float)
+    pbc = np.asarray(pbc, dtype=bool)
+    if not cell_has_volume(cell):
+        logger.debug(
+            "Degenerate cell for Voronoi generation; falling back to no-PBC enumeration"
+        )
+        pbc = np.zeros(3, dtype=bool)
+    elif np.any(pbc):
+        positions = _wrap_cartesian(positions, cell, pbc)
 
     if probe_radius is None or max_distance is None:
         derived_probe, derived_max = _derive_voronoi_distance_window(
@@ -179,17 +324,13 @@ def _voronoi_sites(
         probe_radius = derived_probe if probe_radius is None else probe_radius
         max_distance = derived_max if max_distance is None else max_distance
 
-    if not cell_has_volume(cell):
-        logger.debug(
-            "Degenerate cell for Voronoi generation; falling back to no-PBC enumeration"
-        )
-        pbc = np.zeros(3, dtype=bool)
-
     extension_margin = float(max_distance) + _VORONOI_DEDUP_TOLERANCE
     image_offsets = _periodic_image_offsets(cell, pbc, extension_margin)
     extended = _build_periodic_images(
         positions, cell, pbc, margin=extension_margin, offsets=image_offsets
     )
+    if len(extended) < 4:
+        return _empty_voronoi_result()
 
     try:
         vor = Voronoi(extended)
@@ -200,20 +341,27 @@ def _voronoi_sites(
     raw_vertices = np.asarray(vor.vertices, dtype=float)
     if len(raw_vertices) == 0:
         return _empty_voronoi_result()
+    finite_mask = np.all(np.isfinite(raw_vertices), axis=1)
+    if not np.any(finite_mask):
+        return _empty_voronoi_result()
+    finite_raw_indices = np.nonzero(finite_mask)[0]
+    finite_vertices = raw_vertices[finite_mask]
 
     inv_cell = np.linalg.inv(cell) if np.any(pbc) else None
-    wrapped_vertices = _wrap_cartesian(raw_vertices, cell, pbc, inv_cell=inv_cell)
+    wrapped_vertices = _wrap_cartesian(finite_vertices, cell, pbc, inv_cell=inv_cell)
 
     # Accessibility and returned nn distances must use wrapped (in-cell) sites:
     # raw vertices just outside the cell can have different framework distances.
     tree = KDTree(extended)
-    nn_dists, _ = tree.query(wrapped_vertices, k=1)
-    nn_dists = np.asarray(nn_dists, dtype=float).ravel()
+    nn_dists_raw, _ = tree.query(
+        np.asarray(wrapped_vertices, dtype=np.float64).reshape(-1, 3), k=1
+    )
+    nn_dists: np.ndarray = np.asarray(nn_dists_raw, dtype=float).ravel()
 
     accessible = (nn_dists >= probe_radius) & (nn_dists <= max_distance)
     wrapped_vertices = wrapped_vertices[accessible]
     nn_dists = nn_dists[accessible]
-    raw_accessible_indices = np.nonzero(accessible)[0]
+    raw_accessible_indices = finite_raw_indices[accessible]
 
     if len(wrapped_vertices) == 0:
         return _empty_voronoi_result()
@@ -225,7 +373,7 @@ def _voronoi_sites(
         if np.any(pbc)
         else None
     )
-    keep = _deduplicate_points(
+    keep, acc_to_kept = _deduplicate_points_with_mapping(
         wrapped_vertices,
         _VORONOI_DEDUP_TOLERANCE,
         cell=cell,
@@ -240,15 +388,12 @@ def _voronoi_sites(
 
     n_origin = len(positions)
     if enrich and len(vertices) >= 2:
-        kept_tree = KDTree(vertices)
-        raw_to_kept: dict[int, int] = {}
-        accessible_wrapped = wrapped_vertices
-        dist_to_kept, idx_to_kept = kept_tree.query(accessible_wrapped, k=1)
-        for raw_idx, d, kept_idx in zip(
-            raw_accessible_indices, dist_to_kept, idx_to_kept, strict=False
-        ):
-            if float(d) <= _VORONOI_DEDUP_TOLERANCE:
-                raw_to_kept[int(raw_idx)] = int(kept_idx)
+        raw_to_kept = {
+            int(raw_idx): int(kept_idx)
+            for raw_idx, kept_idx in zip(
+                raw_accessible_indices, acc_to_kept, strict=True
+            )
+        }
 
         vertices, nn_dists = _enrich_along_ridges(
             vertices,
@@ -344,7 +489,7 @@ def _generate_slab_topology_sites(
     def _add_candidates_batch(
         anchors: np.ndarray,
         source: str,
-        atom_ids: list[tuple[int, ...]],
+        atom_ids: Sequence[tuple[int, ...]],
         *,
         probe_points: np.ndarray | None = None,
     ) -> None:
@@ -361,8 +506,10 @@ def _generate_slab_topology_sites(
         probe = pts if probe_points is None else np.asarray(probe_points, dtype=float)
         if probe_points is not None and np.any(pbc):
             probe = _wrap_cartesian(probe, cell, pbc)
-        dists, _ = accessibility_tree.query(probe, k=1)
-        dists = np.asarray(dists, dtype=float).ravel()
+        dists_raw, _ = accessibility_tree.query(
+            np.asarray(probe, dtype=np.float64).reshape(-1, 3), k=1
+        )
+        dists = np.asarray(dists_raw, dtype=float).ravel()
         keep = (probe_radius <= dists) & (dists <= max_distance)
         if not np.any(keep):
             return
@@ -370,7 +517,7 @@ def _generate_slab_topology_sites(
         candidates.append(pts[keep])
         candidate_dists.append(dists[keep])
         candidate_sources.extend([source] * len(kept))
-        candidate_atoms.extend(atom_ids[i] for i in kept)
+        candidate_atoms.extend(atom_ids[int(i)] for i in kept)
 
     # Single exit: assemble the (deduplicated) result from everything gathered.
     def _finalize() -> _SlabTopologyResult:
@@ -410,14 +557,6 @@ def _generate_slab_topology_sites(
     )
 
     top_positions_2d = _project_to_slab_plane(top_positions, cell)
-    if len(top_positions) < 2:
-        if not reuse_delaunay:
-            primary_delaunay = None
-            exp2d = None
-            expanded_origin_local_index = None
-            exp_tri = None
-        return _finalize()
-
     if not reuse_delaunay:
         primary_delaunay = try_delaunay(top_positions_2d, delaunay_cls=Delaunay)
 
@@ -429,6 +568,9 @@ def _generate_slab_topology_sites(
         )
         if exp3d is None:
             raise ValueError("3D image expansion failed for top-layer sites")
+        if len(exp2d) < 3:
+            exp_tri = None
+            return _finalize()
         exp_tri = try_delaunay(exp2d, delaunay_cls=Delaunay)
     else:
         # Reuse Qhull; only rebuild image expansion for 3D lift coordinates.
@@ -451,7 +593,10 @@ def _generate_slab_topology_sites(
         if expanded_origin_local_index is None:
             raise ValueError("expanded origin indices required for bridge/hollow")
         for kind, ids, pt in _iter_unique_simplex_sites(
-            exp_tri.simplices, expanded_origin_local_index, exp3d
+            exp_tri.simplices,
+            expanded_origin_local_index,
+            exp3d,
+            points_3d=exp3d,
         ):
             # Catalog = simplex point on the support plane; lift is probe-only.
             global_ids = tuple(int(top_atom_indices[i]) for i in ids)
@@ -557,12 +702,11 @@ def _enrich_along_ridges(
         n_origin = n_ext
 
     k_support = min(_SITE_CLASSIFICATION_NEIGHBOURS, n_ext)
-    _, support_indices = framework_tree.query(vertices, k=k_support)
-    if np.ndim(support_indices) == 1:
-        support_indices = np.asarray(support_indices).reshape(-1, 1)
-    support_sets = [
-        {int(j) % n_origin for j in row} for row in np.asarray(support_indices)
-    ]
+    _, support_indices_raw = framework_tree.query(
+        np.asarray(vertices, dtype=np.float64).reshape(-1, 3), k=k_support
+    )
+    support_indices = np.asarray(support_indices_raw, dtype=int).reshape(n_kept, -1)
+    support_sets = [{int(j) % n_origin for j in row} for row in support_indices]
 
     median_nn = float(np.median(nn_dists)) if len(nn_dists) else float(probe_radius)
     target_spacing = _ENRICHMENT_SPACING_BETA * median_nn
@@ -619,7 +763,7 @@ def _enrich_along_ridges(
     if not candidate_pts:
         return vertices, nn_dists
 
-    cand_arr = np.asarray(candidate_pts, dtype=float)
+    cand_arr = np.asarray(candidate_pts, dtype=np.float64).reshape(-1, 3)
     d_nn_all = np.asarray(framework_tree.query(cand_arr, k=1)[0], dtype=float).ravel()
     keep_acc = (d_nn_all >= probe_radius) & (d_nn_all <= max_distance)
     if not np.any(keep_acc):
@@ -666,7 +810,7 @@ def _classify_voronoi_site_from_neighbors(
         abs(float(dists[i]) - d1) / max(d1, _DISTANCE_RATIO_FLOOR_EPS) < _HOLLOW_EQ_TOL
         for i in range(1, 3)
     ):
-        return "hollow", tuple(int(i) for i in idx[:3])
+        return "hollow", tuple(dict.fromkeys(int(i) for i in idx[:3]))
     if (
         len(dists) >= 2
         and abs(float(dists[1]) - d1) / max(d1, _DISTANCE_RATIO_FLOOR_EPS)
@@ -674,11 +818,11 @@ def _classify_voronoi_site_from_neighbors(
     ):
         far3 = len(dists) < 3 or float(dists[2]) / d1 > _BRIDGE_FAR_RATIO
         if far3:
-            return "bridge", tuple(int(i) for i in idx[:2])
-    support = tuple(int(i) for i in idx[:3])
-    if len(support) == 3:
+            return "bridge", tuple(dict.fromkeys(int(i) for i in idx[:2]))
+    support = tuple(dict.fromkeys(int(i) for i in idx[:3]))
+    if len(dists) >= 3:
         return "hollow", support
-    if len(support) == 2:
+    if len(dists) == 2:
         return "bridge", support
     return "atop", support
 
@@ -693,6 +837,7 @@ def _build_delaunay_classification_index(
     expanded_xy: np.ndarray | None = None,
     expanded_origin: list[int] | None = None,
     expanded_tri: Delaunay | None = None,
+    top_positions_3d: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[str], list[tuple[int, ...]]]:
     """Precompute (atop, bridge midpoint, hollow centroid) XY candidates for KDTree classify.
 
@@ -720,9 +865,14 @@ def _build_delaunay_classification_index(
     work_xy = top_xy
     origin_local = list(range(len(top_xy)))
     work_tri = triangulation
+    work_3d = (
+        np.asarray(top_positions_3d, dtype=float)
+        if top_positions_3d is not None
+        else None
+    )
 
     use_pbc = cell is not None and pbc is not None and (bool(pbc[0]) or bool(pbc[1]))
-    if use_pbc:
+    if use_pbc and cell is not None and pbc is not None:
         if (
             expanded_xy is not None
             and expanded_origin is not None
@@ -731,15 +881,26 @@ def _build_delaunay_classification_index(
             work_xy = np.asarray(expanded_xy, dtype=float)
             origin_local = list(expanded_origin)
             work_tri = expanded_tri
+            if top_positions_3d is not None:
+                _, _, work_3d = _expand_top_layer_ab_images(
+                    top_xy,
+                    cell=cell,
+                    pbc=pbc,
+                    top_positions_3d=np.asarray(top_positions_3d, dtype=float),
+                )
         else:
-            exp_xy, exp_origin, _ = _expand_top_layer_ab_images(
-                top_xy, cell=cell, pbc=pbc
+            exp_xy, exp_origin, exp_3d = _expand_top_layer_ab_images(
+                top_xy,
+                cell=cell,
+                pbc=pbc,
+                top_positions_3d=work_3d,
             )
             exp_tri = try_delaunay(exp_xy, delaunay_cls=Delaunay)
             if exp_tri is not None:
                 work_xy = exp_xy
                 origin_local = exp_origin
                 work_tri = exp_tri
+                work_3d = exp_3d
 
     for wi in range(len(work_xy)):
         cand_xy.append(work_xy[wi])
@@ -750,7 +911,10 @@ def _build_delaunay_classification_index(
         # Shared candidate extraction with the topology generator (same dedup
         # keys and ordering); 2D points need no height offset.
         for kind, ids, pt in _iter_unique_simplex_sites(
-            work_tri.simplices, origin_local, work_xy
+            work_tri.simplices,
+            origin_local,
+            work_xy,
+            points_3d=work_3d,
         ):
             cand_xy.append(pt)
             cand_types.append(kind)

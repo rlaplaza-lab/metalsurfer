@@ -1,5 +1,7 @@
 """Surrogate training, uncertainty-aware prediction, and acquisition scoring for BO."""
 
+from ..regression import _PoseMetricScaler as _PoseMetricScaler
+from ..regression import clamp_tree_min_samples_leaf
 from .acquisition import (
     build_spec_features_geometry_aware,
     ei_scores,
@@ -46,6 +48,7 @@ __all__ = [
     "build_cumulative_refit_surrogate",
     "build_spec_features_geometry_aware",
     "build_transfer_surrogate",
+    "clamp_tree_min_samples_leaf",
     "cumulative_refit_training_set",
     "ei_scores",
     "lcb_scores",

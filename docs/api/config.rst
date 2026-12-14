@@ -87,8 +87,9 @@ substrate (:doc:`surface_prep`). See :doc:`../guides/configuration`.
    Controls ASE/MLIP relaxation during :func:`~metalsurfer.surface_prep.prepare_substrate`.
    ``"ionic_only"`` equilibrates substrate ionic positions before campaigns (default);
    ``"none"`` skips prep relaxation (literature slabs, hand-built clusters);
-   ``"cell_only"`` / ``"full"`` allow cell degrees of freedom but require stress
-   (default UMA ``oc25`` does not). See :doc:`../api/surface_prep`.
+   ``"cell_only"`` / ``"full"`` allow cell degrees of freedom (masking out-of-plane
+   vacuum/shear components on 2D slabs, and rejected on 0D nanoparticles) and
+   require stress (default UMA ``oc25`` does not). See :doc:`../api/surface_prep`.
 
 ``slab_relaxation_optimizer``
    **Type:** ``Literal["lbfgs", "bfgs", "fire"]`` · **Default:** ``"lbfgs"``
@@ -154,8 +155,8 @@ Site detection
    **Type:** ``float | None`` · **Default:** ``None`` (Å)
 
    Maximum distance from framework atoms for an accessible Voronoi site. When
-   ``None``, derived at runtime. Must exceed ``voronoi_probe_radius`` when both are
-   set.
+   ``None``, derived at runtime. Must be finite and positive when set, and must
+   exceed ``voronoi_probe_radius`` when both are set.
 
 ``voronoi_site_enrichment``
     **Type:** ``bool`` · **Default:** ``True``
@@ -548,12 +549,6 @@ Relaxation and MLIP
    Optimizer steps for isolated gas-phase reference molecule calculations used in
    :math:`E_\mathrm{ads} = E_\mathrm{adslab} - E_\mathrm{slab} - E_\mathrm{molecule}`.
 
-``optimize_isolated_sequentially``
-   **Type:** ``bool`` · **Default:** ``False``
-
-   Optimize isolated reference molecules one at a time instead of batched. Reduces
-   peak GPU memory at the cost of throughput.
-
 ``ts_optimizer``
    **Type:** ``Literal["fire", "lbfgs", "bfgs"]`` · **Default:** ``"fire"``
 
@@ -586,23 +581,6 @@ Relaxation and MLIP
 
    Cap on system size used during TorchSim memory-estimation probes. When ``None``,
    Metalsurfer computes a conservative per-call cap from the current workload.
-
-``saturation_autobatcher_reuse``
-   **Type:** ``bool`` · **Default:** ``True``
-
-   In saturation campaigns, reuse a prior step's autobatcher estimate when the slab
-   grows only slightly (avoids repeated probing).
-
-``saturation_autobatcher_reuse_growth_atoms``
-   **Type:** ``int`` · **Default:** ``32``
-
-   Maximum atom-count increase for which saturation reuses a prior autobatcher
-   estimate.
-
-``saturation_autobatcher_reuse_growth_fraction``
-   **Type:** ``float`` · **Default:** ``0.1``
-
-   Maximum fractional atom-count increase for autobatcher reuse in saturation.
 
 Post-relaxation validation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -760,10 +738,14 @@ Used by :func:`~metalsurfer.run_adsorption_bo` and
    **Type:** ``Literal["random_forest", "extra_trees", "gradient_boost", "ridge", "gaussian_process", "ensemble"]`` · **Default:** ``"gradient_boost"``
 
    Surrogate regressor mapping placement geometry features to adsorption energy.
-   ``"gaussian_process"`` does not support sample weights and is incompatible
-   with ``bo.transfer.enabled=True``. Transfer-capable surrogates are
-   ``random_forest``, ``extra_trees``, ``gradient_boost``, ``ridge``, and
-   ``ensemble``.
+   Continuous kernel, linear, residual-NN, and diversity metrics embed unit
+   quaternions via the antipodal-invariant rotation-matrix map
+   :math:`\tfrac{1}{2}\operatorname{vec}(R(q))`, while tree surrogates split
+   directly on the 8-D pose features. ``"gaussian_process"`` does not support
+   sample weights and is incompatible with ``bo.transfer.enabled=True`` (and is
+   automatically omitted from ``"ensemble"`` when sample weights are passed).
+   Transfer-capable surrogates are ``random_forest``, ``extra_trees``,
+   ``gradient_boost``, ``ridge``, and ``ensemble``.
 
 ``bo.n_estimators``
    **Type:** ``int`` · **Default:** ``100``

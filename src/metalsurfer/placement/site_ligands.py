@@ -19,10 +19,11 @@ from ._constants import (
 )
 from ._material import material_aware_pbc
 from .geometry import framework_radii_from_symbols, tangent_basis_from_normal
-from .site_classify import site_env_fingerprint
+from .site_classify import _side_label_from_normal, site_env_fingerprint
 from .site_coords import (
     _periodic_delta,
     _slab_outward_normal,
+    _wrap_cartesian,
     median_nn_or_fallback,
     periodic_accessibility_tree,
     ray_exposure_mask,
@@ -59,6 +60,9 @@ def ligand_local_sites(
     symbols = list(full_slab.get_chemical_symbols())
     cell = np.asarray(full_slab.get_cell(), dtype=float)
     pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
+    periodic = bool(np.any(pbc) and cell_has_volume(cell))
+    if periodic:
+        positions = _wrap_cartesian(positions, cell, pbc)
     lig_idx = np.arange(n_sub, len(full_slab), dtype=int)
     sub_pos = positions[:n_sub]
     median_nn = median_nn_or_fallback(
@@ -73,7 +77,9 @@ def ligand_local_sites(
     if cell_has_volume(cell):
         margin = max(margin, float(np.max(np.linalg.norm(cell, axis=1))))
     sub_tree = periodic_accessibility_tree(sub_pos, cell, pbc, margin)
-    _, nearest_hits = sub_tree.query(positions[lig_idx], k=1)
+    _, nearest_hits = sub_tree.query(
+        np.asarray(positions[lig_idx], dtype=np.float64).reshape(-1, 3), k=1
+    )
     nearest_j = np.asarray(nearest_hits, dtype=int).ravel() % n_sub
     fallback = (
         _slab_outward_normal(sub_pos, cell)
@@ -117,6 +123,7 @@ def ligand_local_sites(
                 material_type,
                 _LIGAND_ATOP_SOURCE,
                 "atop",
+                cell=cell,
             )
         )
         neighbor_hits = sub_tree.query_ball_point(atom_pos, r=max_bond)
@@ -130,17 +137,21 @@ def ligand_local_sites(
             dist = float(np.linalg.norm(delta))
             if dist < min_bond or dist > max_bond:
                 continue
-            mid = sub_pos[int(j)] + 0.5 * delta
+            mid = atom_pos - 0.5 * delta
+            if periodic:
+                mid = _wrap_cartesian(mid.reshape(1, 3), cell, pbc)[0]
+            half_dist = 0.5 * dist
             sites.append(
                 _make_ligand_site(
                     mid,
                     normal,
                     (int(ai), int(j)),
-                    (dist, dist),
+                    (half_dist, half_dist),
                     symbols,
                     material_type,
                     _LIGAND_BRIDGE_SOURCE,
                     "bridge",
+                    cell=cell,
                 )
             )
     return sites
@@ -155,8 +166,11 @@ def _make_ligand_site(
     material_type: str,
     source: str,
     site_type: str,
+    *,
+    cell: np.ndarray,
 ) -> Site:
     n_hat = _unit(normal, np.array([0.0, 0.0, 1.0]))
+    side = _side_label_from_normal(n_hat, material_type=material_type, cell=cell)
     return Site(
         xyz=np.asarray(xyz, dtype=float),
         normal=n_hat,
@@ -164,7 +178,9 @@ def _make_ligand_site(
         slab_indices=support,
         material_type=material_type,
         site_source=source,
-        env_fingerprint=site_env_fingerprint(support, symbols, distances),
+        env_fingerprint=site_env_fingerprint(
+            support, symbols, distances, side_label=side
+        ),
         tangent_basis=tangent_basis_from_normal(n_hat),
     )
 

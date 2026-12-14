@@ -13,6 +13,36 @@ SATURATION_DETAILS_CSV = "saturation_details.csv"
 SATURATION_PLACEMENTS_DETAILED_CSV = "saturation_placements_detailed.csv"
 
 
+def validate_safe_path_label(value: str, *, field_name: str = "label") -> str:
+    """Validate that *value* is a single safe path component with no traversal.
+
+    Parameters
+    ----------
+    value
+        Identifier used in a directory or file name (e.g. ``surface_type`` or
+        ``molecule_name``).
+    field_name
+        Label used in error messages.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    cleaned = value.strip()
+    if (
+        "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or "\r" in cleaned
+        or "\n" in cleaned
+        or ".." in cleaned
+        or cleaned == "."
+    ):
+        raise ValueError(
+            f"{field_name} must not contain path separators, control characters, "
+            f"or '..' traversal tokens; got {value!r}"
+        )
+    return cleaned
+
+
 def results_dir_or_manual(surface_type: str | None) -> Path:
     """Return ``results_{surface_type}``, or ``results_manual`` when unset."""
     return results_dir_for(surface_type or "manual")
@@ -26,32 +56,38 @@ def results_dir_for(surface_type: str) -> Path:
     surface_type
         Campaign surface type label.
     """
-    return Path(f"results_{surface_type}")
+    safe = validate_safe_path_label(surface_type, field_name="surface_type")
+    return Path(f"results_{safe}")
 
 
 def molecule_all_xyz_dir(results_dir: Path | str, molecule_name: str) -> Path:
     """Directory for full-slab XYZ of all placements of *molecule_name*."""
-    return Path(results_dir) / "xyz_structures" / f"{molecule_name}_all"
+    safe = validate_safe_path_label(molecule_name, field_name="molecule_name")
+    return Path(results_dir) / "xyz_structures" / f"{safe}_all"
 
 
 def molecule_adsorbate_only_dir(results_dir: Path | str, molecule_name: str) -> Path:
     """Directory for adsorbate-only XYZ of all placements of *molecule_name*."""
-    return Path(results_dir) / "xyz_structures" / f"{molecule_name}_adsorbate_only"
+    safe = validate_safe_path_label(molecule_name, field_name="molecule_name")
+    return Path(results_dir) / "xyz_structures" / f"{safe}_adsorbate_only"
 
 
 def molecule_all_vasp_dir(results_dir: Path | str, molecule_name: str) -> Path:
     """Directory for VASP inputs of all placements of *molecule_name*."""
-    return Path(results_dir) / "vasp_inputs" / f"{molecule_name}_all"
+    safe = validate_safe_path_label(molecule_name, field_name="molecule_name")
+    return Path(results_dir) / "vasp_inputs" / f"{safe}_all"
 
 
 def saturation_xyz_dir(results_dir: Path | str, label: str) -> Path:
     """Directory for saturation XYZ under *label* (molecule or combo)."""
-    return Path(results_dir) / "xyz_structures" / f"{label}_saturation"
+    safe = validate_safe_path_label(label, field_name="saturation_label")
+    return Path(results_dir) / "xyz_structures" / f"{safe}_saturation"
 
 
 def saturation_vasp_dir(results_dir: Path | str, label: str) -> Path:
     """Directory for saturation VASP inputs under *label* (molecule or combo)."""
-    return Path(results_dir) / "vasp_inputs" / f"{label}_saturation"
+    safe = validate_safe_path_label(label, field_name="saturation_label")
+    return Path(results_dir) / "vasp_inputs" / f"{safe}_saturation"
 
 
 def conformer_xyz_name(pid: int) -> str:

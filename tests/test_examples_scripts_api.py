@@ -110,8 +110,11 @@ class _Scope:
         for alias in node.names:
             if not _is_metalsurfer_module(alias.name):
                 continue
-            local = alias.asname or alias.name.split(".")[-1]
-            self.modules[local] = alias.name
+            if alias.asname is not None:
+                self.modules[alias.asname] = alias.name
+            else:
+                root = alias.name.split(".")[0]
+                self.modules[root] = root
 
 
 class _NotLiteral(Exception):

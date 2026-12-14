@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Literal
 
 import numpy as np
 from scipy.spatial import KDTree
 
-from .._geom_pbc import mic_point_distance, slab_outward_normal
+from .._geom_pbc import slab_outward_normal
 from .._utils import cell_has_volume
 from ._constants import (
     _ATOP_INJECTION_HEIGHT_FACTOR,
@@ -17,6 +17,7 @@ from ._constants import (
 )
 from .site_coords import (
     _cart_to_frac,
+    _pbc_pair_min_distances,
     _periodic_axis_count,
     _periodic_image_offsets,
     _wrap_fractional,
@@ -31,6 +32,12 @@ def _require_side_policy(side_policy: str) -> None:
         raise ValueError(f"Unknown side_policy {side_policy!r}")
 
 
+def should_keep_opposing_normals(pbc: np.ndarray, side_policy: SidePolicy) -> bool:
+    """Keep opposing normals on 3D porous frameworks or two-sided 2D slabs."""
+    n_periodic = _periodic_axis_count(pbc)
+    return n_periodic == 3 or (n_periodic == 2 and side_policy in ("all", "external"))
+
+
 @dataclass(frozen=True)
 class CandidateSite:
     """Internal wall-near candidate before shared Site construction."""
@@ -42,6 +49,7 @@ class CandidateSite:
     support_distances: tuple[float, ...]
     normal: np.ndarray
     score: float
+    probe_position: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -93,18 +101,22 @@ def _side_policy_mask(
     n = len(normals)
     if n == 0:
         return np.ones(0, dtype=bool)
-    keep = np.ones(n, dtype=bool)
+    normal_arr = np.asarray(normals, dtype=float).reshape(n, 3)
+    norms = np.linalg.norm(normal_arr, axis=1)
+    valid_normals = norms > _VECTOR_NORM_EPS
+    unit_normals = np.zeros_like(normal_arr)
+    unit_normals[valid_normals] = normal_arr[valid_normals] / norms[valid_normals, None]
+    keep = valid_normals.copy()
     n_periodic = _periodic_axis_count(pbc)
 
     if n_periodic == 2 and cell_has_volume(cell):
         if positions is None:
             raise ValueError("slab side_policy requires framework positions")
+        if side_policy == "external":
+            return keep
         n_hat = slab_outward_normal(positions, cell)
-        normal_arr = np.asarray(normals, dtype=float)
-        norms = np.linalg.norm(normal_arr, axis=1)
         dots = np.zeros(n, dtype=float)
-        valid_normals = norms > _VECTOR_NORM_EPS
-        dots[valid_normals] = np.einsum("ij,j->i", normal_arr[valid_normals], n_hat)
+        dots[valid_normals] = np.einsum("ij,j->i", unit_normals[valid_normals], n_hat)
         tol = float(dot_min) - _VECTOR_NORM_EPS
         if side_policy == "positive":
             keep &= dots >= tol
@@ -115,23 +127,12 @@ def _side_policy_mask(
     elif n_periodic == 0 and vertices is not None and positions is not None:
         com = np.mean(np.asarray(positions, dtype=float), axis=0)
         outward = np.asarray(vertices, dtype=float) - com
-        norms = np.linalg.norm(outward, axis=1)
-        valid = norms > _VECTOR_NORM_EPS
+        out_norms = np.linalg.norm(outward, axis=1)
+        valid = out_norms > _VECTOR_NORM_EPS
         uhat = np.zeros_like(outward)
-        uhat[valid] = outward[valid] / norms[valid, None]
-        keep &= np.einsum("ij,ij->i", normals, uhat) >= -_VECTOR_NORM_EPS
+        uhat[valid] = outward[valid] / out_norms[valid, None]
+        keep &= np.einsum("ij,ij->i", unit_normals, uhat) >= -_VECTOR_NORM_EPS
     return keep
-
-
-def _pair_within_radius(
-    a: np.ndarray,
-    b: np.ndarray,
-    radius: float,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-) -> bool:
-    """Return True if *a* and *b* are within *radius* under triclinic-safe MIC."""
-    return mic_point_distance(a, b, cell, pbc) <= float(radius) + _DISTANCE_ZERO_EPS
 
 
 def _nms_rank_order(
@@ -210,44 +211,25 @@ def _nms(
             normals_arr[i], normals_arr[j]
         )
 
-    if offsets is None:
-        neighbors: list[list[int]] = [[] for _ in range(len(vertices))]
-        for i, j in KDTree(vertices).query_pairs(r=max_r):
-            ii, jj = int(i), int(j)
-            r_ij = float(min(float(radii[ii]), float(radii[jj])))
-            if _pair_within_radius(vertices[ii], vertices[jj], r_ij, cell, pbc):
-                neighbors[ii].append(jj)
-                neighbors[jj].append(ii)
-        for i in _nms_rank_order(vertices, scores, cell, pbc):
-            ii = int(i)
-            if suppressed[ii]:
-                continue
-            accepted.append(ii)
-            for j in neighbors[ii]:
-                if _may_suppress(ii, j):
-                    suppressed[j] = True
-    else:
-        n = len(vertices)
-        expanded = np.vstack([vertices + off for off in offsets])
-        tree = KDTree(expanded)
-
-        def query_ball(pt: np.ndarray, r: float) -> list[int]:
-            return list({int(h) % n for h in tree.query_ball_point(pt, r=float(r))})
-
-        for i in _nms_rank_order(vertices, scores, cell, pbc):
-            ii = int(i)
-            if suppressed[ii]:
-                continue
-            accepted.append(ii)
-            r_i = float(radii[ii])
-            for j in query_ball(vertices[ii], max_r):
-                if j == ii or suppressed[j]:
-                    continue
-                r_ij = float(min(r_i, float(radii[j])))
-                if _pair_within_radius(
-                    vertices[ii], vertices[j], r_ij, cell, pbc
-                ) and _may_suppress(ii, j):
-                    suppressed[j] = True
+    neighbors: list[list[int]] = [[] for _ in range(len(vertices))]
+    pair_dists = _pbc_pair_min_distances(
+        vertices,
+        max_r + _DISTANCE_ZERO_EPS,
+        image_offsets=offsets,
+    )
+    for (ii, jj), dist in pair_dists.items():
+        r_ij = float(min(float(radii[ii]), float(radii[jj])))
+        if dist <= r_ij + _DISTANCE_ZERO_EPS:
+            neighbors[ii].append(jj)
+            neighbors[jj].append(ii)
+    for i in _nms_rank_order(vertices, scores, cell, pbc):
+        ii = int(i)
+        if suppressed[ii]:
+            continue
+        accepted.append(ii)
+        for j in neighbors[ii]:
+            if _may_suppress(ii, j):
+                suppressed[j] = True
 
     idx = np.asarray(accepted, dtype=int)
     return vertices[idx], nn[idx], idx
@@ -288,6 +270,22 @@ def _merge_by_radius(
     return [candidates[int(i)] for i in kept_idx]
 
 
+def _candidate_rank_key(
+    c: CandidateSite,
+) -> tuple[float, float, float, float, float, float, float]:
+    pos = np.asarray(c.position, dtype=float).reshape(3)
+    nrm = np.asarray(c.normal, dtype=float).reshape(3)
+    return (
+        -float(c.score),
+        round(float(pos[0]), 6),
+        round(float(pos[1]), 6),
+        round(float(pos[2]), 6),
+        -round(float(nrm[2]), 6),
+        -round(float(nrm[1]), 6),
+        -round(float(nrm[0]), 6),
+    )
+
+
 def _best_per_support_key(
     candidates: list[CandidateSite],
     *,
@@ -300,7 +298,7 @@ def _best_per_support_key(
         groups.setdefault(key, []).append(c)
     out: list[CandidateSite] = []
     for group in groups.values():
-        group_sorted = sorted(group, key=lambda c: float(c.score), reverse=True)
+        group_sorted = sorted(group, key=_candidate_rank_key)
         best = group_sorted[0]
         out.append(best)
         if not keep_opposing_normals:
@@ -320,10 +318,8 @@ def wall_near_clearance_window(
     """Map probe / max-site distances onto the element-aware clearance window."""
     n_atoms = len(framework_radii)
     mean_r = float(np.mean(framework_radii)) if n_atoms else 0.0
-    min_clearance = float(probe_radius) - mean_r
-    max_clearance = float(max_site_distance) - mean_r
-    if max_clearance < min_clearance:
-        max_clearance = min_clearance
+    min_clearance = max(0.0, float(probe_radius) - mean_r)
+    max_clearance = max(min_clearance, float(max_site_distance) - mean_r)
     return float(min_clearance), float(max_clearance)
 
 
@@ -369,7 +365,14 @@ def candidates_to_arrays(
     if compute_nn:
         if tree is None:
             raise ValueError("tree is required when compute_nn=True")
-        nn = np.asarray(tree.query(cast(Any, verts), k=1)[0], dtype=float).ravel()
+        probe_pts = np.asarray(
+            [
+                c.probe_position if c.probe_position is not None else c.position
+                for c in candidates
+            ],
+            dtype=np.float64,
+        ).reshape(-1, 3)
+        nn = np.asarray(tree.query(probe_pts, k=1)[0], dtype=float).ravel()
     else:
         nn = np.empty(0, dtype=float)
     return verts, nn, clear, atoms, normals

@@ -29,7 +29,10 @@ def _symop_roundtrip_preserves_structure(
     symprec: float,
 ) -> None:
     """Every spglib symmetry operation is a permutation of atoms (MIC, same species)."""
-    ds = spglib.get_symmetry_dataset((cell, frac, numbers), symprec=symprec)
+    ds = spglib.get_symmetry_dataset(
+        (cell.tolist(), frac.tolist(), numbers.tolist()),
+        symprec=symprec,
+    )
     assert ds is not None
     for R, t in zip(ds.rotations, ds.translations, strict=True):
         Rf = np.asarray(R, dtype=float)
@@ -106,7 +109,10 @@ def _spglib_cell_tuple(
 
 def _assert_op_count_matches_spglib(analyzer: SymmetryAnalyzer, symprec: float) -> None:
     cell, frac, numbers = _spglib_cell_tuple(analyzer)
-    ds = spglib.get_symmetry_dataset((cell, frac, numbers), symprec=symprec)
+    ds = spglib.get_symmetry_dataset(
+        (cell.tolist(), frac.tolist(), numbers.tolist()),
+        symprec=symprec,
+    )
     assert ds is not None
     assert len(analyzer._frac_ops_from_dataset()) == len(ds.rotations)
 
@@ -137,7 +143,7 @@ def test_spglib_symop_roundtrip_bulk_cu():
     atoms = bulk("Cu", "fcc", a=3.6)
     cell = np.asarray(atoms.get_cell(), dtype=float)
     inv = np.linalg.inv(cell)
-    frac = atoms.get_positions() @ inv.T
+    frac = atoms.get_positions() @ inv
     numbers = np.array(atoms.get_atomic_numbers(), dtype=int)
     _symop_roundtrip_preserves_structure(cell, frac, numbers, symprec=1e-4)
 
@@ -203,10 +209,10 @@ def test_cluster_octahedron_oh_operation_count():
 
 
 def test_detect_symmetry_breaking_distorted_cu():
-    """Breaking FCC primitive Cu symmetry is detected."""
-    ref = bulk("Cu", "fcc", a=3.6)
+    """Breaking FCC Cu cubic cell symmetry by displacing one atom is detected."""
+    ref = bulk("Cu", "fcc", a=3.6, cubic=True)
     cur = ref.copy()
-    cur.positions[0] += 0.5
+    cur.positions[0] += np.array([0.3, 0.1, 0.0])
     an = SymmetryAnalyzer(cur, symmetry_tolerance=0.01)
     assert an.detect_symmetry_breaking(ref)
 
@@ -488,11 +494,12 @@ def test_analyze_site_symmetry_keeps_distinct_site_types_separate():
 
     slab = make_slab(nx=2, ny=2)
     an = SymmetryAnalyzer(slab, symmetry_tolerance=0.1)
-    xyz = [1.0, 1.0, 5.0]
+    xyz = np.array([1.0, 1.0, 5.0])
+    normal = np.array([0.0, 0.0, 1.0])
     sites = [
         Site(
             xyz=xyz,
-            normal=[0.0, 0.0, 1.0],
+            normal=normal,
             site_type="atop",
             slab_indices=(0,),
             material_type="slab",
@@ -501,7 +508,7 @@ def test_analyze_site_symmetry_keeps_distinct_site_types_separate():
         ),
         Site(
             xyz=xyz,
-            normal=[0.0, 0.0, 1.0],
+            normal=normal,
             site_type="hollow",
             slab_indices=(0, 1, 2),
             material_type="slab",
@@ -707,7 +714,7 @@ def test_minimum_image_fractional_delta_half_integers(delta, expected):
 
     folded = minimum_image_fractional_delta(
         np.array([delta, 0.0, 0.0]),
-        pbc=(True, True, True),
+        pbc=np.array([True, True, True]),
     )
     assert folded[0] == pytest.approx(expected)
     assert folded[1] == pytest.approx(0.0)
@@ -740,7 +747,7 @@ def test_equivalent_site_reduction_nonorthogonal():
     sites = [
         Site(
             xyz=p,
-            normal=[0.0, 0.0, 1.0],
+            normal=np.array([0.0, 0.0, 1.0]),
             site_type="atop",
             slab_indices=(),
             material_type="slab",
@@ -880,3 +887,89 @@ def test_skewed_cell_orbit_matches_cartesian_mic_not_fractional_fold():
     assert orbits[0].symmetry_multiplicity == 2
     equiv = orbits[0].symmetry_equivalent_sites
     assert equiv is not None and all(len(xyz) == 3 for xyz in equiv)
+
+
+def test_empty_atoms_raises_value_error():
+    """SymmetryAnalyzer rejects empty Atoms objects at construction."""
+    assert spglib.error.OLD_ERROR_HANDLING is False
+    with pytest.raises(ValueError, match="non-empty"):
+        SymmetryAnalyzer(Atoms())
+
+
+def test_kdtree_and_dense_matchers_agree_under_planar_tilted_c_and_unwrapped_frac():
+    """KDTree and dense matchers agree identically under planar=True and tilted c."""
+    # Tilted c-vector has a non-zero in-plane component while a, b lie in xy.
+    cell = np.array(
+        [[8.0, 0.0, 0.0], [0.0, 8.0, 0.0], [2.5, 1.5, 16.0]],
+        dtype=float,
+    )
+    atoms = Atoms("Cu", positions=[[0.0, 0.0, 0.0]], cell=cell, pbc=True)
+    an = SymmetryAnalyzer(atoms, symmetry_tolerance=0.15, mode="periodic")
+
+    rng = np.random.default_rng(123)
+    fillers = rng.uniform(0.15, 0.85, size=(36, 3))
+    fillers[:, 2] = 0.25
+    # Site 0 sits near c-shifted in-plane periodic wrap of site 1 with unwrapped coords > 1.
+    pt0 = np.array([1.004, -0.997, 0.25])
+    pt1 = np.array([0.004, 0.003, 0.254])
+    frac = np.vstack([pt0, pt1, fillers])
+
+    rotation = np.eye(3)
+    translation = np.zeros(3)
+    dense = sorted(an._symop_match_pairs_dense(frac, rotation, translation, True))
+    kdtree = sorted(an._symop_match_pairs_kdtree(frac, rotation, translation, True))
+    assert dense == kdtree
+    assert (0, 1) in kdtree and (1, 0) in kdtree
+
+
+def test_tilted_slab_auto_detects_planar_along_slab_normal():
+    """planar=None projects along a × b rather than reading raw Cartesian z."""
+    tilt = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, 0.8, -0.6],
+            [0.0, 0.6, 0.8],
+        ],
+        dtype=float,
+    )
+    slab = fcc111("Pt", size=(2, 2, 3), a=3.92, vacuum=10.0)
+    slab.set_cell(np.asarray(slab.get_cell(), dtype=float) @ tilt.T)
+    slab.set_positions(slab.get_positions() @ tilt.T)
+
+    an = SymmetryAnalyzer(slab, symmetry_tolerance=0.15)
+    n_hat = an._slab_normal()
+    top_h = float(np.max(slab.get_positions() @ n_hat))
+    top_pts = [
+        p + 2.0 * n_hat
+        for p in slab.get_positions()
+        if abs(float(p @ n_hat) - top_h) < 1e-3
+    ]
+    assert len(top_pts) == 4
+    # Raw Cartesian z varies by > 1 Angstrom across the tilted plane.
+    assert float(np.ptp([p[2] for p in top_pts])) > 1.0
+    sites = [
+        Site(
+            xyz=p,
+            normal=n_hat,
+            site_type="atop",
+            slab_indices=(i,),
+            material_type="slab",
+            site_source="test",
+            env_fingerprint=(("Pt",), (), 0),
+        )
+        for i, p in enumerate(top_pts)
+    ]
+    auto_grouped = an.analyze_site_symmetry(sites, planar=None)
+    explicit_grouped = an.analyze_site_symmetry(sites, planar=True)
+    assert len(auto_grouped) == len(explicit_grouped) == 1
+
+
+def test_detect_symmetry_breaking_invariant_to_rigid_translation():
+    """Rigid translations change symop fractional origins without breaking symmetry."""
+    slab = fcc111("Pt", size=(2, 2, 3), a=3.92, vacuum=10.0)
+    shifted = slab.copy()
+    shifted.positions += np.array([0.37, -0.61, 0.19])
+
+    ref_an = SymmetryAnalyzer(slab, symmetry_tolerance=0.05, mode="periodic")
+    cur_an = SymmetryAnalyzer(shifted, symmetry_tolerance=0.05, mode="periodic")
+    assert not cur_an.detect_symmetry_breaking(slab, reference_analyzer=ref_an)

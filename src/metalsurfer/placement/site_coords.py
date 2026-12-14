@@ -92,6 +92,7 @@ __all__ = [
     # Defined here.
     "_build_periodic_images",
     "_deduplicate_points",
+    "_deduplicate_points_with_mapping",
     "_derive_top_layer_tolerance",
     "_derive_voronoi_distance_window",
     "_keep_mask_from_clusters",
@@ -202,20 +203,23 @@ def _periodic_image_offsets(
     margin: float,
 ) -> list[np.ndarray]:
     """Return enough image offsets to cover a Cartesian margin around the cell."""
-    if not np.any(pbc):
+    pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
+    if not np.any(pbc_arr):
         return [np.zeros(3, dtype=float)]
 
+    n_periodic = int(np.count_nonzero(pbc_arr))
+    max_n_img = 8 if n_periodic >= 3 else (16 if n_periodic == 2 else 64)
     spacings = _reciprocal_plane_spacings(cell)
+    eff_margin = max(0.0, float(margin)) if np.isfinite(margin) else 0.0
     ranges: list[list[int]] = []
     for dim in range(3):
-        if bool(pbc[dim]):
+        if bool(pbc_arr[dim]):
             spacing = float(spacings[dim])
             if not np.isfinite(spacing) or spacing <= 0.0:
                 n_img = 1
             else:
-                n_img = max(
-                    1, int(np.ceil((margin + _VORONOI_DEDUP_TOLERANCE) / spacing))
-                )
+                raw_n = int(np.ceil((eff_margin + _VORONOI_DEDUP_TOLERANCE) / spacing))
+                n_img = min(max(1, raw_n), max_n_img)
             ranges.append(list(range(-n_img, n_img + 1)))
         else:
             ranges.append([0])
@@ -252,33 +256,49 @@ def mic_nn_distances(
     """Nearest-neighbour distance per point under the minimum image convention.
 
     Unresolved points carry ``inf`` rather than raising so callers can apply
-    their own fallback. Fewer than two points return an empty array.
+    their own fallback. Fewer than two non-periodic points return an empty array.
     """
     pts = np.asarray(points, dtype=float).reshape(-1, 3)
     n = len(pts)
-    if n < 2:
+    pbc_arr = (
+        np.zeros(3, dtype=bool)
+        if pbc is None
+        else np.asarray(pbc, dtype=bool).reshape(3)
+    )
+    has_pbc = (
+        cell is not None
+        and bool(np.any(pbc_arr))
+        and cell_has_volume(np.asarray(cell, dtype=float))
+    )
+    if n == 0 or (n < 2 and not has_pbc):
         return np.empty(0, dtype=float)
 
-    pbc_arr = np.zeros(3, dtype=bool) if pbc is None else np.asarray(pbc, dtype=bool)
-    if cell is None:
+    if not has_pbc or cell is None:
         offsets = [np.zeros(3, dtype=float)]
     else:
         cell_arr = np.asarray(cell, dtype=float)
+        pts = _wrap_cartesian(pts, cell_arr, pbc_arr)
         if margin is None:
-            margin = (
-                float(np.max(np.linalg.norm(cell_arr[pbc_arr], axis=1)))
-                if np.any(pbc_arr)
-                else 0.0
-            )
+            margin = float(np.max(np.linalg.norm(cell_arr[pbc_arr], axis=1)))
         offsets = _periodic_image_offsets(cell_arr, pbc_arr, float(margin))
+    zero_off_idx = next(
+        (idx for idx, off in enumerate(offsets) if float(np.dot(off, off)) <= 1e-24),
+        0,
+    )
     ext = np.vstack([pts + off for off in offsets])
     tree = KDTree(ext)
     k = min(len(ext), len(offsets) + 1)
-    dists, idxs = tree.query(pts, k=k)
+    dists_raw, idxs_raw = tree.query(
+        np.asarray(pts, dtype=np.float64).reshape(-1, 3), k=k
+    )
     # ``query`` drops the k axis for k == 1; keep (n, k) so the self-pair is masked.
-    dists = np.asarray(dists, dtype=float).reshape(n, -1)
-    idxs = np.asarray(idxs).reshape(n, -1)
-    valid = (idxs % n) != np.arange(n)[:, None]
+    dists = np.asarray(dists_raw, dtype=float).reshape(n, -1)
+    idxs = np.asarray(idxs_raw, dtype=int).reshape(n, -1)
+    if n == 1:
+        self_ext_idx = zero_off_idx * n + np.arange(n, dtype=int)[:, None]
+        valid = idxs != self_ext_idx
+    else:
+        valid = (idxs % n) != np.arange(n, dtype=int)[:, None]
     return np.where(valid, dists, np.inf).min(axis=1)
 
 
@@ -298,7 +318,7 @@ def median_nn_or_fallback(
         return float(np.median(nn_dists))
     if (
         reference_positions is not None
-        and len(reference_positions) >= 2
+        and len(reference_positions) >= 1
         and cell is not None
         and pbc is not None
     ):
@@ -326,10 +346,14 @@ def periodic_accessibility_tree(
     The image margin covers ``max_distance`` so boundary candidates that would
     pass the accessibility window are still found.
     """
-    if not np.any(pbc) or not cell_has_volume(cell):
-        return KDTree(positions)
+    pos = np.asarray(positions, dtype=float)
+    cell_arr = np.asarray(cell, dtype=float)
+    pbc_arr = np.asarray(pbc, dtype=bool)
+    if not np.any(pbc_arr) or not cell_has_volume(cell_arr) or len(pos) == 0:
+        return KDTree(pos)
+    wrapped = _wrap_cartesian(pos, cell_arr, pbc_arr)
     margin = float(max_distance) + _VORONOI_DEDUP_TOLERANCE
-    return KDTree(_build_periodic_images(positions, cell, pbc, margin=margin))
+    return KDTree(_build_periodic_images(wrapped, cell_arr, pbc_arr, margin=margin))
 
 
 # ---------------------------------------------------------------------------
@@ -406,6 +430,38 @@ def _keep_mask_from_clusters(n: int, pairs: set[tuple[int, int]]) -> np.ndarray:
     return keep
 
 
+def _deduplicate_points_with_mapping(
+    points: np.ndarray,
+    tolerance: float,
+    *,
+    cell: np.ndarray | None = None,
+    pbc: np.ndarray | None = None,
+    image_offsets: list[np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(keep_mask, point_to_kept_index)`` from periodic union-find dedup."""
+    pts = np.asarray(points, dtype=float)
+    n = len(pts)
+    if n == 0:
+        return np.ones(0, dtype=bool), np.empty(0, dtype=int)
+
+    offsets = image_offsets
+    if offsets is None and cell is not None and pbc is not None and np.any(pbc):
+        offsets = _periodic_image_offsets(
+            np.asarray(cell, dtype=float), np.asarray(pbc, dtype=bool), tolerance
+        )
+    merge_set = _pbc_merge_pair_set(pts, tolerance, image_offsets=offsets)
+    components = _union_find_cluster(n, list(merge_set))
+    keep = np.zeros(n, dtype=bool)
+    rep_of = np.empty(n, dtype=int)
+    for comp in components:
+        rep = min(comp)
+        keep[rep] = True
+        for member in comp:
+            rep_of[member] = rep
+    compact_for_rep = np.cumsum(keep) - 1
+    return keep, compact_for_rep[rep_of]
+
+
 def _deduplicate_points(
     points: np.ndarray,
     tolerance: float,
@@ -420,18 +476,14 @@ def _deduplicate_points(
     boundary are also merged. Pass *image_offsets* to reuse a precomputed
     offset list for the same ``(cell, pbc, tolerance)`` margin.
     """
-    pts = np.asarray(points, dtype=float)
-    n = len(pts)
-    if n == 0:
-        return np.ones(0, dtype=bool)
-
-    offsets = image_offsets
-    if offsets is None and cell is not None and pbc is not None and np.any(pbc):
-        offsets = _periodic_image_offsets(
-            np.asarray(cell, dtype=float), np.asarray(pbc, dtype=bool), tolerance
-        )
-    merge_set = _pbc_merge_pair_set(pts, tolerance, image_offsets=offsets)
-    return _keep_mask_from_clusters(n, merge_set)
+    keep, _ = _deduplicate_points_with_mapping(
+        points,
+        tolerance,
+        cell=cell,
+        pbc=pbc,
+        image_offsets=image_offsets,
+    )
+    return keep
 
 
 def _wrapped_slab_fractional(points: np.ndarray, cell: np.ndarray) -> np.ndarray:
@@ -442,7 +494,7 @@ def _wrapped_slab_fractional(points: np.ndarray, cell: np.ndarray) -> np.ndarray
 def mic_support_positions(
     vertex: np.ndarray,
     positions: np.ndarray,
-    support: np.ndarray | list[int] | tuple[int, ...],
+    support: Sequence[int] | np.ndarray,
     cell: np.ndarray | None = None,
     pbc: Sequence[bool] | np.ndarray | None = None,
 ) -> np.ndarray:
@@ -672,8 +724,17 @@ def clearance_monotonic_mask(
     clearance matrices through it.
     """
     clear_arr = np.asarray(clear, dtype=float)
-    diffs = clear_arr[:, 1:] - clear_arr[:, :-1]
-    return np.all(diffs >= -float(tolerance), axis=1)
+    if clear_arr.ndim != 2 or clear_arr.shape[1] <= 1:
+        if clear_arr.ndim == 2:
+            return np.all(~np.isnan(clear_arr), axis=1)
+        return np.ones(len(clear_arr), dtype=bool)
+    prev = clear_arr[:, :-1]
+    curr = clear_arr[:, 1:]
+    with np.errstate(invalid="ignore"):
+        diffs = curr - prev
+    step_ok = (diffs >= -float(tolerance)) | (np.isposinf(curr) & np.isposinf(prev))
+    step_ok &= ~np.isnan(curr) & ~np.isnan(prev)
+    return np.all(step_ok, axis=1)
 
 
 def ray_exposure_mask(
@@ -705,20 +766,30 @@ def ray_exposure_mask(
         return np.ones(n, dtype=bool)
     n_steps_i = int(n_steps)
     steps = np.arange(0, n_steps_i + 1, dtype=float)
-    pts = (
-        origins_arr[:, None, :]
-        + steps[None, :, None] * float(step) * normals_arr[:, None, :]
+    max_pairs = 262_144
+    denom = max(1, (n_steps_i + 1) * len(framework_arr))
+    chunk_size = max(1, max_pairs // denom)
+    clear = np.empty((n, n_steps_i + 1), dtype=float)
+    excluded = (
+        None
+        if exclude_indices is None
+        else np.asarray(exclude_indices, dtype=int).reshape(n)
     )
-    delta = _periodic_delta(
-        pts[:, :, None, :] - framework_arr[None, None, :, :], cell, pbc
-    )
-    dist = np.linalg.norm(delta, axis=-1) - radii_arr.reshape(1, 1, -1)
-    if exclude_indices is not None:
-        excluded = np.asarray(exclude_indices, dtype=int).reshape(n)
-        for i, ex in enumerate(excluded):
-            if 0 <= int(ex) < dist.shape[-1]:
-                dist[i, :, int(ex)] = np.inf
-    clear = np.min(dist, axis=-1)
+    for start in range(0, n, chunk_size):
+        stop = min(start + chunk_size, n)
+        pts = (
+            origins_arr[start:stop, None, :]
+            + steps[None, :, None] * float(step) * normals_arr[start:stop, None, :]
+        )
+        delta = _periodic_delta(
+            pts[:, :, None, :] - framework_arr[None, None, :, :], cell, pbc
+        )
+        dist = np.linalg.norm(delta, axis=-1) - radii_arr.reshape(1, 1, -1)
+        if excluded is not None:
+            for local_i, ex in enumerate(excluded[start:stop]):
+                if 0 <= int(ex) < dist.shape[-1]:
+                    dist[local_i, :, int(ex)] = np.inf
+        clear[start:stop] = np.min(dist, axis=-1)
     return clearance_monotonic_mask(clear, tolerance=tolerance)
 
 
@@ -810,9 +881,10 @@ def exposed_lower_band_indices(
                 pbc=pbc,
             )[0]
         )
+    higher_indices = np.concatenate([primary, cand])
     shadow = shadowed_by_higher_mask(
         cand,
-        primary,
+        higher_indices,
         pos,
         n_hat,
         float(median_nn),

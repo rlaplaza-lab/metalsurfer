@@ -15,7 +15,7 @@ free-volume / pore-centre enumeration (Voronoi).
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
@@ -27,7 +27,6 @@ from ._constants import (
     _ADAPTIVE_GRID_EXPOSURE_N_STEPS,
     _ROLLING_PROBE_ATOP_SAMPLES,
     _ROLLING_PROBE_BRIDGE_SAMPLES,
-    _ROLLING_PROBE_BURY_CN,
     _ROLLING_PROBE_CLASH_TOL,
     _ROLLING_PROBE_MIN_CLEARANCE_FLOOR_ANG,
     _ROLLING_PROBE_NEIGHBOR_K,
@@ -37,6 +36,7 @@ from ._constants import (
 )
 from ._parallel import DEFAULT_N_JOBS, parallel_map
 from .site_adaptive_grid import (
+    _batch_clearances,
     _candidate_geometry_score,
     _exposure_mask,
     _image_shift_for_index,
@@ -46,7 +46,6 @@ from .site_adaptive_grid import (
 )
 from .site_coords import (
     _is_3d_pbc,
-    _minimum_image_cartesian_delta,
     _periodic_axis_count,
     _wrap_cartesian,
     project_anchor_to_support_plane,
@@ -61,6 +60,7 @@ from .site_wall_near_common import (
     _side_policy_mask,
     candidates_to_arrays,
     shell_target_clearance,
+    should_keep_opposing_normals,
 )
 
 _SOURCE_HINT = "rolling_probe"
@@ -203,14 +203,16 @@ def _clash_free(
     skin: float,
     *,
     ignore_image_indices: Sequence[int] | None = None,
+    per_point_ignore: Sequence[Sequence[int]] | None = None,
 ) -> np.ndarray:
     """Return True where no non-support atom is closer than ``R_k + skin``."""
-    if len(points) == 0:
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if len(pts) == 0:
         return np.ones(0, dtype=bool)
     k = min(max(4, _ROLLING_PROBE_NEIGHBOR_K), len(np.asarray(tree.data)))
-    dists, idxs = tree.query(points, k=k)
-    dists = np.atleast_2d(np.asarray(dists, dtype=float))
-    idxs = np.atleast_2d(np.asarray(idxs, dtype=int))
+    dists_raw, idxs_raw = tree.query(pts, k=k)
+    dists = np.asarray(dists_raw, dtype=float).reshape(len(pts), -1)
+    idxs = np.asarray(idxs_raw, dtype=int).reshape(len(pts), -1)
     atom_idx = idxs % n_atoms
     thresholds = (
         framework_radii[atom_idx] + float(skin) - float(_ROLLING_PROBE_CLASH_TOL)
@@ -219,6 +221,10 @@ def _clash_free(
     if ignore_image_indices:
         ignore = np.asarray(list(ignore_image_indices), dtype=int)
         clashing = clashing & ~np.isin(idxs, ignore)
+    if per_point_ignore is not None:
+        for row_i, row_ignore in enumerate(per_point_ignore):
+            for ign in row_ignore:
+                clashing[row_i] &= idxs[row_i] != int(ign)
     return ~np.any(clashing, axis=1)
 
 
@@ -236,48 +242,37 @@ def _atom_contacts(
     tree_data = np.asarray(tree.data, dtype=float)
     pos_i = np.asarray(positions[atom_i], dtype=float)
     r_i = float(framework_radii[atom_i]) + float(skin)
-    k = min(_ROLLING_PROBE_NEIGHBOR_K + 1, len(tree_data))
-    dists, idxs = tree.query(pos_i.reshape(1, 3), k=k)
-    dists = np.atleast_1d(np.asarray(dists, dtype=float).ravel())
-    idxs = np.atleast_1d(np.asarray(idxs, dtype=int).ravel())
-    keep_nb: list[tuple[float, int, int]] = []
+    max_r = float(np.max(framework_radii)) if len(framework_radii) else 0.0
+    ball_radius = float(framework_radii[atom_i]) + max_r + 2.0 * float(skin) + 1e-6
+    ball_hits = tree.query_ball_point(pos_i, r=ball_radius)
+
     self_imgs: set[int] = set()
-    for d, img in zip(dists, idxs, strict=True):
-        base = int(img) % n_atoms
-        if base == atom_i and float(d) < 1e-6:
-            self_imgs.add(int(img))
+    nbrs_raw: list[tuple[float, int, int, np.ndarray]] = []
+    for img in ball_hits:
+        img_n = int(img)
+        base = img_n % n_atoms
+        img_pos = np.asarray(tree_data[img_n], dtype=float)
+        d = float(np.linalg.norm(img_pos - pos_i))
+        if base == atom_i and d < 1e-6:
+            self_imgs.add(img_n)
             continue
-        keep_nb.append((float(d), int(img), base))
-    self_img = next(iter(self_imgs)) if self_imgs else atom_i
+        cutoff = float(framework_radii[atom_i] + framework_radii[base] + 2.0 * skin)
+        if d <= cutoff + 1e-6:
+            nbrs_raw.append((d, img_n, base, img_pos.copy()))
+    nbrs_raw.sort(key=lambda item: (item[0], item[2], item[1]))
+    self_img = min(self_imgs) if self_imgs else atom_i
+    self_ignore = tuple(sorted(self_imgs)) if self_imgs else (self_img,)
+    nbrs = [(img_n, base_n, img_pos) for _d, img_n, base_n, img_pos in nbrs_raw]
+
+    cand_chunks: list[np.ndarray] = []
+    cand_supports: list[tuple[int, ...]] = []
+    cand_ignores: list[tuple[int, ...]] = []
 
     atop_pts = pos_i + r_i * atop_dirs
-    atop_ok = _clash_free(
-        atop_pts,
-        tree,
-        framework_radii,
-        n_atoms,
-        skin,
-        ignore_image_indices=list(self_imgs),
-    )
-    collected: list[_Contact] = []
-    if np.any(atop_ok):
-        for pt in atop_pts[atop_ok]:
-            collected.append(_Contact(position=pt.copy(), support_images=(self_img,)))
-
-    nbrs: list[tuple[int, int, np.ndarray]] = []
-    for dist_i, img_i, base_i in keep_nb:
-        dist_f = float(dist_i)
-        img_n = int(img_i)
-        base_n = int(base_i)
-        cutoff = float(framework_radii[atom_i] + framework_radii[base_n] + 2.0 * skin)
-        if dist_f > cutoff + 1e-6:
-            continue
-        nbrs.append((img_n, base_n, np.asarray(tree_data[img_n], dtype=float).copy()))
-
-    # Skip pair/triplet work only when nothing is exposed, CN is high, and
-    # there are no contact-range neighbours (true bulk).
-    if not collected and len(keep_nb) >= _ROLLING_PROBE_BURY_CN and not nbrs:
-        return []
+    if len(atop_pts) > 0:
+        cand_chunks.append(atop_pts)
+        cand_supports.extend([(self_img,)] * len(atop_pts))
+        cand_ignores.extend([self_ignore] * len(atop_pts))
 
     for img_j, base_j, pos_j in nbrs:
         if base_j < atom_i:
@@ -288,19 +283,10 @@ def _atom_contacts(
         )
         if len(samples) == 0:
             continue
-        ignore = list(self_imgs) + [img_j]
-        ok = _clash_free(
-            samples,
-            tree,
-            framework_radii,
-            n_atoms,
-            skin,
-            ignore_image_indices=ignore,
-        )
-        for pt in samples[ok]:
-            collected.append(
-                _Contact(position=pt.copy(), support_images=(self_img, img_j))
-            )
+        pair_ignore = self_ignore + (img_j,)
+        cand_chunks.append(samples)
+        cand_supports.extend([(self_img, img_j)] * len(samples))
+        cand_ignores.extend([pair_ignore] * len(samples))
 
     for a in range(len(nbrs)):
         img_j, base_j, pos_j = nbrs[a]
@@ -322,24 +308,26 @@ def _atom_contacts(
             if not sols:
                 continue
             pts = np.asarray(sols, dtype=float)
-            ignore = list(self_imgs) + [img_j, img_k]
-            ok = _clash_free(
-                pts,
-                tree,
-                framework_radii,
-                n_atoms,
-                skin,
-                ignore_image_indices=ignore,
-            )
-            for pt in pts[ok]:
-                collected.append(
-                    _Contact(
-                        position=pt.copy(),
-                        support_images=(self_img, img_j, img_k),
-                    )
-                )
+            trip_ignore = self_ignore + (img_j, img_k)
+            cand_chunks.append(pts)
+            cand_supports.extend([(self_img, img_j, img_k)] * len(pts))
+            cand_ignores.extend([trip_ignore] * len(pts))
 
-    return collected
+    if not cand_chunks:
+        return []
+    all_pts = np.vstack(cand_chunks)
+    ok = _clash_free(
+        all_pts,
+        tree,
+        framework_radii,
+        n_atoms,
+        skin,
+        per_point_ignore=cand_ignores,
+    )
+    return [
+        _Contact(position=all_pts[idx].copy(), support_images=cand_supports[idx])
+        for idx in np.flatnonzero(ok)
+    ]
 
 
 def _contacts_to_candidates(
@@ -366,17 +354,31 @@ def _contacts_to_candidates(
         tuple[tuple[int, ...], tuple[tuple[int, int, int], ...], tuple[float, ...]]
     ] = set()
     for contact in contacts:
-        vert = _wrap_cartesian(
-            np.asarray(contact.position, dtype=float).reshape(1, 3),
-            cell,
-            pbc,
-            inv_cell=cell_inv,
-        )[0]
+        raw_vert = np.asarray(contact.position, dtype=float).reshape(3)
+        vert = (
+            _wrap_cartesian(
+                raw_vert.reshape(1, 3),
+                cell,
+                pbc,
+                inv_cell=cell_inv,
+            )[0]
+            if periodic
+            else raw_vert.copy()
+        )
+        if periodic and cell_inv is not None:
+            wrap_frac = (raw_vert - vert) @ cell_inv
+            wrap_shift = (
+                int(np.rint(wrap_frac[0])) if bool(pbc[0]) else 0,
+                int(np.rint(wrap_frac[1])) if bool(pbc[1]) else 0,
+                int(np.rint(wrap_frac[2])) if bool(pbc[2]) else 0,
+            )
+        else:
+            wrap_shift = (0, 0, 0)
         bases: list[int] = []
         shifts: list[tuple[int, int, int]] = []
         supp_dists: list[float] = []
         for img in contact.support_images:
-            base, shift = _image_shift_for_index(
+            base, raw_shift = _image_shift_for_index(
                 img,
                 n_atoms,
                 positions,
@@ -385,16 +387,16 @@ def _contacts_to_candidates(
                 pbc,
                 cell_inv=cell_inv,
             )
+            shift = (
+                raw_shift[0] - wrap_shift[0],
+                raw_shift[1] - wrap_shift[1],
+                raw_shift[2] - wrap_shift[2],
+            )
             bases.append(base)
             shifts.append(shift)
             img_pos = tree_data[int(img)]
-            delta = vert - img_pos
-            if periodic:
-                delta = _minimum_image_cartesian_delta(
-                    delta, cell, pbc, inv_cell=cell_inv
-                )
             supp_dists.append(
-                float(np.linalg.norm(delta)) - float(framework_radii[base])
+                float(np.linalg.norm(raw_vert - img_pos)) - float(framework_radii[base])
             )
         clearance = float(min(supp_dists)) if supp_dists else 0.0
         if (
@@ -419,15 +421,9 @@ def _contacts_to_candidates(
             support_distances=dists_t,
             support_positions=supp_pos,
         )
-        anchor = project_anchor_to_support_plane(vert, normal, supp_pos)
-        nrm = float(np.linalg.norm(np.asarray(normal, dtype=float)))
-        if nrm > _VECTOR_NORM_EPS and len(supp_pos) > 0 and periodic:
-            anchor = _wrap_cartesian(
-                anchor.reshape(1, 3), cell, pbc, inv_cell=cell_inv
-            )[0]
         out.append(
             CandidateSite(
-                position=np.asarray(anchor, dtype=float).copy(),
+                position=np.asarray(vert, dtype=float).copy(),
                 clearance=clearance,
                 support_indices=bases_t,
                 support_image_shifts=shifts_t,
@@ -594,12 +590,58 @@ def generate_rolling_probe_sites(
     if not candidates:
         return empty
 
-    # Contacts already sit at skin clearance — skip adaptive_grid lateral snap.
+    # Exposure and face filtering ran on probe contact centres above. Break
+    # equal-skin score ties by outward void openness along each candidate normal
+    # (coordinate-frame invariant), pick the best contact per support key,
+    # project anchors onto the support plane, then run merge_radius NMS.
+    periodic = bool(np.any(pbc) and cell_has_volume(cell))
+    probe_pos = np.asarray([c.position for c in candidates], dtype=float).reshape(-1, 3)
+    cand_normals = np.asarray([c.normal for c in candidates], dtype=float).reshape(
+        -1, 3
+    )
+    open_step = max(0.75 * float(skin), 0.55)
+    ray_pts = (
+        probe_pos[:, None, :]
+        + np.array([1.0, 2.0, 3.0], dtype=float)[None, :, None]
+        * open_step
+        * cand_normals[:, None, :]
+    ).reshape(-1, 3)
+    if periodic:
+        ray_pts = _wrap_cartesian(ray_pts, cell, pbc)
+    fwd_clear = _batch_clearances(ray_pts, tree, framework_radii, n_atoms).reshape(
+        len(candidates), 3
+    )
+    openness = np.mean(fwd_clear, axis=1)
+    candidates = [
+        replace(c, score=float(c.score) + 1e-2 * float(openness[idx]))
+        for idx, c in enumerate(candidates)
+    ]
+    unique_contacts = _best_per_support_key(
+        candidates,
+        keep_opposing_normals=should_keep_opposing_normals(pbc, side_policy),
+    )
+    projected_candidates: list[CandidateSite] = []
+    for c in unique_contacts:
+        supp_pos = _support_positions_for_candidate(
+            c.support_indices, c.support_image_shifts, positions, cell
+        )
+        if len(supp_pos) == 1:
+            anchor = supp_pos[0].copy()
+        elif len(supp_pos) == 2:
+            anchor = 0.5 * (supp_pos[0] + supp_pos[1])
+        else:
+            anchor = project_anchor_to_support_plane(c.position, c.normal, supp_pos)
+        if periodic and len(supp_pos) > 0:
+            anchor = _wrap_cartesian(anchor.reshape(1, 3), cell, pbc)[0]
+        projected_candidates.append(
+            replace(
+                c,
+                position=np.asarray(anchor, dtype=float).copy(),
+                probe_position=np.asarray(c.position, dtype=float).copy(),
+            )
+        )
     clustered = _merge_by_radius(
-        _best_per_support_key(
-            candidates,
-            keep_opposing_normals=_is_3d_pbc(pbc),
-        ),
+        projected_candidates,
         cell=cell,
         pbc=pbc,
         merge_radius=merge_r,

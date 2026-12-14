@@ -552,3 +552,88 @@ def test_classify_molecule_shape_boundary_ratios():
     shape_cube, vals_cube, _ = _classify_molecule_shape(cube_corners)
     assert shape_cube == "round"
     assert vals_cube[0] / vals_cube[2] >= _FLAT_SHAPE_I1_I3_MAX
+
+
+def test_canonical_frame_3d_rotation_invariance_and_so3_site_frame() -> None:
+    from scipy.spatial.transform import Rotation
+
+    from metalsurfer.placement.geometry import (
+        compute_canonical_molecular_frame,
+        compute_surface_site_frame,
+        normalize_quaternion,
+        normalize_quaternions,
+    )
+
+    # Non-finite quaternions are rejected.
+    with pytest.raises(ValueError, match="finite"):
+        normalize_quaternion(np.array([1.0, float("nan"), 0.0, 0.0]))
+    with pytest.raises(ValueError, match="finite"):
+        normalize_quaternions(np.array([[1.0, 0.0, float("inf"), 0.0]]))
+
+    # Asymmetric / symmetric water frame is invariant under arbitrary 3D rotations.
+    water_pos = np.array(
+        [[0.0, 0.0, 0.117], [0.0, 0.757, -0.469], [0.0, -0.757, -0.469]],
+        dtype=float,
+    )
+    syms = ["O", "H", "H"]
+    ref_frame = compute_canonical_molecular_frame(water_pos, syms)
+    for seed in range(5):
+        R = Rotation.random(random_state=seed).as_matrix()
+        rot_frame = compute_canonical_molecular_frame(water_pos @ R.T, syms)
+        np.testing.assert_allclose(rot_frame, ref_frame, atol=1e-10)
+
+    # Degenerate zero normal and parallel tangent_basis still return valid SO(3).
+    for normal, tb in [
+        (np.zeros(3), None),
+        (np.array([0.0, 0.0, 1.0]), np.array([[0.0, 0.0, 2.0], [0.0, 1.0, 0.0]])),
+        (np.array([0.0, 0.0, 1.0]), np.zeros((2, 3))),
+    ]:
+        F = compute_surface_site_frame(normal, tangent_basis=tb)
+        np.testing.assert_allclose(F.T @ F, np.eye(3), atol=1e-12)
+        assert float(np.linalg.det(F)) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_negative_exclude_slab_atoms_cache_keys_and_parallel_guards() -> None:
+    from ase import Atoms
+
+    from metalsurfer.config import AdsorptionConfig
+    from metalsurfer.placement._cache_key import (
+        BoundedFifoCache,
+        pack_atoms_geometry_bytes,
+        pack_voronoi_site_config_bytes,
+    )
+    from metalsurfer.placement._parallel import (
+        parallel_map,
+        resolve_materialize_workers,
+    )
+    from metalsurfer.placement.geometry import check_initial_placement_distance
+
+    slab = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]], cell=[10, 10, 10])
+    mol = Atoms("H", positions=[[0.0, 0.0, 2.0]])
+    with pytest.raises(ValueError, match="exclude_slab_atoms"):
+        check_initial_placement_distance(
+            mol, slab, exclude_slab_atoms=-1, material_type="nanoparticle"
+        )
+
+    # BoundedFifoCache handles None values without mis-evicting on update.
+    cache: BoundedFifoCache[int | None] = BoundedFifoCache(2)
+    cache.store("a", None)
+    cache.store("b", 1)
+    cache.store("a", None)  # updating existing None key must not evict "b"
+    assert len(cache) == 2 and cache.get("b") == 1
+
+    # -0.0 canonicalizes identically to +0.0; side_policy splits wall-near config bytes.
+    a_pos = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    a_neg = Atoms("H", positions=[[-0.0, -0.0, -0.0]])
+    assert pack_atoms_geometry_bytes(a_pos) == pack_atoms_geometry_bytes(a_neg)
+    c_pos = AdsorptionConfig(site_generator="rolling_probe", side_policy="positive")
+    c_neg = AdsorptionConfig(site_generator="rolling_probe", side_policy="negative")
+    assert pack_voronoi_site_config_bytes(
+        c_pos, "slab"
+    ) != pack_voronoi_site_config_bytes(c_neg, "slab")
+
+    with pytest.raises(ValueError):
+        resolve_materialize_workers(0)
+    with pytest.raises(ValueError):
+        resolve_materialize_workers(True)
+    assert parallel_map(lambda x: x + 1, [5], n_jobs=4) == [6]

@@ -38,6 +38,7 @@ class _NPTopologyResult(NamedTuple):
     sources: list[str]
     atom_indices: list[tuple[int, ...]]
     hull: ConvexHull | None = None
+    normals: np.ndarray | None = None
 
 
 def _try_qhull[T](
@@ -151,6 +152,44 @@ def _is_planar_quad(pts: np.ndarray, *, tol: float) -> bool:
     return abs(float(np.dot(p[3] - p[0], normal / nrm))) < float(tol)
 
 
+def _local_dent_normals(
+    positions: np.ndarray,
+    dent_idx: np.ndarray,
+    *,
+    neighbor_radius: float,
+    com: np.ndarray,
+) -> np.ndarray:
+    """Outward unit normals for near-hull dent atoms from local missing-neighbour lift."""
+    dent_arr = np.asarray(dent_idx, dtype=int).reshape(-1)
+    if len(dent_arr) == 0:
+        return np.empty((0, 3), dtype=float)
+    pos = np.asarray(positions, dtype=float)
+    out = np.zeros((len(dent_arr), 3), dtype=float)
+    if float(neighbor_radius) > 0.0 and len(pos) >= 2:
+        full_tree = KDTree(pos)
+        for row, ai in enumerate(dent_arr):
+            hits = [
+                int(h)
+                for h in full_tree.query_ball_point(
+                    pos[int(ai)], r=float(neighbor_radius)
+                )
+                if int(h) != int(ai)
+            ]
+            if hits:
+                lift = pos[int(ai)] - np.mean(pos[hits], axis=0)
+                nrm = float(np.linalg.norm(lift))
+                if nrm >= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+                    out[row] = lift / nrm
+                    continue
+            radial = pos[int(ai)] - com
+            r_nrm = float(np.linalg.norm(radial))
+            if r_nrm >= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+                out[row] = radial / r_nrm
+    else:
+        out = _normalize_rows(pos[dent_arr] - com)
+    return out
+
+
 def _generate_nanoparticle_topology_sites(
     positions: np.ndarray,
     accessibility_tree: KDTree,
@@ -175,6 +214,7 @@ def _generate_nanoparticle_topology_sites(
         [],
         [],
         None,
+        np.empty((0, 3), dtype=float),
     )
     positions = np.asarray(positions, dtype=float)
     if len(positions) == 0:
@@ -196,14 +236,26 @@ def _generate_nanoparticle_topology_sites(
     not_hull = np.ones(len(positions), dtype=bool)
     not_hull[hull_idx] = False
     near_idx = np.nonzero(not_hull)[0]
+    min_bond = float(metal_nn) * _NP_NN_BOND_MIN_SCALE
+    max_bond = float(metal_nn) * _NP_NN_BOND_MAX_SCALE
+    planar_tol = float(metal_nn) * _NP_PLANAR_4RING_TOL_SCALE
+
     if len(near_idx) > 0 and float(metal_nn) > 0.0:
         hull_tree = KDTree(positions[hull_idx])
-        near_dist, _ = hull_tree.query(positions[near_idx], k=1)
+        near_dist, _ = hull_tree.query(
+            np.asarray(positions[near_idx], dtype=np.float64).reshape(-1, 3), k=1
+        )
         near_idx = near_idx[
             np.asarray(near_dist, dtype=float).ravel() <= float(metal_nn)
         ]
+    extra_normals = np.empty((0, 3), dtype=float)
     if len(near_idx) > 0:
-        outward = _normalize_rows(positions[near_idx] - com)
+        outward = _local_dent_normals(
+            positions,
+            near_idx,
+            neighbor_radius=max_bond,
+            com=com,
+        )
         # An atom at the centre of mass has no outward direction. A zero
         # ray is stationary and would look "exposed".
         alive = np.linalg.norm(outward, axis=1) > _SURFACE_NORMAL_FALLBACK_NORM_EPS
@@ -219,6 +271,7 @@ def _generate_nanoparticle_topology_sites(
             pbc=pbc,
         )
         extra_idx = near_idx[exposed]
+        extra_normals = outward[exposed]
     else:
         extra_idx = np.zeros(0, dtype=int)
     if len(extra_idx) > 0:
@@ -226,7 +279,7 @@ def _generate_nanoparticle_topology_sites(
         atom_out = np.vstack(
             [
                 _surface_atom_normals(positions, hull_idx, hull),
-                _normalize_rows(positions[extra_idx] - com),
+                extra_normals,
             ]
         )
     else:
@@ -234,10 +287,6 @@ def _generate_nanoparticle_topology_sites(
         atom_out = _surface_atom_normals(positions, surf_idx, hull)
     surf_pos = positions[surf_idx]
     local_to_global = {int(i): int(g) for i, g in enumerate(surf_idx)}
-
-    min_bond = float(metal_nn) * _NP_NN_BOND_MIN_SCALE
-    max_bond = float(metal_nn) * _NP_NN_BOND_MAX_SCALE
-    planar_tol = float(metal_nn) * _NP_PLANAR_4RING_TOL_SCALE
 
     adj: dict[int, set[int]] = defaultdict(set)
     edges: list[tuple[int, int]] = []
@@ -255,12 +304,14 @@ def _generate_nanoparticle_topology_sites(
     pending_probes: list[np.ndarray] = []
     pending_sources: list[str] = []
     pending_atoms: list[tuple[int, ...]] = []
+    pending_normals: list[np.ndarray] = []
 
     def _add(
         anchor: np.ndarray,
         source: str,
         atoms: tuple[int, ...],
         *,
+        normal: np.ndarray,
         probe: np.ndarray | None = None,
     ) -> None:
         """Store support-plane *anchor*; accessibility uses *probe* (lifted)."""
@@ -270,6 +321,7 @@ def _generate_nanoparticle_topology_sites(
         )
         pending_sources.append(source)
         pending_atoms.append(atoms)
+        pending_normals.append(np.asarray(normal, dtype=float).copy())
 
     height = float(site_height)
     for i, ai in enumerate(surf_idx):
@@ -281,6 +333,7 @@ def _generate_nanoparticle_topology_sites(
             atom_pos,
             "topology_atop",
             (int(ai),),
+            normal=n_hat,
             probe=atom_pos + height * n_hat,
         )
 
@@ -293,6 +346,7 @@ def _generate_nanoparticle_topology_sites(
             mid,
             "topology_bridge",
             (local_to_global[i], local_to_global[j]),
+            normal=n_hat,
             probe=mid + height * n_hat,
         )
 
@@ -309,11 +363,15 @@ def _generate_nanoparticle_topology_sites(
             nrm = float(np.linalg.norm(n_hat))
             if nrm < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
                 continue
-            n_hat = _flip_outward(n_hat / nrm, centroid - com)
+            ref_out = np.sum(atom_out[list(tri)], axis=0)
+            if float(np.linalg.norm(ref_out)) < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+                ref_out = centroid - com
+            n_hat = _flip_outward(n_hat / nrm, ref_out)
             _add(
                 centroid,
                 "topology_hollow",
                 tuple(local_to_global[m] for m in tri),
+                normal=n_hat,
                 probe=centroid + height * n_hat,
             )
 
@@ -341,11 +399,15 @@ def _generate_nanoparticle_topology_sites(
                 nrm = float(np.linalg.norm(n_hat))
                 if nrm < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
                     continue
-                n_hat = _flip_outward(n_hat / nrm, centroid - com)
+                ref_out = np.sum(atom_out[list(ordered)], axis=0)
+                if float(np.linalg.norm(ref_out)) < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+                    ref_out = centroid - com
+                n_hat = _flip_outward(n_hat / nrm, ref_out)
                 _add(
                     centroid,
                     "topology_hollow",
                     tuple(local_to_global[m] for m in ordered),
+                    normal=n_hat,
                     probe=centroid + height * n_hat,
                 )
 
@@ -353,15 +415,17 @@ def _generate_nanoparticle_topology_sites(
         return empty._replace(hull=hull)
 
     cand_arr = np.asarray(pending_pts, dtype=float)
-    probe_arr = np.asarray(pending_probes, dtype=float)
-    dists, _ = accessibility_tree.query(probe_arr, k=1)
-    dists = np.asarray(dists, dtype=float).ravel()
+    probe_arr = np.asarray(pending_probes, dtype=np.float64).reshape(-1, 3)
+    cand_normals = np.asarray(pending_normals, dtype=float)
+    dists_raw, _ = accessibility_tree.query(probe_arr, k=1)
+    dists = np.asarray(dists_raw, dtype=float).ravel()
     keep_acc = (float(probe_radius) <= dists) & (dists <= float(max_distance))
     if not np.any(keep_acc):
         return empty._replace(hull=hull)
     kept_acc = np.nonzero(keep_acc)[0]
     cand_arr = cand_arr[keep_acc]
     cand_dist = dists[keep_acc]
+    cand_normals = cand_normals[keep_acc]
     candidate_sources = [pending_sources[i] for i in kept_acc]
     candidate_atoms = [pending_atoms[i] for i in kept_acc]
     keep = _deduplicate_points(cand_arr, _VORONOI_DEDUP_TOLERANCE, cell=cell, pbc=pbc)
@@ -372,4 +436,5 @@ def _generate_nanoparticle_topology_sites(
         [candidate_sources[i] for i in kept],
         [candidate_atoms[i] for i in kept],
         hull,
+        cand_normals[keep],
     )

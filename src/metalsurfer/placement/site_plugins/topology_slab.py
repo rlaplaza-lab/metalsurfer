@@ -12,12 +12,15 @@ from ..site_coords import (
     exposed_lower_band_indices,
     median_nn_or_fallback,
     periodic_accessibility_tree,
+    project_vertices_to_support_plane,
 )
 from ..site_voronoi import _generate_slab_topology_sites, _voronoi_sites
-from .base import SiteCandidateBatch, SiteGenerationContext
+from .base import SiteCandidateBatch, SiteGenerationContext, slice_candidate_arrays
 from .helpers import (
     PlanarWidenScratch,
+    apply_slab_height_mask,
     candidate_enrichment_frames,
+    deduplicate_projected_candidates,
     merge_dedup_site_arrays,
     remap_voronoi_atom_indices,
     slab_candidate_postprocess,
@@ -54,6 +57,31 @@ class TopologySlabGenerator:
 
         slab_top_mask, slab_top_atom_indices, voronoi_positions = (
             slab_top_voronoi_inputs(positions, cell, float(top_layer_tolerance))
+        )
+        accessibility_tree = periodic_accessibility_tree(
+            positions,
+            cell,
+            pbc,
+            float(max_site_distance),
+        )
+        metal_nn = median_nn_or_fallback(
+            np.empty(0, dtype=float),
+            reference_positions=positions[slab_top_atom_indices],
+            cell=cell,
+            pbc=pbc,
+        )
+        extra_idx = exposed_lower_band_indices(
+            positions,
+            slab_top_atom_indices,
+            list(symbols),
+            cell,
+            pbc,
+            float(metal_nn),
+        )
+        mesh_atom_indices = (
+            np.concatenate([slab_top_atom_indices, extra_idx])
+            if len(extra_idx) > 0
+            else slab_top_atom_indices
         )
 
         slab_skip_voronoi = top_layer_is_planar_from_arrays(
@@ -92,13 +120,79 @@ class TopologySlabGenerator:
                 full_n=len(positions),
                 slab_top_atom_indices=slab_top_atom_indices,
             )
+            if len(vertices) > 0:
+                if len(voronoi_positions) != len(positions):
+                    full_nn = np.asarray(
+                        accessibility_tree.query(
+                            np.asarray(vertices, dtype=np.float64).reshape(-1, 3), k=1
+                        )[0],
+                        dtype=float,
+                    ).ravel()
+                    acc_mask = (full_nn >= float(probe_radius)) & (
+                        full_nn <= float(max_site_distance)
+                    )
+                    vertices, nn_dists, source_hints, atom_indices, _, _ = (
+                        slice_candidate_arrays(
+                            vertices,
+                            full_nn,
+                            source_hints,
+                            atom_indices,
+                            acc_mask,
+                        )
+                    )
+                (
+                    vertices,
+                    nn_dists,
+                    source_hints,
+                    atom_indices,
+                    _,
+                    _,
+                ) = apply_slab_height_mask(
+                    vertices,
+                    nn_dists,
+                    source_hints,
+                    atom_indices,
+                    positions=positions,
+                    cell=cell,
+                    top_layer_tolerance=float(top_layer_tolerance),
+                    exposed_atom_indices=mesh_atom_indices,
+                )
+                if len(vertices) > 0:
+                    v_normals, _ = candidate_enrichment_frames(
+                        vertices,
+                        nn_dists,
+                        atom_indices,
+                        positions=positions,
+                        cell=cell,
+                        pbc=pbc,
+                        material_type="slab",
+                        accessibility_tree=accessibility_tree,
+                    )
+                    vertices = project_vertices_to_support_plane(
+                        vertices,
+                        v_normals,
+                        atom_indices,
+                        positions,
+                        cell=cell,
+                        pbc=pbc,
+                    )
+                    (
+                        vertices,
+                        nn_dists,
+                        source_hints,
+                        atom_indices,
+                        _,
+                        _,
+                    ) = deduplicate_projected_candidates(
+                        vertices,
+                        nn_dists,
+                        source_hints,
+                        atom_indices,
+                        cell=cell,
+                        pbc=pbc,
+                        normals=v_normals,
+                    )
 
-        accessibility_tree = periodic_accessibility_tree(
-            positions,
-            cell,
-            pbc,
-            float(max_site_distance),
-        )
         median_nn = median_nn_or_fallback(
             nn_dists,
             reference_positions=positions[slab_top_atom_indices],
@@ -106,7 +200,7 @@ class TopologySlabGenerator:
             pbc=pbc,
         )
         topology_median_nn = median_nn
-        site_height = _ATOP_INJECTION_HEIGHT_FACTOR * median_nn
+        site_height = _ATOP_INJECTION_HEIGHT_FACTOR * float(metal_nn)
         (
             topo_vertices,
             topo_dists,
@@ -120,7 +214,7 @@ class TopologySlabGenerator:
             positions,
             cell,
             pbc,
-            slab_top_atom_indices,
+            mesh_atom_indices,
             accessibility_tree,
             site_height,
             float(probe_radius),
@@ -196,90 +290,20 @@ class TopologySlabGenerator:
             accessibility_tree=accessibility_tree,
             probe_radius=float(probe_radius),
             max_site_distance=float(max_site_distance),
-            slab_top_atom_indices=slab_top_atom_indices,
+            slab_top_atom_indices=mesh_atom_indices,
             has_topology_atop=has_topology_atop,
             median_nn=topology_median_nn,
             normals=normals,
             clearances=clearances,
+            exposed_atom_indices=mesh_atom_indices,
         )
-
-        # One metal–metal spacing, not the probe-to-atom distances stored in
-        # topology_median_nn. A monatomic step is about one interlayer down.
-        metal_nn = median_nn_or_fallback(
-            np.empty(0, dtype=float),
-            reference_positions=positions[slab_top_atom_indices],
-            cell=cell,
-            pbc=pbc,
-        )
-        extra_idx = exposed_lower_band_indices(
-            positions,
-            slab_top_atom_indices,
-            list(symbols),
-            cell,
-            pbc,
-            float(metal_nn),
-        )
-        if len(extra_idx) > 0:
-            (
-                extra_vertices,
-                extra_dists,
-                extra_sources,
-                extra_atoms,
-                _,
-                _,
-                _,
-                _,
-            ) = _generate_slab_topology_sites(
-                positions,
-                cell,
-                pbc,
-                extra_idx,
-                accessibility_tree,
-                site_height,
-                float(probe_radius),
-                float(max_site_distance),
-            )
-            if len(extra_vertices) > 0:
-                extra_normals, extra_clearances = candidate_enrichment_frames(
-                    extra_vertices,
-                    extra_dists,
-                    extra_atoms,
-                    positions=positions,
-                    cell=cell,
-                    pbc=pbc,
-                    material_type="slab",
-                    accessibility_tree=accessibility_tree,
-                )
-                (
-                    vertices,
-                    nn_dists,
-                    source_hints,
-                    atom_indices,
-                    normals,
-                    clearances,
-                ) = merge_dedup_site_arrays(
-                    vertices,
-                    nn_dists,
-                    source_hints,
-                    extra_vertices,
-                    extra_dists,
-                    extra_sources,
-                    cell=cell,
-                    pbc=pbc,
-                    atom_indices=atom_indices,
-                    new_atom_indices=extra_atoms,
-                    normals=normals,
-                    clearances=clearances,
-                    new_normals=extra_normals,
-                    new_clearances=extra_clearances,
-                )
 
         return SiteCandidateBatch(
             vertices=vertices,
             nn_dists=nn_dists,
             source_hints=source_hints,
             atom_indices=atom_indices,
-            slab_top_atom_indices=slab_top_atom_indices,
+            slab_top_atom_indices=mesh_atom_indices,
             accessibility_tree=accessibility_tree,
             topology_primary_delaunay=topology_primary_delaunay,
             topology_expanded_xy=topology_expanded_xy,

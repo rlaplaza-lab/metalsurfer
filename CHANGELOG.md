@@ -7,20 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-14
+
 ### Added
 
+- Native TorchSim 0.7+ batched relaxation for substrate equilibration
+  (``relax_substrate``) and single-batch multi-variant ``deposit_adatoms``
+  (``relax_structures_batched``), plus ``TorchSimCalculator.from_precomputed``
+  so relaxed structures reuse the optimizer's final energy and forces without
+  an extra model pass.
+- ``charge`` and ``spin`` forwarding from ``Atoms.info`` into
+  ``TorchSimCalculator`` and ``batch_static`` (``ts.io.atoms_to_state`` +
+  ``ts.static``), alongside a self-retiring ``fairchem-core<=2.26`` 2D-PBC
+  compatibility bridge for TorchSim 0.7+.
 - Saturation ``process_kwargs`` can set an explicit site-base cut via
   ``base_slab_for_sites_n`` or ``base_slab_for_sites``, resolved by
   ``resolve_saturation_slab_refs`` / ``SaturationSlabRefs``. Campaign helpers
-  ``run_saturation`` and ``run_saturation_bo`` forward the same dict.
-- Screening and joint paths accept optional ``base_slab_for_sites`` so the
-  site/occupancy prefix can differ from the freeze reference.
-- Scheduled/manual ``slow`` pytest workflow
-  (``.github/workflows/slow.yml``) for porous-catalog and edge-chemistry
-  coverage outside the PR quick path.
+  ``run_saturation`` and ``run_saturation_bo`` forward the same dict, and
+  screening / joint paths accept optional ``base_slab_for_sites`` independently
+  of the freeze reference.
+- Path-traversal validation (``validate_safe_path_label``) for ``surface_type``
+  and molecule labels across result directories and campaign outputs.
+- Scheduled/manual ``slow`` pytest workflow (``.github/workflows/slow.yml``)
+  for porous-catalog and edge-chemistry coverage, plus a ``vulture`` dead-code
+  gate in ``.github/workflows/ci.yml``.
 
 ### Changed
 
+- Upgraded MLIP dependency to ``torch-sim-atomistic>=0.7.0`` and widened NumPy
+  compatibility to ``numpy>=1.26,<2.5``.
+- Consolidated ``metalsurfer.optimization`` around native ``ts.optimize()``
+  (``InFlightAutoBatcher``), ``ts.static(..., autobatcher=BinningAutoBatcher)``,
+  ``ts.constraints.FixAtoms``, ``TorchSimCalculator(Calculator)``, and a
+  unified ``(model_id, device, padding)`` memory-scaler cache.
+- ``resize_substrate_for_molecule`` now performs material-aware 3D supercell
+  expansion for ``porous`` frameworks alongside 2D in-plane expansion for
+  ``slab`` substrates.
+- ``(100)`` square-lattice slab topology merges cocircular right-triangle pairs
+  into 4-fold hollows (``hollow_order == 4``) while suppressing shared diagonal
+  pseudo-bridges.
+- Porous wall-site occupancy uses a bounded overhead adsorption column that
+  tapers continuously to 3D Euclidean MIC distance across pore cavities, while
+  void sites use 3D Euclidean MIC distance directly.
 - Saturation freeze defaults to the full prepared covered substrate
   (``FixAtoms`` on that structure). The site cut is independent and defaults
   to the full prepared substrate (bare-slab parity). Passing only
@@ -28,6 +56,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Primitive ``1×1`` and ``1×2`` periodic slabs preserve cross-boundary bridge
+  and hollow motifs and exact vacuum-outward slab normals during topology
+  enumeration.
+- Rolling-probe wall-site enumeration breaks equal-skin contact ties by outward
+  void openness and projects heteronuclear 2-atom bridges onto their MIC bond
+  midpoint before radius NMS.
+- ``should_keep_opposing_normals`` restricts two-sided support retention to 3D
+  porous frameworks and two-sided 2D slab policies (``"all"``, ``"external"``),
+  preventing duplicate opposing atops on 0D nanoparticles.
+- Periodic ``wrap_fractional`` snaps ``1 - ε`` boundary roundoff canonically
+  into ``[0, 1)``.
 - Pre-adsorbed permanent suffix atoms are no longer treated as surface when
   an explicit site-base cut is provided, so occupancy and dissociative hollow
   pairs recover on covered slabs.
@@ -43,8 +82,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   anchors only (no held-out feature leakage into ``transfer_mae``).
 - ``prepare_substrate(top_layer_tolerance=...)`` threads the override into
   alloy substitution and adatom deposition, not only finalize.
-- Isolated-molecule autobatching uses ``_resolve_model_device`` (falls back to
-  ``config.device``) like the slab path.
 - Unreadable existing results CSVs raise instead of being treated as missing
   and overwritten.
 - Site classify no longer overwrites plugin/Voronoi labels from raw support
@@ -54,6 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- Obsolete ``AdsorptionConfig`` fields ``optimize_isolated_sequentially``,
+  ``saturation_autobatcher_reuse``,
+  ``saturation_autobatcher_reuse_growth_atoms``, and
+  ``saturation_autobatcher_reuse_growth_fraction`` (with actionable
+  ``"removed in 0.12.0"`` diagnostics in Python and YAML campaigns).
 - Unused ``write_run_metadata_from_out`` helper and the unreachable saturation
   stop branch that claimed Ω ≥ 0 after a non-empty commit.
 

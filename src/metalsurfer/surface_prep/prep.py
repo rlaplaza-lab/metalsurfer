@@ -1,13 +1,17 @@
 """Orchestration helpers for campaign-ready substrate preparation."""
 
+from __future__ import annotations
+
+import copy
 from dataclasses import dataclass
-from typing import TypedDict
+from pathlib import Path
+from typing import TYPE_CHECKING, TypedDict
 
 import ase.io
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixAtoms
 
-from .. import optimization
 from .._numeric_defaults import DEFAULT_BOTTOM_ANCHOR_TRANSLATE_EPS
 from ..config import (
     SLAB_RELAXATION_MODE,
@@ -29,7 +33,12 @@ from ._surfaces import (
     ensure_slab_z_alignment,
     substitute_alloy,
     validate_substrate,
+    validate_substrate_conformer_sizing,
 )
+from .freeze import frozen_indices_from_constraints
+
+if TYPE_CHECKING:
+    from ..optimization import TorchSimCalculator
 
 __all__ = [
     "apply_material_pbc",
@@ -66,11 +75,21 @@ class _RelaxationOverrides:
 def _matching_attached_calculator(
     source: Substrate | Atoms,
     config: AdsorptionConfig,
-) -> optimization.TorchSimCalculator | None:
+    *,
+    require_stress: bool = False,
+) -> TorchSimCalculator | None:
     atoms = source.atoms if isinstance(source, Substrate) else source
     calc = atoms.calc
+    if calc is None:
+        return None
+    from .. import optimization
+
     if isinstance(calc, optimization.TorchSimCalculator) and calc.matches_setup(
-        config.model_name, config.device, config.task_name, config.dispersion
+        config.model_name,
+        config.device,
+        config.task_name,
+        config.dispersion,
+        require_stress=require_stress,
     ):
         return calc
     return None
@@ -153,6 +172,25 @@ def relax_substrate(
     )
     if mode == "none":
         return container
+    if (
+        mode in ("cell_only", "full")
+        and calculator is not None
+        and getattr(calculator, "_compute_stress", True) is False
+    ):
+        from .. import optimization
+
+        if (
+            isinstance(calculator, optimization.TorchSimCalculator)
+            and calculator._model_name is not None
+            and calculator._task_name is not None
+        ):
+            calculator, _ = optimization.setup_single_model(
+                calculator._model_name,
+                calculator._device or config.device,
+                task_name=calculator._task_name,
+                dispersion=calculator._dispersion,
+                compute_stress=True,
+            )
     container.atoms = _relax_slab_structure(
         container.atoms,
         calculator,
@@ -392,27 +430,45 @@ def prepare_substrate(
     slab_relax_mode, _, _, _ = _resolve_slab_relaxation_settings(
         config, **slab_relax.as_kwargs()
     )
-    needs_calculator = (
-        (alloy_guest and alloy_fraction > 0)
-        or (adatom_symbol and adatom_coverage > 0)
-        or slab_relax_mode != "none"
+    adatom_relax_mode, _, _, _ = _resolve_slab_relaxation_settings(
+        config, **adatom_relax.as_kwargs()
+    )
+    has_alloy = bool(alloy_guest and alloy_fraction > 0)
+    has_adatoms = bool(adatom_symbol and adatom_coverage > 0)
+    needs_calculator = has_alloy or has_adatoms or slab_relax_mode != "none"
+    needs_stress = (slab_relax_mode in ("cell_only", "full")) or (
+        has_adatoms and adatom_relax_mode in ("cell_only", "full")
     )
 
     calculator = (
-        _matching_attached_calculator(slab, config) if slab is not None else None
+        _matching_attached_calculator(slab, config, require_stress=needs_stress)
+        if slab is not None
+        else None
     )
     if needs_calculator and calculator is None:
+        from .. import optimization
+
         calculator, _ = optimization.setup_single_model(
             config.model_name,
             config.device,
             task_name=config.task_name,
             dispersion=config.dispersion,
+            compute_stress=needs_stress,
         )
 
     if slab is not None:
         slab_container = coerce_substrate(slab, material_type=material_type, copy=True)
     elif slab_file is not None:
-        loaded = ase.io.read(slab_file)
+        slab_path = Path(slab_file)
+        if not slab_path.is_file():
+            raise FileNotFoundError(
+                f"slab_file does not exist or is not a file: {slab_file!r}"
+            )
+        loaded = ase.io.read(
+            str(slab_path),
+            index=slice(0, 2),
+            do_not_split_by_at_sign=True,
+        )
         if isinstance(loaded, list):
             if len(loaded) != 1:
                 raise ValueError(
@@ -450,7 +506,8 @@ def prepare_substrate(
             **slab_relax.as_kwargs(),
         )
 
-    if alloy_guest and alloy_fraction > 0:
+    if has_alloy:
+        assert alloy_guest is not None
         host = alloy_host
         if host is None:
             unique_symbols = sorted(set(slab_container.atoms.get_chemical_symbols()))
@@ -467,13 +524,16 @@ def prepare_substrate(
             guest_symbol=alloy_guest,
             guest_fraction=alloy_fraction,
             calculator=calculator,
+            relax=slab_relax_mode != "none",
             enforce_top_layer_fraction=enforce_top_layer_fraction,
             config=config,
             results_dir=results_dir,
             top_layer_tolerance=top_layer_tolerance,
+            **slab_relax.as_kwargs(),
         )
 
-    if adatom_symbol and adatom_coverage > 0:
+    if has_adatoms:
+        assert adatom_symbol is not None
         slab_container = deposit_adatoms(
             slab_container,
             adatom_symbol=adatom_symbol,
@@ -487,7 +547,7 @@ def prepare_substrate(
 
     if material_type == "slab" and should_align:
         slab_container.atoms = ensure_slab_z_alignment(slab_container.atoms)
-    elif material_type == "nanoparticle":
+    elif material_type == "nanoparticle" and align is not False:
         slab_container.atoms = _anchor_atoms_bottom(slab_container.atoms)
 
     finalized = finalize_substrate(
@@ -539,15 +599,41 @@ def resize_substrate_for_molecule(
         Height tolerance for the top layer in Å. When ``None``, uses
         :attr:`~metalsurfer.AdsorptionConfig.top_layer_tolerance`.
     """
+    source_atoms = substrate.atoms if isinstance(substrate, Substrate) else substrate
+    source_calc = source_atoms.calc
+    explicit_policy = (
+        relax_top_layer or bool(freeze_symbols) or (top_layer_tolerance is not None)
+    )
+    existing_frozen = frozen_indices_from_constraints(source_atoms)
+    has_custom_constraints = 0 < len(existing_frozen) < len(source_atoms) or any(
+        not isinstance(c, FixAtoms) for c in source_atoms.constraints
+    )
+
     resized, was_resized = auto_resize_substrate_for_molecule(
         substrate,
         conformers,
         config.min_pbc_image_separation,
         material_type=material_type,
     )
-    if not was_resized:
+    tiled_constraints = copy.deepcopy(resized.atoms.constraints)
+
+    if (
+        not was_resized
+        and isinstance(substrate, Substrate)
+        and substrate.finalized
+        and not explicit_policy
+    ):
+        validate_substrate_conformer_sizing(
+            resized.atoms,
+            conformers=conformers,
+            config=config,
+            material_type=resized.material_type,
+        )
+        if source_calc is not None and resized.atoms.calc is None:
+            resized.atoms.calc = source_calc
         return resized
-    return finalize_substrate(
+
+    finalized = finalize_substrate(
         resized,
         config,
         material_type=resized.material_type,
@@ -557,3 +643,8 @@ def resize_substrate_for_molecule(
         freeze_symbols=freeze_symbols,
         top_layer_tolerance=top_layer_tolerance,
     )
+    if not explicit_policy and has_custom_constraints and tiled_constraints:
+        finalized.atoms.set_constraint(tiled_constraints)
+    if source_calc is not None:
+        finalized.atoms.calc = source_calc
+    return finalized

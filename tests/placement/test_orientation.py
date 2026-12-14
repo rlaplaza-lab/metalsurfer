@@ -5,6 +5,7 @@ import pytest
 
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.conformers import create_conformers_from_smiles
+from metalsurfer.models import PlacementSpec
 from metalsurfer.placement import (
     enumerate_placement_specs,
 )
@@ -15,6 +16,7 @@ from metalsurfer.placement.orientation import (
     _is_flat_aromatic_with_en,
     _marked_binder_indices,
     _smiles_tag_charge_indices,
+    orient_from_spec,
 )
 
 from ..conftest import (
@@ -273,6 +275,10 @@ def _run_merged_binder_end_to_end(
     en_marked: list = []
     for ei in binder_map:
         target = ei if multi_binder else None
+
+        def _keep_target(s: PlacementSpec, t: int | None = target) -> bool:
+            return s.orientation_type != "EN-down" or s.en_atom_index == t
+
         filtered = enumerate_placement_specs(
             conformers,
             slab,
@@ -280,9 +286,7 @@ def _run_merged_binder_end_to_end(
             smiles,
             n_desired=8,
             site_context=ctx,
-            filter_spec=lambda s, t=target: (
-                s.orientation_type != "EN-down" or s.en_atom_index == t
-            ),
+            filter_spec=_keep_target,
             material_type="slab",
         )
         en_filtered = [s for s in filtered if s.orientation_type == "EN-down"]
@@ -342,10 +346,101 @@ def test_principal_axis_rotation_flat_hexagon_stays_near_flat():
     )
     hex_pos -= hex_pos.mean(axis=0)
     rotated, _score, _R = _principal_axis_rotation(hex_pos, np.array([0.0, 0.0, 1.0]))
-    # Regular hexagon: in-plane inertia moments are exactly degenerate, so the
-    # recovered normal is only approximate (~5° tilt, z-span ≈ 0.244 Å).
-    # Deterministic eigensolver -> pin golden.
-    assert float(np.ptp(rotated[:, 2])) == pytest.approx(0.24403607968514937, abs=1e-9)
+    assert float(np.ptp(rotated[:, 2])) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_principal_axis_rotation_upright_rod_prealigns_flat() -> None:
+    from metalsurfer.placement.geometry import _principal_axis_rotation
+
+    # Prolate / linear rod initially standing upright along +z must pre-align flat.
+    rod = np.array(
+        [[0.0, 0.0, -1.2], [0.0, 0.0, 0.0], [0.0, 0.0, 1.2]],
+        dtype=float,
+    )
+    rotated, _score, _R = _principal_axis_rotation(rod, np.array([0.0, 0.0, 1.0]))
+    assert float(np.ptp(rotated[:, 2])) == pytest.approx(0.0, abs=1e-9)
+
+
+def test_classify_molecule_shape_distinguishes_flat_and_prolate_3d() -> None:
+    from metalsurfer.placement.geometry import _classify_molecule_shape
+
+    for flat_smi in ("c1ccccc1", "C=C"):
+        res = create_conformers_from_smiles(
+            flat_smi, config=AdsorptionConfig(num_conformers=1, seed=0)
+        )
+        assert res is not None
+        shape, _, _ = _classify_molecule_shape(res[0][0].get_positions())
+        assert shape == "flat", flat_smi
+
+    for round_smi in ("CC", "CCO", "CCC", "CC1(C)C2CCC1(C)C(=O)C2"):
+        res = create_conformers_from_smiles(
+            round_smi, config=AdsorptionConfig(num_conformers=1, seed=0)
+        )
+        assert res is not None
+        shape, _, _ = _classify_molecule_shape(res[0][0].get_positions())
+        assert shape == "round", round_smi
+
+
+def test_physical_parallel_vs_vertical_orientations_benzene_and_acetylene() -> None:
+    normal = np.array([0.0, 0.0, 1.0])
+
+    # Benzene: lies flat in xy-plane when parallel; stands upright when vertical.
+    bz_res = create_conformers_from_smiles(
+        "c1ccccc1", config=AdsorptionConfig(num_conformers=1, seed=0)
+    )
+    assert bz_res is not None
+    bz_pos = bz_res[0][0].get_positions()
+    bz_syms = list(bz_res[0][0].get_chemical_symbols())
+    par_spec = PlacementSpec(
+        conformer_index=0,
+        orientation_type="parallel",
+        face_flip=False,
+        en_atom_index=None,
+        site_index=0,
+        site_type="atop",
+        tilt_deg=0.0,
+        azimuth_deg=0.0,
+        azimuth_in_plane_deg=0.0,
+        z_fraction=0.5,
+        placement_index=0,
+    )
+    vert_spec = PlacementSpec(
+        conformer_index=0,
+        orientation_type="vertical",
+        face_flip=False,
+        en_atom_index=None,
+        site_index=0,
+        site_type="atop",
+        tilt_deg=0.0,
+        azimuth_deg=0.0,
+        azimuth_in_plane_deg=0.0,
+        z_fraction=0.5,
+        placement_index=0,
+    )
+    bz_par = orient_from_spec(bz_pos, normal=normal, symbols=bz_syms, spec=par_spec)
+    bz_vert = orient_from_spec(bz_pos, normal=normal, symbols=bz_syms, spec=vert_spec)
+    assert float(np.ptp(bz_par.rotated_pos[:, 2])) < 0.05
+    assert float(np.ptp(bz_vert.rotated_pos[:, 2])) > 4.0
+
+    # Acetylene (HC#CH): lies flat when parallel; stands along +z when vertical.
+    ac_pos = np.array(
+        [[-1.66, 0.0, 0.0], [-0.60, 0.0, 0.0], [0.60, 0.0, 0.0], [1.66, 0.0, 0.0]],
+        dtype=float,
+    )
+    ac_syms = ["H", "C", "C", "H"]
+    ac_par = orient_from_spec(ac_pos, normal=normal, symbols=ac_syms, spec=par_spec)
+    ac_vert = orient_from_spec(ac_pos, normal=normal, symbols=ac_syms, spec=vert_spec)
+    assert float(np.ptp(ac_par.rotated_pos[:, 2])) == pytest.approx(0.0, abs=1e-9)
+    assert float(np.ptp(ac_vert.rotated_pos[:, 2])) == pytest.approx(3.32, abs=1e-6)
+
+
+def test_explicit_mapped_hydrogen_preserved_in_smiles_tags() -> None:
+    info = _smiles_tag_charge_indices("CO[H:1]")
+    assert info is not None
+    tagged, _charged = info
+    assert len(tagged) == 1
+    assert _marked_binder_indices("CO[H:1]") == tagged
+    assert _adsorbate_binder_indices(["C", "O", "H"], "CO[H:1]") == [tagged[0]]
 
 
 @pytest.mark.parametrize("tilt_deg", [0.0, 10.0, 15.0])

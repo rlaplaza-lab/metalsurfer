@@ -1,6 +1,7 @@
 """Transfer-learning surrogates and prior weighting for BO."""
 
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -34,6 +35,20 @@ from .surrogate import (
 from .types import SurrogateType, TransferCapableSurrogateType
 
 logger = logging.getLogger(__name__)
+
+_TRANSFER_METRIC_SCALE_FLOOR = 0.1
+
+
+def _require_positive_lengthscale(
+    lengthscale: float, name: str = "lengthscale"
+) -> float:
+    """Validate that a kernel lengthscale is finite and strictly positive."""
+    if isinstance(lengthscale, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a positive float, got {lengthscale!r}")
+    val = float(lengthscale)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {lengthscale!r}")
+    return val
 
 
 def _capped_prior_weights(
@@ -71,10 +86,9 @@ def _min_feature_distances(
 
     Discrete ``conformer_index`` is excluded from the kernel metric (it remains a
     surrogate training feature). Remaining columns (Cartesian COM ``x``/``y``/``z``
-    and unit quaternion) are z-scored on the concatenated prior+ref matrix so
-    Å positions and orientation share a common scale. Transfer
-    ``similarity_lengthscale`` / proximity lengthscales are therefore in
-    standardized units.
+    and unit quaternion) are z-scored on the concatenated prior+ref matrix with
+    a ``0.1`` scale floor so Å positions and orientation share a common scale
+    without 2-row slices or ``1e-17`` quaternion noise blowing up distances.
     """
     if len(X_prior) == 0 or len(X_ref) == 0:
         return np.array([], dtype=float)
@@ -83,7 +97,14 @@ def _min_feature_distances(
     r_arr = X_ref.reindex(columns=cols, fill_value=0.0).to_numpy(dtype=float)
     combined = np.vstack([p_arr, r_arr])
     if combined.shape[0] >= 2 and combined.shape[1] > 0:
-        scaled = StandardScaler().fit_transform(combined)
+        scaler = StandardScaler().fit(combined)
+        mean = np.where(np.isfinite(scaler.mean_), scaler.mean_, 0.0)
+        safe_scale = np.where(
+            np.isfinite(scaler.scale_),
+            np.maximum(scaler.scale_, _TRANSFER_METRIC_SCALE_FLOOR),
+            1.0,
+        )
+        scaled = (combined - mean) / safe_scale
         p_arr = scaled[: len(p_arr)]
         r_arr = scaled[len(p_arr) :]
     dists: np.ndarray = cdist(p_arr, r_arr)
@@ -123,12 +144,12 @@ def prior_similarity_to_current(
     lengthscale
         Length scale for the exponential similarity kernel.
     """
+    ls = _require_positive_lengthscale(lengthscale)
     min_dist = _min_feature_distances(X_prior, X_current)
-    return (
-        np.exp(-min_dist / float(lengthscale))
-        if len(min_dist)
-        else np.array([], dtype=float)
-    )
+    if len(min_dist) == 0:
+        return np.array([], dtype=float)
+    safe_dist = np.where(np.isfinite(min_dist), min_dist, 0.0)
+    return np.where(np.isfinite(min_dist), np.exp(-safe_dist / ls), 0.0)
 
 
 def prior_recency_weights(
@@ -145,10 +166,11 @@ def prior_recency_weights(
     lengthscale
         Decay length scale.
     """
+    ls = _require_positive_lengthscale(lengthscale)
     ages = np.asarray(step_ages, dtype=float)
     if ages.size == 0:
         return np.array([], dtype=float)
-    return np.exp(-ages / float(lengthscale))
+    return np.exp(-ages / ls)
 
 
 def prior_proximity_weights(
@@ -158,7 +180,10 @@ def prior_proximity_weights(
     lengthscale: float,
     floor: float = 0.0,
 ) -> np.ndarray:
-    """Downweight prior observations near executed placement sites in feature space.
+    """Weight prior observations by exponential proximity to anchor placements.
+
+    Prior rows close to *X_anchor* receive weights near ``1.0``, while distant
+    or non-finite rows decay toward *floor*.
 
     Parameters
     ----------
@@ -171,12 +196,13 @@ def prior_proximity_weights(
     floor
         Minimum weight value.
     """
+    ls = _require_positive_lengthscale(lengthscale)
     if len(X_prior) == 0 or len(X_anchor) == 0:
         return np.array([], dtype=float)
-    min_dist = _min_feature_distances(X_prior, X_anchor, exclude_self=True)
-    proximity = np.exp(-min_dist / float(lengthscale))
-    proximity = np.where(np.isfinite(min_dist), proximity, 1.0)
-    return np.maximum(floor, proximity)
+    min_dist = _min_feature_distances(X_prior, X_anchor, exclude_self=False)
+    safe_dist = np.where(np.isfinite(min_dist), min_dist, 0.0)
+    proximity = np.where(np.isfinite(min_dist), np.exp(-safe_dist / ls), 0.0)
+    return np.maximum(float(floor), proximity)
 
 
 def cumulative_refit_training_set(
@@ -194,13 +220,6 @@ def cumulative_refit_training_set(
     Rows are ordered prior-first, then current. Current observations get weight
     1.0; prior observations are proximity-to-current, then renormalised so their
     total mass is ``weight_cap`` of the combined mass.
-
-    This returns the features, targets and weights together on purpose. The
-    previous API returned only the weight vector, leaving the caller to
-    concatenate ``X``/``y`` itself; because both orderings have the same length
-    nothing raised when the two disagreed, and the weights were silently applied
-    to the wrong rows (prior rows got 1.0 and current observations got the
-    decayed prior weights, inverting the ``weight_cap`` guarantee).
 
     Parameters
     ----------
@@ -276,13 +295,6 @@ def _transfer_trust_gate(
     ``transfer_model`` is ``None`` when out-of-fold MAE already rejects transfer
     (``transfer_mae > base_mae + mae_tolerance``), so the caller can skip the
     full-data fit.
-
-    *fit_baseline* is called lazily only for the small-n path or the in-sample
-    exception fallback (OOF gating does not need a full-data baseline).
-
-    OOF folds recompute prior weights from train-row anchors only via
-    *build_fold_transfer_weights*; full-data *transfer_weights* are used for the
-    post-gate fit.
     """
     n_current = len(X_current)
     baseline: Any | None = None
@@ -293,7 +305,7 @@ def _transfer_trust_gate(
             baseline = fit_baseline()
         return baseline
 
-    def _fit_full_transfer() -> Pipeline:
+    def _fit_full_transfer(oof_residuals: np.ndarray) -> Pipeline:
         sample_weight = np.concatenate(
             [np.ones(n_current, dtype=float), transfer_weights], axis=0
         )
@@ -305,6 +317,7 @@ def _transfer_trust_gate(
             random_state=random_state,
             sample_weight=sample_weight,
             n_jobs=n_jobs,
+            precomputed_oof_residuals=oof_residuals,
         )
 
     if n_current < _RESIDUAL_OOF_MIN_SAMPLES:
@@ -366,43 +379,40 @@ def _transfer_trust_gate(
 
     base_mae = float(np.mean(np.abs(base_pred - y_current)))
     transfer_mae = float(np.mean(np.abs(transfer_pred - y_current)))
-    # Defer the expensive full-data fit when OOF already rejects transfer.
     if transfer_mae > base_mae + mae_tolerance:
         return base_mae, transfer_mae, None, True
-    return base_mae, transfer_mae, _fit_full_transfer(), True
+    return base_mae, transfer_mae, _fit_full_transfer(y_current - transfer_pred), True
 
 
 def _no_transfer(baseline: Any, transfer_bad_rounds: int) -> TransferSurrogateResult:
     return TransferSurrogateResult(
         surrogate=baseline,
-        transfer_bad_rounds=transfer_bad_rounds,
+        transfer_bad_rounds=int(transfer_bad_rounds),
     )
 
 
 def _finalize_transfer_trust(
     *,
-    fit_baseline,
-    transfer_model: Any | None,
+    fit_baseline: Callable[[], Any],
+    transfer_model: Pipeline | None,
     transfer_weight_share: float,
     mae_delta: float,
     mae_tolerance: float,
     transfer_bad_rounds: int,
     trust_patience: int,
     gate_out_of_sample: bool,
-    zero_share_when_disabled: bool = False,
 ) -> TransferSurrogateResult:
     """Apply patience / OOF outcomes shared by similarity and cumulative transfer."""
     bad_rounds = int(transfer_bad_rounds)
     if mae_delta > mae_tolerance:
         bad_rounds += 1
-    else:
+    elif transfer_model is not None:
         bad_rounds = 0
 
     if bad_rounds >= trust_patience:
-        share = 0.0 if zero_share_when_disabled else transfer_weight_share
         return TransferSurrogateResult(
             surrogate=fit_baseline(),
-            transfer_weight_share=share,
+            transfer_weight_share=0.0,
             transfer_mae_delta=mae_delta,
             transfer_bad_rounds=bad_rounds,
             transfer_disabled=True,
@@ -415,7 +425,7 @@ def _finalize_transfer_trust(
     if transfer_model is None:
         return TransferSurrogateResult(
             surrogate=fit_baseline(),
-            transfer_weight_share=transfer_weight_share,
+            transfer_weight_share=0.0,
             transfer_mae_delta=mae_delta,
             transfer_bad_rounds=bad_rounds,
         )
@@ -446,21 +456,22 @@ def _similarity_transfer_weights(
         if recency_lengthscale is None
         else float(recency_lengthscale)
     )
-    step_ages_arr: np.ndarray | None = (
-        None if prior_step_ages is None else np.asarray(prior_step_ages, dtype=int)
-    )
+    step_ages_arr: np.ndarray | None = None
+    if prior_step_ages is not None:
+        step_ages_arr = np.asarray(prior_step_ages, dtype=int)
+        if len(step_ages_arr) != len(X_prior):
+            raise ValueError(
+                f"prior_step_ages length ({len(step_ages_arr)}) must match "
+                f"X_prior ({len(X_prior)})"
+            )
     similarity = prior_similarity_to_current(
         X_prior,
         X_current,
         lengthscale=float(similarity_lengthscale),
     )
     mask = similarity >= min_similarity
-    if step_ages_arr is not None and len(step_ages_arr) == len(mask):
+    if step_ages_arr is not None:
         step_ages_arr = step_ages_arr[mask]
-    # Use positional indexing for every filtered array so features, targets,
-    # and metadata stay aligned. `X_prev` can carry a non-default index (e.g.
-    # after reindex/concat), so `.iloc`/`np.asarray` is required instead of
-    # `.loc[mask]`, which would align by label and silently desync rows.
     keep = np.flatnonzero(mask)
     X_prior = X_prior.iloc[keep].reset_index(drop=True)
     y_prior = y_prior[keep]
@@ -471,7 +482,7 @@ def _similarity_transfer_weights(
 
     recency = (
         prior_recency_weights(step_ages_arr, lengthscale=recency_ls)
-        if step_ages_arr is not None and len(step_ages_arr) == len(X_prior)
+        if step_ages_arr is not None
         else np.ones(len(X_prior), dtype=float)
     )
     if float(np.sum(recency)) <= 0.0:
@@ -531,7 +542,7 @@ def _run_transfer_round(
     trust_patience: int,
     n_jobs: int,
     build_transfer_weights: _TransferWeightBuilder,
-    zero_share_when_disabled: bool = False,
+    prior_step_ages: list[int] | None = None,
     warn_on_column_mismatch: bool = True,
 ) -> TransferSurrogateResult:
     """Validate, align, weight, gate, and finalize one transfer round.
@@ -541,10 +552,26 @@ def _run_transfer_round(
     returned unchanged.
     """
     require_transfer_capable_surrogate(surrogate)
-    y_current_arr = np.asarray(y_current, dtype=float)
-    # Full-data baseline is only needed for early exits, small-n gating, gate
-    # exceptions, or when transfer is rejected. Skip the eager fit when the
-    # OOF gate can decide without it (n_current >= 4).
+    y_current_arr = np.asarray(y_current, dtype=float).ravel()
+    if len(X_current) != len(y_current_arr):
+        raise ValueError(
+            f"X_current/y_current length mismatch: {len(X_current)} vs "
+            f"{len(y_current_arr)}"
+        )
+
+    n_prev_x = len(observed_X_prev)
+    y_prev = np.asarray(observed_y_prev, dtype=float).ravel()
+    if n_prev_x != len(y_prev):
+        raise ValueError(
+            f"observed_X_prev/observed_y_prev length mismatch: {n_prev_x} vs "
+            f"{len(y_prev)}"
+        )
+    if prior_step_ages is not None and len(prior_step_ages) != n_prev_x:
+        raise ValueError(
+            f"prior_step_ages length ({len(prior_step_ages)}) must match "
+            f"observed_X_prev ({n_prev_x})"
+        )
+
     baseline: Any | None = None
 
     def _fit_baseline() -> Any:
@@ -560,7 +587,7 @@ def _run_transfer_round(
             )
         return baseline
 
-    if len(observed_X_prev) == 0 or len(observed_y_prev) == 0:
+    if n_prev_x == 0:
         return _no_transfer(_fit_baseline(), transfer_bad_rounds)
 
     X_prev = (
@@ -568,7 +595,6 @@ def _run_transfer_round(
         if not isinstance(observed_X_prev, pd.DataFrame)
         else observed_X_prev.copy()
     )
-    y_prev = np.asarray(observed_y_prev, dtype=float)
     if warn_on_column_mismatch:
         raw_columns = set(X_prev.columns)
     X_prev = _align_to_columns(X_prev, X_current)
@@ -614,7 +640,6 @@ def _run_transfer_round(
         transfer_bad_rounds=transfer_bad_rounds,
         trust_patience=trust_patience,
         gate_out_of_sample=gate_out_of_sample,
-        zero_share_when_disabled=zero_share_when_disabled,
     )
 
 
@@ -698,6 +723,7 @@ def build_transfer_surrogate(
         trust_patience=trust_patience,
         n_jobs=n_jobs,
         build_transfer_weights=weight_builder,
+        prior_step_ages=prior_step_ages,
     )
 
 
@@ -742,7 +768,6 @@ def build_cumulative_refit_surrogate(
         trust_patience=trust_patience,
         n_jobs=n_jobs,
         build_transfer_weights=weight_builder,
-        zero_share_when_disabled=True,
         warn_on_column_mismatch=False,
     )
     if result.transfer_disabled:

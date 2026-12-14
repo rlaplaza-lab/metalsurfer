@@ -55,10 +55,12 @@ Key                Required
 ================== ============================================================
 ``campaign``       Yes — one of ``adsorption``, ``adsorption_bo``,
                    ``saturation``, ``saturation_bo``
-``surface_type``   Yes — results folder label (``results_{surface_type}/``)
+``surface_type``   Yes — safe single-segment results folder label
+                   (``results_{surface_type}/``; path separators and ``..`` raise)
 ``substrate``      Yes — exactly one of ``bulk_id``, ``slab_file``, or ``slab``
                    (``material_type`` required in this block)
-``molecules``      Yes — non-empty list of ``{smiles, name}``
+``molecules``      Yes — non-empty list of ``{smiles, name}`` (each ``name``
+                   must be a unique, safe path label)
 ``config``         No — maps to :class:`~metalsurfer.AdsorptionConfig` fields
                    (including ``site_generator``, Voronoi window knobs,
                    fingerprint clustering, and reservoir / Ω-shift settings)

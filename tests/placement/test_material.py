@@ -19,6 +19,7 @@ from metalsurfer.placement import (
     material_aware_pbc,
 )
 from metalsurfer.placement._material import (
+    MATERIAL_PBC,
     calculator_pbc_for_atoms,
     material_type_for_placement,
 )
@@ -727,19 +728,6 @@ def test_saturation_placement_without_site_context_uses_reference_slab():
     """Without an explicit site_context, sites are enumerated from slab_for_sites."""
     slab = make_slab()
     slab_top = float(np.max(slab.get_positions()[:, 2]))
-    top_index = int(np.argmax(slab.get_positions()[:, 2]))
-    site_xy = slab.get_positions()[top_index, :2]
-    site_context = SiteContext(
-        sites=[
-            _make_site(
-                [site_xy[0], site_xy[1], slab_top],
-                site_type="atop",
-                slab_indices=(top_index,),
-            )
-        ],
-        use_sites=True,
-        source="test",
-    )
     existing_adsorbate_top = slab_top + 10.0
     existing_adsorbate = Atoms(
         "C",
@@ -776,7 +764,6 @@ def test_saturation_placement_without_site_context_uses_reference_slab():
         [adsorbate],
         full_slab,
         config,
-        site_context=site_context,
         slab_for_sites=slab,
         material_type="slab",
     )
@@ -788,7 +775,6 @@ def test_saturation_placement_without_site_context_uses_reference_slab():
             [adsorbate],
             full_slab,
             config,
-            site_context=site_context,
             slab_for_sites=slab,
             material_type="slab",
         )
@@ -959,3 +945,16 @@ def test_porous_site_classification_delaunay():
         site_classification_method="delaunay",
     )
     assert len(sites) > 0
+
+
+def test_material_pbc_values_are_immutable_tuples() -> None:
+    assert isinstance(MATERIAL_PBC["slab"], tuple)
+    assert material_aware_pbc("slab") == [True, True, False]
+    with pytest.raises(ValueError, match="material_type"):
+        material_aware_pbc("crystal")
+
+
+def test_material_type_for_placement_validates_site_material_type() -> None:
+    bad_site = _make_site([0.0, 0.0, 1.0], material_type="crystal")
+    with pytest.raises(ValueError, match="material_type"):
+        material_type_for_placement(bad_site, when_no_site="slab")

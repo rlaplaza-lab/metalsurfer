@@ -5,9 +5,10 @@ Units: Å, degrees, eV, eV/Å (forces).
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from dataclasses import fields as dataclass_fields
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 
 import numpy as np
 
@@ -15,13 +16,16 @@ from .._csv_coerce import (
     is_missing as _is_missing,
 )
 from .._csv_coerce import (
-    parse_bool as _parse_bool,
-)
-from .._csv_coerce import (
     parse_bool_strict as _parse_bool_strict,
 )
 from .._csv_coerce import (
     parse_float_pair_strict as _parse_float_pair_strict,
+)
+from .._csv_coerce import (
+    parse_float_strict as _parse_float_strict,
+)
+from .._csv_coerce import (
+    parse_int_strict as _parse_int_strict,
 )
 from .._csv_coerce import (
     require_key as _require_row_key,
@@ -54,10 +58,44 @@ from ..models import (
     ScreeningResult,
     _require_row_value,
 )
+from ..placement._constants import _QUATERNION_NORM_EPS
 from ..placement.geometry import normalize_quaternion
 from ..reporting import FailureStage
 
 SCHEMA_VERSION = "3.2"
+_ALLOWED_FAILURE_STAGES: frozenset[str] = frozenset(get_args(FailureStage))
+_SPEC_PLACEHOLDER_TAG = "spec_placeholder"
+
+
+def _round6(value: float) -> float:
+    """Round *value* to 6 decimal places and collapse IEEE ``-0.0`` to ``0.0``."""
+    return round(float(value), 6) + 0.0
+
+
+def _require_finite_float(value: Any, field_name: str) -> float:
+    """Validate that *value* is a finite non-boolean real number."""
+    if value is None or isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{field_name} must be a finite float, got {value!r}")
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    return parsed
+
+
+def _require_conformer_index(value: Any) -> int:
+    """Validate that *value* is a non-negative integer conformer index."""
+    idx = _parse_int_strict(value)
+    if idx < 0:
+        raise ValueError(f"conformer_index must be >= 0, got {value!r}")
+    return idx
+
+
+def _is_spec_placeholder(descriptor: PlacementDescriptor) -> bool:
+    """Return True when *descriptor* carries an unmaterialized spec placeholder tag."""
+    return (
+        descriptor.site_source == _SPEC_PLACEHOLDER_TAG
+        or descriptor.site_reference_frame == _SPEC_PLACEHOLDER_TAG
+    )
 
 
 @dataclass(frozen=True)
@@ -111,9 +149,9 @@ def _parse_context_field(spec: _ContextField, value: Any) -> Any:
     if spec.kind == "str":
         return str(value)
     if spec.kind == "int":
-        return int(value)
+        return _parse_int_strict(value)
     if spec.kind == "float":
-        return float(value)
+        return _parse_float_strict(value)
     if spec.kind == "bool":
         return _parse_bool_strict(value)
     return _parse_float_pair_strict(value)
@@ -124,7 +162,8 @@ def _require_descriptor_pose(
 ) -> tuple[float, float, float, float, float, float, float, float]:
     """Return (quat_w/x/y/z, x_abs, y_abs, surface_ref_z_abs, z_abs).
 
-    Missing pose fields raise — never invent identity or zeros.
+    Missing, non-finite, or zero-norm pose fields raise — never invent identity
+    or zeros.
     """
     if (
         descriptor.quat_w is None
@@ -147,15 +186,33 @@ def _require_descriptor_pose(
         )
     if descriptor.z_abs is None:
         raise ValueError("PlacementDescriptor.z_abs is required; no zero fallback")
+    quat_w = _require_finite_float(descriptor.quat_w, "quat_w")
+    quat_x = _require_finite_float(descriptor.quat_x, "quat_x")
+    quat_y = _require_finite_float(descriptor.quat_y, "quat_y")
+    quat_z = _require_finite_float(descriptor.quat_z, "quat_z")
+    q_norm = math.sqrt(
+        quat_w * quat_w + quat_x * quat_x + quat_y * quat_y + quat_z * quat_z
+    )
+    if q_norm < _QUATERNION_NORM_EPS:
+        raise ValueError(
+            "PlacementDescriptor quaternion must have non-zero norm; "
+            "no identity fallback"
+        )
+    x_abs = _require_finite_float(descriptor.x_abs, "x_abs")
+    y_abs = _require_finite_float(descriptor.y_abs, "y_abs")
+    surface_ref_z_abs = _require_finite_float(
+        descriptor.surface_ref_z_abs, "surface_ref_z_abs"
+    )
+    z_abs = _require_finite_float(descriptor.z_abs, "z_abs")
     return (
-        float(descriptor.quat_w),
-        float(descriptor.quat_x),
-        float(descriptor.quat_y),
-        float(descriptor.quat_z),
-        float(descriptor.x_abs),
-        float(descriptor.y_abs),
-        float(descriptor.surface_ref_z_abs),
-        float(descriptor.z_abs),
+        quat_w,
+        quat_x,
+        quat_y,
+        quat_z,
+        x_abs,
+        y_abs,
+        surface_ref_z_abs,
+        z_abs,
     )
 
 
@@ -178,23 +235,54 @@ def _normalized_descriptor(
         surface_ref_z_abs,
         z_abs,
     ) = _require_descriptor_pose(descriptor)
-    z_offset = float(descriptor.z_offset)
+    conformer_index = _require_conformer_index(descriptor.conformer_index)
+    x_rel = _require_finite_float(descriptor.x, "x")
+    y_rel = _require_finite_float(descriptor.y, "y")
+    z_offset = _require_finite_float(descriptor.z_offset, "z_offset")
+    tilt_deg = _require_finite_float(descriptor.tilt_deg, "tilt_deg")
+    azimuth_deg = _require_finite_float(descriptor.azimuth_deg, "azimuth_deg")
+    azimuth_in_plane_deg = _require_finite_float(
+        descriptor.azimuth_in_plane_deg, "azimuth_in_plane_deg"
+    )
+    z_fraction = _require_finite_float(descriptor.z_fraction, "z_fraction")
+    site_xy_frac_a = (
+        _require_finite_float(descriptor.site_xy_frac_a, "site_xy_frac_a")
+        if descriptor.site_xy_frac_a is not None
+        else 0.0
+    )
+    site_xy_frac_b = (
+        _require_finite_float(descriptor.site_xy_frac_b, "site_xy_frac_b")
+        if descriptor.site_xy_frac_b is not None
+        else 0.0
+    )
+    fragment_positions = (
+        tuple(
+            (
+                _require_finite_float(pt[0], "fragment_positions.x"),
+                _require_finite_float(pt[1], "fragment_positions.y"),
+                _require_finite_float(pt[2], "fragment_positions.z"),
+            )
+            for pt in descriptor.fragment_positions
+        )
+        if descriptor.fragment_positions is not None
+        else None
+    )
     return PlacementDescriptor(
-        conformer_index=descriptor.conformer_index,
+        conformer_index=conformer_index,
         orientation_type=descriptor.orientation_type,
         face_flip=descriptor.face_flip,
         en_atom_index=descriptor.en_atom_index,
         site_index=descriptor.site_index,
         site_type=descriptor.site_type,
-        tilt_deg=descriptor.tilt_deg,
-        azimuth_deg=descriptor.azimuth_deg,
-        azimuth_in_plane_deg=descriptor.azimuth_in_plane_deg,
-        z_fraction=descriptor.z_fraction,
+        tilt_deg=tilt_deg,
+        azimuth_deg=azimuth_deg,
+        azimuth_in_plane_deg=azimuth_in_plane_deg,
+        z_fraction=z_fraction,
         placement_index=(
             descriptor.placement_index if placement_index is None else placement_index
         ),
-        x=float(descriptor.x),
-        y=float(descriptor.y),
+        x=x_rel,
+        y=y_rel,
         z_offset=z_offset,
         x_abs=x_abs,
         y_abs=y_abs,
@@ -205,21 +293,13 @@ def _normalized_descriptor(
         placement_mode_resolved=descriptor.placement_mode_resolved,
         site_source=descriptor.site_source,
         site_reference_frame=descriptor.site_reference_frame,
-        site_xy_frac_a=(
-            float(descriptor.site_xy_frac_a)
-            if descriptor.site_xy_frac_a is not None
-            else 0.0
-        ),
-        site_xy_frac_b=(
-            float(descriptor.site_xy_frac_b)
-            if descriptor.site_xy_frac_b is not None
-            else 0.0
-        ),
+        site_xy_frac_a=site_xy_frac_a,
+        site_xy_frac_b=site_xy_frac_b,
         quat_w=quat_w,
         quat_x=quat_x,
         quat_y=quat_y,
         quat_z=quat_z,
-        fragment_positions=descriptor.fragment_positions,
+        fragment_positions=fragment_positions,
     )
 
 
@@ -339,6 +419,12 @@ class ComputationContext:
         )
 
 
+_LEAN_DEFAULT_HASH_TO_MATERIAL: dict[str, str] = {
+    ComputationContext(material_type=mt).settings_hash(): mt
+    for mt in ("slab", "nanoparticle", "porous")
+}
+
+
 def _context_for_record(
     config: AdsorptionConfig | None, *, material_type: str
 ) -> ComputationContext:
@@ -448,15 +534,22 @@ class PlacementRecord:
     def to_placement_descriptor(self) -> PlacementDescriptor:
         """Return the stored PlacementDescriptor for placement replay.
 
-        Absolute pose fields must be finite. Dissociative replay also needs
+        Absolute pose fields must be finite and must not originate from an
+        unmaterialized ``spec_placeholder``. Dissociative replay also needs
         ``fragment_positions`` on the in-memory record (CSV lean exports omit it;
         enable ``export_placement_provenance`` to persist ``initial_fragment_positions``).
         """
         d = self.descriptor
+        if _is_spec_placeholder(d):
+            raise ValueError(
+                "Cannot replay an unmaterialized spec_placeholder descriptor; "
+                "materialize pose geometry first"
+            )
         required_fields = {
             "x_abs": d.x_abs,
             "y_abs": d.y_abs,
             "z_abs": d.z_abs,
+            "surface_ref_z_abs": d.surface_ref_z_abs,
             "quat_w": d.quat_w,
             "quat_x": d.quat_x,
             "quat_y": d.quat_y,
@@ -465,13 +558,26 @@ class PlacementRecord:
         missing = [
             name
             for name, value in required_fields.items()
-            if not _is_finite_number(value)
+            if isinstance(value, (bool, np.bool_)) or not _is_finite_number(value)
         ]
         if missing:
             missing_csv = ", ".join(missing)
             raise ValueError(
                 "PlacementRecord is missing finite deterministic geometry fields: "
                 f"{missing_csv}"
+            )
+        _require_conformer_index(d.conformer_index)
+        _require_finite_float(d.x, "x")
+        _require_finite_float(d.y, "y")
+        _require_finite_float(d.z_offset, "z_offset")
+        qw = float(cast(float, d.quat_w))
+        qx = float(cast(float, d.quat_x))
+        qy = float(cast(float, d.quat_y))
+        qz = float(cast(float, d.quat_z))
+        if math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz) < _QUATERNION_NORM_EPS:
+            raise ValueError(
+                "PlacementRecord quaternion must have non-zero norm; "
+                "no identity fallback"
             )
         return d
 
@@ -625,38 +731,53 @@ class PlacementRecord:
             surface_ref_z_abs,
             z_abs,
         ) = _require_descriptor_pose(d)
+        conformer_index = _require_conformer_index(d.conformer_index)
+        q = normalize_quaternion(
+            np.array([quat_w, quat_x, quat_y, quat_z], dtype=float)
+        )
+        rqw = _round6(float(q[0]))
+        rqx = _round6(float(q[1]))
+        rqy = _round6(float(q[2]))
+        rqz = _round6(float(q[3]))
+        if rqw < 0.0 or (rqw == 0.0 and (rqx, rqy, rqz) < (0.0, 0.0, 0.0)):
+            rqw = -rqw + 0.0
+            rqx = -rqx + 0.0
+            rqy = -rqy + 0.0
+            rqz = -rqz + 0.0
         key_dict = {
             "molecule": str(self.molecule),
             "smiles": str(self.smiles),
             "surface_id": str(self.surface_id),
-            "placement_id": int(self.placement_id),
-            "conformer_index": int(d.conformer_index),
+            "placement_id": _parse_int_strict(self.placement_id),
+            "conformer_index": conformer_index,
             "orientation_type": str(d.orientation_type),
             "face_flip": bool(d.face_flip),
-            "en_atom_index": int(d.en_atom_index)
+            "en_atom_index": _parse_int_strict(d.en_atom_index)
             if d.en_atom_index is not None
             else None,
-            "site_index": int(d.site_index),
+            "site_index": _parse_int_strict(d.site_index),
             "site_type": str(d.site_type) if d.site_type is not None else None,
-            "tilt_deg": round(float(d.tilt_deg), 6),
-            "azimuth_deg": round(float(d.azimuth_deg), 6),
-            "azimuth_in_plane_deg": round(float(d.azimuth_in_plane_deg), 6),
-            "z_fraction": round(float(d.z_fraction), 6),
-            "x_abs": round(x_abs, 6),
-            "y_abs": round(y_abs, 6),
-            "z_offset": round(float(d.z_offset), 6),
-            "surface_ref_z_abs": round(surface_ref_z_abs, 6),
-            "z_abs": round(z_abs, 6),
-            "quat_w": round(quat_w, 6),
-            "quat_x": round(quat_x, 6),
-            "quat_y": round(quat_y, 6),
-            "quat_z": round(quat_z, 6),
+            "tilt_deg": _round6(_require_finite_float(d.tilt_deg, "tilt_deg")),
+            "azimuth_deg": _round6(_require_finite_float(d.azimuth_deg, "azimuth_deg")),
+            "azimuth_in_plane_deg": _round6(
+                _require_finite_float(d.azimuth_in_plane_deg, "azimuth_in_plane_deg")
+            ),
+            "z_fraction": _round6(_require_finite_float(d.z_fraction, "z_fraction")),
+            "x_abs": _round6(x_abs),
+            "y_abs": _round6(y_abs),
+            "z_offset": _round6(_require_finite_float(d.z_offset, "z_offset")),
+            "surface_ref_z_abs": _round6(surface_ref_z_abs),
+            "z_abs": _round6(z_abs),
+            "quat_w": rqw,
+            "quat_x": rqx,
+            "quat_y": rqy,
+            "quat_z": rqz,
             "fragment_positions": (
                 tuple(
                     (
-                        round(float(p[0]), 6),
-                        round(float(p[1]), 6),
-                        round(float(p[2]), 6),
+                        _round6(_require_finite_float(p[0], "fragment_positions.x")),
+                        _round6(_require_finite_float(p[1], "fragment_positions.y")),
+                        _round6(_require_finite_float(p[2], "fragment_positions.z")),
                     )
                     for p in d.fragment_positions
                 )
@@ -767,46 +888,67 @@ class PlacementRecord:
                         f"(row={row_hash!r}, reconstructed={reconstructed!r})"
                     )
         else:
-            ctx = ComputationContext(material_type="slab")
             row_hash = row.get("context_hash")
             if not _is_missing(row_hash):
-                default_hash = ctx.settings_hash()
-                if str(row_hash) != default_hash:
+                matched_material = _LEAN_DEFAULT_HASH_TO_MATERIAL.get(str(row_hash))
+                if matched_material is None:
+                    expected = ", ".join(sorted(_LEAN_DEFAULT_HASH_TO_MATERIAL))
                     raise ValueError(
                         "Lean CSV row cannot reconstruct ComputationContext: "
-                        f"context_hash={row_hash!r} does not match default "
-                        f"{default_hash!r}. Export with include_provenance/"
+                        f"context_hash={row_hash!r} does not match any default "
+                        f"material context ({expected}). Export with include_provenance/"
                         "export_placement_provenance=True to preserve ctx_* columns."
                     )
+                ctx = ComputationContext(material_type=matched_material)
+            else:
+                ctx = ComputationContext(material_type="slab")
 
-        placement_id = int(_require_row_value(row, "placement_id"))
-        converged_raw = _require_row_value(row, "converged")
+        placement_id = _parse_int_strict(_require_row_value(row, "placement_id"))
+        converged = (
+            True
+            if "converged" not in row or _is_missing(row.get("converged"))
+            else _parse_bool_strict(row["converged"])
+        )
+        is_penalty_label = (
+            False
+            if "is_penalty_label" not in row or _is_missing(row.get("is_penalty_label"))
+            else _parse_bool_strict(row["is_penalty_label"])
+        )
+        failure_stage: FailureStage | None = None
+        if "failure_stage" in row and not _is_missing(row.get("failure_stage")):
+            stage_text = str(row["failure_stage"]).strip()
+            if stage_text not in _ALLOWED_FAILURE_STAGES:
+                allowed_csv = ", ".join(sorted(_ALLOWED_FAILURE_STAGES))
+                raise ValueError(
+                    f"Invalid failure_stage {row['failure_stage']!r}; "
+                    f"expected one of: {allowed_csv}"
+                )
+            failure_stage = cast(FailureStage, stage_text)
+
         return cls(
             molecule=str(_require_row_key(row, "molecule") or ""),
             smiles=str(_require_row_key(row, "smiles") or ""),
             surface_id=str(_require_row_key(row, "surface_id") or ""),
             placement_id=placement_id,
             descriptor=PlacementDescriptor.from_row(row, placement_index=placement_id),
-            energy_adsorption=float(_require_row_value(row, "energy_adsorption")),
-            energy_adslab=float(_require_row_value(row, "energy_adslab")),
-            energy_slab=float(_require_row_value(row, "energy_slab")),
-            energy_adsorbate=float(_require_row_value(row, "energy_adsorbate")),
-            distance=float(_require_row_value(row, "distance")),
-            converged=_parse_bool(converged_raw, default=True),
-            failure_stage=(
-                cast(FailureStage, str(row["failure_stage"]))
-                if "failure_stage" in row and not _is_missing(row.get("failure_stage"))
-                else None
+            energy_adsorption=_parse_float_strict(
+                _require_row_value(row, "energy_adsorption")
             ),
+            energy_adslab=_parse_float_strict(_require_row_value(row, "energy_adslab")),
+            energy_slab=_parse_float_strict(_require_row_value(row, "energy_slab")),
+            energy_adsorbate=_parse_float_strict(
+                _require_row_value(row, "energy_adsorbate")
+            ),
+            distance=_parse_float_strict(_require_row_value(row, "distance")),
+            converged=converged,
+            failure_stage=failure_stage,
             failure_reason=(
                 str(row["failure_reason"])
                 if "failure_reason" in row
                 and not _is_missing(row.get("failure_reason"))
                 else None
             ),
-            is_penalty_label=_parse_bool(
-                _require_row_value(row, "is_penalty_label"), default=False
-            ),
+            is_penalty_label=is_penalty_label,
             label_source=str(_require_row_value(row, "label_source")),
             context=ctx,
         )

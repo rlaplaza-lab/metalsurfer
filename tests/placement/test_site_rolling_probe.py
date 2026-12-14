@@ -127,11 +127,20 @@ def test_rolling_probe_has_bridges_and_hollows_on_slab():
         slab, material_type="slab", site_generator="rolling_probe", n_jobs=1
     )
     types = {s.site_type for s in sites}
-    assert types & {"bridge", "hollow"}
+    assert {"atop", "bridge", "hollow"} <= types
     adap = get_unified_sites(
         slab, material_type="slab", site_generator="adaptive_grid", n_jobs=1
     )
     assert max(len(adap) // 3, 8) <= len(sites) <= max(4 * len(adap), 200)
+
+    # Periodic translation across cell boundary preserves site count and types.
+    shifted = slab.copy()
+    shifted.positions += np.array([1.35, 1.35, 0.0], dtype=float)
+    shifted_sites = get_unified_sites(
+        shifted, material_type="slab", site_generator="rolling_probe", n_jobs=1
+    )
+    assert len(shifted_sites) == len(sites)
+    assert {s.site_type for s in shifted_sites} == types
 
 
 def test_porous_wall_near_not_pore_centres():

@@ -18,10 +18,12 @@ from scipy.spatial import KDTree
 from threadpoolctl import threadpool_limits
 
 from ._geom_pbc import (
+    _mic_corrections_for_pbc,
     cart_to_frac,
     frac_to_cart,
     minimum_image_cartesian_delta,
     project_out_normal,
+    reciprocal_plane_spacings,
     slab_normal,
     wrap_fractional,
 )
@@ -46,7 +48,6 @@ class _SymopKdtreeContext(NamedTuple):
 
     n: int
     cart_ref_full: np.ndarray
-    cart_ref: np.ndarray
     periodic: bool
     tree: KDTree
 
@@ -84,6 +85,8 @@ class SymmetryAnalyzer:
         angle_tolerance
             Optional angle tolerance.
         """
+        if len(atoms) == 0:
+            raise ValueError("SymmetryAnalyzer requires a non-empty Atoms object")
         self.atoms = atoms
         self.symmetry_tolerance = float(symmetry_tolerance)
         self.symprec = max(self.symmetry_tolerance, 1e-5)
@@ -91,7 +94,6 @@ class SymmetryAnalyzer:
         self.pbc = atoms.get_pbc()
         self.cell = np.asarray(atoms.get_cell(), dtype=float)
         self.positions = np.asarray(atoms.get_positions(), dtype=float)
-        self.symbols = atoms.get_chemical_symbols()
         self.numbers = np.array(atoms.get_atomic_numbers(), dtype=int)
 
         if mode == "cluster":
@@ -371,8 +373,11 @@ class SymmetryAnalyzer:
             return []
 
         if planar is None:
-            zs = np.array([float(s.z) for s in sites], dtype=float)
-            planar = bool(float(np.ptp(zs)) < self.symmetry_tolerance)
+            n_hat = self._slab_normal()
+            heights = (
+                np.asarray([self._site_3d_cart(s) for s in sites], dtype=float) @ n_hat
+            )
+            planar = bool(float(np.ptp(heights)) < self.symmetry_tolerance)
 
         # Cap BLAS/OpenMP workers: after PyTorch/CUDA init, threaded norms on
         # orbit distance buffers can deadlock or thrash.
@@ -383,7 +388,10 @@ class SymmetryAnalyzer:
             cart_pts = [self._site_3d_cart(s) for s in sorted_sites]
             site_types = [str(s.site_type) for s in sorted_sites]
 
-            frac_pts = self._cart_to_frac(np.asarray(cart_pts, dtype=float))
+            frac_pts = wrap_fractional(
+                self._cart_to_frac(np.asarray(cart_pts, dtype=float)),
+                self._symmetry_pbc(),
+            )
             type_index = {name: k for k, name in enumerate(dict.fromkeys(site_types))}
             type_codes = np.array([type_index[s] for s in site_types], dtype=int)
             merge_pairs: list[tuple[int, int]] = []
@@ -415,18 +423,48 @@ class SymmetryAnalyzer:
         pbc = self._symmetry_pbc()
         n_hat = self._slab_normal() if planar else None
 
-        cart_ref_full = frac_to_cart(frac_pts, self._lattice)
-        cart_ref = cart_ref_full
-        if n_hat is not None:
-            cart_ref = project_out_normal(cart_ref_full, n_hat)
+        wrapped_frac = wrap_fractional(frac_pts, pbc)
+        cart_ref_full = frac_to_cart(wrapped_frac, self._lattice)
+        cart_ref = (
+            project_out_normal(cart_ref_full, n_hat)
+            if n_hat is not None
+            else cart_ref_full
+        )
 
         if np.any(pbc) and cell_has_volume(self._lattice):
-            offsets = self._periodic_image_offsets(pbc)
+            spacings = reciprocal_plane_spacings(self._lattice)
+            tol = max(0.0, float(self.symmetry_tolerance))
+            if np.all(
+                [not bool(pbc[dim]) or tol <= float(spacings[dim]) for dim in range(3)]
+            ):
+                frac_shifts = _mic_corrections_for_pbc(pbc)
+            else:
+                ranges: list[tuple[int, ...]] = []
+                for dim in range(3):
+                    if bool(pbc[dim]):
+                        sp = float(spacings[dim])
+                        n_img = (
+                            min(4, max(1, int(np.ceil(tol / sp))))
+                            if np.isfinite(sp) and sp > 0.0
+                            else 1
+                        )
+                        ranges.append(tuple(range(-n_img, n_img + 1)))
+                    else:
+                        ranges.append((0,))
+                frac_shifts = np.asarray(list(product(*ranges)), dtype=float)
+            offsets = frac_to_cart(frac_shifts, self._lattice)
+            if n_hat is not None:
+                offsets = project_out_normal(offsets, n_hat)
+                _, uniq_idx = np.unique(
+                    np.round(offsets, decimals=9) + 0.0,
+                    axis=0,
+                    return_index=True,
+                )
+                offsets = offsets[np.sort(uniq_idx)]
             expanded = np.vstack([cart_ref + off for off in offsets])
             return _SymopKdtreeContext(
                 n=n,
                 cart_ref_full=cart_ref_full,
-                cart_ref=cart_ref,
                 periodic=True,
                 tree=KDTree(expanded),
             )
@@ -434,7 +472,6 @@ class SymmetryAnalyzer:
         return _SymopKdtreeContext(
             n=n,
             cart_ref_full=cart_ref_full,
-            cart_ref=cart_ref,
             periodic=False,
             tree=KDTree(cart_ref),
         )
@@ -462,19 +499,6 @@ class SymmetryAnalyzer:
                 frac_pts, R, t, planar, kdtree_ctx=kdtree_ctx
             )
         return self._symop_match_pairs_dense(frac_pts, R, t, planar)
-
-    def _periodic_image_offsets(self, pbc: np.ndarray) -> np.ndarray:
-        """Cartesian ``{-1, 0, 1}`` images on periodic axes, including corners."""
-        cell = np.asarray(self._lattice, dtype=float)
-        signs = [(-1, 0, 1) if bool(pbc[dim]) else (0,) for dim in range(3)]
-        offsets: list[np.ndarray] = []
-        for combo in product(*signs):
-            off = np.zeros(3, dtype=float)
-            for dim, sign in enumerate(combo):
-                if sign:
-                    off = off + float(sign) * cell[dim]
-            offsets.append(off)
-        return np.vstack(offsets)
 
     def _symop_match_pairs_kdtree(
         self,
@@ -584,16 +608,8 @@ class SymmetryAnalyzer:
         return fp_ref != fp_cur
 
     def _operations_fingerprint(self, analyzer: SymmetryAnalyzer) -> str:
-        keyed = [
-            (
-                np.round(rotation, decimals=5).tobytes(),
-                np.round(translation, decimals=8).tobytes(),
-            )
-            for rotation, translation in analyzer._frac_ops_from_dataset()
-        ]
-        keyed.sort()
-        parts: list[bytes] = []
-        for rotation, translation in keyed:
-            parts.append(rotation)
-            parts.append(translation)
-        return hashlib.sha256(b"".join(parts)).hexdigest()
+        keyed = sorted(
+            (np.round(rotation, decimals=6) + 0.0).tobytes()
+            for rotation, _translation in analyzer._frac_ops_from_dataset()
+        )
+        return hashlib.sha256(b"".join(keyed)).hexdigest()

@@ -22,7 +22,6 @@ def test_process_molecule_water_on_small_slab_cpu():
         stage1_steps=8,
         stage2_steps=8,
         reference_optimization_steps=8,
-        optimize_isolated_sequentially=True,
         skip_topology_check=True,
         max_force_convergence=1.0,
         slab_relaxation_mode="none",

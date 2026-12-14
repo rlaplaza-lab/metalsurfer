@@ -11,10 +11,9 @@ from scipy.spatial.distance import cdist
 from sklearn.base import BaseEstimator, RegressorMixin, clone
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import ConstantKernel, Matern
-from sklearn.model_selection import KFold, cross_val_predict
+from sklearn.model_selection import KFold
 from sklearn.neighbors import NearestNeighbors
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 
 from ..._numeric_defaults import (
     DEFAULT_N_JOBS,
@@ -24,11 +23,15 @@ from ..._numeric_defaults import (
 from ..regression import (
     TreeSurrogateKind,
     _build_estimator,
+    _PoseMetricScaler,
+    clamp_tree_min_samples_leaf,
     tree_regressor_for_bayesian_surrogate,
 )
 from .types import DEFAULT_ENSEMBLE_MEMBERS, SurrogateType
 
 logger = logging.getLogger(__name__)
+
+_PARALLEL_TREE_PREDICT_MIN_WORK = 50_000
 
 
 def matern_length_scale_for_n_features(n_features: int) -> float:
@@ -50,8 +53,8 @@ def _gaussian_process_regressor(
 ) -> GaussianProcessRegressor:
     """Matern GP with marginal-likelihood-tuned length scale.
 
-    Initialized at ``sqrt(n_features)`` in standardized feature space; the
-    length scale is optimized within ``(1e-2, 1e2)`` during ``fit``.
+    Initialized at ``sqrt(n_features)`` from the intrinsic pose feature count;
+    the length scale is optimized within ``(1e-2, 1e2)`` during ``fit``.
     """
     length_scale = matern_length_scale_for_n_features(n_features)
     kernel = ConstantKernel(1.0, constant_value_bounds=(1e-2, 1e2)) * Matern(
@@ -75,7 +78,9 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
     forests, OOF residual RMSE for ridge/HGB, GP posterior std for
     ``gaussian_process``). :meth:`predict_with_uncertainty` combines them as
     ``sqrt(mean(sigma^2) + var(mu))`` — a heuristic exploration signal, not a
-    calibrated predictive variance.
+    calibrated predictive variance. When ``sample_weight`` is provided (e.g.
+    transfer BO), ``gaussian_process`` is excluded automatically because
+    scikit-learn's GP does not accept per-sample weights.
     """
 
     def __init__(
@@ -105,6 +110,7 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
         self.random_state = random_state
         self.n_jobs = int(n_jobs)
         self.members_: list[Pipeline] = []
+        self.active_member_surrogates_: tuple[str, ...] = ()
 
     def fit(
         self,
@@ -121,7 +127,8 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
         y
             Target values.
         sample_weight
-            Per-sample weights.
+            Optional per-sample weights. Excludes ``"gaussian_process"`` when
+            provided.
 
         Returns
         -------
@@ -129,30 +136,38 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
             Fitted self.
         """
         self.members_ = []
-        if sample_weight is not None and "gaussian_process" in self.member_surrogates:
-            raise ValueError(
-                "sample_weight is not supported by the gaussian_process ensemble "
-                "member; drop it from member_surrogates to fit weighted"
-            )
         for spec in self.member_surrogates:
             if spec == "ensemble":
                 raise ValueError("EnsembleRegressor cannot nest another ensemble")
-            weight = sample_weight
+        if sample_weight is not None:
+            active_specs = tuple(
+                s for s in self.member_surrogates if s != "gaussian_process"
+            )
+            if not active_specs:
+                raise ValueError(
+                    "sample_weight is not supported when gaussian_process is the "
+                    "only ensemble member"
+                )
+        else:
+            active_specs = tuple(self.member_surrogates)
+        self.active_member_surrogates_ = active_specs
+
+        for spec in active_specs:
             self.members_.append(
                 train_surrogate(
                     X,
                     y,
-                    surrogate=spec,  # type: ignore[arg-type]
+                    surrogate=cast(SurrogateType, spec),
                     n_estimators=self.n_estimators,
                     random_state=self.random_state,
-                    sample_weight=weight,
+                    sample_weight=sample_weight,
                     n_jobs=self.n_jobs,
                 )
             )
         return self
 
     def predict(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
-        """Predict mean values.
+        """Predict mean values directly without computing member uncertainties.
 
         Parameters
         ----------
@@ -164,8 +179,13 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
         np.ndarray
             Predicted means.
         """
-        mu, _ = self.predict_with_uncertainty(X)
-        return mu
+        if not self.members_:
+            raise RuntimeError("EnsembleRegressor is not fitted")
+        preds = [
+            np.asarray(member.predict(X), dtype=float).ravel()
+            for member in self.members_
+        ]
+        return np.mean(np.vstack(preds), axis=0)
 
     def predict_with_uncertainty(
         self, X: pd.DataFrame | np.ndarray
@@ -204,12 +224,19 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
         return mu_ens, sigma_ens
 
 
-def _tree_pipeline_fit_kwargs(
+def _pipeline_fit_kwargs(
+    pipeline: Pipeline,
     sample_weight: np.ndarray | None,
 ) -> dict[str, Any]:
     if sample_weight is None:
         return {}
-    return {"regressor__sample_weight": np.asarray(sample_weight, dtype=float)}
+    weights = np.asarray(sample_weight, dtype=float)
+    kwargs: dict[str, Any] = {"regressor__sample_weight": weights}
+    if "scaler" in pipeline.named_steps and isinstance(
+        pipeline.named_steps["scaler"], _PoseMetricScaler
+    ):
+        kwargs["scaler__sample_weight"] = weights
+    return kwargs
 
 
 _RESIDUAL_STD_FLOOR = 1e-3
@@ -250,36 +277,70 @@ def _format_residual_std(pipeline: Pipeline) -> str:
     return "n/a" if value is None else f"{float(value):.4f}"
 
 
+def _slice_rows(
+    X: pd.DataFrame | np.ndarray, indices: np.ndarray
+) -> pd.DataFrame | np.ndarray:
+    """Slice rows of *X* while preserving DataFrame column metadata."""
+    if isinstance(X, pd.DataFrame):
+        return X.iloc[indices]
+    return np.asarray(X)[indices]
+
+
 def _out_of_fold_residual_std(
     pipeline: Pipeline,
     X: pd.DataFrame | np.ndarray,
     y_arr: np.ndarray,
     *,
     random_state: int,
+    sample_weight: np.ndarray | None = None,
 ) -> float | None:
     """Return cross-validated residual RMSE, or None when not estimable.
 
-    Fitted unweighted on clones: this estimates generalisation error, which is
-    what sigma should represent.
-
     Only invoked by :func:`_attach_residual_uncertainty` when the cheap
     in-sample dof-corrected residual is at or below the sigma floor (the
-    interpolating-learner case). Folds are capped at
-    ``_RESIDUAL_OOF_MAX_FOLDS`` (3) to bound the extra fits per BO batch; no
-    result cache is kept because the training set grows every round.
+    interpolating-learner case) and no precomputed OOF residuals were supplied.
     """
     n = int(y_arr.size)
     if n < _RESIDUAL_OOF_MIN_SAMPLES:
         return None
+    w_arr: np.ndarray | None = None
+    if sample_weight is not None:
+        w_arr = np.clip(np.asarray(sample_weight, dtype=float).ravel(), 0.0, None)
+        if w_arr.shape[0] != n or float(np.sum(w_arr)) <= 0.0:
+            w_arr = None
     cv = _residual_oof_kfold(n, random_state)
+    oof = np.empty(n, dtype=float)
     try:
-        oof = cross_val_predict(clone(pipeline), X, y_arr, cv=cv)
+        for train_idx, test_idx in cv.split(np.arange(n)):
+            fold_pipe = clone(pipeline)
+            fold_reg = fold_pipe.named_steps.get("regressor")
+            if (
+                fold_reg is not None
+                and hasattr(fold_reg, "min_samples_leaf")
+                and isinstance(fold_reg.min_samples_leaf, int)
+            ):
+                fold_reg.min_samples_leaf = clamp_tree_min_samples_leaf(
+                    len(train_idx), fold_reg.min_samples_leaf
+                )
+            X_tr = _slice_rows(X, train_idx)
+            X_te = _slice_rows(X, test_idx)
+            w_tr = None if w_arr is None else w_arr[train_idx]
+            if w_tr is not None and float(np.sum(w_tr)) <= 0.0:
+                w_tr = None
+            fold_pipe.fit(
+                X_tr,
+                y_arr[train_idx],
+                **_pipeline_fit_kwargs(fold_pipe, w_tr),
+            )
+            oof[test_idx] = np.asarray(fold_pipe.predict(X_te), dtype=float).ravel()
     except (ValueError, RuntimeError) as exc:
         logger.debug("Out-of-fold residual estimation failed (%s)", exc)
         return None
-    resid = y_arr - np.asarray(oof, dtype=float).ravel()
+    resid = y_arr - oof
     if not np.all(np.isfinite(resid)):
         return None
+    if w_arr is not None:
+        return float(np.sqrt(np.average(np.square(resid), weights=w_arr)))
     return float(np.sqrt(np.mean(np.square(resid))))
 
 
@@ -289,59 +350,99 @@ def _attach_residual_uncertainty(
     y: pd.Series | np.ndarray,
     *,
     random_state: int = DEFAULT_SEED,
+    sample_weight: np.ndarray | None = None,
+    precomputed_oof_residuals: np.ndarray | None = None,
 ) -> None:
     """Store residual RMSE and scaled training features for distance-aware σ.
 
     Deterministic surrogates (ridge / HGB) have no epistemic σ from the
     estimator itself. Using residual RMSE plus nearest-neighbour distance in
-    scaled feature space restores usable EI/PI/LCB without changing the mean
+    pose-metric space restores usable EI/PI/LCB without changing the mean
     predictor.
 
-    Residual RMSE is estimated in-sample (dof-corrected) first. Out-of-fold
-    cross-validation runs **only** when that in-sample value is at or below the
-    sigma floor — the interpolating-learner case (e.g. ``HistGradientBoostingRegressor``)
-    where in-sample RMSE ≈ 0 would collapse EI/PI to zero. Well-regularized
-    ridge models skip the extra KFold fits.
-
-    Features are standardised with a scaler stored on the regressor so that the
-    nearest-neighbour distance is computed in the same space at predict time,
-    and so it is not dominated by whichever feature happens to have the largest
-    units (x/y in Ångström vs unit quaternion components).
+    When *sample_weight* is provided, residual variance and target spread are
+    weighted so downweighted prior-step rows cannot inflate ``bo_residual_std_``,
+    and the 1-NN KDTree is built from current/substantial-weight rows
+    (``w >= 0.5 * max(w)``, falling back to ``w > 0``).
     """
     regressor = pipeline.named_steps["regressor"]
     y_arr = np.asarray(y, dtype=float).ravel()
-    X_arr = np.asarray(X, dtype=float)
-
-    spread = float(np.std(y_arr)) if y_arr.size > 1 else 0.0
-    floor = max(_RESIDUAL_STD_FLOOR, _RESIDUAL_STD_RELATIVE_FLOOR * spread)
-
     resid = y_arr - np.asarray(pipeline.predict(X), dtype=float).ravel()
     n = int(resid.size)
-    p = int(X_arr.shape[1]) if X_arr.ndim == 2 else 1
-    dof = max(n - p - 1, 1)
-    in_sample_std = float(np.sqrt(np.sum(np.square(resid)) / dof))
 
+    w_arr: np.ndarray | None = None
+    if sample_weight is not None:
+        w_cand = np.clip(np.asarray(sample_weight, dtype=float).ravel(), 0.0, None)
+        if w_cand.shape[0] != n:
+            raise ValueError(
+                f"sample_weight length ({w_cand.shape[0]}) must match y ({n})"
+            )
+        if float(np.sum(w_cand)) > 0.0:
+            w_arr = w_cand
+
+    if w_arr is not None:
+        y_mean = float(np.average(y_arr, weights=w_arr))
+        spread = (
+            float(np.sqrt(np.average(np.square(y_arr - y_mean), weights=w_arr)))
+            if n > 1
+            else 0.0
+        )
+        w_sum = float(np.sum(w_arr))
+        w_sq_sum = float(np.sum(np.square(w_arr)))
+        n_eff = (w_sum * w_sum / w_sq_sum) if w_sq_sum > 0.0 else 1.0
+        bessel = n_eff / max(n_eff - 1.0, 1.0)
+        weighted_mse = float(np.average(np.square(resid), weights=w_arr))
+        in_sample_std = float(np.sqrt(weighted_mse * bessel))
+    else:
+        spread = float(np.std(y_arr)) if n > 1 else 0.0
+        dof = max(n - 1, 1)
+        in_sample_std = float(np.sqrt(np.sum(np.square(resid)) / dof))
+
+    floor = max(_RESIDUAL_STD_FLOOR, _RESIDUAL_STD_RELATIVE_FLOOR * spread)
     residual_std = in_sample_std
     if in_sample_std <= floor:
-        oof_std = _out_of_fold_residual_std(
-            pipeline, X, y_arr, random_state=random_state
-        )
+        oof_std: float | None = None
+        if precomputed_oof_residuals is not None:
+            oof_arr = np.asarray(precomputed_oof_residuals, dtype=float).ravel()
+            if oof_arr.size > 0 and np.all(np.isfinite(oof_arr)):
+                oof_std = float(np.sqrt(np.mean(np.square(oof_arr))))
+        if oof_std is None:
+            oof_std = _out_of_fold_residual_std(
+                pipeline,
+                X,
+                y_arr,
+                random_state=random_state,
+                sample_weight=w_arr,
+            )
         if oof_std is not None:
             residual_std = oof_std
 
     regressor.bo_residual_std_ = max(residual_std, floor)
 
-    sigma_scaler = StandardScaler().fit(X_arr)
+    sigma_scaler = _PoseMetricScaler().fit(X, sample_weight=w_arr)
     regressor.bo_sigma_scaler_ = sigma_scaler
-    regressor.bo_X_train_scaled_ = np.asarray(
-        sigma_scaler.transform(X_arr), dtype=float
+
+    if w_arr is not None:
+        w_max = float(np.max(w_arr))
+        anchor_mask = w_arr >= 0.5 * w_max
+        if not np.any(anchor_mask):
+            anchor_mask = w_arr > 0.0
+        anchor_idx = np.flatnonzero(anchor_mask)
+        X_anchor = _slice_rows(X, anchor_idx)
+    else:
+        X_anchor = X
+
+    X_anchor_scaled = np.asarray(sigma_scaler.transform(X_anchor), dtype=np.float64)
+    regressor.bo_X_train_scaled_ = X_anchor_scaled
+    regressor.bo_X_train_kdtree_ = (
+        KDTree(X_anchor_scaled) if len(X_anchor_scaled) > 0 else None
     )
-    regressor.bo_lengthscale_ = _median_nn_lengthscale(regressor.bo_X_train_scaled_)
+    regressor.bo_lengthscale_ = _median_nn_lengthscale(X_anchor_scaled, use_kdtree=True)
 
 
 def _sigma_from_residual(
     regressor: Any,
-    X_eval: np.ndarray,
+    X_eval: pd.DataFrame | np.ndarray,
     mu: np.ndarray,
 ) -> np.ndarray:
     """Build per-candidate σ from attached residual stats, else zeros.
@@ -356,21 +457,22 @@ def _sigma_from_residual(
     X_train = getattr(regressor, "bo_X_train_scaled_", None)
     if X_train is None or len(X_train) == 0:
         return np.full_like(mu, base)
-    X_e = np.asarray(X_eval, dtype=float)
-    # Evaluate in the same standardised space the training features were stored
-    # in; comparing raw candidates against scaled training rows would make the
-    # distance term meaningless.
     sigma_scaler = getattr(regressor, "bo_sigma_scaler_", None)
     if sigma_scaler is not None:
-        X_e = np.asarray(sigma_scaler.transform(X_e), dtype=float)
-    X_train_arr = np.asarray(X_train, dtype=float)
-    d = cdist(X_e, X_train_arr).min(axis=1)
+        X_e = np.asarray(sigma_scaler.transform(X_eval), dtype=np.float64)
+    else:
+        X_e = np.asarray(X_eval, dtype=np.float64)
+    X_train_arr = np.asarray(X_train, dtype=np.float64)
+    kdtree = getattr(regressor, "bo_X_train_kdtree_", None)
+    if kdtree is not None and X_train_arr.shape[1] == X_e.shape[1]:
+        d = np.asarray(cast(Any, kdtree).query(X_e, k=1)[0], dtype=float).ravel()
+    else:
+        d = cdist(X_e, X_train_arr).min(axis=1)
     lengthscale = getattr(regressor, "bo_lengthscale_", None)
     if lengthscale is None or not np.isfinite(lengthscale) or lengthscale <= 0:
-        lengthscale = _median_nn_lengthscale(X_train_arr)
+        lengthscale = _median_nn_lengthscale(X_train_arr, use_kdtree=True)
     else:
         lengthscale = float(lengthscale)
-    # Mild distance tempering; cap prevents EI from ignoring the mean.
     sigma = base * (1.0 + RESIDUAL_SIGMA_DISTANCE_TEMPER * (d / lengthscale))
     return np.minimum(sigma, 2.0 * base)
 
@@ -384,15 +486,17 @@ def train_surrogate(
     sample_weight: np.ndarray | None = None,
     attach_uncertainty: bool = True,
     n_jobs: int = DEFAULT_N_JOBS,
+    *,
+    precomputed_oof_residuals: np.ndarray | None = None,
 ) -> Pipeline:
     """Fit a surrogate on observed placement data.
 
-    Tree ensembles (``random_forest``, ``extra_trees``) return a single-step
-    ``Pipeline`` with a regressor only. ``ridge`` returns a ``scaler`` +
-    ``regressor`` pipeline from :func:`regression._build_estimator`;
-    ``gradient_boost`` returns a regressor-only pipeline (trees do not need
-    feature scaling). Per-sample ``sample_weight`` is supported for tree
-    ensembles, ``ridge``, and ``gradient_boost``.
+    Tree ensembles (``random_forest``, ``extra_trees``) and ``gradient_boost``
+    fit directly on native 8-D pose features with dynamic small-*N* leaf
+    clamping. ``ridge`` and ``gaussian_process`` scale inputs through
+    :class:`~metalsurfer.ml.regression._PoseMetricScaler`. Per-sample
+    ``sample_weight`` is supported for tree ensembles, ``ridge``,
+    ``gradient_boost``, and ``ensemble``.
 
     Parameters
     ----------
@@ -414,7 +518,11 @@ def train_surrogate(
         CPU workers for tree-ensemble fitting (joblib convention; default
         matches :data:`~metalsurfer._numeric_defaults.DEFAULT_N_JOBS`; ignored
         by surrogates without native parallelism).
+    precomputed_oof_residuals
+        Optional held-out current-step residuals reused from the transfer OOF
+        trust gate to avoid running a redundant cross-validation pass.
     """
+    n_samples = len(X)
     if surrogate in ("random_forest", "extra_trees"):
         tree_kind: TreeSurrogateKind = (
             "random_forest" if surrogate == "random_forest" else "extra_trees"
@@ -424,9 +532,10 @@ def train_surrogate(
             n_estimators=n_estimators,
             random_state=random_state,
             n_jobs=n_jobs,
+            n_samples=n_samples,
         )
         pipeline = Pipeline([("regressor", reg)])
-        pipeline.fit(X, y, **_tree_pipeline_fit_kwargs(sample_weight))
+        pipeline.fit(X, y, **_pipeline_fit_kwargs(pipeline, sample_weight))
         logger.info(
             "Trained %s surrogate on %d samples (%d trees)",
             surrogate,
@@ -435,12 +544,21 @@ def train_surrogate(
         )
         return pipeline
     if surrogate in ("ridge", "gradient_boost"):
-        # Both build their estimator through ``_build_estimator``; HGB also
-        # supports sample_weight (incl. transfer).
-        pipeline = _build_estimator(surrogate, random_state=random_state)
-        pipeline.fit(X, y, **_tree_pipeline_fit_kwargs(sample_weight))
+        pipeline = _build_estimator(
+            surrogate,
+            random_state=random_state,
+            n_samples=n_samples,
+        )
+        pipeline.fit(X, y, **_pipeline_fit_kwargs(pipeline, sample_weight))
         if attach_uncertainty:
-            _attach_residual_uncertainty(pipeline, X, y, random_state=random_state)
+            _attach_residual_uncertainty(
+                pipeline,
+                X,
+                y,
+                random_state=random_state,
+                sample_weight=sample_weight,
+                precomputed_oof_residuals=precomputed_oof_residuals,
+            )
         logger.info(
             "Trained %s surrogate on %d samples (residual_std=%s)",
             surrogate,
@@ -451,12 +569,12 @@ def train_surrogate(
     if surrogate == "gaussian_process":
         if sample_weight is not None:
             raise ValueError(
-                "sample_weight is only supported for tree surrogates, ridge, and "
-                f"gradient_boost, not {surrogate!r}"
+                "sample_weight is only supported for tree surrogates, ridge, "
+                f"gradient_boost, and ensemble, not {surrogate!r}"
             )
         n_features = int(X.shape[1])
-        reg = _gaussian_process_regressor(n_features, random_state)
-        pipeline = Pipeline([("scaler", StandardScaler()), ("regressor", reg)])
+        gp_reg = _gaussian_process_regressor(n_features, random_state)
+        pipeline = Pipeline([("scaler", _PoseMetricScaler()), ("regressor", gp_reg)])
         pipeline.fit(X, y)
         fitted_reg = pipeline.named_steps["regressor"]
         fitted_ls = float(fitted_reg.kernel_.get_params()["k2__length_scale"])
@@ -470,18 +588,18 @@ def train_surrogate(
         )
         return pipeline
     if surrogate == "ensemble":
-        reg = EnsembleRegressor(
+        ens_reg = EnsembleRegressor(
             n_estimators=n_estimators,
             random_state=random_state,
             n_jobs=n_jobs,
         )
-        pipeline = Pipeline([("regressor", reg)])
-        pipeline.fit(X, y, **_tree_pipeline_fit_kwargs(sample_weight))
+        pipeline = Pipeline([("regressor", ens_reg)])
+        pipeline.fit(X, y, **_pipeline_fit_kwargs(pipeline, sample_weight))
         logger.info(
             "Trained ensemble surrogate on %d samples (%d members: %s)",
             len(np.asarray(y)),
-            len(reg.member_surrogates),
-            ", ".join(reg.member_surrogates),
+            len(ens_reg.members_),
+            ", ".join(ens_reg.active_member_surrogates_),
         )
         return pipeline
     raise ValueError(f"Unknown surrogate: {surrogate!r}")
@@ -496,8 +614,8 @@ def predict_with_uncertainty(
     """Return ``(mean, sigma)`` for minimisation.
 
     Tree ensembles: ``sigma`` is std dev across ``estimators_``. Ridge / HGB:
-    ``sigma`` is residual RMSE with mild nearest-neighbour inflation in the
-    pipeline's scaled feature space (see :func:`_attach_residual_uncertainty`).
+    ``sigma`` is residual RMSE with mild nearest-neighbour inflation in
+    pose-metric feature space (see :func:`_attach_residual_uncertainty`).
     GP: ``sigma`` is the posterior standard deviation. For
     :class:`EnsembleRegressor`, member sigmas are combined heuristically (see
     that class). Plain linear models without attached residual stats still
@@ -532,15 +650,16 @@ def predict_with_uncertainty(
     if hasattr(regressor, "estimators_"):
         X_tree = np.asarray(X_eval)
         estimators = list(regressor.estimators_)
-        # Individual tree predictions are single-threaded, so sklearn's own
-        # n_jobs never kicks in on this code path. Tree traversal releases the
-        # GIL, making a thread pool sufficient (no X pickling across processes).
         workers = (
             int(n_jobs)
             if n_jobs is not None
             else int(getattr(regressor, "n_jobs", DEFAULT_N_JOBS))
         )
-        if len(estimators) > 1 and workers != 1:
+        if (
+            len(estimators) > 1
+            and workers != 1
+            and len(X_tree) * len(estimators) >= _PARALLEL_TREE_PREDICT_MIN_WORK
+        ):
             tree_preds = np.asarray(
                 joblib.Parallel(n_jobs=workers, backend="threading")(
                     joblib.delayed(t.predict)(X_tree) for t in estimators
@@ -555,6 +674,6 @@ def predict_with_uncertainty(
         sigma = tree_preds.std(axis=0)
     else:
         mu = np.asarray(regressor.predict(X_eval)).ravel()
-        sigma = _sigma_from_residual(regressor, np.asarray(X, dtype=float), mu)
+        sigma = _sigma_from_residual(regressor, X, mu)
 
     return mu, sigma

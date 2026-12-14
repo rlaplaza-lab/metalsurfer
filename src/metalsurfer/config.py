@@ -45,8 +45,6 @@ from ._numeric_defaults import (
     MIN_PBC_IMAGE_SEPARATION_DEFAULT_ANGSTROM,
     OCCUPANCY_FOOTPRINT_SCALE_DEFAULT,
     RMSD_DEDUP_THRESHOLD_DEFAULT_ANGSTROM,
-    SATURATION_AUTOBATCHER_REUSE_GROWTH_ATOMS,
-    SATURATION_AUTOBATCHER_REUSE_GROWTH_FRACTION,
     STANDARD_PRESSURE_BAR,
     STANDARD_TEMPERATURE_K,
 )
@@ -189,6 +187,26 @@ _BO_RENAMED_KEYS: dict[str, tuple[str, str]] = {
     "total_budget": ("total_batches", "0.10.0"),
 }
 
+# Keys removed in a past release: version that removed them and migration note.
+_REMOVED_CONFIG_KEYS: dict[str, tuple[str, str]] = {
+    "optimize_isolated_sequentially": (
+        "0.12.0",
+        "TorchSim 0.7 autobatching handles isolated conformers automatically",
+    ),
+    "saturation_autobatcher_reuse": (
+        "0.12.0",
+        "TorchSim 0.7 memory scalers are reused automatically",
+    ),
+    "saturation_autobatcher_reuse_growth_atoms": (
+        "0.12.0",
+        "TorchSim 0.7 memory scalers no longer depend on per-step atom growth",
+    ),
+    "saturation_autobatcher_reuse_growth_fraction": (
+        "0.12.0",
+        "TorchSim 0.7 memory scalers no longer depend on per-step atom growth",
+    ),
+}
+
 
 def _format_unknown_key(
     key: str,
@@ -223,6 +241,8 @@ def _coerce_config_dataclass[T](
         return cls(**extra)
     if isinstance(data, cls):
         return data
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{context} must be a mapping, got {type(data).__name__}")
     _reject_unknown_keys(data, known, context=context, format_unknown=format_unknown)
     return cls(**dict(data), **extra)
 
@@ -233,12 +253,15 @@ def _bo_transfer_from_mapping(data: Mapping[str, Any] | None) -> BOTransferConfi
         data,
         _BO_TRANSFER_FIELDS,
         context="bo.transfer",
+        format_unknown=lambda key: _format_unknown_key(key, _BO_TRANSFER_FIELDS),
     )
 
 
 def _bo_config_from_mapping(data: Mapping[str, Any] | None) -> BOConfig:
     if isinstance(data, BOConfig):
         return data
+    if data is not None and not isinstance(data, Mapping):
+        raise ValueError(f"bo must be a mapping, got {type(data).__name__}")
     payload = {} if data is None else dict(data)
     transfer = _bo_transfer_from_mapping(payload.pop("transfer", None))
     return _coerce_config_dataclass(
@@ -249,7 +272,7 @@ def _bo_config_from_mapping(data: Mapping[str, Any] | None) -> BOConfig:
         format_unknown=lambda key: (
             _format_unknown_key(key, renamed_to=rename[0], renamed_in=rename[1])
             if (rename := _BO_RENAMED_KEYS.get(key)) is not None
-            else _format_unknown_key(key)
+            else _format_unknown_key(key, _BO_TOP_FIELDS)
         ),
         transfer=transfer,
     )
@@ -275,8 +298,8 @@ def fold_bo_config(config_data: dict[str, Any]) -> BOConfig:
 
 
 def _require_real(name: str, value: Any) -> None:
-    """Raise ``ValueError`` (not ``TypeError``) for non-numeric values."""
-    if not isinstance(value, Real):
+    """Raise ``ValueError`` (not ``TypeError``) for non-numeric or bool values."""
+    if isinstance(value, bool) or not isinstance(value, Real):
         raise ValueError(f"{name} must be a number, got {value!r}")
 
 
@@ -382,31 +405,42 @@ def _coerce_float_sequence(
 
 
 def _check_device(value: str) -> None:
+    if not isinstance(value, str):
+        raise ValueError(
+            f"device must be 'cpu', 'cuda', or 'cuda:<int>', got {value!r}"
+        )
     if value == "cpu" or value == "cuda":
         return
-    if value.startswith("cuda:") and value[5:].isdigit():
+    if value.startswith("cuda:") and value[5:].isascii() and value[5:].isdigit():
         return
     raise ValueError(f"device must be 'cpu', 'cuda', or 'cuda:<int>', got {value!r}")
 
 
 def _check_range_tuple(
     name: str, value: tuple[float, float], *, allow_equal: bool = False
-) -> None:
+) -> tuple[float, float]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValueError(f"{name} must be a 2-tuple (low, high), got {value!r}")
     if len(value) != 2:
         raise ValueError(
             f"{name} must be a 2-tuple (low, high), got length {len(value)}"
         )
+    _require_real(f"{name}[0]", value[0])
+    _require_real(f"{name}[1]", value[1])
+    low, high = float(value[0]), float(value[1])
+    if not isfinite(low) or not isfinite(high):
+        raise ValueError(f"{name} bounds must be finite numbers, got {value!r}")
     if allow_equal:
-        if value[0] > value[1]:
+        if low > high:
             raise ValueError(
-                f"{name} lower bound ({value[0]}) must be less than or equal to "
-                f"upper bound ({value[1]})"
+                f"{name} lower bound ({low}) must be less than or equal to "
+                f"upper bound ({high})"
             )
-    elif value[0] >= value[1]:
+    elif low >= high:
         raise ValueError(
-            f"{name} lower bound ({value[0]}) must be less than "
-            f"upper bound ({value[1]})"
+            f"{name} lower bound ({low}) must be less than upper bound ({high})"
         )
+    return (low, high)
 
 
 def _check_choice(name: str, value: str, *, allowed: tuple[str, ...]) -> None:
@@ -553,13 +587,8 @@ def _validate_saturation_omega_shift(root: "AdsorptionConfig") -> None:
 
 def _validate_saturation_reservoir(root: "AdsorptionConfig") -> None:
     """Validate reservoir T/p (bool rejected; positivity via ``_check_positive``)."""
-    for name, value in (
-        ("saturation_temperature", root.saturation_temperature),
-        ("saturation_pressure", root.saturation_pressure),
-    ):
-        if isinstance(value, bool):
-            raise ValueError(f"{name} must be a positive number, got {value!r}")
-        _check_positive(name, value)
+    _check_positive("saturation_temperature", root.saturation_temperature)
+    _check_positive("saturation_pressure", root.saturation_pressure)
     _validate_saturation_activities(root)
     _validate_saturation_omega_shift(root)
 
@@ -608,14 +637,23 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
     if root.num_placements is not None:
         _check_positive_int("num_placements", root.num_placements)
 
-    if root.placement_retry_oversample_max < 1.0:
+    _require_real("placement_retry_oversample_max", root.placement_retry_oversample_max)
+    if (
+        not isfinite(root.placement_retry_oversample_max)
+        or root.placement_retry_oversample_max < 1.0
+    ):
         raise ValueError(
-            "placement_retry_oversample_max must be >= 1.0, "
-            f"got {root.placement_retry_oversample_max}"
+            "placement_retry_oversample_max must be finite and >= 1.0, "
+            f"got {root.placement_retry_oversample_max!r}"
+        )
+    if root.placement_filter is not None and not callable(root.placement_filter):
+        raise ValueError(
+            "placement_filter must be callable or None, "
+            f"got {type(root.placement_filter).__name__}"
         )
     for _parallel_field in ("n_jobs", "placement_materialize_workers"):
         _value = getattr(root, _parallel_field)
-        if _value is None:
+        if _value is None and _parallel_field == "placement_materialize_workers":
             continue
         if isinstance(_value, bool) or not isinstance(_value, int):
             raise ValueError(
@@ -638,15 +676,20 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
         ("symmetry_tolerance", root.symmetry_tolerance),
         ("site_equivalence_tolerance", root.site_equivalence_tolerance),
         ("planar_z_variance_threshold", root.planar_z_variance_threshold),
+        ("vdw_overlap_scale", root.vdw_overlap_scale),
+        ("min_adsorbate_separation", root.min_adsorbate_separation),
     ):
         _check_positive(pos_name, pos_value)
 
-    _check_range_tuple("placement_z_range", root.placement_z_range)
-    for xy_name, xy_value in (
-        ("placement_x_range", root.placement_x_range),
-        ("placement_y_range", root.placement_y_range),
-    ):
-        _check_range_tuple(xy_name, xy_value, allow_equal=True)
+    root.placement_z_range = _check_range_tuple(
+        "placement_z_range", root.placement_z_range
+    )
+    root.placement_x_range = _check_range_tuple(
+        "placement_x_range", root.placement_x_range, allow_equal=True
+    )
+    root.placement_y_range = _check_range_tuple(
+        "placement_y_range", root.placement_y_range, allow_equal=True
+    )
 
     _check_in_range("min_contact_ratio", root.min_contact_ratio, 0.5, 1.2)
     if root.max_initial_distance is not None:
@@ -667,6 +710,8 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
     )
     if root.voronoi_probe_radius is not None:
         _check_positive("voronoi_probe_radius", root.voronoi_probe_radius)
+    if root.voronoi_max_site_distance is not None:
+        _check_positive("voronoi_max_site_distance", root.voronoi_max_site_distance)
     if (
         root.voronoi_probe_radius is not None
         and root.voronoi_max_site_distance is not None
@@ -676,19 +721,27 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
             f"voronoi_max_site_distance ({root.voronoi_max_site_distance}) must be "
             f"greater than voronoi_probe_radius ({root.voronoi_probe_radius})"
         )
-    _check_bool("voronoi_site_enrichment", root.voronoi_site_enrichment)
-    _check_bool("occupancy_use_footprint", root.occupancy_use_footprint)
-    _check_bool("placement_clash_descent", root.placement_clash_descent)
-    if isinstance(root.occupancy_footprint_scale, bool) or not isinstance(
-        root.occupancy_footprint_scale, (int, float)
+    for bool_name, bool_val in (
+        ("voronoi_site_enrichment", root.voronoi_site_enrichment),
+        ("voronoi_auto_widen", root.voronoi_auto_widen),
+        ("occupancy_use_footprint", root.occupancy_use_footprint),
+        ("placement_clash_descent", root.placement_clash_descent),
+        (
+            "placement_z_scale_by_covalent_radius",
+            root.placement_z_scale_by_covalent_radius,
+        ),
+        ("placement_distance_recovery", root.placement_distance_recovery),
+        ("adaptive_parallel_fraction", root.adaptive_parallel_fraction),
+        ("strict_initial_placement", root.strict_initial_placement),
+        ("reject_vdw_overlaps", root.reject_vdw_overlaps),
+        ("require_multiple_contact", root.require_multiple_contact),
+        ("placement_retry_enabled", root.placement_retry_enabled),
+        ("placement_fill_clamp_to_capacity", root.placement_fill_clamp_to_capacity),
     ):
-        raise ValueError(
-            "occupancy_footprint_scale must be in (0, 2], "
-            f"got {root.occupancy_footprint_scale!r}"
-        )
+        _check_bool(bool_name, bool_val)
     _check_in_range(
         "occupancy_footprint_scale",
-        float(root.occupancy_footprint_scale),
+        root.occupancy_footprint_scale,
         0.0,
         2.0,
         low_inclusive=False,
@@ -747,10 +800,6 @@ def _validate_relaxation(root: "AdsorptionConfig") -> None:
         ("stage2_steps", root.stage2_steps),
         ("reference_optimization_steps", root.reference_optimization_steps),
         ("steps_between_swaps", root.steps_between_swaps),
-        (
-            "saturation_autobatcher_reuse_growth_atoms",
-            root.saturation_autobatcher_reuse_growth_atoms,
-        ),
     ):
         _check_positive_int(int_name, int_value)
 
@@ -783,14 +832,10 @@ def _validate_relaxation(root: "AdsorptionConfig") -> None:
         _check_positive_int(
             "autobatcher_max_atoms_to_try", root.autobatcher_max_atoms_to_try
         )
-    _check_unit_interval(
-        "saturation_autobatcher_reuse_growth_fraction",
-        root.saturation_autobatcher_reuse_growth_fraction,
-        mention_finite=False,
-    )
 
 
 def _validate_bo_transfer(transfer: BOTransferConfig) -> None:
+    _check_bool("bo.transfer.enabled", transfer.enabled)
     _check_choice(
         "bo.transfer.mode",
         transfer.mode,
@@ -855,6 +900,7 @@ def _validate_bo(root: "AdsorptionConfig") -> None:
         allowed=BO_SURROGATE_OPTIONS,
     )
     _check_positive_int("bo.n_estimators", bo.n_estimators)
+    _check_bool("bo.include_failure_negatives", bo.include_failure_negatives)
     if not isinstance(bo.transfer, BOTransferConfig):
         raise ValueError(
             f"bo.transfer must be a BOTransferConfig, got {type(bo.transfer).__name__}"
@@ -892,17 +938,25 @@ def _validate_io(root: "AdsorptionConfig") -> None:
     _check_positive_int("vasp_nsw", root.vasp_nsw)
     _check_positive_int("vasp_encut", root.vasp_encut)
     _check_positive("vasp_ediff", root.vasp_ediff)
+    _require_real("vasp_ediffg", root.vasp_ediffg)
     if not isfinite(root.vasp_ediffg) or root.vasp_ediffg == 0:
         raise ValueError(
             f"vasp_ediffg must be finite and nonzero, got {root.vasp_ediffg!r}"
         )
+    if isinstance(root.vasp_kpoints, (str, bytes)) or not isinstance(
+        root.vasp_kpoints, (list, tuple)
+    ):
+        raise ValueError(f"vasp_kpoints must be a 3-tuple, got {root.vasp_kpoints!r}")
     if len(root.vasp_kpoints) != 3:
         raise ValueError(
             f"vasp_kpoints must be a 3-tuple, got length {len(root.vasp_kpoints)}"
         )
+    kpts: list[int] = []
     for i, k in enumerate(root.vasp_kpoints):
         if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
             raise ValueError(f"vasp_kpoints[{i}] must be a positive integer, got {k!r}")
+        kpts.append(int(k))
+    root.vasp_kpoints = (kpts[0], kpts[1], kpts[2])
 
 
 def require_resolved_bo_batch_fields(
@@ -947,13 +1001,7 @@ def bo_eval_schedule(config: "AdsorptionConfig") -> list[int]:
     initial, batch = require_resolved_bo_batch_fields(
         config, context="bo_eval_schedule"
     )
-    budget = initial + config.bo.total_batches * batch
-    schedule = [initial]
-    current = initial
-    while current < budget:
-        current = min(current + batch, budget)
-        schedule.append(current)
-    return schedule
+    return [initial + i * batch for i in range(config.bo.total_batches + 1)]
 
 
 @dataclass
@@ -1099,7 +1147,6 @@ class AdsorptionConfig:
     n_jobs: int = DEFAULT_N_JOBS
     # Placement-materialization thread-pool override; None inherits n_jobs.
     placement_materialize_workers: int | None = None
-    optimize_isolated_sequentially: bool = False
     ts_optimizer: TSOptimizer = "fire"
     steps_between_swaps: int = 5
     slab_relaxation_mode: SLAB_RELAXATION_MODE = "ionic_only"
@@ -1109,13 +1156,6 @@ class AdsorptionConfig:
     autobatcher_max_memory_padding: float = AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT
     autobatcher_max_memory_scaler: float | None = None
     autobatcher_max_atoms_to_try: int | None = None
-    saturation_autobatcher_reuse: bool = True
-    saturation_autobatcher_reuse_growth_atoms: int = (
-        SATURATION_AUTOBATCHER_REUSE_GROWTH_ATOMS
-    )
-    saturation_autobatcher_reuse_growth_fraction: float = (
-        SATURATION_AUTOBATCHER_REUSE_GROWTH_FRACTION
-    )
     bo: BOConfig = field(default_factory=BOConfig)
 
     def __post_init__(self) -> None:
@@ -1125,11 +1165,7 @@ class AdsorptionConfig:
         _validate_io(self)
         _validate_bo(self)
 
-        positive_int_fields: list[tuple[str, int]] = [
-            ("num_conformers", self.num_conformers),
-        ]
-        for int_name, int_value in positive_int_fields:
-            _check_positive_int(int_name, int_value)
+        _check_positive_int("num_conformers", self.num_conformers)
 
         positive_fields: list[tuple[str, float]] = [
             ("min_interatomic_distance", self.min_interatomic_distance),
@@ -1157,24 +1193,35 @@ class AdsorptionConfig:
             self.conformer_weighting,
             allowed=CONFORMER_WEIGHTING_OPTIONS,
         )
-        if isinstance(self.connectivity_multiplier, bool) or not isinstance(
-            self.connectivity_multiplier, (int, float)
-        ):
-            raise ValueError(
-                "connectivity_multiplier must be a positive number, "
-                f"got {self.connectivity_multiplier!r}"
-            )
         _check_positive("connectivity_multiplier", self.connectivity_multiplier)
 
-        if not self.model_name:
+        if not isinstance(self.model_name, str) or not self.model_name.strip():
             raise ValueError("model_name must be a non-empty string")
 
-        if not isinstance(self.task_name, str) or not self.task_name:
+        if not isinstance(self.task_name, str) or not self.task_name.strip():
             raise ValueError("task_name must be a non-empty string")
 
         validate_uma_setup(self.model_name, self.task_name, self.dispersion)
 
-        _check_bool("skip_topology_check", self.skip_topology_check)
+        for bool_name, bool_val in (
+            ("skip_topology_check", self.skip_topology_check),
+            ("write_vasp_inputs", self.write_vasp_inputs),
+            ("multi_molecule_saturation", self.multi_molecule_saturation),
+            ("saturation_save_all_placements", self.saturation_save_all_placements),
+            ("save_benchmark_dataset", self.save_benchmark_dataset),
+            ("export_placement_provenance", self.export_placement_provenance),
+            (
+                "saturation_discard_topology_rearrangements",
+                self.saturation_discard_topology_rearrangements,
+            ),
+            ("enable_dissociative_placement", self.enable_dissociative_placement),
+            ("skip_desorption_check", self.skip_desorption_check),
+            ("fail_on_missing_reference", self.fail_on_missing_reference),
+            ("fail_on_conformer_failure", self.fail_on_conformer_failure),
+            ("debug_write_initial_placements", self.debug_write_initial_placements),
+            ("debug_write_sites", self.debug_write_sites),
+        ):
+            _check_bool(bool_name, bool_val)
 
         _check_device(self.device)
 

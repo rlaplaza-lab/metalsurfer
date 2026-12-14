@@ -37,11 +37,16 @@ _real_import = builtins.__import__
 @contextmanager
 def _reload_with_missing(module, missing: dict[str, object]):
     """Temporarily hide optional deps, reload module, then restore cleanly."""
+    deps_submod = getattr(module, "_deps", None)
     try:
         with patch.dict(sys.modules, missing):
+            if deps_submod is not None:
+                importlib.reload(deps_submod)
             importlib.reload(module)
             yield module
     finally:
+        if deps_submod is not None:
+            importlib.reload(deps_submod)
         importlib.reload(module)
 
 
@@ -174,13 +179,8 @@ class TestMissingTorchSim:
                     config=AdsorptionConfig(),
                 )
 
-    def test_autobatcher_returns_none_when_unavailable(self):
-        """_get_inflight_autobatcher should degrade gracefully to a null pair.
-
-        The accessor always returns ``(autobatcher, cache_key)`` so the
-        unpacking call sites in ``_optimize`` keep working when the optional
-        MLIP stack is missing.
-        """
+    def test_capacity_estimation_falls_back_when_unavailable(self):
+        """estimate_parallel_relaxation_capacity degrades to capacity=1 without torch_sim."""
         import metalsurfer.optimization as omod
 
         with _reload_with_missing(
@@ -191,11 +191,17 @@ class TestMissingTorchSim:
                 "torch_sim.constraints": None,
             },
         ):
-            autobatcher, cache_key = omod._cache._get_inflight_autobatcher(
-                ts_model=None, max_n_atoms=0
+            from ase import Atoms
+
+            rep = Atoms("Cu", positions=[[0.0, 0.0, 0.0]], cell=[10, 10, 20], pbc=True)
+            cap = omod.estimate_parallel_relaxation_capacity(
+                None,
+                rep,
+                AdsorptionConfig(),
+                frozen_indices=[],
             )
-            assert autobatcher is None
-            assert cache_key is None
+            assert cap.n_systems == 1
+            assert cap.max_memory_scaler is None
 
 
 # ---------------------------------------------------------------------------

@@ -81,7 +81,6 @@ def _evaluate_placement_batch(
     base_slab_for_frozen: Atoms | None = None,
     slab_for_sites: Atoms | None = None,
     materialization_cache: dict[int, tuple[Atoms, PlacementDescriptor]] | None = None,
-    saturation_reuse: bool = False,
     surface_prefix_atoms: int | None = None,
     capacity: int | None = None,
 ) -> tuple[list[ScreeningResult], list[PlacementFailureEvent]]:
@@ -128,7 +127,6 @@ def _evaluate_placement_batch(
         energies=(E_slab, E_mol),
         molecule_name=molecule_name,
         base_slab_for_frozen=base_slab_for_frozen,
-        saturation_reuse=saturation_reuse,
         log_prefix="BO batch ",
         surface_prefix_atoms=surface_prefix_atoms,
     )
@@ -586,7 +584,6 @@ def process_molecule_bayesian(
     conformers: list[Atoms] | None = None,
     conformer_energies: list[float] | None = None,
     skip_workload_autotune: bool = False,
-    saturation_reuse: bool = False,
     site_context: SiteContext | None = None,
     debug_sites_step: int | None = None,
 ) -> MoleculeScreenOutcome:
@@ -629,9 +626,6 @@ def process_molecule_bayesian(
         Energies aligned with conformers (optional).
     skip_workload_autotune
         Whether to skip workload autotuning.
-    saturation_reuse
-        Reuse the slab+adsorbate autobatcher across acquisition batches
-        (default False; saturation callers pass True).
     site_context
         Pre-resolved site catalog (optional).
     debug_sites_step
@@ -841,7 +835,6 @@ def process_molecule_bayesian(
                 base_slab_for_frozen=effective_base_slab_for_frozen,
                 slab_for_sites=slab_for_sites,
                 materialization_cache=materialization_cache,
-                saturation_reuse=saturation_reuse,
                 surface_prefix_atoms=surface_prefix_atoms,
                 capacity=max_enumerated_specs,
             )

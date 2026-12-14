@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metalsurfer"
-version = "0.11.0"
+version = "0.12.0"
 description = "Adsorption on arbitrary materials"
 requires-python = ">=3.12"
 license = { text = "MIT" }
@@ -20,7 +20,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Chemistry",
 ]
 dependencies = [
-    "numpy>=1.26,<2.3",
+    "numpy>=1.26,<2.5",
     "ase",
     "spglib",
     "pandas",
@@ -33,7 +33,7 @@ dependencies = [
 [project.optional-dependencies]
 mlip = [
     "torch",
-    "torch-sim-atomistic>=0.6.2",
+    "torch-sim-atomistic>=0.7.0",
     "fairchem-core>=2.25",
     "fairchem-data-oc",
     "setuptools>=65,<81",
@@ -47,6 +47,7 @@ dev = [
     "pandas-stubs",
     "scipy-stubs>=1.18,<1.19",
     "types-PyYAML",
+    "vulture>=2.11",
 ]
 docs = [
     "sphinx>=7.0",
@@ -85,34 +86,9 @@ module = [
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["torch_sim.models.interface", "torch_sim.models.dispersion"]
-# SumModel and D3DispersionModel exist in torch-sim>=0.6. An older installed
-# interface module must not fail the check.
-follow_imports = "skip"
-
-[[tool.mypy.overrides]]
 module = ["rdkit", "rdkit.*"]
 follow_imports = "skip"
 ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = [
-    "metalsurfer.placement.site_enumeration",
-    "metalsurfer.placement.site_coords",
-    "metalsurfer.placement.site_voronoi",
-    "metalsurfer.placement.site_classify",
-    "metalsurfer.placement.site_np",
-    "metalsurfer.placement.site_adaptive_grid",
-    "metalsurfer.placement._parallel",
-    "metalsurfer.placement.site_plugins",
-    "metalsurfer.placement.site_plugins.base",
-    "metalsurfer.placement.site_plugins.helpers",
-    "metalsurfer.placement.site_plugins.adaptive_grid",
-    "metalsurfer.placement.site_plugins.topology_np",
-    "metalsurfer.placement.site_plugins.topology_slab",
-    "metalsurfer.placement.site_plugins.voronoi",
-]
-disable_error_code = ["misc", "has-type", "union-attr", "arg-type", "attr-defined"]
 
 [tool.ruff]
 target-version = "py312"

@@ -248,7 +248,7 @@ def _install_metalsurfer_mlip(py: list[str], pip: list[str]) -> None:
     deps = list(data["project"]["dependencies"])
     deps.extend(data["project"]["optional-dependencies"]["mlip"])
     deps.extend(data["project"]["optional-dependencies"]["dev"])
-    skip_prefixes = ("ruff", "pre-commit", "mypy", "types-", "coverage")
+    skip_prefixes = ("ruff", "pre-commit", "mypy", "types-", "coverage", "vulture")
     install_deps = [
         dep
         for dep in deps
@@ -259,17 +259,18 @@ def _install_metalsurfer_mlip(py: list[str], pip: list[str]) -> None:
 
     run([*pip, "install", "--no-cache-dir", "-e", ".[mlip,dev]", "--no-deps"])
     run([*pip, "install", "--no-cache-dir", *install_deps])
-    # FairChem, e3nn, metatensor may pull CPU torch from PyPI as a transitive
-    # dep; force-reinstall from the CUDA index so the GPU build wins.
-    # Pin <2.13 to match _install_torch_stack: torch 2.13 breaks FairChem's
-    # UMA lazy init (model weights stay on CPU while indices land on cuda:0).
+    # FairChem >=2.26 declares torch~=2.13.0 and may upgrade torch during the
+    # dependency pass above. Pin back to >=2.12.0,<2.13 with only-if-needed so
+    # pip swaps torch (+ cuda-toolkit metadata) without re-downloading 2+ GB of
+    # already-satisfied nvidia-* wheels or force-upgrading fsspec on Kaggle.
     run(
         [
             *pip,
             "install",
-            "--force-reinstall",
             "--no-cache-dir",
-            "torch<2.13",
+            "--upgrade-strategy",
+            "only-if-needed",
+            "torch>=2.12.0,<2.13",
             "--index-url",
             PYTORCH_CUDA_INDEX,
             "--extra-index-url",
@@ -372,6 +373,26 @@ def _assert_cuda_usable(py: list[str]) -> None:
     )
 
 
+def _assert_mlip_stack(py: list[str]) -> None:
+    run(
+        [
+            *py,
+            "-c",
+            (
+                "import fairchem.core, torch, torch_sim\n"
+                "import importlib.metadata as md\n"
+                "nv_ver = md.version('nvalchemi-toolkit-ops')\n"
+                "print(\n"
+                "    f'MLIP stack: torch={torch.__version__} '\n"
+                "    f'torch_sim={torch_sim.__version__} '\n"
+                "    f'fairchem_core={fairchem.core.__version__} '\n"
+                "    f'nvalchemi_toolkit_ops={nv_ver}'\n"
+                ")\n"
+            ),
+        ]
+    )
+
+
 def _configure_hf_auth(env: dict[str, str]) -> None:
     token = (HF_TOKEN or "").strip()
     if not token or token.startswith("__HF_"):
@@ -444,6 +465,7 @@ def main() -> int:
         _shadow_broken_system_pkg_resources(py, pip)
         _assert_numpy_version(py)
         _assert_cuda_usable(py)
+        _assert_mlip_stack(py)
 
         env = os.environ.copy()
         env.setdefault("PYTHONUNBUFFERED", "1")

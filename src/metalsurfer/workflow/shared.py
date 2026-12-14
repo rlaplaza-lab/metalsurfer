@@ -45,7 +45,6 @@ from ..models import (
 )
 from ..optimization import (
     TorchSimCalculator,
-    clear_autobatcher_cache,
     estimate_parallel_relaxation_capacity,
     optimize_adsorbate_slab_batched,
     setup_single_model,
@@ -587,7 +586,6 @@ def _optimize_and_evaluate_placements(
     energies: tuple[float, float],
     molecule_name: str,
     base_slab_for_frozen: Atoms | None = None,
-    saturation_reuse: bool = False,
     log_prefix: str = "",
     surface_prefix_atoms: int | None = None,
 ) -> tuple[list[ScreeningResult], list[PlacementFailureEvent], int]:
@@ -600,16 +598,12 @@ def _optimize_and_evaluate_placements(
     """
     e_slab, e_mol = energies
     with log_prefix_context(log_prefix):
-        if not (saturation_reuse and config.saturation_autobatcher_reuse):
-            max_n = max((len(a) for a in all_combined), default=0)
-            clear_autobatcher_cache(max_n_atoms_threshold=max_n)
         optimized = optimize_adsorbate_slab_batched(
             all_combined,
             slab,
             ts_model,
             config=config,
             base_slab_for_frozen=base_slab_for_frozen,
-            saturation_reuse=saturation_reuse,
         )
 
         results: list[ScreeningResult] = []

@@ -21,10 +21,17 @@ logger = logging.getLogger(__name__)
 
 
 def missing_torch_sim(feature: str) -> DependencyMissingError:
+    """Return a standardized error when ``torch-sim-atomistic`` is unavailable.
+
+    Parameters
+    ----------
+    feature
+        Name of the caller requiring ``torch-sim-atomistic``.
+    """
     return DependencyMissingError(
         "torch-sim-atomistic",
         feature,
-        "Install with: pip install torch-sim-atomistic",
+        "Install with: pip install torch-sim-atomistic>=0.7.0",
     )
 
 
@@ -37,8 +44,7 @@ else:  # pragma: no cover - depends on the optional MLIP stack
     torch = _torch_mod
 
 # GPU memory probe errors. torch.cuda.OutOfMemoryError subclasses RuntimeError,
-# so it is already covered; an OSError can also escape (CUDA IPC/driver), so it
-# is kept here.
+# so it is already covered; an OSError can also escape (CUDA IPC/driver).
 _CAPACITY_PROBE_ERRORS: tuple[type[BaseException], ...] = (
     RuntimeError,
     MemoryError,
@@ -48,13 +54,16 @@ _CAPACITY_PROBE_ERRORS: tuple[type[BaseException], ...] = (
 ts: Any = None
 ts_constraints: Any = None
 InFlightAutoBatcher: Any = None
-OPTIM_REGISTRY: Any = None
+BinningAutoBatcher: Any = None
 determine_max_batch_size: Any = None
 calculate_memory_scalers: Any = None
 
 try:  # pragma: no cover - requires the optional MLIP stack
     import torch_sim as _ts_mod
     import torch_sim.constraints as _ts_constraints_mod
+    from torch_sim.autobatching import (
+        BinningAutoBatcher as _BinningAutoBatcher,
+    )
     from torch_sim.autobatching import (
         InFlightAutoBatcher as _InFlightAutoBatcher,
     )
@@ -64,12 +73,11 @@ try:  # pragma: no cover - requires the optional MLIP stack
     from torch_sim.autobatching import (
         determine_max_batch_size as _determine_max_batch_size,
     )
-    from torch_sim.optimizers import OPTIM_REGISTRY as _OPTIM_REGISTRY
 
     ts = _ts_mod
     ts_constraints = _ts_constraints_mod
     InFlightAutoBatcher = _InFlightAutoBatcher
-    OPTIM_REGISTRY = _OPTIM_REGISTRY
+    BinningAutoBatcher = _BinningAutoBatcher
     determine_max_batch_size = _determine_max_batch_size
     calculate_memory_scalers = _calculate_memory_scalers
 except ImportError:
