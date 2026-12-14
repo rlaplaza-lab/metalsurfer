@@ -150,7 +150,7 @@ def test_run_saturation_passes_config_to_save_saturation_results(monkeypatch):
     captured: dict[str, object] = {}
 
     def fake_save(
-        results: object,
+        results: list[SaturationRunResult],
         surface_type: str = "manual",
         config: AdsorptionConfig | None = None,
         *,
@@ -404,7 +404,7 @@ def test_run_adsorption_warns_when_all_skipped(workdir, caplog):
         "molecule,energy_adsorption\nwater,-1.0\n",
         encoding="utf-8",
     )
-    with caplog.at_level(logging.WARNING, logger="metalsurfer.campaigns"):
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.workflow.shared"):
         campaign = run_adsorption(
             substrate=_dummy_substrate(),
             molecules=[("O", "water")],
@@ -508,7 +508,7 @@ def test_run_saturation_logs_when_all_skipped(workdir, monkeypatch, caplog):
 def test_run_adsorption_warns_when_input_empty(workdir, caplog):
     csv_path = workdir / "empty.csv"
     csv_path.write_text("smiles,name\n", encoding="utf-8")
-    with caplog.at_level(logging.WARNING, logger="metalsurfer.campaigns"):
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.workflow.shared"):
         campaign = run_adsorption(
             substrate=_dummy_substrate(),
             molecules=str(csv_path),
@@ -594,10 +594,6 @@ def test_run_adsorption_save_results_false_skips_disk_writes(workdir, monkeypatc
         "metalsurfer.campaigns.save_summary_results",
         lambda *args, **kwargs: saved.__setitem__("summary", True),
     )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.setup_directories",
-        lambda surface_types, **kwargs: None,
-    )
 
     campaign = run_adsorption(
         substrate=slab_container,
@@ -612,6 +608,7 @@ def test_run_adsorption_save_results_false_skips_disk_writes(workdir, monkeypatc
     assert isinstance(campaign, BindingCampaignResult)
     assert campaign.n_molecules == 1
     assert saved == {"single": False, "summary": False}
+    assert not (workdir / "results_no_save_csv").exists()
 
 
 def test_bootstrap_screening_run_validates_substrate_before_model(monkeypatch):

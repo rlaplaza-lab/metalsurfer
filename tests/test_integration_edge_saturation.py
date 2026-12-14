@@ -7,7 +7,10 @@ calculator. Regenerate from the repository root with
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
+import pytest
 
 from tests.edge_chemistry_helpers import (
     _OLEIC_FORMULA,
@@ -20,15 +23,17 @@ from tests.edge_chemistry_helpers import (
 )
 from tests.edge_placement_snapshots import frame_atoms, load_snapshot, pose_atoms
 
+pytestmark = pytest.mark.integration
 
-def _placements(snapshot: dict[str, object]) -> list[dict[str, object]]:
+
+def _placements(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     placements = snapshot["placements"]
     assert isinstance(placements, list)
     return placements
 
 
 def _assert_neighbor_snapshot(
-    snapshot: dict[str, object], *, n_positive: int, n_open: int
+    snapshot: dict[str, Any], *, n_positive: int, n_open: int
 ) -> None:
     catalog = snapshot["catalog"]
     assert isinstance(catalog, dict)

@@ -2,7 +2,13 @@
 
 import logging
 
-from metalsurfer._logging import _LogStreamToLogger, configure_logging
+from metalsurfer._logging import (
+    _LogStreamToLogger,
+    configure_logging,
+    reset_warned_once,
+    torchsim_output_capture,
+    warn_once,
+)
 
 from ._logging_helpers import capturing_log_records
 
@@ -94,6 +100,44 @@ class TestLogStreamToLogger:
             stream.flush()
             assert len(sink) == 1
             assert sink[0].getMessage() == "partial"
+
+    def test_crlf_preserves_progress_snapshot_without_duplicate(self):
+        """A final ``\\r\\n`` emits the CR snapshot once and does not re-emit on flush."""
+        with capturing_log_records("test.cr.crlf") as sink:
+            stream = _LogStreamToLogger(
+                logger=logging.getLogger("test.cr.crlf"),
+                level=logging.INFO,
+                carriage_return_rate_limit_s=0.0,
+            )
+            stream.write("50%\r")
+            stream.write("100%\r\n")
+            stream.flush()
+            assert [rec.getMessage() for rec in sink] == ["50%", "100%"]
+
+
+def test_configure_logging_inside_torchsim_output_capture_no_recursion(monkeypatch):
+    monkeypatch.setenv("METALSURFER_FORCE_STDOUT_LOGS", "1")
+    with torchsim_output_capture():
+        configure_logging()
+        print("captured safely")
+
+
+def test_warn_once_respects_logger_level():
+    reset_warned_once()
+    log = logging.getLogger("test.warn_once.level")
+    prev = log.level
+    try:
+        with capturing_log_records("test.warn_once.level") as sink:
+            log.setLevel(logging.ERROR)
+            warn_once(log, "gate_key", "suppressed while ERROR")
+            assert len(sink) == 0
+            log.setLevel(logging.WARNING)
+            warn_once(log, "gate_key", "emitted once WARNING enabled")
+            warn_once(log, "gate_key", "duplicate suppressed")
+            assert [r.getMessage() for r in sink] == ["emitted once WARNING enabled"]
+    finally:
+        log.setLevel(prev)
+        reset_warned_once()
 
 
 def test_configure_logging_preserves_file_handlers(tmp_path, monkeypatch):

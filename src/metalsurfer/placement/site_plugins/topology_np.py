@@ -75,16 +75,20 @@ class TopologyNPGenerator:
         atom_indices = list(topo_atoms)
         normals: np.ndarray | None
         clearances: np.ndarray | None
-        normals, clearances = candidate_enrichment_frames(
-            topo_vertices,
-            topo_dists,
-            atom_indices,
-            positions=positions,
-            cell=cell,
-            pbc=pbc,
-            material_type="nanoparticle",
-            accessibility_tree=local_tree,
-        )
+        if topo.normals is not None and len(topo.normals) == len(topo_vertices):
+            normals = topo.normals.copy()
+            clearances = topo_dists.copy()
+        else:
+            normals, clearances = candidate_enrichment_frames(
+                topo_vertices,
+                topo_dists,
+                atom_indices,
+                positions=positions,
+                cell=cell,
+                pbc=pbc,
+                material_type="nanoparticle",
+                accessibility_tree=local_tree,
+            )
         (
             topo_vertices,
             topo_dists,
@@ -117,6 +121,7 @@ class TopologyNPGenerator:
             nn_dists=topo_dists,
             source_hints=list(topo_sources),
             atom_indices=atom_indices,
+            accessibility_tree=local_tree,
             normals=normals,
             clearances=clearances,
         )

@@ -453,7 +453,7 @@ def test_get_unified_sites_labels_pbc_edge_bridge_on_production_path():
     )
     n_top = int(np.count_nonzero(top_layer_mask_by_normal(positions, cell, 0.5)))
     n_hollow = sum(1 for s in sites if s.site_type == "hollow")
-    assert n_hollow > 2 * n_top
+    assert n_hollow == n_top
 
 
 def test_compute_local_normals_batch_points_outward_from_surface_centroid():

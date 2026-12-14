@@ -397,3 +397,36 @@ def test_resolve_rigid_clash_final_coords_use_one_mic(monkeypatch):
     )
     # Exactly one combined f+viol evaluation on the final coordinates.
     assert final_mic_calls["n"] == 1
+
+
+def test_clash_normalize_pair_scales_and_zero_width_bounds() -> None:
+    from metalsurfer.placement.clash import _normalize_pair_scales
+
+    out_seq = _normalize_pair_scales([1.0, 1.2], 2)
+    assert out_seq is not None
+    np.testing.assert_allclose(out_seq, np.array([1.0, 1.2], dtype=float))
+    out_0d = _normalize_pair_scales(np.array(1.15), 3)
+    assert out_0d is not None
+    np.testing.assert_allclose(out_0d, np.array([1.15, 1.15, 1.15], dtype=float))
+    with pytest.raises(ValueError):
+        _normalize_pair_scales([0.0, 1.0], 2)
+    with pytest.raises(ValueError):
+        _normalize_pair_scales([float("nan"), 1.0], 2)
+
+    # Zero lateral travel + zero z window + zero azimuth bound resolves cleanly without crash.
+    moving = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    fixed = np.array([[5.0, 0.0, 0.0]], dtype=float)
+    frame = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
+    _pos, _d_az, resolved = resolve_rigid_clash(
+        moving,
+        fixed,
+        np.array([0.7]),
+        origin=np.zeros(3),
+        site_frame=frame,
+        cell=np.eye(3) * 20.0,
+        pbc=[False, False, False],
+        config=AdsorptionConfig(),
+        rotate_azimuth=False,
+        bounds=((0.0, 0.0), (0.0, 0.0), 0.0),
+    )
+    assert resolved

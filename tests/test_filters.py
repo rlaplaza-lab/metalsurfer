@@ -13,6 +13,8 @@ The filter must NOT reject:
 - Intact molecules with multiple surface element types
 """
 
+from typing import Any
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -31,8 +33,11 @@ from metalsurfer.filters import (
     _mic_pairwise_distances,
     _mol_from_smiles,
     _nonsurface_distance_and_threshold,
+    adsorbate_connected_components,
+    adsorbates_mutually_disconnected,
     check_decomposition,
     check_desorption,
+    count_adsorbate_connected_components,
     filter_results,
 )
 from metalsurfer.models import ScreeningResult
@@ -82,9 +87,9 @@ def _slab() -> Atoms:
     return make_slab(n_layers=1)
 
 
-def _filter_config(**overrides) -> AdsorptionConfig:
+def _filter_config(**overrides: Any) -> AdsorptionConfig:
     """Standard dedup filter config with optional overrides."""
-    params = {
+    params: dict[str, Any] = {
         "energy_dedup_threshold": 0.05,
         "rmsd_dedup_threshold": 0.1,
         "connectivity_multiplier": 1.3,
@@ -392,24 +397,24 @@ def test_coordination_fingerprint_detects_h_shift():
 
 
 @pytest.mark.parametrize(
-    ("mol_factory", "smiles", "surface_symbols", "multipliers", "slab_factory"),
+    ("mol_factory", "smiles", "surface_symbols", "multiplier", "slab_factory"),
     [
-        (make_water, "O", ["Ru"], [1.3], _slab),
-        (_make_ethanol, "CCO", ["Ru"], [1.3], _slab),
-        (_make_methanol, "CO", ["Ru"], [1.3], _slab),
-        (_make_acetic_acid, "CC(=O)O", ["Ru"], [1.3], _slab),
+        (make_water, "O", ["Ru"], 1.3, _slab),
+        (_make_ethanol, "CCO", ["Ru"], 1.3, _slab),
+        (_make_methanol, "CO", ["Ru"], 1.3, _slab),
+        (_make_acetic_acid, "CC(=O)O", ["Ru"], 1.3, _slab),
         (make_water, "O", ["Ru", "Cu"], 1.3, _make_alloy_slab),
     ],
 )
 def test_decomposition_intact(
-    mol_factory, smiles, surface_symbols, multipliers, slab_factory
+    mol_factory, smiles, surface_symbols, multiplier, slab_factory
 ):
     combined = place_molecule_on_slab(slab_factory(), mol_factory())
     ok, reason = check_decomposition(
         combined,
         reference_smiles=smiles,
         surface_symbols=surface_symbols,
-        connectivity_multiplier=multipliers,
+        connectivity_multiplier=multiplier,
         material_type="slab",
     )
     assert ok, reason
@@ -473,19 +478,6 @@ def test_decomposition_fragmented_water():
     )
     assert not ok
     assert "not connected" in reason
-
-
-def test_decomposition_connectivity_multiplier_applied():
-    slab = _slab()
-    combined = place_molecule_on_slab(slab, make_water())
-    ok, reason = check_decomposition(
-        combined,
-        reference_smiles="O",
-        surface_symbols=["Ru"],
-        connectivity_multiplier=1.3,
-        material_type="slab",
-    )
-    assert ok, reason
 
 
 def _combined_slab_two_waters_far_apart():
@@ -831,7 +823,7 @@ def test_desorption_uses_material_pbc_not_calculator_pbc(monkeypatch):
 
     captured = {}
 
-    def _fake(ads_pos, slab_pos, cell, *, use_pbc=True, pbc=None, **kwargs):
+    def _fake(_ads_pos, _slab_pos, _cell, *, pbc=None, **_kwargs):
         captured["pbc"] = list(pbc)
         return 0.0
 
@@ -1772,37 +1764,195 @@ def test_filters_mic_distances_use_left_handed_cells():
     assert float(dist[0, 1]) == pytest.approx(1.0, abs=1e-6)
 
 
-def test_decomposition_uses_material_pbc_not_calculator_pbc(monkeypatch):
-    """Decomposition connectivity must use material PBC, not calculator TTT."""
-    slab = _slab()
-    combined = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
-    combined.set_pbc(calculator_pbc_for_atoms(combined))
-    assert list(combined.get_pbc()) == [True, True, True]
+def test_decomposition_uses_material_pbc_not_calculator_pbc():
+    """Real MIC decomposition uses material_type PBC even when atoms.pbc is TTT."""
+    cell = np.diag([10.0, 10.0, 18.0])
+    slab = Atoms("Ru", positions=[[5.0, 5.0, 9.0]], cell=cell, pbc=[True, True, False])
 
-    captured = {}
+    # H2 split across the z=0 / z=18 vacuum boundary: 0.8 A under 3D PBC,
+    # 17.2 A without c-axis wrapping.
+    h2_across_z = Atoms(
+        "H2",
+        positions=[[5.0, 5.0, 0.4], [5.0, 5.0, 17.6]],
+        cell=cell,
+    )
+    combined_z = slab + h2_across_z
+    combined_z.set_cell(cell)
+    combined_z.set_pbc(calculator_pbc_for_atoms(combined_z))
+    assert list(combined_z.get_pbc()) == [True, True, True]
 
-    def _fake(coords, atoms, *, material_type="slab"):
-        captured["pbc"] = material_aware_pbc(material_type)
-        n = len(np.asarray(coords))
-        return np.zeros((n, n))
-
-    monkeypatch.setattr("metalsurfer.filters._mic_pairwise_distances", _fake)
-    check_decomposition(
-        combined,
+    ok_slab, reason_slab = check_decomposition(
+        combined_z,
         reference_smiles=None,
         surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
         material_type="slab",
     )
-    assert captured["pbc"] == material_aware_pbc("slab") == [True, True, False]
-    assert captured["pbc"] != calculator_pbc_for_atoms(combined)
+    assert not ok_slab
+    assert "not connected" in reason_slab
 
-    for material_type in ("porous", "nanoparticle"):
-        check_decomposition(
-            combined,
-            reference_smiles=None,
-            surface_symbols=["Ru"],
-            connectivity_multiplier=1.3,
-            material_type=material_type,
+    ok_porous, reason_porous = check_decomposition(
+        combined_z,
+        reference_smiles=None,
+        surface_symbols=["Ru"],
+        connectivity_multiplier=1.3,
+        material_type="porous",
+    )
+    assert ok_porous, reason_porous
+
+    # H2 split across the x=0 / x=10 lateral boundary: connected on slab,
+    # disconnected on 0D nanoparticle even when atoms.pbc is [True, True, True].
+    h2_across_x = Atoms(
+        "H2",
+        positions=[[0.4, 5.0, 11.5], [9.6, 5.0, 11.5]],
+        cell=cell,
+    )
+    combined_x = slab + h2_across_x
+    combined_x.set_cell(cell)
+    combined_x.set_pbc([True, True, True])
+
+    ok_slab_x, _ = check_decomposition(
+        combined_x,
+        reference_smiles=None,
+        surface_symbols=["Ru"],
+        connectivity_multiplier=1.3,
+        material_type="slab",
+    )
+    assert ok_slab_x
+
+    ok_np_x, reason_np_x = check_decomposition(
+        combined_x,
+        reference_smiles=None,
+        surface_symbols=["Ru"],
+        connectivity_multiplier=1.3,
+        material_type="nanoparticle",
+    )
+    assert not ok_np_x
+    assert "not connected" in reason_np_x
+
+
+def test_mst_unwrapping_handles_long_chain_and_is_atom_order_invariant():
+    """Chains spanning > L/2 unwrap contiguously regardless of atom ordering."""
+    cell = np.diag([10.0, 10.0, 20.0])
+    slab = Atoms("Ru", positions=[[0.0, 0.0, 0.0]], cell=cell, pbc=[True, True, False])
+    # 6-carbon chain spanning 7.5 A (> L/2 = 5.0 A), shifted across the x=10 face
+    # and wrapped into [0, 10).
+    chain_x = (8.2 + 1.5 * np.arange(6)) % 10.0
+    pos_ordered = np.column_stack([chain_x, np.full(6, 3.0), np.full(6, 4.0)])
+    perm = [3, 5, 0, 4, 1, 2]
+    pos_permuted = pos_ordered[perm]
+
+    a1 = slab + Atoms("C6", positions=pos_ordered)
+    a1.set_cell(cell)
+    a2 = slab + Atoms("C6", positions=pos_permuted)
+    a2.set_cell(cell)
+
+    rmsd = _adsorbate_assignment_rmsd(
+        a1,
+        a2,
+        material_type="slab",
+        prefix_atoms=len(slab),
+    )
+    assert rmsd == pytest.approx(0.0, abs=1e-12)
+
+
+def test_filter_results_drops_non_finite_adsorption_energies():
+    """NaN and Inf adsorption energies are filtered out before deduplication."""
+    slab = _slab()
+    good = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
+    results = [
+        _sr(good.copy(), float("nan"), 0),
+        _sr(good.copy(), -1.2, 1),
+        _sr(good.copy(), float("inf"), 2),
+    ]
+    cfg = _filter_config(skip_topology_check=True, skip_desorption_check=True)
+    kept = filter_results(results, slab=slab, config=cfg, material_type="slab")
+    assert [r.placement_id for r in kept] == [1]
+
+    assert (
+        filter_results(
+            [_sr(good.copy(), float("nan"), 0)],
+            slab=slab,
+            config=cfg,
+            material_type="slab",
         )
-        assert captured["pbc"] == material_aware_pbc(material_type)
+        == []
+    )
+
+
+def test_count_adsorbate_connected_components_and_bounds():
+    """count_adsorbate_connected_components matches fragment count and checks bounds."""
+    slab, slab_plus_one, slab_plus_two = _combined_slab_two_waters_far_apart()
+    base_len = len(slab)
+    assert count_adsorbate_connected_components(slab, base_len) == 0
+    assert (
+        count_adsorbate_connected_components(
+            slab_plus_one,
+            base_len,
+            1.3,
+            material_type="slab",
+        )
+        == 1
+    )
+    assert (
+        count_adsorbate_connected_components(
+            slab_plus_two,
+            base_len,
+            1.3,
+            material_type="slab",
+        )
+        == len(
+            adsorbate_connected_components(
+                slab_plus_two,
+                base_len,
+                1.3,
+                material_type="slab",
+            )
+        )
+        == 2
+    )
+    frags = adsorbate_connected_components(
+        slab_plus_two,
+        base_len,
+        1.3,
+        material_type="slab",
+    )
+    assert adsorbates_mutually_disconnected(
+        frags[0],
+        frags[1],
+        1.3,
+        material_type="slab",
+    )
+
+    for invalid in (-1, len(slab_plus_one) + 1):
+        with pytest.raises(ValueError, match="base_slab_len"):
+            count_adsorbate_connected_components(slab_plus_one, invalid)
+        with pytest.raises(ValueError, match="base_slab_len"):
+            adsorbate_connected_components(
+                slab_plus_one,
+                invalid,
+                1.3,
+                material_type="slab",
+            )
+
+
+def test_desorption_rejects_zero_surface_prefix_and_empty_smiles_fails_closed():
+    """surface_prefix_atoms=0 raises ValueError; reference_smiles='' fails closed."""
+    slab = _slab()
+    combined = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
+    with pytest.raises(ValueError, match="surface_prefix_atoms"):
+        check_desorption(
+            combined,
+            slab,
+            surface_prefix_atoms=0,
+            material_type="slab",
+        )
+
+    kept = filter_results(
+        [_sr(combined, -1.0, 0)],
+        slab=slab,
+        reference_smiles="",
+        config=AdsorptionConfig(connectivity_multiplier=1.3),
+        material_type="slab",
+    )
+    assert kept == []

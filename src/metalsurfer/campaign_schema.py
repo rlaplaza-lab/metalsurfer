@@ -1,8 +1,8 @@
 """YAML campaign schema parsing for the Python campaign API."""
 
 import dataclasses
-import inspect
 from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from typing import Any, Literal, get_args
 
@@ -11,26 +11,55 @@ from ase import Atoms
 
 from ._utils import require_unique_molecule_names
 from .config import (
+    _REMOVED_CONFIG_KEYS,
     AdsorptionConfig,
     _check_choice,
     _format_unknown_key,
     _reject_unknown_keys,
     fold_bo_config,
+    validate_site_generator_for_material,
 )
 from .placement._material import validate_material_type
-from .result_paths import results_dir_for
-from .surface_prep import Substrate, prepare_substrate
+from .result_paths import results_dir_for, validate_safe_path_label
 
 CampaignKind = Literal["adsorption", "adsorption_bo", "saturation", "saturation_bo"]
+
+_MAX_CAMPAIGN_YAML_BYTES = 10 * 1024 * 1024
 
 _ROOT_KEYS = frozenset({"campaign", "surface_type", "substrate", "molecules", "config"})
 
 _CONFIG_KEYS = frozenset(f.name for f in dataclasses.fields(AdsorptionConfig))
 
-_SUBSTRATE_KEYS = frozenset(inspect.signature(prepare_substrate).parameters) - {
-    "config",
-    "results_dir",
-}
+# Static copy of prepare_substrate keyword parameters (minus config/results_dir)
+# so importing campaign_schema does not eagerly import surface_prep / torch / CUDA.
+_SUBSTRATE_KEYS = frozenset(
+    {
+        "bulk_id",
+        "miller_indices",
+        "supercell",
+        "slab_file",
+        "slab",
+        "alloy_host",
+        "alloy_guest",
+        "alloy_fraction",
+        "enforce_top_layer_fraction",
+        "adatom_symbol",
+        "adatom_coverage",
+        "material_type",
+        "align",
+        "slab_relaxation_mode",
+        "slab_relaxation_optimizer",
+        "slab_relaxation_fmax",
+        "slab_relaxation_steps",
+        "adatom_relaxation_mode",
+        "adatom_relaxation_optimizer",
+        "adatom_relaxation_fmax",
+        "adatom_relaxation_steps",
+        "relax_top_layer",
+        "freeze_symbols",
+        "top_layer_tolerance",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -67,7 +96,10 @@ def _parse_molecules(raw: Any) -> list[tuple[str, str]]:
             raise ValueError(f"molecules[{index}].smiles must be a non-empty string")
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"molecules[{index}].name must be a non-empty string")
-        pairs.append((smiles.strip(), name.strip()))
+        safe_name = validate_safe_path_label(
+            name, field_name=f"molecules[{index}].name"
+        )
+        pairs.append((smiles.strip(), safe_name))
     require_unique_molecule_names([name for _, name in pairs])
     return pairs
 
@@ -78,7 +110,7 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
     for tuple_key in ("miller_indices", "supercell"):
         if tuple_key in substrate:
             value = substrate[tuple_key]
-            if not isinstance(value, list) or len(value) != 3:
+            if not isinstance(value, (list, tuple)) or len(value) != 3:
                 raise ValueError(f"substrate.{tuple_key} must be a 3-element list")
             ints: list[int] = []
             for i, v in enumerate(value):
@@ -86,14 +118,24 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
                     raise ValueError(
                         f"substrate.{tuple_key}[{i}] must be an integer, got {v!r}"
                     )
-                if isinstance(v, float) and v != int(v):
+                if isinstance(v, float) and (not isfinite(v) or v != int(v)):
                     raise ValueError(
                         f"substrate.{tuple_key}[{i}] must be an exact integer, "
                         f"got {v!r}"
                     )
                 ints.append(int(v))
             substrate[tuple_key] = tuple(ints)
+    for str_key in ("bulk_id", "slab_file"):
+        if str_key in substrate and substrate[str_key] is not None:
+            val = substrate[str_key]
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"substrate.{str_key} must be a non-empty string when provided"
+                )
+            substrate[str_key] = val.strip()
     if "slab" in substrate and substrate["slab"] is not None:
+        from .surface_prep._surfaces import Substrate
+
         slab_value = substrate["slab"]
         if not isinstance(slab_value, (Atoms, Substrate)):
             raise ValueError(
@@ -117,14 +159,21 @@ def _parse_campaign_kind(raw: Any) -> CampaignKind:
     return raw
 
 
+def _format_config_unknown_key(key: str) -> str:
+    removed = _REMOVED_CONFIG_KEYS.get(key)
+    if removed is not None:
+        version, note = removed
+        return f"{key!r} (removed in {version}; {note})"
+    return _format_unknown_key(key, _CONFIG_KEYS)
+
+
 def _validate_config_keys(config_raw: dict[str, Any]) -> None:
     """Reject unknown ``config:`` keys with a helpful "did you mean" hint."""
-    allowed = _CONFIG_KEYS
     _reject_unknown_keys(
         config_raw,
-        allowed,
+        _CONFIG_KEYS,
         context="config",
-        format_unknown=lambda key: _format_unknown_key(key, allowed),
+        format_unknown=_format_config_unknown_key,
     )
 
 
@@ -136,6 +185,7 @@ def parse_campaign_dict(data: dict[str, Any]) -> CampaignDocument:
     data
         Campaign dictionary parsed from YAML or constructed in memory.
     """
+    data = _require_mapping(data, context="campaign")
     _reject_unknown_keys(
         data,
         _ROOT_KEYS,
@@ -146,6 +196,9 @@ def parse_campaign_dict(data: dict[str, Any]) -> CampaignDocument:
     surface_type = data.get("surface_type")
     if not isinstance(surface_type, str) or not surface_type.strip():
         raise ValueError("surface_type must be a non-empty string")
+    safe_surface_type = validate_safe_path_label(
+        surface_type, field_name="surface_type"
+    )
 
     substrate = _normalize_substrate(data.get("substrate", {}))
     sources = [
@@ -175,9 +228,37 @@ def parse_campaign_dict(data: dict[str, Any]) -> CampaignDocument:
     config_payload["bo"] = fold_bo_config(config_payload)
     config = AdsorptionConfig(**config_payload)
 
+    validate_site_generator_for_material(
+        config.site_generator, substrate["material_type"]
+    )
+    if config.saturation_activities is not None and len(
+        config.saturation_activities
+    ) != len(molecules):
+        raise ValueError(
+            f"saturation_activities length {len(config.saturation_activities)} "
+            f"does not match molecule count {len(molecules)}"
+        )
+    if isinstance(config.saturation_omega_shift, tuple) and len(
+        config.saturation_omega_shift
+    ) != len(molecules):
+        raise ValueError(
+            f"saturation_omega_shift length {len(config.saturation_omega_shift)} "
+            f"does not match molecule count {len(molecules)}"
+        )
+    if (
+        campaign == "saturation_bo"
+        and config.multi_molecule_saturation
+        and len(molecules) > 1
+        and config.saturation_molecules_per_step > 1
+    ):
+        raise ValueError(
+            "saturation_bo does not support multi_molecule_saturation with "
+            "saturation_molecules_per_step > 1"
+        )
+
     return CampaignDocument(
         campaign=campaign,
-        surface_type=surface_type.strip(),
+        surface_type=safe_surface_type,
         substrate=substrate,
         molecules=molecules,
         config=config,
@@ -194,6 +275,12 @@ def load_campaign_yaml(path: str | Path) -> CampaignDocument:
     """
     yaml_path = Path(path)
     try:
+        file_size = yaml_path.stat().st_size
+        if file_size > _MAX_CAMPAIGN_YAML_BYTES:
+            raise ValueError(
+                f"Campaign file {yaml_path} exceeds maximum allowed size "
+                f"({_MAX_CAMPAIGN_YAML_BYTES} bytes)"
+            )
         raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise ValueError(f"Campaign file not found: {yaml_path}") from exc

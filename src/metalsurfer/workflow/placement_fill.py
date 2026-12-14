@@ -66,6 +66,7 @@ class _RetryBans:
     """Reason-aware exclusions for one fill call (never written to SiteContext)."""
 
     failed_keys: set[tuple] = field(default_factory=set)
+    accepted_keys: set[tuple] = field(default_factory=set)
     # (conformer_index, site_index) after adsorbate_overlap
     crowded_conformer_sites: set[tuple[int, int]] = field(default_factory=set)
     # orientation/tilt families banned when the pose cannot contact at any height
@@ -78,6 +79,9 @@ class _RetryBans:
         if self.site_is_void is None:
             return None
         return bool(self.site_is_void(int(spec.site_index)))
+
+    def record_accepted(self, spec: PlacementSpec) -> None:
+        self.accepted_keys.add(placement_spec_key(spec))
 
     def record(self, spec: PlacementSpec, reason: str) -> None:
         self.failed_keys.add(placement_spec_key(spec))
@@ -95,7 +99,8 @@ class _RetryBans:
             )
 
     def allows(self, spec: PlacementSpec) -> bool:
-        if placement_spec_key(spec) in self.failed_keys:
+        key = placement_spec_key(spec)
+        if key in self.failed_keys or key in self.accepted_keys:
             return False
         if (
             int(spec.conformer_index),
@@ -116,6 +121,7 @@ def _filter_pool_by_bans(
     """Drop specs already banned (applied between chunks of the same pool)."""
     if (
         not bans.failed_keys
+        and not bans.accepted_keys
         and not bans.crowded_conformer_sites
         and not bans.contact_families
         and not bans.same_height_keys
@@ -213,6 +219,7 @@ class MaterializeFillResult:
     descriptors: list[PlacementDescriptor]
     failures: list[PlacementFailureEvent]
     n_attempts: int = 0
+    n_specs_attempted: int = 0
 
 
 def materialize_specs(
@@ -233,7 +240,7 @@ def materialize_specs(
 ) -> MaterializeFillResult:
     """Materialize *specs* once and keep up to *n_target* successes."""
     if n_target <= 0 or not specs:
-        return MaterializeFillResult([], [], [], [], n_attempts=0)
+        return MaterializeFillResult([], [], [], [], n_attempts=0, n_specs_attempted=0)
 
     n_target = _clamp_target_to_capacity(
         n_target=n_target,
@@ -248,27 +255,43 @@ def materialize_specs(
         capacity=capacity,
     )
     if n_target <= 0:
-        return MaterializeFillResult([], [], [], [], n_attempts=0)
+        return MaterializeFillResult([], [], [], [], n_attempts=0, n_specs_attempted=0)
 
-    new_combined, new_ids, new_descs, new_failures = _materialize_spec_placements(
-        specs=list(specs),
-        conformers=conformers,
-        slab_atoms=slab_atoms,
-        calculator=calculator,
-        config=config,
-        smiles=smiles,
-        site_context=site_context,
-        slab_for_sites=slab_for_sites,
-        materialization_cache=materialization_cache,
-        material_type=material_type,
-    )
-    take = min(n_target, len(new_combined))
+    combined: list[Atoms] = []
+    placement_ids: list[int] = []
+    descriptors: list[PlacementDescriptor] = []
+    failures: list[PlacementFailureEvent] = []
+    offset = 0
+    n_specs = len(specs)
+    while offset < n_specs and len(combined) < n_target:
+        need = n_target - len(combined)
+        chunk = list(specs[offset : offset + need])
+        offset += len(chunk)
+        new_combined, new_ids, new_descs, new_failures = _materialize_spec_placements(
+            specs=chunk,
+            conformers=conformers,
+            slab_atoms=slab_atoms,
+            calculator=calculator,
+            config=config,
+            smiles=smiles,
+            site_context=site_context,
+            slab_for_sites=slab_for_sites,
+            materialization_cache=materialization_cache,
+            material_type=material_type,
+        )
+        take = min(need, len(new_combined))
+        combined.extend(new_combined[:take])
+        placement_ids.extend(new_ids[:take])
+        descriptors.extend(new_descs[:take])
+        failures.extend(new_failures)
+
     return MaterializeFillResult(
-        combined=new_combined[:take],
-        placement_ids=new_ids[:take],
-        descriptors=new_descs[:take],
-        failures=list(new_failures),
+        combined=combined,
+        placement_ids=placement_ids,
+        descriptors=descriptors,
+        failures=failures,
         n_attempts=1,
+        n_specs_attempted=offset,
     )
 
 
@@ -291,19 +314,21 @@ def _materialize_pool_in_chunks(
     bans: _RetryBans,
     last_spec_by_index: dict[int, PlacementSpec],
     pose_cache: _PoseBatchCache,
-) -> None:
-    """Materialize *specs* in chunks of ~*n_target*; stop once the target is met.
+) -> int:
+    """Materialize *specs* in chunks up to *n_target*; stop once the target is met.
 
     After each chunk, remaining specs are filtered by *bans* so orientation and
     overlap failures skip siblings in the same pool without a second enumerate.
     """
     if n_target <= 0 or not specs:
-        return
+        return 0
     remaining = list(specs)
-    chunk_size = max(1, int(n_target))
+    n_attempted = 0
     while remaining and len(combined) < n_target:
+        chunk_size = max(1, int(n_target) - len(combined))
         chunk = remaining[:chunk_size]
         remaining = remaining[chunk_size:]
+        n_attempted += len(chunk)
         new_combined, new_ids, new_descriptors, new_failures = (
             _materialize_spec_placements(
                 specs=chunk,
@@ -329,8 +354,13 @@ def _materialize_pool_in_chunks(
             combined.extend(new_combined[:take])
             placement_ids.extend(new_ids[:take])
             descriptors.extend(new_descriptors[:take])
+            for accepted_pid in new_ids[:take]:
+                accepted_spec = last_spec_by_index.get(accepted_pid)
+                if accepted_spec is not None:
+                    bans.record_accepted(accepted_spec)
 
         remaining = _filter_pool_by_bans(remaining, bans)
+    return n_attempted
 
 
 def fill_materialized_placements(
@@ -412,6 +442,7 @@ def fill_materialized_placements(
     last_spec_by_index: dict[int, PlacementSpec] = {}
     next_placement_index = 0
     attempts_used = 0
+    specs_attempted = 0
 
     def _filter_failed(spec: PlacementSpec) -> bool:
         if not bans.allows(spec):
@@ -458,11 +489,11 @@ def fill_materialized_placements(
     log_site_sample(grid_info, len(sample), specs=sample)
 
     def _run_chunks(specs: list[PlacementSpec]) -> None:
-        nonlocal attempts_used
+        nonlocal attempts_used, specs_attempted
         if not specs:
             return
         attempts_used += 1
-        _materialize_pool_in_chunks(
+        specs_attempted += _materialize_pool_in_chunks(
             specs=specs,
             n_target=effective_target,
             conformers=conformers,
@@ -507,4 +538,5 @@ def fill_materialized_placements(
         descriptors=descriptors,
         failures=failures,
         n_attempts=attempts_used,
+        n_specs_attempted=specs_attempted,
     )

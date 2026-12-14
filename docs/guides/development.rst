@@ -7,8 +7,8 @@ Setup
 Install the library from :doc:`quickstart` (PyPI, editable, and the MLIP extra).
 This page only adds the developer extra.
 
-Developer tooling (ruff, mypy, pytest, coverage), which is what CI's lint and
-quick-test jobs install:
+Developer tooling (ruff, mypy, vulture, pytest, coverage), which is what CI's
+lint and quick-test jobs install:
 
 .. code-block:: bash
 
@@ -34,6 +34,12 @@ code, stale ``noqa`` comments, and similar).
 
 Per-file pydocstyle (``D``) ignores for scripts, examples, and tests are listed
 under ``[tool.ruff.lint.per-file-ignores]`` in ``pyproject.toml``.
+
+Vulture checks for dead code across ``src/metalsurfer`` and ``tests/``:
+
+.. code-block:: bash
+
+   vulture --min-confidence 80 src/metalsurfer tests/
 
 Type checking
 -------------
@@ -97,6 +103,7 @@ CI parity
 | ``ruff check .``                 | ``lint``                                 |
 | ``ruff format --check .``        | ``lint``                                 |
 | ``mypy src/metalsurfer``         | ``lint``                                 |
+| ``vulture --min-confidence 80``  | ``lint``                                 |
 | ``pytest -m quick`` + coverage   | ``test-quick``                           |
 | ``pytest -m dependency_behavior``| ``test-dependency-behavior``             |
 | ``pytest -m "cpu and mlip"``     | ``test-mlip-cpu`` (skipped if unset)     |

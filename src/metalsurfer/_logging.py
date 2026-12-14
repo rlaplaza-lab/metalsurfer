@@ -7,13 +7,12 @@ import os
 import sys
 import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from typing import Any, TypeGuard
 
 _LOG_CTX: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "adsorption_log_ctx", default=None
 )
-_FACTORY_INSTALLED = False
 CTX_KEY_ORDER = ("molecule", "surface_type", "placement_id", "seed")
 
 
@@ -65,6 +64,8 @@ def warn_once(
         Warning message text (printf-style; extra *args*/*kwargs* go to
         ``logger.warning``).
     """
+    if not logger.isEnabledFor(logging.WARNING):
+        return
     with _warned_once_lock:
         if key in _warned_once:
             return
@@ -91,11 +92,8 @@ def _ctx_prefix_from_context() -> str:
 
 def _install_log_record_factory() -> None:
     """Ensure every LogRecord always has ctx_prefix; re-wrap if replaced."""
-    global _FACTORY_INSTALLED
     current = logging.getLogRecordFactory()
-    if _FACTORY_INSTALLED and getattr(
-        current, "_metalsurfer_ctx_prefix_factory", False
-    ):
+    if getattr(current, "_metalsurfer_ctx_prefix_factory", False):
         return
 
     old_factory = current
@@ -122,7 +120,6 @@ def _install_log_record_factory() -> None:
 
     record_factory._metalsurfer_ctx_prefix_factory = True  # type: ignore[attr-defined]
     logging.setLogRecordFactory(record_factory)
-    _FACTORY_INSTALLED = True
 
 
 def ensure_log_record_defaults() -> None:
@@ -149,11 +146,14 @@ class _LogStreamToLogger(io.TextIOBase):
         logger: logging.Logger,
         level: int,
         carriage_return_rate_limit_s: float = 1.0,
+        underlying_stream: Any = None,
     ):
         super().__init__()
         self._logger = logger
         self._level = level
         self._rate_limit_s = float(carriage_return_rate_limit_s)
+        self._underlying_stream = underlying_stream
+        self._emitting = threading.local()
 
         self._pending_parts: list[str] = []
         self._last_cr_text: str = ""
@@ -166,6 +166,20 @@ class _LogStreamToLogger(io.TextIOBase):
     def isatty(self) -> bool:  # pragma: no cover
         return False
 
+    def _emit_log(self, msg: str) -> None:
+        if getattr(self._emitting, "active", False):
+            fallback = self._underlying_stream or sys.__stderr__
+            if fallback is not None:
+                fallback.write(msg + "\n")
+            return
+        self._emitting.active = True
+        try:
+            self._logger.log(self._level, msg)
+            self._last_emit_t = time.monotonic()
+            self._last_emit_msg = msg
+        finally:
+            self._emitting.active = False
+
     def _pending_text(self) -> str:
         return "".join(self._pending_parts)
 
@@ -176,22 +190,20 @@ class _LogStreamToLogger(io.TextIOBase):
         msg = snapshot.strip()
         if not msg:
             return
+        if msg == self._last_emit_msg:
+            self._last_cr_text = ""
+            return
 
         now = time.monotonic()
         if now - self._last_emit_t >= self._rate_limit_s:
-            if msg != self._last_emit_msg:
-                self._logger.log(self._level, msg)
-                self._last_emit_t = now
-                self._last_emit_msg = msg
+            self._emit_log(msg)
             self._last_cr_text = ""
 
     def _emit_final_line(self) -> None:
         msg = self._pending_text().strip()
         self._clear_pending()
         if msg:
-            self._logger.log(self._level, msg)
-            self._last_emit_t = time.monotonic()
-            self._last_emit_msg = msg
+            self._emit_log(msg)
         self._last_cr_text = ""
 
     def flush(self) -> None:
@@ -199,9 +211,11 @@ class _LogStreamToLogger(io.TextIOBase):
         if self._pending_text().strip():
             self._emit_final_line()
             return
-        if self._last_cr_text.strip():
-            self._logger.log(self._level, self._last_cr_text.strip())
+        cr_msg = self._last_cr_text.strip()
+        if cr_msg:
             self._last_cr_text = ""
+            if cr_msg != self._last_emit_msg:
+                self._emit_log(cr_msg)
 
     def write(self, s: str) -> int:
         """Write a string to the logger, handling newlines and carriage returns.
@@ -220,6 +234,11 @@ class _LogStreamToLogger(io.TextIOBase):
             return 0
         if not isinstance(s, str):
             s = str(s)
+        if getattr(self._emitting, "active", False):
+            fallback = self._underlying_stream or sys.__stderr__
+            if fallback is not None:
+                fallback.write(s)
+            return len(s)
 
         i = 0
         n = len(s)
@@ -229,9 +248,11 @@ class _LogStreamToLogger(io.TextIOBase):
                 if self._pending_parts:
                     self._emit_final_line()
                 else:
-                    if self._last_cr_text.strip():
-                        self._logger.log(self._level, self._last_cr_text.strip())
+                    cr_msg = self._last_cr_text.strip()
+                    if cr_msg:
                         self._last_cr_text = ""
+                        if cr_msg != self._last_emit_msg:
+                            self._emit_log(cr_msg)
                 i += 1
                 continue
 
@@ -241,8 +262,6 @@ class _LogStreamToLogger(io.TextIOBase):
                 if snapshot.strip():
                     self._last_cr_text = snapshot.strip()
                     self._maybe_emit_cr_snapshot(snapshot)
-                else:
-                    self._last_cr_text = ""
                 i += 1
                 continue
 
@@ -255,9 +274,21 @@ class _LogStreamToLogger(io.TextIOBase):
         return n
 
 
+def _unwrap_capture_stream(stream: Any, fallback: Any) -> Any:
+    seen: set[int] = set()
+    cur = stream
+    while isinstance(cur, _LogStreamToLogger) and id(cur) not in seen:
+        seen.add(id(cur))
+        cur = cur._underlying_stream
+    if cur is None or isinstance(cur, _LogStreamToLogger):
+        return fallback
+    return cur
+
+
 def _parse_level(level_name: str, default: int) -> int:
-    level = getattr(logging, str(level_name).upper(), None)
-    return level if isinstance(level, int) else default
+    mapping = logging.getLevelNamesMapping()
+    key = str(level_name).strip().upper()
+    return mapping.get(key, default)
 
 
 def _is_console_stream_handler(
@@ -275,11 +306,13 @@ def _is_console_stream_handler(
     if isinstance(handler, logging.FileHandler):
         return False
     stream = getattr(handler, "stream", None)
-    if stream is None:
+    if stream is None or isinstance(stream, _LogStreamToLogger):
         return False
+    real_stdout = _unwrap_capture_stream(sys.stdout, sys.__stdout__)
+    real_stderr = _unwrap_capture_stream(sys.stderr, sys.__stderr__)
     return any(
         stream is console
-        for console in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__)
+        for console in (real_stdout, real_stderr, sys.__stdout__, sys.__stderr__)
     )
 
 
@@ -320,7 +353,11 @@ def configure_logging(
         name.startswith("pytest") for name in sys.modules
     )
     force_stdout = os.getenv("METALSURFER_FORCE_STDOUT_LOGS", "") == "1"
-    target_stream = sys.stdout if (force_stdout or not running_pytest) else sys.stderr
+    raw_target = sys.stdout if (force_stdout or not running_pytest) else sys.stderr
+    fallback_target = (
+        sys.__stdout__ if (force_stdout or not running_pytest) else sys.__stderr__
+    )
+    target_stream = _unwrap_capture_stream(raw_target, fallback_target)
 
     resolved_level = _parse_level(level_name, logging.INFO)
     root.setLevel(resolved_level)
@@ -348,6 +385,7 @@ def configure_logging(
                 primary.setFormatter(formatter)
                 for duplicate in console_handlers[1:]:
                     root.removeHandler(duplicate)
+                    duplicate.close()
                 stream_handler_found = True
 
         if not stream_handler_found:
@@ -395,7 +433,7 @@ def torchsim_output_capture(
       captures are safe (inner restores the outer streams), but overlapping
       concurrent uses from multiple threads are not: serialize TorchSim work
       that needs capture. Autobatcher/capacity cache locks in
-      :mod:`metalsurfer.optimization._cache` do not protect this swap.
+      :mod:`metalsurfer.optimization._optimize` do not protect this swap.
 
     Parameters
     ----------
@@ -416,11 +454,13 @@ def torchsim_output_capture(
         logger=pkg_logger,
         level=stdout_level,
         carriage_return_rate_limit_s=carriage_return_rate_limit_s,
+        underlying_stream=_unwrap_capture_stream(old_stdout, sys.__stdout__),
     )
     err_stream = _LogStreamToLogger(
         logger=pkg_logger,
         level=stderr_level,
         carriage_return_rate_limit_s=carriage_return_rate_limit_s,
+        underlying_stream=_unwrap_capture_stream(old_stderr, sys.__stderr__),
     )
     try:
         sys.stdout = out_stream
@@ -429,10 +469,14 @@ def torchsim_output_capture(
     finally:
         sys.stdout = old_stdout
         sys.stderr = old_stderr
-        with suppress(Exception):
-            out_stream.flush()
-        with suppress(Exception):
-            err_stream.flush()
+        for stream_obj in (out_stream, err_stream):
+            try:
+                stream_obj.flush()
+            except Exception as exc:
+                if sys.__stderr__ is not None:
+                    sys.__stderr__.write(
+                        f"torchsim_output_capture flush error: {exc}\n"
+                    )
 
 
 # Install record defaults at import time so early log emissions are safe

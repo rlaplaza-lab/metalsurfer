@@ -85,6 +85,7 @@ def test_monatomic_step_adds_lower_terrace_atop_not_buried_atoms():
         if site.site_type == "atop" and len(site.slab_indices) == 1
     }
     assert atop_supports & set(range(n_lower))
+    assert all(np.allclose(site.normal, [0.0, 0.0, 1.0], atol=1e-9) for site in sites)
 
 
 def test_vacancy_floor_atom_is_a_site_support():
@@ -106,6 +107,7 @@ def test_vacancy_floor_atom_is_a_site_support():
     # Atoms still directly under a remaining top atom stay out.
     covered = n_top  # ix=0, iy=0 of the buried layer, aligned with a kept top atom
     assert covered not in _supports(sites)
+    assert all(np.allclose(site.normal, [0.0, 0.0, 1.0], atol=1e-9) for site in sites)
 
 
 def test_exposed_lower_band_empty_on_flat_stack():

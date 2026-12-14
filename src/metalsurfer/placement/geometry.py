@@ -9,7 +9,7 @@ from typing import Literal
 import numpy as np
 from ase import Atoms
 
-from .._geom_pbc import mic_point_distance, minimum_image_cartesian_delta
+from .._geom_pbc import minimum_image_cartesian_delta
 from .._utils import cell_has_volume
 from ._constants import (
     _BINDER_ALIGNMENT_TARGET_DOT,
@@ -18,6 +18,7 @@ from ._constants import (
     _CONTACT_MAX_CLOSEST_APPROACH_ANGSTROM,
     _CONTACT_QUALITY_COVALENT_SUM_SCALE,
     _DISTANCE_ZERO_EPS,
+    _FLAT_PLANARITY_MAX_EXCESS,
     _FLAT_SHAPE_I1_I3_MAX,
     _FLAT_SHAPE_I2_I3_MIN,
     _FRAME_PROJECTION_TIE_EPS,
@@ -88,6 +89,8 @@ def normalize_quaternion(quat: np.ndarray) -> np.ndarray:
         Input quaternion array (4-element).
     """
     q: np.ndarray = np.asarray(quat, dtype=float).reshape(4)
+    if not np.all(np.isfinite(q)):
+        raise ValueError("quaternion components must be finite")
     nrm = float(np.linalg.norm(q))
     if nrm < _QUATERNION_NORM_EPS:
         q = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
@@ -111,10 +114,24 @@ def normalize_quaternions(quats: np.ndarray) -> np.ndarray:
         raise ValueError(f"quats must have shape (n, 4), got {arr.shape}")
     if arr.shape[0] == 0:
         return arr.copy()
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("quaternion components must be finite")
+    norms = np.linalg.norm(arr, axis=1)
     out = np.empty_like(arr)
-    for i in range(arr.shape[0]):
-        out[i] = normalize_quaternion(arr[i])
-    return out
+    small = norms < _QUATERNION_NORM_EPS
+    out[small] = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+    if np.any(~small):
+        out[~small] = arr[~small] / norms[~small, None]
+    w_neg = out[:, 0] < 0.0
+    w_zero = out[:, 0] == 0.0
+    lex_neg = w_zero & (
+        (out[:, 1] < 0.0)
+        | ((out[:, 1] == 0.0) & (out[:, 2] < 0.0))
+        | ((out[:, 1] == 0.0) & (out[:, 2] == 0.0) & (out[:, 3] < 0.0))
+    )
+    flip = w_neg | lex_neg
+    out[flip] = -out[flip]
+    return np.where(out == 0.0, 0.0, out)
 
 
 def quaternion_to_rotation_matrix(quat: np.ndarray) -> np.ndarray:
@@ -187,6 +204,8 @@ def compute_canonical_molecular_frame(
         Optional chemical symbols for tie-breaking.
     """
     pos = np.asarray(ads_pos, dtype=float).copy()
+    if len(pos) == 0:
+        return pos
     pos -= np.mean(pos, axis=0)
     _, eigenvecs = _compute_inertia_tensor(pos)
     frame = eigenvecs.copy()
@@ -194,16 +213,19 @@ def compute_canonical_molecular_frame(
         frame[:, 2] *= -1.0
 
     syms = (
-        symbols if symbols is not None and len(symbols) == len(pos) else [""] * len(pos)
+        [str(s) for s in symbols]
+        if symbols is not None and len(symbols) == len(pos)
+        else [""] * len(pos)
     )
     for axis in range(3):
         projections = pos @ frame[:, axis]
-        idx = int(np.argmax(np.abs(projections)))
-        if projections[idx] < 0 or (
-            abs(projections[idx]) < _FRAME_PROJECTION_TIE_EPS
-            and syms[idx]
-            and syms[idx] < syms[int(np.argmin(np.abs(projections)))]
-        ):
+        abs_proj = np.abs(projections)
+        max_abs = float(np.max(abs_proj))
+        if max_abs <= 1e-9:
+            continue
+        tied = np.flatnonzero(abs_proj >= max_abs - _FRAME_PROJECTION_TIE_EPS)
+        chosen = int(min(tied, key=lambda i: (syms[int(i)], int(i))))
+        if projections[chosen] < 0.0:
             frame[:, axis] *= -1.0
     if np.linalg.det(frame) < 0:
         frame[:, 2] *= -1.0
@@ -231,17 +253,21 @@ def compute_surface_site_frame(
         Optional ``(2, 3)`` orthonormal tangent vectors ``(t1, t2)``. When
         provided, ``t1`` defines the site-frame x-axis (azimuth zero).
     """
-    z_axis = _safe_normalize(np.asarray(normal, dtype=float))
+    z_axis = _safe_normalize(np.asarray(normal, dtype=float).reshape(3))
+    if float(np.linalg.norm(z_axis)) <= _VECTOR_NORM_EPS:
+        z_axis = np.array([0.0, 0.0, 1.0], dtype=float)
+    x_axis = np.zeros(3, dtype=float)
     if tangent_basis is not None:
         tb = np.asarray(tangent_basis, dtype=float).reshape(2, 3)
-        x_axis = _safe_normalize(tb[0] - np.dot(tb[0], z_axis) * z_axis)
-        y_axis = _safe_normalize(np.cross(z_axis, x_axis))
-        return np.column_stack((x_axis, y_axis, z_axis))
-    ref = np.array([1.0, 0.0, 0.0], dtype=float)
-    if abs(np.dot(ref, z_axis)) > _FRAME_REF_ALIGNMENT_DOT_THRESHOLD:
-        ref = np.array([0.0, 1.0, 0.0], dtype=float)
-    x_axis = _safe_normalize(ref - np.dot(ref, z_axis) * z_axis)
-    y_axis = np.cross(z_axis, x_axis)
+        x_axis = _safe_normalize(tb[0] - float(np.dot(tb[0], z_axis)) * z_axis)
+        if float(np.linalg.norm(x_axis)) <= _VECTOR_NORM_EPS:
+            x_axis = _safe_normalize(tb[1] - float(np.dot(tb[1], z_axis)) * z_axis)
+    if float(np.linalg.norm(x_axis)) <= _VECTOR_NORM_EPS:
+        ref = np.array([1.0, 0.0, 0.0], dtype=float)
+        if abs(float(np.dot(ref, z_axis))) > _FRAME_REF_ALIGNMENT_DOT_THRESHOLD:
+            ref = np.array([0.0, 1.0, 0.0], dtype=float)
+        x_axis = _safe_normalize(ref - float(np.dot(ref, z_axis)) * z_axis)
+    y_axis = _safe_normalize(np.cross(z_axis, x_axis))
     return np.column_stack((x_axis, y_axis, z_axis))
 
 
@@ -330,35 +356,6 @@ def _shell_tolerance(distance: float) -> float:
     )
 
 
-def _nearest_shell(
-    origin: int,
-    positions: Mapping[int, np.ndarray],
-    cell: np.ndarray,
-    pbc: Sequence[bool],
-) -> tuple[float, list[int]] | None:
-    """Minimum MIC distance among *positions*, and the ids in that shell."""
-    here = positions.get(int(origin))
-    if here is None:
-        return None
-    origin_xyz = np.asarray(here, dtype=float)
-    scored: list[tuple[float, int]] = []
-    for sid, xyz in positions.items():
-        if int(sid) == int(origin):
-            continue
-        scored.append(
-            (
-                mic_point_distance(origin_xyz, np.asarray(xyz, dtype=float), cell, pbc),
-                int(sid),
-            )
-        )
-    if not scored:
-        return None
-    nearest = min(item[0] for item in scored)
-    window = _shell_tolerance(nearest)
-    neighbors = sorted(sid for dist, sid in scored if abs(dist - nearest) <= window)
-    return nearest, neighbors
-
-
 def _type_groups(
     ids: Sequence[int],
     site_types: Mapping[int, str] | None,
@@ -385,17 +382,33 @@ def _nearest_shell_graph(
     ids = [int(sid) for sid in positions]
     adjacent: dict[int, set[int]] = {sid: set() for sid in ids}
     spacing: dict[int, float] = {}
+    cell_arr = np.asarray(cell, dtype=float)
+    pbc_list = [bool(flag) for flag in pbc]
     for group in _type_groups(ids, site_types).values():
-        group_positions = {sid: positions[sid] for sid in group}
-        for sid in group:
-            shell = _nearest_shell(sid, group_positions, cell, pbc)
-            if shell is None:
-                continue
-            distance, neighbors = shell
-            spacing[sid] = float(distance)
-            for other in neighbors:
-                adjacent[sid].add(int(other))
-                adjacent[int(other)].add(sid)
+        m = len(group)
+        if m < 2:
+            continue
+        coords = np.asarray([positions[sid] for sid in group], dtype=float).reshape(
+            m, 3
+        )
+        dmat = _mol_slab_pairwise_distances(coords, coords, cell_arr, pbc_list)
+        np.fill_diagonal(dmat, np.inf)
+        nearest = np.min(dmat, axis=1)
+        windows = np.maximum(
+            float(_SITE_NEIGHBOR_ABS_TOL_ANGSTROM),
+            float(_SITE_NEIGHBOR_REL_TOL) * nearest,
+        )
+        in_shell = np.abs(dmat - nearest[:, None]) <= windows[:, None]
+        rows, cols = np.nonzero(in_shell)
+        for idx_i, sid in enumerate(group):
+            d_min = float(nearest[idx_i])
+            if np.isfinite(d_min):
+                spacing[sid] = d_min
+        for r, c in zip(rows, cols, strict=False):
+            a = group[int(r)]
+            b = group[int(c)]
+            adjacent[a].add(b)
+            adjacent[b].add(a)
     return (
         {sid: frozenset(neigh) for sid, neigh in adjacent.items()},
         spacing,
@@ -441,24 +454,39 @@ def occupied_neighbor_counts(
                 nxt.extend(other for other in adjacent[node] if other not in seen)
             frontier = nxt
         counts[origin] = found
-    if site_types is None:
+    if site_types is None or not occupied_ids:
         return counts
-    for origin, shell in spacing.items():
-        if origin in occupied_ids or counts[origin] > 0:
-            continue
-        origin_type = str(site_types.get(origin, "none"))
-        origin_xyz = np.asarray(positions[origin], dtype=float)
-        window = float(shell) + _shell_tolerance(shell)
-        for other in occupied_ids:
-            if str(site_types.get(other, "none")) == origin_type:
-                continue
-            other_xyz = positions[other]
-            dist = mic_point_distance(
-                origin_xyz, np.asarray(other_xyz, dtype=float), cell, pbc
-            )
-            if dist <= window:
-                counts[origin] = 1
-                break
+    candidates = [
+        origin
+        for origin in spacing
+        if origin not in occupied_ids and counts[origin] == 0
+    ]
+    if not candidates:
+        return counts
+    occ_list = sorted(occupied_ids)
+    cand_coords = np.asarray(
+        [positions[origin] for origin in candidates], dtype=float
+    ).reshape(len(candidates), 3)
+    occ_coords = np.asarray(
+        [positions[other] for other in occ_list], dtype=float
+    ).reshape(len(occ_list), 3)
+    cross_dists = _mol_slab_pairwise_distances(
+        cand_coords,
+        occ_coords,
+        np.asarray(cell, dtype=float),
+        [bool(flag) for flag in pbc],
+    )
+    cand_types = np.array([str(site_types.get(o, "none")) for o in candidates])
+    occ_types = np.array([str(site_types.get(o, "none")) for o in occ_list])
+    diff_type = cand_types[:, None] != occ_types[None, :]
+    cand_windows = np.array(
+        [float(spacing[o]) + _shell_tolerance(spacing[o]) for o in candidates],
+        dtype=float,
+    )
+    hit = np.any(diff_type & (cross_dists <= cand_windows[:, None]), axis=1)
+    for origin, is_hit in zip(candidates, hit, strict=True):
+        if bool(is_hit):
+            counts[origin] = 1
     return counts
 
 
@@ -513,35 +541,45 @@ def _rodrigues(axis: np.ndarray, c: float, s: float) -> np.ndarray:
 
 def _rotation_around_axis(axis: np.ndarray, angle_deg: float) -> np.ndarray:
     """Rotation matrix for rotation by angle_deg around axis (unit vector)."""
+    ax_arr = np.asarray(axis, dtype=float)
+    nrm = float(np.linalg.norm(ax_arr))
+    if nrm <= _VECTOR_NORM_EPS:
+        return np.eye(3)
     a = np.radians(angle_deg)
-    ax = np.asarray(axis, dtype=float) / (np.linalg.norm(axis) + _VECTOR_NORM_EPS)
-    return _rodrigues(ax, np.cos(a), np.sin(a))
+    return _rodrigues(ax_arr / nrm, float(np.cos(a)), float(np.sin(a)))
 
 
 def _rotation_to_align_vector_to_target(
     vec: np.ndarray, target: np.ndarray
 ) -> np.ndarray:
     """Rotation matrix that aligns vec (unit) to target (unit)."""
-    vec = np.asarray(vec, dtype=float) / (np.linalg.norm(vec) + _VECTOR_NORM_EPS)
-    target = np.asarray(target, dtype=float) / (
-        np.linalg.norm(target) + _VECTOR_NORM_EPS
-    )
-    dot = np.clip(np.dot(vec, target), -1.0, 1.0)
+    vec_arr = np.asarray(vec, dtype=float)
+    vec_nrm = float(np.linalg.norm(vec_arr))
+    target_arr = np.asarray(target, dtype=float)
+    target_nrm = float(np.linalg.norm(target_arr))
+    if vec_nrm <= _VECTOR_NORM_EPS or target_nrm <= _VECTOR_NORM_EPS:
+        return np.eye(3)
+    u = vec_arr / vec_nrm
+    v = target_arr / target_nrm
+    dot = float(np.clip(np.dot(u, v), -1.0, 1.0))
     if dot > _ROTATION_ALIGN_DOT_PARALLEL:
         return np.eye(3)
     if dot < _ROTATION_ALIGN_DOT_ANTIPARALLEL:
         # Anti-parallel: 180° rotation around any perpendicular axis.
-        axis = (
-            np.array([1, 0, 0])
-            if abs(vec[0]) < _ROTATION_ALIGN_AXIS_SWITCH_DOT
-            else np.array([0, 1, 0])
+        ref = (
+            np.array([1.0, 0.0, 0.0])
+            if abs(u[0]) < _ROTATION_ALIGN_AXIS_SWITCH_DOT
+            else np.array([0.0, 1.0, 0.0])
         )
-        axis = np.cross(vec, axis)
-        axis /= np.linalg.norm(axis)
+        axis = np.cross(u, ref)
+        axis /= float(np.linalg.norm(axis))
         return _rodrigues(axis, -1.0, 0.0)
-    axis = np.cross(vec, target)
-    axis /= np.linalg.norm(axis)
-    return _rodrigues(axis, dot, np.sqrt(max(0.0, 1.0 - dot * dot)))
+    axis = np.cross(u, v)
+    sin_theta = float(np.linalg.norm(axis))
+    if sin_theta <= _VECTOR_NORM_EPS:
+        return np.eye(3)
+    axis /= sin_theta
+    return _rodrigues(axis, dot, sin_theta)
 
 
 def _binding_atom_candidates(
@@ -616,9 +654,11 @@ def _classify_molecule_shape(
 
     if I1 / I3_safe < _LINEAR_SHAPE_RATIO_MAX:
         return "linear", eigenvals, eigenvecs
-    # Flat (oblate): I1 ≈ I2 << I3 (perpendicular axis theorem)
+    # Flat (oblate): I1 + I2 ≈ I3 (perpendicular axis theorem) with I1 ≈ I2 << I3.
+    planarity_excess = (I1 + I2 - I3) / I3_safe
     if (
-        I1 / I3_safe < _FLAT_SHAPE_I1_I3_MAX
+        planarity_excess <= _FLAT_PLANARITY_MAX_EXCESS
+        and I1 / I3_safe < _FLAT_SHAPE_I1_I3_MAX
         and I2_safe / I3_safe > _FLAT_SHAPE_I2_I3_MIN
     ):
         return "flat", eigenvals, eigenvecs
@@ -752,6 +792,59 @@ def _rotation_with_tilt(
     return rotated, R_total
 
 
+def _vertical_orientation_from_principal_axis(
+    ads_pos: np.ndarray,
+    normal: np.ndarray,
+    symbols: list[str] | None = None,
+    en_binder_index: int | None = None,
+    marked_indices: Sequence[int] = (),
+    *,
+    exclusive_marked: bool = False,
+    face_flip: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Rotate adsorbate so its longest principal axis stands along *normal*.
+
+    Delegates to :func:`_surface_aligned_rotation` when a resolved binder has
+    non-trivial offset from the centre of mass (orienting that binder toward
+    the surface). Otherwise aligns the smallest-inertia principal axis
+    (longest spatial extent) with *normal*.
+    """
+    pos = np.asarray(ads_pos, dtype=float).copy()
+    pos -= np.mean(pos, axis=0)
+    normal_arr = np.asarray(normal, dtype=float)
+    nrm = float(np.linalg.norm(normal_arr))
+    normal_unit = (
+        normal_arr / nrm
+        if nrm > _VECTOR_NORM_EPS
+        else np.array([0.0, 0.0, 1.0], dtype=float)
+    )
+    binders = (
+        _binding_atom_candidates(symbols, marked_indices, exclusive=exclusive_marked)
+        if symbols
+        else []
+    )
+    if binders and any(
+        float(np.linalg.norm(pos[idx])) > _BINDER_VECTOR_MIN_NORM for idx in binders
+    ):
+        return _surface_aligned_rotation(
+            pos,
+            normal_unit,
+            symbols=symbols,
+            en_binder_index=en_binder_index,
+            marked_indices=marked_indices,
+            exclusive_marked=exclusive_marked,
+        )
+    _, eigenvecs = _compute_inertia_tensor(pos)
+    long_axis = eigenvecs[:, 0].copy()
+    if float(np.dot(long_axis, normal_unit)) < 0.0:
+        long_axis = -long_axis
+    if face_flip:
+        long_axis = -long_axis
+    R_align = _rotation_to_align_vector_to_target(long_axis, normal_unit)
+    pos = (R_align @ pos.T).T
+    return pos, R_align
+
+
 def _principal_axis_rotation(
     adsorbate_positions: np.ndarray,
     normal_vector: np.ndarray,
@@ -772,10 +865,10 @@ def _principal_axis_rotation(
     _, eigenvecs = _compute_inertia_tensor(pos)
     principal_axes = eigenvecs
 
-    # Gentle pre-alignment toward surface normal. Skip when already flat-ish:
-    # shortest axis already aligned with n, or longest not aligned with n.
-    shortest_axis = principal_axes[:, 0]
-    longest_axis = principal_axes[:, -1]
+    # Pre-align shortest spatial extent (I3 = largest moment of inertia) toward
+    # surface normal when the longest axis (I1 = smallest moment) stands upright.
+    shortest_axis = principal_axes[:, -1]
+    longest_axis = principal_axes[:, 0]
     needs_prealign = (
         abs(float(np.dot(shortest_axis, normal))) < _PRINCIPAL_AXIS_SHORT_ALIGN_MAX_DOT
         and abs(float(np.dot(longest_axis, normal)))
@@ -789,8 +882,10 @@ def _principal_axis_rotation(
         norm = float(np.linalg.norm(rot_ax))
         if norm > _PRINCIPAL_AXIS_ROT_AXIS_MIN_NORM:
             rot_ax /= norm
-            angle_deg = 0.5 * np.degrees(
-                np.arccos(np.clip(float(np.dot(shortest_axis, normal)), -1, 1))
+            angle_deg = float(
+                np.degrees(
+                    np.arccos(np.clip(float(np.dot(shortest_axis, normal)), -1.0, 1.0))
+                )
             )
             R_pre = _rotation_around_axis(rot_ax, angle_deg)
             pos = (R_pre @ (pos - com).T).T + com
@@ -861,6 +956,11 @@ def _mol_slab_contact_arrays(
     object.  This keeps the invariant slab slice fixed across distance-recovery
     candidate validations.
     """
+    if exclude_slab_atoms is not None and int(exclude_slab_atoms) < 0:
+        raise ValueError(
+            "exclude_slab_atoms must be a non-negative substrate prefix length, "
+            f"got {exclude_slab_atoms}"
+        )
     mol_syms = list(molecule_atoms.get_chemical_symbols())
     mol_pos = molecule_atoms.get_positions()
     if slab_scratch is not None:
@@ -871,8 +971,9 @@ def _mol_slab_contact_arrays(
     else:
         slab_syms = list(slab.get_chemical_symbols())
         if exclude_slab_atoms is not None:
-            slab_pos = slab.get_positions()[:exclude_slab_atoms]
-            slab_syms = slab_syms[:exclude_slab_atoms]
+            n_keep = int(exclude_slab_atoms)
+            slab_pos = slab.get_positions()[:n_keep]
+            slab_syms = slab_syms[:n_keep]
         else:
             slab_pos = slab.get_positions()
         cell = np.asarray(slab.get_cell(), dtype=float)
@@ -916,7 +1017,8 @@ def detect_vdw_overlaps(
     vdw_scale
         Scale factor for VDW radii.
     exclude_slab_atoms
-        Number of substrate atoms to exclude from checks.
+        Non-negative substrate prefix length ``slab[:exclude_slab_atoms]`` kept
+        for substrate checks (excluding trailing pre-adsorbed atoms).
     pairwise_distances
         Optional precomputed pairwise distance matrix.
     slab_scratch
@@ -976,7 +1078,8 @@ def calculate_contact_quality(
     contact_covalent_scale
         Scale on the covalent radius sum for contact counting.
     exclude_slab_atoms
-        Number of substrate atoms to exclude from checks.
+        Non-negative substrate prefix length ``slab[:exclude_slab_atoms]`` kept
+        for substrate checks (excluding trailing pre-adsorbed atoms).
     material_type
         Material type for PBC flags.
     """
@@ -1084,6 +1187,8 @@ def covalent_floor_contact_metrics(
     min_contact_ratio: float,
     on_floor_pad: float = 0.0,
     normal: np.ndarray | None = None,
+    cell: np.ndarray | None = None,
+    pbc: Sequence[bool] | np.ndarray | None = None,
 ) -> tuple[bool, float, float, float]:
     """Score covalent-floor contact from a precomputed mol–slab distance matrix.
 
@@ -1118,6 +1223,11 @@ def covalent_floor_contact_metrics(
     pair_vec = np.asarray(slab_pos[si], dtype=float) - np.asarray(
         mol_pos[mi], dtype=float
     )
+    if cell is not None and pbc is not None:
+        cell_arr = np.asarray(cell, dtype=float)
+        pbc_arr = np.asarray(pbc, dtype=bool)
+        if cell_has_volume(cell_arr) and np.any(pbc_arr):
+            pair_vec = minimum_image_cartesian_delta(pair_vec, cell_arr, pbc_arr)
     pair_nrm = float(np.linalg.norm(pair_vec))
     if pair_nrm <= _VECTOR_NORM_EPS:
         return clears, actual_min, max_pen, 1.0
@@ -1172,7 +1282,8 @@ def check_initial_placement_distance(
     vdw_overlap_scale
         Scale factor for VDW overlap detection.
     exclude_slab_atoms
-        Number of substrate atoms to exclude from checks.
+        Non-negative substrate prefix length ``slab[:exclude_slab_atoms]`` kept
+        for substrate checks (excluding trailing pre-adsorbed atoms).
     material_type
         Material type for PBC flags.
     """
@@ -1203,6 +1314,8 @@ def check_initial_placement_distance(
         slab_r,
         min_distance=float(min_distance),
         min_contact_ratio=float(min_contact_ratio),
+        cell=_cell,
+        pbc=_pbc,
     )
     if not clears_floor:
         return False, actual_min, "too_close"

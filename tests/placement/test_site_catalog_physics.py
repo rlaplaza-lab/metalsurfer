@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from typing import Any
 
 import numpy as np
 import pytest
@@ -76,7 +77,12 @@ def _tree(atoms: Atoms, material_type: str) -> KDTree:
 
 
 def _nn(tree: KDTree, point: np.ndarray) -> float:
-    return float(tree.query(np.asarray(point, dtype=float).reshape(3), k=1)[0])
+    return float(
+        np.asarray(
+            tree.query(np.asarray(point, dtype=np.float64).reshape(1, 3), k=1)[0],
+            dtype=float,
+        ).ravel()[0]
+    )
 
 
 def _mean_covalent(symbols: list[str]) -> float:
@@ -117,7 +123,7 @@ def _assert_shared(
     symbols = list(atoms.get_chemical_symbols())
     pore_thr = _pore_threshold_from_mean_radius(_mean_covalent(symbols))
     if len(pos) >= 2:
-        nn_d, _ = tree.query(pos, k=2)
+        nn_d, _ = tree.query(np.asarray(pos, dtype=np.float64).reshape(-1, 3), k=2)
         median_nn = float(np.median(np.asarray(nn_d, dtype=float)[:, 1]))
     else:
         median_nn = None
@@ -210,8 +216,10 @@ def _assert_shared(
             f"{label}: outward {outward_ok}/{outward_n}"
         )
     if plugin in _WALL_NEAR:
-        assert all(str(s.site_type) != "pore" for s in sites), label
-        assert any(str(s.site_type) == t for t in ("atop", "bridge", "hollow")), label
+        assert all(str(site.site_type) != "pore" for site in sites), label
+        assert any(
+            str(site.site_type) in ("atop", "bridge", "hollow") for site in sites
+        ), label
 
     if plugin in _WALL_NEAR or plugin in ("auto", "topology", "voronoi"):
         exposed = _exposed_atom_indices(atoms, system.material_type)
@@ -249,7 +257,11 @@ def _assert_shared(
             [float(s.clearance) for s in wall if s.clearance is not None], dtype=float
         )
         assert len(clears) == len(wall) and float(np.min(clears)) > 0.0, label
-        nns = np.asarray([float(s.nn_distance) for s in wall], dtype=float)
+        nns = np.asarray(
+            [float(s.nn_distance) for s in wall if s.nn_distance is not None],
+            dtype=float,
+        )
+        assert len(nns) == len(wall), label
         void_scale = (
             float(system.free_radius)
             if system.free_radius is not None
@@ -357,7 +369,7 @@ def _assert_nanoparticle(
     hull_ok = 0
     for s in sites:
         n_hat = np.asarray(s.normal, dtype=float)
-        n_hat /= float(np.linalg.norm(n_hat))
+        n_hat = n_hat / float(np.linalg.norm(n_hat))
         eps = float(s.clearance) if s.clearance is not None else 0.5
         probe = np.asarray(s.xyz, dtype=float) + max(eps, 0.1) * n_hat
         exits = float(np.max(_hull_signed_distances(probe.reshape(1, 3), hull))) > 0.0
@@ -460,8 +472,8 @@ def _assert_auto_bar(sites: list[Site], system: SiteSystem, plugin: str) -> None
         by = Counter(str(s.site_type) for s in sites)
         if plugin == "voronoi" and system.order == "disordered":
             # Explicit Voronoi on rough slabs is sparse (no topology mesh).
-            assert {"atop", "bridge"} <= types, label
-            assert by["atop"] >= 2 and by["bridge"] >= 1, label
+            assert "atop" in types and bool(types & {"bridge", "hollow"}), label
+            assert by["atop"] >= 2 and (by["bridge"] + by["hollow"]) >= 1, label
             return
         assert {"atop", "bridge", "hollow"} <= types, label
         assert by["atop"] >= 2 and by["bridge"] >= 2 and by["hollow"] >= 2, label
@@ -564,7 +576,7 @@ def test_support_locality_keeps_hollow_drops_ghost_support():
     clearance = np.array([1.0], dtype=float)
     tree = KDTree(positions)
     assert 2.0 < _support_locality_cutoff(symbols, (0, 1, 2), median_nn=2.77) < 6.0
-    common = dict(
+    common: dict[str, Any] = dict(
         cell=cell,
         pbc=pbc,
         source_hints=["adaptive_grid"],

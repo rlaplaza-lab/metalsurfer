@@ -6,6 +6,7 @@ import pytest
 
 from metalsurfer.models import (
     BindingCampaignResult,
+    BOStepMemory,
     MoleculeCampaignSummary,
     MoleculeSummary,
     PlacementDescriptor,
@@ -16,6 +17,8 @@ from metalsurfer.models import (
     ScreeningResult,
     ScreeningRunResult,
     build_molecule_summary,
+    merge_bo_step_memories,
+    windowed_bo_step_memories,
 )
 from metalsurfer.reporting import ConformerFailure
 
@@ -630,3 +633,81 @@ class TestPlacementDescriptorRow:
         assert restored.site_xy_frac_b is None
         assert restored.slab_indices is None
         assert restored.fragment_positions is None
+
+    def test_from_row_pandas_float_coercion_and_tuple_slab_indices(self):
+        import io
+
+        import pandas as pd
+
+        row_a = make_placement_descriptor(
+            placement_id=0,
+            en_atom_index=2,
+            site_index=4,
+            slab_indices=(5,),
+        ).to_row(include_provenance=True)
+        row_b = make_placement_descriptor(
+            placement_id=1,
+            en_atom_index=None,
+            site_index=-1,
+            slab_indices=None,
+        ).to_row(include_provenance=True)
+        csv_text = pd.DataFrame([row_a, row_b]).to_csv(index=False)
+        df = pd.read_csv(io.StringIO(csv_text))
+        restored_a = PlacementDescriptor.from_row(
+            df.iloc[0].to_dict(), placement_index=0
+        )
+        restored_b = PlacementDescriptor.from_row(
+            df.iloc[1].to_dict(), placement_index=1
+        )
+        assert restored_a.en_atom_index == 2
+        assert restored_a.site_index == 4
+        assert restored_a.slab_indices == (5,)
+        assert restored_b.en_atom_index is None
+        assert restored_b.site_index == -1
+        assert restored_b.slab_indices is None
+
+        row_tuple = dict(row_a)
+        row_tuple["initial_slab_indices"] = (3, 7)
+        assert PlacementDescriptor.from_row(
+            row_tuple, placement_index=0
+        ).slab_indices == (3, 7)
+
+
+def test_windowed_and_merge_bo_step_memories_preserve_raw_step_ages():
+    row1 = {"x": 1.0, "y": 2.0}
+    row3 = {"x": 3.0, "y": 4.0}
+    mem1 = BOStepMemory(
+        observed_X_rows=[row1],
+        observed_y=[-1.2],
+        best_X_row=row1,
+        best_energy=-1.2,
+        molecule="CO",
+        smiles="[C-]#[O+]",
+    )
+    mem3 = BOStepMemory(
+        observed_X_rows=[row3],
+        observed_y=[-1.8],
+        best_X_row=row3,
+        best_energy=-1.8,
+        molecule="CO",
+        smiles="[C-]#[O+]",
+    )
+    empty = BOStepMemory(observed_X_rows=[], observed_y=[])
+    history = [mem1, None, empty, mem3]
+
+    # Raw offsets from end of history: mem1 is 3 steps older than mem3 (age 0).
+    windowed = windowed_bo_step_memories(history, window=2)
+    assert windowed is not None
+    assert len(windowed.observed_X_rows) == 1
+    assert windowed.step_ages == [0]
+
+    merged = merge_bo_step_memories(history)
+    assert merged is not None
+    assert merged.step_ages == [3, 0]
+    assert merged.best_energy == pytest.approx(-1.8)
+    assert merged.best_X_row == row3
+    assert merged.molecule == "CO"
+
+    bad = BOStepMemory(observed_X_rows=[row1], observed_y=[-1.0, -2.0])
+    with pytest.raises(ValueError, match="length mismatch"):
+        merge_bo_step_memories([bad])

@@ -217,8 +217,9 @@ def test_grid_in_accessibility_window():
         symbols=list(slab.get_chemical_symbols()),
     )
     assert len(result.vertices) > 0
-    # nn_dists are centre-to-centre; clearances are radius-subtracted.
-    assert np.all((result.nn_dists >= probe - 1e-6) | (result.clearances >= -1.0))
+    # nn_dists are centre-to-centre at the lifted probe; clearances are radius-subtracted.
+    assert np.all(result.nn_dists >= probe - 1e-6)
+    assert np.all(result.clearances >= 0.0)
     assert len(result.nn_dists) == len(result.vertices)
     assert len(result.clearances) == len(result.vertices)
     assert len(result.atom_indices) == len(result.vertices)
@@ -592,10 +593,37 @@ def test_alloy_atops_keep_distinct_fingerprints():
         material_type="nanoparticle",
     )
     atops = [s for s in sites if s.site_type == "atop" and s.slab_indices]
-    if len(atops) >= 2:
-        fps = {s.env_fingerprint for s in atops}
-        # Distinct support chemistry → distinct fingerprints.
-        assert len(fps) >= 1
+    assert len(atops) == 2
+    fps = {s.env_fingerprint for s in atops}
+    # Distinct support chemistry → distinct fingerprints.
+    assert len(fps) == 2
+
+
+def test_adaptive_grid_refine_levels_beyond_two_and_external_side_policy() -> None:
+    sp2 = adaptive_grid_spacing(initial_spacing=0.80, max_levels=2)
+    sp3 = adaptive_grid_spacing(initial_spacing=0.80, max_levels=3)
+    assert sp2.fine_spacing == pytest.approx(0.20)
+    assert sp3.fine_spacing == pytest.approx(0.10)
+
+    slab = make_slab(nx=2, ny=2, n_layers=2)
+    pos = slab.get_positions()
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    pbc = np.asarray(material_aware_pbc("slab"), dtype=bool)
+    probe, maxd = _derive_voronoi_distance_window(
+        pos, list(slab.get_chemical_symbols()), pbc, cell
+    )
+    ext = generate_adaptive_grid_sites(
+        pos,
+        cell,
+        pbc,
+        probe_radius=probe,
+        max_site_distance=maxd,
+        n_jobs=1,
+        symbols=list(slab.get_chemical_symbols()),
+        side_policy="external",
+    )
+    dots = ext.normals @ _slab_normal(cell)
+    assert np.any(dots > 0.5) and np.any(dots < -0.5)
 
 
 def test_adaptive_grid_site_context_uses_shared_symmetry_path():

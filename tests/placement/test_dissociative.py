@@ -522,10 +522,18 @@ def test_dissociative_placement_on_slab_separates_and_clears_surface():
     assert assigned_distinct, (
         "each H must map to a distinct hollow column at surface_ref + z_offset"
     )
-    # Lower floor is gated by the contact gate; only the slack upper tail is checked.
-    assert float(min_d) <= descriptor.z_offset + 0.8, (
+    from metalsurfer.placement.site_coords import top_layer_mask_by_normal
+
+    slab_pos = np.asarray(slab.get_positions(), dtype=float)
+    top_pos = slab_pos[top_layer_mask_by_normal(slab_pos, cell, 0.5)]
+    min_r_lat = min(
+        float(np.min(find_mic(top_pos - site_pt, cell)[1]))
+        for site_pt in (site_a, site_b)
+    )
+    assert 1.5 - 1e-6 <= float(min_d) <= 2.25, (
         f"dissociative H–surface distance should be chemisorption-like, got {min_d:.3f}"
     )
+    assert float(min_d) == pytest.approx(float(np.hypot(min_r_lat, z_off)), abs=1e-5)
 
 
 def test_dissociative_site_context_does_not_reenumerate(monkeypatch):

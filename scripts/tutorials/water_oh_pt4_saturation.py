@@ -203,7 +203,6 @@ def make_config(ph: float) -> AdsorptionConfig:
         num_placements=12,
         stage2_steps=80,
         reference_optimization_steps=50,
-        optimize_isolated_sequentially=True,
         max_force_convergence=0.15,
         multi_molecule_saturation=True,
         saturation_max_steps=2,

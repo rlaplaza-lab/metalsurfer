@@ -7,14 +7,19 @@ import sys
 from pathlib import Path
 
 _SCRIPTS = Path(__file__).resolve().parents[1] / ".github" / "scripts"
-if str(_SCRIPTS) not in sys.path:
+_inserted_scripts_path = str(_SCRIPTS) not in sys.path
+if _inserted_scripts_path:
     sys.path.insert(0, str(_SCRIPTS))
-_SPEC = importlib.util.spec_from_file_location(
-    "kaggle_run_kernel", _SCRIPTS / "kaggle_run_kernel.py"
-)
-assert _SPEC is not None and _SPEC.loader is not None
-_MODULE = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(_MODULE)
+try:
+    _SPEC = importlib.util.spec_from_file_location(
+        "kaggle_run_kernel", _SCRIPTS / "kaggle_run_kernel.py"
+    )
+    assert _SPEC is not None and _SPEC.loader is not None
+    _MODULE = importlib.util.module_from_spec(_SPEC)
+    _SPEC.loader.exec_module(_MODULE)
+finally:
+    if _inserted_scripts_path and str(_SCRIPTS) in sys.path:
+        sys.path.remove(str(_SCRIPTS))
 advance_kernel_wait = _MODULE.advance_kernel_wait
 push_was_rejected = _MODULE.push_was_rejected
 

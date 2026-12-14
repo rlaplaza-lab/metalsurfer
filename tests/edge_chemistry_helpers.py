@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -29,9 +30,9 @@ _SLAB_PBC = material_aware_pbc("slab")
 _COVERAGE_PLACEMENTS = 100
 
 
-def edge_adsorption_config(**overrides: object) -> AdsorptionConfig:
+def edge_adsorption_config(**overrides: Any) -> AdsorptionConfig:
     """CPU edge-placement defaults with optional overrides."""
-    defaults: dict[str, object] = {
+    defaults: dict[str, Any] = {
         "seed": 42,
         "device": "cpu",
         "slab_relaxation_mode": "none",

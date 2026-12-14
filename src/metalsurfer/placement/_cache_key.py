@@ -20,7 +20,7 @@ def _pack_optional_float(value: float | None) -> bytes:
     """
     if value is None or np.isnan(value):
         return b"\x00" + struct.pack("<d", float("nan"))
-    return b"\x01" + struct.pack("<d", float(value))
+    return b"\x01" + struct.pack("<d", float(value) + 0.0)
 
 
 def pack_voronoi_site_config_bytes(
@@ -31,39 +31,70 @@ def pack_voronoi_site_config_bytes(
     append_min_adsorbate_separation: bool = False,
 ) -> bytes:
     """Pack Voronoi/site-enumeration knobs shared across placement cache keys."""
-    equiv = struct.pack("<d", float(config.site_equivalence_tolerance))
+    equiv = struct.pack("<d", float(config.site_equivalence_tolerance) + 0.0)
     head = (
         _pack_optional_float(config.voronoi_probe_radius)
         + _pack_optional_float(config.voronoi_max_site_distance)
         + _pack_optional_float(config.top_layer_tolerance)
-        + struct.pack("<d", float(config.planar_z_variance_threshold))
+        + struct.pack("<d", float(config.planar_z_variance_threshold) + 0.0)
     )
+    generator = str(config.site_generator)
     tail = (
         struct.pack("<?", bool(config.voronoi_site_enrichment))
         + struct.pack("<?", bool(config.voronoi_auto_widen))
-        + str(config.site_classification_method).encode()
         + b"\x00"
-        + str(config.site_generator).encode()
+        + str(config.site_classification_method).encode("utf-8")
         + b"\x00"
-        + material_type.encode()
+        + generator.encode("utf-8")
+        + b"\x00"
+        + str(material_type).encode("utf-8")
+        + b"\x00"
     )
+    if generator == "adaptive_grid":
+        tail += (
+            b"ags\x00"
+            + str(config.side_policy).encode("utf-8")
+            + b"\x00"
+            + _pack_optional_float(config.adaptive_grid_spacing)
+            + struct.pack("<i", int(config.adaptive_grid_refine_levels))
+            + _pack_optional_float(config.adaptive_grid_nms_framework_scale)
+        )
+    elif generator == "rolling_probe":
+        tail += b"rps\x00" + str(config.side_policy).encode("utf-8") + b"\x00"
     cfg_bytes = (
         equiv + head + tail if equivalence_tolerance_leading else head + equiv + tail
     )
     if append_min_adsorbate_separation:
-        cfg_bytes += struct.pack("<d", float(config.min_adsorbate_separation))
+        cfg_bytes += struct.pack("<d", float(config.min_adsorbate_separation) + 0.0)
     return cfg_bytes
 
 
 def pack_atoms_geometry_bytes(atoms: Atoms, *, include_pbc: bool = False) -> bytes:
     """Pack positions, cell, atomic numbers; optionally PBC (byte-stable order)."""
+    pos = np.ascontiguousarray(
+        np.asarray(atoms.get_positions(), dtype=np.float64) + 0.0,
+        dtype="<f8",
+    )
+    cell = np.ascontiguousarray(
+        np.asarray(atoms.get_cell(), dtype=np.float64) + 0.0,
+        dtype="<f8",
+    )
+    numbers = np.ascontiguousarray(
+        np.asarray(atoms.get_atomic_numbers()),
+        dtype="<i4",
+    )
     parts = [
-        atoms.get_positions().tobytes(),
-        np.asarray(atoms.get_cell()).tobytes(),
+        struct.pack("<i", int(len(atoms))),
+        pos.tobytes(),
+        cell.tobytes(),
     ]
     if include_pbc:
-        parts.append(np.asarray(atoms.get_pbc(), dtype=np.uint8).tobytes())
-    parts.append(np.asarray(atoms.get_atomic_numbers(), dtype=np.int32).tobytes())
+        pbc = np.ascontiguousarray(
+            np.asarray(atoms.get_pbc(), dtype=bool),
+            dtype=np.uint8,
+        )
+        parts.append(pbc.tobytes())
+    parts.append(numbers.tobytes())
     return b"".join(parts)
 
 
@@ -83,9 +114,8 @@ class BoundedFifoCache[T]:
 
     def store(self, key: Hashable, value: T) -> T:
         with self._lock:
-            existing = self._store.get(key)
-            if existing is not None:
-                return existing
+            if key in self._store:
+                return self._store[key]
             if len(self._store) >= self._max_entries:
                 self._store.pop(next(iter(self._store)))
             self._store[key] = value

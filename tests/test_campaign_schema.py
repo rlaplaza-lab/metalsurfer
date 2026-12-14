@@ -111,6 +111,28 @@ def test_parse_campaign_rejects_unknown_config_key():
         )
 
 
+@pytest.mark.parametrize(
+    "removed_key",
+    [
+        "optimize_isolated_sequentially",
+        "saturation_autobatcher_reuse",
+        "saturation_autobatcher_reuse_growth_atoms",
+        "saturation_autobatcher_reuse_growth_fraction",
+    ],
+)
+def test_parse_campaign_reports_removal_hint_for_removed_012_config_keys(removed_key):
+    with pytest.raises(ValueError, match=rf"{removed_key}.*removed in 0\.12\.0"):
+        parse_campaign_dict(
+            {
+                "campaign": "saturation",
+                "surface_type": "bad",
+                "substrate": {"bulk_id": "mp-30", "material_type": "slab"},
+                "molecules": [{"smiles": "C", "name": "methane"}],
+                "config": {removed_key: True},
+            }
+        )
+
+
 _VALID_BASE = {
     "campaign": "saturation",
     "surface_type": "ok",
@@ -335,3 +357,79 @@ def test_run_campaign_dispatches_with_mocks(monkeypatch):
     assert calls["substrate"]["config"] is doc.config
     assert calls["run"]["molecules"] == doc.molecules
     assert calls["run"]["skip_existing"] is False
+
+
+def test_substrate_keys_match_prepare_substrate_signature():
+    import inspect
+
+    from metalsurfer.campaign_schema import _SUBSTRATE_KEYS
+    from metalsurfer.surface_prep import prepare_substrate
+
+    expected = frozenset(inspect.signature(prepare_substrate).parameters) - {
+        "config",
+        "results_dir",
+    }
+    assert expected == _SUBSTRATE_KEYS
+
+
+def test_import_campaign_schema_does_not_import_torch():
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, metalsurfer.campaign_schema; "
+            "assert 'torch' not in sys.modules, 'torch eagerly imported'",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_parse_campaign_rejects_path_traversal_and_cross_field_mismatches():
+    with pytest.raises(ValueError, match="surface_type"):
+        parse_campaign_dict({**_VALID_BASE, "surface_type": "../escape"})
+    with pytest.raises(ValueError, match="molecules\\[0\\]\\.name"):
+        parse_campaign_dict(
+            {
+                **_VALID_BASE,
+                "molecules": [{"smiles": "C", "name": "bad/name"}],
+            }
+        )
+    with pytest.raises(ValueError, match="incompatible"):
+        parse_campaign_dict(
+            {
+                **_VALID_BASE,
+                "substrate": {"slab_file": "mof.cif", "material_type": "porous"},
+                "config": {"site_generator": "topology"},
+            }
+        )
+    with pytest.raises(ValueError, match="saturation_activities"):
+        parse_campaign_dict(
+            {
+                **_VALID_BASE,
+                "config": {"saturation_activities": [1.0, 0.5]},
+            }
+        )
+    with pytest.raises(
+        ValueError,
+        match="multi_molecule_saturation with saturation_molecules_per_step > 1",
+    ):
+        parse_campaign_dict(
+            {
+                **_VALID_BASE,
+                "campaign": "saturation_bo",
+                "molecules": [
+                    {"smiles": "O", "name": "water"},
+                    {"smiles": "C", "name": "methane"},
+                ],
+                "config": {
+                    "multi_molecule_saturation": True,
+                    "saturation_molecules_per_step": 2,
+                },
+            }
+        )

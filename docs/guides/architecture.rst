@@ -34,10 +34,13 @@ writes the usual CSVs; ``skip_existing=True`` skips molecules already present.
 ~~~~~~~~~~~~~~~~~~~~~~
 
 :func:`~metalsurfer.surface_prep.prepare_substrate` builds or loads a structure
-with required ``material_type``, equilibrates ionic positions by default
-(``slab_relaxation_mode="ionic_only"``), optionally alloys / deposits adatoms,
-and attaches ASE ``FixAtoms`` via prep kwargs (default: freeze the entire
-substrate). Freeze policy is **prep-only**. For slabs,
+with required ``material_type``, equilibrates ionic positions by default via
+TorchSim ``ts.optimize()`` (``slab_relaxation_mode="ionic_only"``, with ASE
+fallback for plain ASE calculators, non-``FixAtoms`` constraints, or 2D masked
+slab cell relaxation), optionally alloys / deposits adatoms (batch-relaxing
+adatom variants in one ``ts.optimize()`` call), and attaches ASE ``FixAtoms``
+via prep kwargs (default: freeze the entire substrate). Freeze policy is
+**prep-only**. For slabs,
 ``relax_top_layer=True`` frees a simple height band within
 ``top_layer_tolerance`` of the exposed surface (not the stepped site-discovery
 mask). Empty freeze sets fall back to freezing the whole substrate. Omitting
@@ -315,7 +318,10 @@ site / Voronoi settings) backs ``resolve_site_context_for_sampling``, which:
 Once the full slab has an adsorbate suffix, or when
 ``saturation_molecules_per_step`` > 1, sampling expands to the full clustered
 list even if the substrate space group is unchanged. Occupancy then drops
-vertices within ``min_adsorbate_separation`` of existing adsorbate atoms.
+vertices within ``min_adsorbate_separation`` of existing adsorbate atoms (using
+bounded-column in-plane MIC distance that tapers continuously to 3D Euclidean
+distance across pore cavities for wall sites, and 3D Euclidean MIC distance for
+void sites).
 ``adaptive_grid`` multi-molecule steps share one catalog; other generators
 reuse the per-geometry cache. BO features are geometry, not ``site_index``.
 
@@ -336,12 +342,13 @@ Material strategies:
    * - Type
      - Site strategy
    * - slab
-     - Planar: topology atop/bridge/hollow on the top band, plus the same
-       motifs on exposed atoms within one nearest-neighbour below it (a
-       step or vacancy floor). A covered second layer is not meshed. A
-       preadsorbed ligand stays out of that mask; exposed ligand atoms get
-       an atop site and bridges to nearby metal. Rough: topology + Voronoi
-       enrichment on the top-layer band
+     - Planar: topology atop/bridge/hollow on the top band (merging cocircular
+       ``(100)`` right-triangle pairs into 4-fold hollows and suppressing
+       diagonal pseudo-bridges), plus the same motifs on exposed atoms within
+       one nearest-neighbour below it (a step or vacancy floor). A covered
+       second layer is not meshed. A preadsorbed ligand stays out of that mask;
+       exposed ligand atoms get an atop site and bridges to nearby metal.
+       Rough: topology + Voronoi enrichment on the top-layer band
    * - nanoparticle
      - Convex-hull + nearest-neighbour topology (atop / bridge / 3- and
        4-fold hollow), plus atoms within one nearest-neighbour of the hull
@@ -652,11 +659,13 @@ Many slab+adsorbate relaxations run **in parallel** on GPU
 ``SumModel`` for base ``omat`` (PBE) or ``uma-s-1p2p1-ft-r2scan``. The
 default is off; ``oc25`` rejects a second dispersion term.
 
-On CUDA, ``optimize_adsorbate_slab_batched`` streams constrained OptimStates
-into ``InFlightAutoBatcher.load_states`` (TorchSim's iterator API). Waiting
-placements stay as ASE ``Atoms`` on CPU, so ``num_placements`` is not a VRAM
-limit. The high-level ``ts.optimize`` path concatenates the full list first and
-is used on CPU.
+On CUDA, ``optimize_adsorbate_slab_batched``, ``optimize_isolated_molecules_batched``,
+and ``relax_structures_batched`` all delegate to TorchSim 0.7+'s native
+``ts.optimize()`` (chunked ``BinningAutoBatcher`` initialization feeding an
+``InFlightAutoBatcher`` hot-swap loop), while ``batch_static`` uses
+``ts.static(..., autobatcher=BinningAutoBatcher)``. On CPU (or single-system
+batches), ``autobatcher=False`` runs directly while retiring converged systems
+early.
 
 .. list-table::
    :header-rows: 1
@@ -664,19 +673,16 @@ is used on CPU.
 
    * - Mechanism
      - Role
-   * - ``optimize_adsorbate_slab_batched`` + ``InFlightAutoBatcher``
-     - Stream placements; pack N relaxations per inflight wave
+   * - ``ts.optimize`` + ``InFlightAutoBatcher``
+     - Chunked init + inflight wave packing with early non-finite eviction
    * - ``estimate_parallel_relaxation_capacity``
      - One GPU memory probe; returns parallel width plus ``max_memory_scaler``
-   * - ``resolve_workload_config``
-     - Autotune ``num_placements`` / BO batches and write the probed scaler
-   * - ``resolve_saturation_step_workload_config``
-     - Resolve once; later steps reuse the written-back scaler
+   * - ``(model_id, device, padding)`` scaler cache
+     - Reused automatically across BO rounds and growing saturation slabs
+   * - ``resolve_workload_config`` / ``resolve_saturation_step_workload_config``
+     - Autotune ``num_placements`` / BO batches and persist the probed scaler
    * - ``stage1_steps`` + ``stage2_steps``
-     - Two-stage FIRE/LBFGS budget (default FIRE)
-   * - ``saturation_reuse`` / ``saturation_autobatcher_reuse``
-     - Reuse the batcher when the slab grows slightly (default 32 atoms / 10%);
-       probe-cap key is ignored (varies with ``n_systems``).
+     - Total FIRE/LBFGS/BFGS step budget (default FIRE)
 
 Leaving ``num_placements`` (and BO batch fields) as ``None`` is intentional:
 the library sizes parallel work to GPU memory and fills
@@ -698,8 +704,12 @@ restore material PBC via
 boundary. Post-relax desorption / decomposition / RMSD keep material-aware
 PBC so calculator TTT cannot invent vacuum wraps.
 
-**Prep vs adsorption relaxation:** prep uses ASE
-``slab_relaxation_mode``. Adsorption freeze masks come from ASE ``FixAtoms``
+**Prep vs adsorption relaxation:** TorchSim-backed substrate relaxations
+(``ionic_only`` on all materials, and 3D ``cell_only`` / ``full`` via
+``CellFilter.unit``) and multi-variant ``deposit_adatoms`` relaxations run
+through native ``ts.optimize()``; masked 2D cell relaxations, custom ASE
+constraints, and plain ASE calculators fall back to ASE's ``UnitCellFilter`` /
+optimizer loop. Adsorption freeze masks come from ASE ``FixAtoms``
 on the substrate reference. Saturation freezes from the prepared covered
 slab by default (or an explicit ``base_slab_for_frozen`` override) so
 indices ≥ that permanent length may relax; the site-base cut is a separate
@@ -716,10 +726,10 @@ Validation layers
    skippable), ``max_adsorption_energy``.
 2. **Batch** (``filter_results``): decomposition vs reference SMILES
    (``skip_topology_check`` disables), desorption re-check, then dedup.
-   Dedup unwraps the trailing adsorbate into one image, subtracts its
-   centroid, and matches atoms of one element with no rotation. The same
-   binding pose on another terrace site or periodic image collapses, and
-   the lowest energy inside ``energy_dedup_threshold`` is kept.
+   Dedup unwraps the trailing adsorbate along a minimum-spanning-tree bonded
+   MIC path, subtracts its centroid, and matches atoms of one element with no
+   rotation. The same binding pose on another terrace site or periodic image
+   collapses, and the lowest energy inside ``energy_dedup_threshold`` is kept.
 3. **Saturation step** (``_filter_saturation_topology_results``): adsorbate
    pool must have expected connected-fragment count. Disabled when
    ``saturation_discard_topology_rearrangements=False`` or
@@ -743,8 +753,15 @@ after the initial batch.
 
 Surrogates (``bo.surrogate``): ``random_forest``, ``extra_trees``,
 ``gradient_boost`` (default), ``ridge``, ``gaussian_process``, ``ensemble``.
-Transfer-capable models accept per-sample weights; ``gaussian_process`` does
-not.
+Tree surrogates split directly on the 8-D pose features (with small-sample leaf
+clamping during early batches), whereas continuous Euclidean metrics
+(``gaussian_process``, ``ridge``, residual 1-NN uncertainty, and ``spread``
+diversity) embed unit quaternions via the antipodal-invariant chordal map
+:math:`\tfrac{1}{2}\operatorname{vec}(R(q))`. Transfer-capable models accept
+per-sample weights; ``gaussian_process`` does not (and is omitted inside
+``ensemble`` when transfer weights are active). Decomposed or topologically
+rearranged poses are treated as penalty observations inside the BO loop so
+invalid structures cannot poison ``best_energy`` or ``BOStepMemory``.
 
 Eval budget once autotuned:
 ``bo.initial_random + bo.total_batches * bo.batch_size``.
@@ -767,7 +784,7 @@ Saturation transfer
 
 Trust logic can auto-disable transfer when it hurts fit. Multi-molecule
 saturation keeps **per-adsorbate** memory chains (no cross-species
-sharing). Pair with ``saturation_autobatcher_reuse`` for deep coverage.
+sharing).
 
 
 Run modes

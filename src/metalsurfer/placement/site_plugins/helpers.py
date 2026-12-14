@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.spatial import Delaunay, KDTree
+from scipy.spatial import ConvexHull, Delaunay, KDTree
 
 from ..._numeric_defaults import CONTACT_COVALENT_SCALE_DEFAULT
 from ..._utils import cell_has_volume
@@ -28,6 +29,7 @@ from ..site_coords import (
     _project_to_slab_plane,
     _slab_outward_normal,
     _slab_vacuum_face_sign,
+    _union_find_cluster,
     _wrap_cartesian,
     median_nn_or_fallback,
     mic_support_positions,
@@ -81,8 +83,8 @@ def merge_dedup_site_arrays(
     *,
     cell: np.ndarray,
     pbc: np.ndarray | list[bool],
-    atom_indices: list[tuple[int, ...]] | None = None,
-    new_atom_indices: list[tuple[int, ...]] | None = None,
+    atom_indices: Sequence[tuple[int, ...]] | None = None,
+    new_atom_indices: Sequence[tuple[int, ...]] | None = None,
     normals: np.ndarray | None = None,
     clearances: np.ndarray | None = None,
     new_normals: np.ndarray | None = None,
@@ -136,7 +138,7 @@ def merge_dedup_site_arrays(
                 return None
             return _slice_optional_enrichment(
                 new,
-                new_mask if new_mask is not None else np.s_[:],
+                new_mask if new_mask is not None else slice(None),
                 n_expected=n_new_expected,
             )
         if n_new_expected == 0 or new_mask is None or not np.any(new_mask):
@@ -334,11 +336,14 @@ def candidate_enrichment_frames(
         return np.empty((0, 3), dtype=float), clearances
 
     cell_arr = np.asarray(cell, dtype=float)
+    if material_type == "slab":
+        slab_n = _slab_outward_normal(np.asarray(positions, dtype=float), cell_arr)
+        return np.tile(slab_n.reshape(1, 3), (n, 1)), clearances
+
     pbc_arr = np.asarray(pbc, dtype=bool)
     pos = np.asarray(positions, dtype=float)
     use_mic = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
-    slab_n = _slab_outward_normal(pos, cell_arr) if material_type == "slab" else None
-    com = None if slab_n is not None else np.mean(pos, axis=0)
+    com = np.mean(pos, axis=0)
     gate = accessibility_tree if accessibility_tree is not None else KDTree(pos)
 
     normals = np.zeros((n, 3), dtype=float)
@@ -357,20 +362,18 @@ def candidate_enrichment_frames(
                 normals[i] = lift_hat
                 continue
             # Anchor already lies on the support plane (no probe lift).
-            if com is not None:
-                centroid = np.mean(pts, axis=0)
-                outward = centroid - com
-                on = float(np.linalg.norm(outward))
-                if on >= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
-                    normals[i] = outward / on
-                    continue
-        if slab_n is not None:
-            normals[i] = slab_n
-            continue
+            centroid = np.mean(pts, axis=0)
+            outward = centroid - com
+            on = float(np.linalg.norm(outward))
+            if on >= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+                normals[i] = outward / on
+                continue
         fallback_idx.append(i)
 
     if fallback_idx:
-        fb_verts = verts[np.asarray(fallback_idx, dtype=int)]
+        fb_verts = np.asarray(
+            verts[np.asarray(fallback_idx, dtype=int)], dtype=np.float64
+        ).reshape(-1, 3)
         _, nn_idx = gate.query(fb_verts, k=1)
         nn_idx_arr = np.asarray(nn_idx, dtype=int).ravel()
         for local, i in enumerate(fallback_idx):
@@ -432,6 +435,73 @@ def bounding_box_cell(
     return np.diag(span)
 
 
+def deduplicate_projected_candidates(
+    vertices: np.ndarray,
+    nn_dists: np.ndarray,
+    source_hints: list[str],
+    atom_indices: list[tuple[int, ...]],
+    *,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    normals: np.ndarray | None = None,
+    clearances: np.ndarray | None = None,
+    tolerance: float = _VORONOI_DEDUP_TOLERANCE,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    list[str],
+    list[tuple[int, ...]],
+    np.ndarray | None,
+    np.ndarray | None,
+]:
+    """Wrap periodic projected anchors and deduplicate coincident same-hemisphere rows."""
+    verts = np.asarray(vertices, dtype=float)
+    n = len(verts)
+    if n == 0:
+        return verts, nn_dists, source_hints, atom_indices, normals, clearances
+    cell_arr = np.asarray(cell, dtype=float)
+    pbc_arr = np.asarray(pbc, dtype=bool)
+    periodic = bool(np.any(pbc_arr) and cell_has_volume(cell_arr))
+    if periodic:
+        verts = _wrap_cartesian(verts, cell_arr, pbc_arr)
+    if n == 1:
+        return verts, nn_dists, source_hints, atom_indices, normals, clearances
+    offsets = (
+        _periodic_image_offsets(cell_arr, pbc_arr, float(tolerance))
+        if periodic
+        else None
+    )
+    raw_pairs = _pbc_merge_pair_set(verts, float(tolerance), image_offsets=offsets)
+    normals_arr = (
+        None if normals is None else np.asarray(normals, dtype=float).reshape(n, 3)
+    )
+    merge_pairs: list[tuple[int, int]] = []
+    for a, b in raw_pairs:
+        if bool(atom_indices[a]) != bool(atom_indices[b]):
+            continue
+        if (
+            normals_arr is not None
+            and float(np.dot(normals_arr[a], normals_arr[b])) < 0.0
+        ):
+            continue
+        merge_pairs.append((a, b))
+    if not merge_pairs:
+        return verts, nn_dists, source_hints, atom_indices, normals, clearances
+    components = _union_find_cluster(n, merge_pairs)
+    keep = np.zeros(n, dtype=bool)
+    for comp in components:
+        keep[min(comp)] = True
+    return slice_candidate_arrays(
+        verts,
+        nn_dists,
+        source_hints,
+        atom_indices,
+        keep,
+        normals=normals,
+        clearances=clearances,
+    )
+
+
 def apply_slab_height_mask(
     vertices: np.ndarray,
     nn_dists: np.ndarray,
@@ -443,6 +513,7 @@ def apply_slab_height_mask(
     top_layer_tolerance: float,
     normals: np.ndarray | None = None,
     clearances: np.ndarray | None = None,
+    exposed_atom_indices: np.ndarray | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -461,6 +532,11 @@ def apply_slab_height_mask(
         float(np.median(nn_dists)) if len(nn_dists) > 0 else float(top_layer_tolerance)
     )
     h_floor = h_surface - max(float(top_layer_tolerance), nn_margin)
+    if exposed_atom_indices is not None and len(exposed_atom_indices) > 0:
+        h_floor = min(
+            h_floor,
+            float(np.min(hout[np.asarray(exposed_atom_indices, dtype=int)])) - 1e-6,
+        )
     keep_mask = _height_along_slab_normal(vertices, cell) * face_sign >= h_floor
     return slice_candidate_arrays(
         vertices,
@@ -492,7 +568,7 @@ def inject_atop_sites(
     atom_indices: list[tuple[int, ...]] | None = None,
     normals: np.ndarray | None = None,
     clearances: np.ndarray | None = None,
-    hull: object | None = None,
+    hull: ConvexHull | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -577,7 +653,7 @@ def inject_atop_sites(
                     ]
                 )
             near_dist, _ = KDTree(wall_arr).query(
-                np.asarray(positions, dtype=float)[candidate_ids], k=1
+                np.asarray(positions, dtype=np.float64)[candidate_ids], k=1
             )
             uncovered = [
                 int(ai)
@@ -617,8 +693,10 @@ def inject_atop_sites(
             probe = atom_pos + atop_height * n_hat
             anchor = atom_pos
         else:
-            k_nn = min(5, len(positions))
-            _, nbr_idx = gate_tree.query(atom_pos.reshape(1, 3), k=k_nn)
+            k_nn = min(5, len(np.asarray(gate_tree.data)))
+            _, nbr_idx = gate_tree.query(
+                np.asarray(atom_pos, dtype=np.float64).reshape(1, 3), k=k_nn
+            )
             nbrs = np.unique(np.asarray(nbr_idx, dtype=int).ravel() % len(positions))
             nbrs = nbrs[nbrs != int(ai)]
             if len(nbrs) == 0:
@@ -644,7 +722,7 @@ def inject_atop_sites(
         return vertices, nn_dists, source_hints, atoms, normals, clearances
 
     candidate_arr = np.asarray(candidate_verts, dtype=float)
-    probe_arr = np.asarray(candidate_probes, dtype=float)
+    probe_arr = np.asarray(candidate_probes, dtype=np.float64).reshape(-1, 3)
     d_nn_all = np.asarray(gate_tree.query(probe_arr, k=1)[0], dtype=float).ravel()
     keep_acc = (d_nn_all >= float(probe_radius)) & (
         d_nn_all <= float(max_site_distance)
@@ -721,6 +799,7 @@ def slab_candidate_postprocess(
     median_nn: float | None = None,
     normals: np.ndarray | None = None,
     clearances: np.ndarray | None = None,
+    exposed_atom_indices: np.ndarray | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -747,6 +826,7 @@ def slab_candidate_postprocess(
         top_layer_tolerance=float(top_layer_tolerance),
         normals=normals,
         clearances=clearances,
+        exposed_atom_indices=exposed_atom_indices,
     )
     return inject_atop_sites(
         vertices,

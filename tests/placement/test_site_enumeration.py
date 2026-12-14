@@ -671,13 +671,11 @@ def test_fcc111_site_type_ratios_and_coordination_numbers():
 
 @pytest.mark.parametrize("size", [3, 4, 5])
 def test_fcc100_site_type_ratios_and_coordination_numbers(size):
-    """fcc100 keeps atop/bridge/hollow with CN 1/2/3.
+    """fcc100 merges cocircular right-triangle pairs into 4-fold hollows (CN 1/2/4).
 
-    The library reports fcc100 hollows as 3-fold (``hollow_order == 3``), not
-    4-fold: each square is two Delaunay triangles, so hollow count is
-    ``4 * n_top`` under topology-owned typing (two triangles × two
-    periodic images of the square lattice). We assert the count ratios and
-    the per-type coordination numbers exposed via ``slab_indices``.
+    Each square of the (100) top layer yields one 4-fold hollow
+    (``hollow_order == 4``), while suppressing the shared diagonal pseudo-bridge
+    so bridges are ``2 * n_top`` and hollows are ``n_top``.
     """
     slab = fcc100("Cu", (size, size, 4), vacuum=10.0)
     positions = np.asarray(slab.get_positions(), dtype=float)
@@ -689,8 +687,8 @@ def test_fcc100_site_type_ratios_and_coordination_numbers(size):
         t: [s for s in sites if s.site_type == t] for t in ("atop", "bridge", "hollow")
     }
     assert len(by_type["atop"]) == n_top
-    assert len(by_type["bridge"]) == 3 * n_top
-    assert len(by_type["hollow"]) == 4 * n_top
+    assert len(by_type["bridge"]) == 2 * n_top
+    assert len(by_type["hollow"]) == n_top
 
     for s in sites:
         if s.site_type == "atop":
@@ -698,7 +696,36 @@ def test_fcc100_site_type_ratios_and_coordination_numbers(size):
         elif s.site_type == "bridge":
             assert len(s.slab_indices) == 2
         elif s.site_type == "hollow":
-            assert len(s.slab_indices) == 3
+            assert len(s.slab_indices) == 4
+            assert s.hollow_order == 4
+
+
+@pytest.mark.parametrize("nx,ny", [(1, 1), (1, 2)])
+def test_primitive_periodic_fcc111_slabs_enumerate_bridges_and_hollows(
+    nx: int, ny: int
+) -> None:
+    """1×1 and 1×2 periodic slabs expand images before Delaunay/Voronoi guards."""
+    slab = fcc111("Pt", (nx, ny, 3), vacuum=10.0, periodic=True)
+    slab.set_pbc([True, True, False])
+    n_top = nx * ny
+    sites = get_unified_sites(slab, material_type="slab")
+    by_type = {
+        t: [s for s in sites if s.site_type == t] for t in ("atop", "bridge", "hollow")
+    }
+    assert len(by_type["atop"]) == n_top
+    assert len(by_type["bridge"]) == 3 * n_top
+    assert len(by_type["hollow"]) == 2 * n_top
+
+
+def test_unified_sites_rejects_invalid_classification_method_and_side_policy() -> None:
+    slab = fcc111("Pt", (2, 2, 3), vacuum=10.0, periodic=True)
+    slab.set_pbc([True, True, False])
+    with pytest.raises(ValueError, match="site_classification_method"):
+        get_unified_sites(
+            slab, material_type="slab", site_classification_method="bogus"
+        )
+    with pytest.raises(ValueError, match="side_policy"):
+        get_unified_sites(slab, material_type="slab", side_policy="bogus")
 
 
 def test_atop_injection_runs_when_voronoi_empty_nanoparticle(monkeypatch):

@@ -25,7 +25,7 @@ from ._constants import (
     _TUPLET_CLASH_RESCUE_COVALENT_SCALE,
     _VECTOR_NORM_EPS,
 )
-from .cutoffs import clear_of_cutoff, tabulated_radii
+from .cutoffs import clear_of_cutoff, pair_thresholds, tabulated_radii
 
 logger = logging.getLogger(__name__)
 
@@ -95,14 +95,16 @@ def clash_bounds_for_adsorbate(
     lat = float(_CLASH_LATERAL_FOOTPRINT_SCALE) * r_char
     x_lo, x_hi = (float(v) for v in config.placement_x_range)
     y_lo, y_hi = (float(v) for v in config.placement_y_range)
-    if (
-        abs(x_hi - x_lo) <= _DISTANCE_ZERO_EPS
-        and abs(y_hi - y_lo) <= _DISTANCE_ZERO_EPS
-    ):
-        x_range, y_range = (x_lo, x_hi), (y_lo, y_hi)
-    else:
-        x_range = (min(x_lo, -lat), max(x_hi, lat))
-        y_range = (min(y_lo, -lat), max(y_hi, lat))
+    x_range = (
+        (0.0, 0.0)
+        if abs(x_hi - x_lo) <= _DISTANCE_ZERO_EPS
+        else (min(x_lo, -lat), max(x_hi, lat))
+    )
+    y_range = (
+        (0.0, 0.0)
+        if abs(y_hi - y_lo) <= _DISTANCE_ZERO_EPS
+        else (min(y_lo, -lat), max(y_hi, lat))
+    )
     dz_bound = (
         float(z_window)
         if z_window is not None and float(z_window) > _DISTANCE_ZERO_EPS
@@ -147,23 +149,29 @@ def compose_quaternion_with_azimuth(
 
 
 def _normalize_pair_scales(
-    pair_scales: np.ndarray | float | None,
+    pair_scales: np.ndarray | Sequence[float] | float | None,
     n_fixed: int,
 ) -> np.ndarray | None:
     """Broadcast a scalar / per-fixed scale array, or return ``None``."""
     if pair_scales is None:
         return None
-    if isinstance(pair_scales, np.ndarray):
-        scales = np.asarray(pair_scales, dtype=float).reshape(-1)
-        if scales.shape[0] != n_fixed:
-            raise ValueError(
-                f"pair_scales length ({scales.shape[0]}) must match n_fixed ({n_fixed})"
-            )
-        return scales
-    scale = float(pair_scales)
-    if not np.isfinite(scale) or scale <= 0.0:
-        raise ValueError(f"pair_scales must be positive and finite, got {scale!r}")
-    return np.full(n_fixed, scale, dtype=float)
+    if isinstance(pair_scales, (bool, np.bool_)):
+        raise ValueError(f"pair_scales must be numeric, got {pair_scales!r}")
+    if isinstance(pair_scales, (str, bytes)):
+        raise ValueError(f"pair_scales must be numeric, got {pair_scales!r}")
+    arr = np.asarray(pair_scales, dtype=float)
+    if arr.ndim == 0:
+        scale = float(arr.item())
+        if not np.isfinite(scale) or scale <= 0.0:
+            raise ValueError(f"pair_scales must be positive and finite, got {scale!r}")
+        return np.full(n_fixed, scale, dtype=float)
+    if arr.ndim != 1 or arr.shape[0] != n_fixed:
+        raise ValueError(
+            f"pair_scales length ({arr.size}) must match n_fixed ({n_fixed})"
+        )
+    if n_fixed > 0 and (not bool(np.all(np.isfinite(arr))) or bool(np.any(arr <= 0.0))):
+        raise ValueError("pair_scales entries must be positive and finite")
+    return arr
 
 
 def _pair_thresholds(
@@ -176,7 +184,7 @@ def _pair_thresholds(
     Base gap is ``r_i + r_j``. When *pair_scales* is set, column *j* uses
     ``pair_scales[j] * (r_i + r_j)``.
     """
-    thresh = moving_radii[:, None] + fixed_radii[None, :]
+    thresh = pair_thresholds(moving_radii, fixed_radii, 1.0)
     if pair_scales is not None:
         thresh = thresh * pair_scales[None, :]
     return thresh
@@ -185,7 +193,7 @@ def _pair_thresholds(
 def _acceptance_thresholds(
     moving_radii: np.ndarray,
     fixed_radii: np.ndarray,
-    pair_scales: np.ndarray | float | None,
+    pair_scales: np.ndarray | Sequence[float] | float | None,
     thresholds: np.ndarray | None,
 ) -> np.ndarray:
     """Return acceptance thresholds. Explicit *thresholds* win over *pair_scales*."""
@@ -209,7 +217,7 @@ def overlap_penalty(
     *,
     cell: np.ndarray,
     pbc: list[bool],
-    pair_scales: np.ndarray | float | None = None,
+    pair_scales: np.ndarray | Sequence[float] | float | None = None,
     thresholds: np.ndarray | None = None,
 ) -> float:
     """Packmol distance-term merit: sum of squared positive overlaps.
@@ -257,7 +265,7 @@ def _overlap_penalty_and_pos_grad(
     *,
     cell: np.ndarray,
     pbc: list[bool],
-    pair_scales: np.ndarray | float | None,
+    pair_scales: np.ndarray | Sequence[float] | float | None,
     thresholds: np.ndarray | None = None,
 ) -> tuple[float, np.ndarray]:
     """Return ``(f, df/dp)`` with ``df/dp`` shape ``(n_moving, 3)``."""
@@ -292,17 +300,17 @@ def _overlap_f_and_max_violation(
     *,
     cell: np.ndarray,
     pbc: list[bool],
-    pair_scales: np.ndarray | float | None = None,
+    pair_scales: np.ndarray | Sequence[float] | float | None = None,
     thresholds: np.ndarray | None = None,
-) -> tuple[float, float]:
-    """Return ``(overlap_penalty_f, max_pair_violation)`` from one MIC.
+) -> tuple[float, float, bool]:
+    """Return ``(overlap_penalty_f, max_pair_violation, all_clear)`` from one MIC.
 
-    Violation is measured against the unpadded acceptance threshold.
+    Violation and clearance are measured against the unpadded acceptance threshold.
     """
     mov = np.asarray(moving_pos, dtype=float)
     fix = np.asarray(fixed_pos, dtype=float)
     if mov.size == 0 or fix.size == 0:
-        return 0.0, 0.0
+        return 0.0, 0.0, True
     r_m = np.asarray(moving_radii, dtype=float).reshape(-1)
     r_f = np.asarray(fixed_radii, dtype=float).reshape(-1)
     _, dists = geom._mol_slab_pairwise_mic(mov, fix, cell, pbc)
@@ -311,7 +319,8 @@ def _overlap_f_and_max_violation(
     overlap = np.maximum(0.0, merit * merit - dists * dists)
     f = float(np.sum(overlap * overlap))
     viol = float(np.max(np.maximum(0.0, acceptance - dists)))
-    return f, viol
+    ok = bool(np.all(clear_of_cutoff(dists, acceptance)))
+    return f, viol, ok
 
 
 def _apply_rigid_state(
@@ -348,7 +357,7 @@ def _rigid_state_objective_and_jac(
     fixed_radii: np.ndarray,
     cell: np.ndarray,
     pbc: list[bool],
-    pair_scales: np.ndarray | float | None,
+    pair_scales: np.ndarray | Sequence[float] | float | None,
     thresholds: np.ndarray | None,
 ) -> tuple[float, np.ndarray]:
     """Value and analytic Jacobian of the Packmol merit wrt rigid state."""
@@ -394,7 +403,7 @@ def resolve_rigid_clash(
     pbc: list[bool],
     config: AdsorptionConfig,
     rotate_azimuth: bool = True,
-    fixed_pair_scales: np.ndarray | float | None = None,
+    fixed_pair_scales: np.ndarray | Sequence[float] | float | None = None,
     thresholds: np.ndarray | None = None,
     use_vdw_moving: bool = False,
     bounds: tuple[tuple[float, float], tuple[float, float], float] | None = None,
@@ -475,7 +484,7 @@ def resolve_rigid_clash(
     )
     best_state = np.asarray(result.x, dtype=float)
     best_pos = _apply_rigid_state(base_pos, origin_arr, frame, normal, best_state)
-    f_best, viol = _overlap_f_and_max_violation(
+    f_best, viol, ok = _overlap_f_and_max_violation(
         best_pos,
         moving_radii,
         fix,
@@ -484,7 +493,6 @@ def resolve_rigid_clash(
         pbc=pbc,
         thresholds=acceptance,
     )
-    ok = _pairs_clear(best_pos)
     az_delta = float(best_state[3]) if rotate_azimuth else None
     if not ok:
         logger.debug(

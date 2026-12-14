@@ -20,7 +20,9 @@ Prep equilibration
 :func:`~metalsurfer.surface_prep.prepare_substrate`
 
 By default, :func:`~metalsurfer.surface_prep.prepare_substrate` **relaxes substrate
-ionic positions** with ASE/MLIP (``AdsorptionConfig.slab_relaxation_mode="ionic_only"``).
+ionic positions** via TorchSim ``ts.optimize()`` (falling back to ASE for plain
+ASE calculators, custom non-``FixAtoms`` constraints, or 2D masked lateral cell
+relaxations) with ``AdsorptionConfig.slab_relaxation_mode="ionic_only"``.
 The substrate passed to ``run_adsorption`` / ``run_saturation`` should be this
 **equilibrated reference** — ``E(slab)`` and ``E_ads`` are defined relative to it.
 Hand-built clusters, slabs from bulk, and loaded ``Atoms`` are all relaxed unless
@@ -68,7 +70,8 @@ When ``relax_top_layer=True``, which atoms stay free depends on the
 +--------------------+---------------------------------------------------------+
 | ``"nanoparticle"`` | Outermost shell (max distance from centre of mass)      |
 +--------------------+---------------------------------------------------------+
-| ``"porous"``       | Pore-wall atoms (closest neighbour per pore void site)  |
+| ``"porous"``       | Pore-wall atoms within ``top_layer_tolerance`` of each  |
+|                    | pore site's nearest framework distance                  |
 +--------------------+---------------------------------------------------------+
 
 A ``top_layer_tolerance`` large enough to free every atom (e.g. thicker than the
@@ -145,10 +148,12 @@ Orchestration
 - :func:`~metalsurfer.surface_prep.prepare_substrate` — build/load/modify/finalize
 - :func:`~metalsurfer.surface_prep.finalize_substrate` — PBC + ``FixAtoms`` + validate
   after custom step-by-step edits (does **not** relax)
-- :func:`~metalsurfer.surface_prep.relax_substrate` — ASE equilibration of a reference
-  substrate (building block and loaded-slab path inside ``prepare_substrate``)
-- :func:`~metalsurfer.surface_prep.resize_substrate_for_molecule` — in-plane expand
-  after conformer generation
+- :func:`~metalsurfer.surface_prep.relax_substrate` — TorchSim / ASE equilibration of a
+  reference substrate (building block and loaded-slab path inside ``prepare_substrate``)
+- :func:`~metalsurfer.surface_prep.resize_substrate_for_molecule` — material-aware
+  supercell expansion after conformer generation (2D in-plane for slabs, 3D for
+  porous frameworks; nanoparticles validate box clearance without periodic
+  cluster duplication)
 
 Layout, PBC, constraints, validation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -188,10 +193,16 @@ In-plane sizing
 Relaxation
 ----------
 
-Prep-time relaxation equilibrates the **reference substrate** with ASE before
-campaign APIs run. It is separate from TorchSim placement relaxation
-(``fmax``, ``stage1_steps``, ``stage2_steps``, ``ts_optimizer`` on
-:class:`~metalsurfer.AdsorptionConfig`).
+Prep-time relaxation equilibrates the **reference substrate** before campaign
+APIs run. With a ``TorchSimCalculator``, :func:`~metalsurfer.surface_prep.relax_substrate`
+and :func:`~metalsurfer.surface_prep.deposit_adatoms` delegate to native TorchSim
+``ts.optimize()`` (relaxing all adatom candidate variants together in one GPU
+batch and caching final energies via ``TorchSimCalculator.from_precomputed``),
+falling back automatically to ASE for plain ASE calculators, custom
+non-``FixAtoms`` constraints, or 2D slab masked cell relaxations
+(``UnitCellFilter``). Prep equilibration knobs remain separate from placement
+relaxation knobs (``fmax``, ``stage1_steps``, ``stage2_steps``, ``ts_optimizer``
+on :class:`~metalsurfer.AdsorptionConfig`).
 
 :func:`~metalsurfer.surface_prep.prepare_substrate` accepts knobs named like
 ``AdsorptionConfig.slab_relaxation_*``. Explicit keyword arguments override

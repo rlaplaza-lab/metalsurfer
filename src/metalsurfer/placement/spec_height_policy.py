@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from ..models import PlacementSpec
-from ._constants import _WALL_Z_FRACTIONS, _Z_FRACTIONS
+from ._constants import _GRID_AXIS_KEY_DECIMALS, _WALL_Z_FRACTIONS, _Z_FRACTIONS
 from .pose.height import _height_interval_family_key
 
 __all__ = [
@@ -24,6 +24,10 @@ __all__ = [
 ]
 
 
+def _round_grid_float(value: float) -> float:
+    return round(float(value), _GRID_AXIS_KEY_DECIMALS)
+
+
 def _wall_contact_z_fraction() -> float:
     """Wall ``z_fraction`` that is the covalent-contact sample."""
     return float(_WALL_Z_FRACTIONS[0])
@@ -35,7 +39,9 @@ def _wall_z_fraction_is_contact(z_fraction: float) -> bool:
     Fractions at or below :func:`_wall_contact_z_fraction` land on that height.
     The contact sample itself is the representative; anything lower repeats it.
     """
-    return float(z_fraction) <= _wall_contact_z_fraction()
+    return _round_grid_float(z_fraction) <= _round_grid_float(
+        _wall_contact_z_fraction()
+    )
 
 
 def _kept_z_fractions(
@@ -67,11 +73,19 @@ def _same_height_key(
     Fractions above the contact sample, and every void or dissociative
     fraction, stay distinct.
     """
-    family = _height_interval_family_key(spec)
-    zf = float(spec.z_fraction)
-    void = bool(is_void) if is_void is not None else False
-    if is_void is None and spec.site_type == "pore":
-        void = True
+    raw_family = _height_interval_family_key(spec)
+    family = (
+        int(raw_family[0]),
+        str(raw_family[1]),
+        int(raw_family[2]),
+        _round_grid_float(raw_family[3]),
+        _round_grid_float(raw_family[4]),
+        _round_grid_float(raw_family[5]),
+        bool(raw_family[6]),
+        raw_family[7],
+    )
+    zf = _round_grid_float(spec.z_fraction)
+    void = bool(is_void) or spec.site_type == "pore"
     if spec.orientation_type == "dissociative" or void:
         return (*family, zf)
     if _wall_z_fraction_is_contact(zf):
@@ -88,8 +102,11 @@ def _dedupe_same_height_specs(
     best: dict[tuple, int] = {}
     order: list[tuple] = []
     for i, spec in enumerate(specs):
+        site_idx = int(spec.site_index)
         is_void = (
-            None if site_is_void is None else bool(site_is_void(int(spec.site_index)))
+            None
+            if site_is_void is None or site_idx < 0
+            else bool(site_is_void(site_idx))
         )
         key = _same_height_key(spec, is_void=is_void)
         prev = best.get(key)

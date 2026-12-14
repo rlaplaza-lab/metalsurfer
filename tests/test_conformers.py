@@ -166,6 +166,76 @@ class TestCreateConformers:
             "Water is rigid; deduplication should reduce 20 conformers to one"
         )
 
+    @pytest.mark.parametrize("bad_smiles", ["", "   ", "C.O", "[Na+].[Cl-]"])
+    def test_empty_or_multifragment_smiles_returns_none(self, bad_smiles: str):
+        """Empty and disconnected multi-fragment SMILES must return None cleanly."""
+        config = AdsorptionConfig(num_conformers=3, seed=42)
+        assert create_conformers_from_smiles(bad_smiles, config=config) is None
+
+    def test_large_64bit_seed_does_not_overflow_rdkit(self):
+        """64-bit seeds must fold cleanly into RDKit's 32-bit signed int range."""
+        config = AdsorptionConfig(num_conformers=4, seed=2**40)
+        result = create_conformers_from_smiles("CCO", config=config)
+        assert result is not None
+        conformers, energies = result
+        assert len(conformers) >= 1
+        assert len(conformers) == len(energies)
+
+    @pytest.mark.parametrize(
+        ("smiles", "expected_charge", "expected_spin"),
+        [
+            ("O", 0, 1),
+            ("[NH4+]", 1, 1),
+            ("[OH-]", -1, 1),
+            ("[CH3]", 0, 2),
+            ("[O][O]", 0, 3),
+        ],
+    )
+    def test_charge_and_spin_populated_in_atoms_info(
+        self,
+        smiles: str,
+        expected_charge: int,
+        expected_spin: int,
+    ):
+        """Generated conformers carry formal charge and spin multiplicity in atoms.info."""
+        config = AdsorptionConfig(num_conformers=2, seed=42)
+        result = create_conformers_from_smiles(smiles, config=config)
+        assert result is not None
+        conformers, _ = result
+        assert len(conformers) >= 1
+        for atoms in conformers:
+            assert atoms.info["charge"] == expected_charge
+            assert atoms.info["spin"] == expected_spin
+
+    @pytest.mark.parametrize(
+        ("smiles", "expected_count"),
+        [
+            ("C", 1),
+            ("CC", 1),
+            ("CCO", 3),
+        ],
+    )
+    def test_symmetry_aware_conformer_dedup(self, smiles: str, expected_count: int):
+        """Automorphic conformers (CH4, staggered C2H6) collapse via GetBestRMS."""
+        config = AdsorptionConfig(num_conformers=20, seed=42)
+        result = create_conformers_from_smiles(smiles, config=config)
+        assert result is not None
+        conformers, energies = result
+        assert len(conformers) == expected_count
+        assert len(energies) == expected_count
+
+    def test_calculator_scoring_sets_calc_and_scores_conformers(self):
+        """Passing an ASE calculator attaches atoms.calc and evaluates energy."""
+        from ase.calculators.emt import EMT
+
+        config = AdsorptionConfig(num_conformers=2, seed=42)
+        result = create_conformers_from_smiles("O", calculator=EMT(), config=config)
+        assert result is not None
+        conformers, energies = result
+        assert len(conformers) == 1
+        assert conformers[0].calc is not None
+        assert np.isfinite(energies[0])
+
 
 # ---------------------------------------------------------------------------
 # remove_duplicate_conformers
@@ -257,3 +327,35 @@ class TestRemoveDuplicateConformers:
             [c1, c2], [e1, 0.0], distance_threshold=0.5, energy_threshold=0.1
         )
         assert len(result_c) == 1
+
+    def test_length_mismatch_raises_value_error(self):
+        c1, _ = self._make_conformer()
+        with pytest.raises(ValueError, match="same length"):
+            remove_duplicate_conformers([c1], [0.0, 1.0])
+
+    def test_non_finite_energies_and_mismatched_symbols_handled(self):
+        c1, _ = self._make_conformer(0.0, 0.0)
+        c_nan, _ = self._make_conformer(0.0, float("nan"))
+        c_nh3 = Atoms(
+            "NH2",
+            positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.24], [-0.24, 0.93, 0.24]],
+        )
+        c_ch4 = Atoms(
+            "CH4",
+            positions=[
+                [0.0, 0.0, 0.0],
+                [0.63, 0.63, 0.63],
+                [-0.63, -0.63, 0.63],
+                [-0.63, 0.63, -0.63],
+                [0.63, -0.63, -0.63],
+            ],
+        )
+        kept_c, kept_e = remove_duplicate_conformers(
+            [c_nan, c1, c_nh3, c_ch4],
+            [float("nan"), 0.0, 0.0, 0.0],
+            distance_threshold=0.5,
+            energy_threshold=0.1,
+        )
+        assert len(kept_c) == 3
+        assert kept_e == [0.0, 0.0, 0.0]
+        assert remove_duplicate_conformers([c_nan], [float("inf")]) == ([], [])

@@ -127,4 +127,4 @@ def material_type_for_placement(
     """
     if site is None:
         return validate_material_type(when_no_site)
-    return str(site.material_type)
+    return validate_material_type(str(site.material_type))

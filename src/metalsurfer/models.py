@@ -21,10 +21,16 @@ from ._csv_coerce import (
     is_missing as _row_is_missing,
 )
 from ._csv_coerce import (
-    parse_bool as _row_parse_bool,
+    parse_bool_strict as _row_parse_bool_strict,
+)
+from ._csv_coerce import (
+    parse_float_strict as _row_parse_float_strict,
 )
 from ._csv_coerce import (
     parse_fragment_positions as _row_parse_fragment_positions,
+)
+from ._csv_coerce import (
+    parse_int_strict as _row_parse_int_strict,
 )
 from ._csv_coerce import (
     require_key,
@@ -53,6 +59,7 @@ from .result_paths import (
     saturation_vasp_dir,
     saturation_xyz_dir,
     step_placements_dirname,
+    validate_safe_path_label,
 )
 
 OrientationType = Literal["parallel", "EN-down", "vertical", "round", "dissociative"]
@@ -200,9 +207,16 @@ def _require_initial(row: Mapping[str, Any], attr: str) -> Any:
 
 
 def _coerce_slab_indices(value: Any) -> tuple[int, ...] | None:
+    if isinstance(value, (list, tuple)):
+        return tuple(_row_parse_int_strict(x) for x in value)
     if _row_is_missing(value):
         return None
-    return tuple(int(x) for x in str(value).split(","))
+    if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
+        value, (bool, np.bool_)
+    ):
+        return (_row_parse_int_strict(value),)
+    text = str(value).strip()
+    return tuple(_row_parse_int_strict(x) for x in text.split(","))
 
 
 def _coerce_site_type(value: Any) -> str | None:
@@ -210,15 +224,15 @@ def _coerce_site_type(value: Any) -> str | None:
 
 
 _LEAN_POSE_COLUMNS: tuple[tuple[str, Callable[[Any], Any]], ...] = (
-    ("conformer_index", int),
-    ("x_abs", float),
-    ("y_abs", float),
-    ("z_abs", float),
-    ("surface_ref_z_abs", float),
-    ("quat_w", float),
-    ("quat_x", float),
-    ("quat_y", float),
-    ("quat_z", float),
+    ("conformer_index", _row_parse_int_strict),
+    ("x_abs", _row_parse_float_strict),
+    ("y_abs", _row_parse_float_strict),
+    ("z_abs", _row_parse_float_strict),
+    ("surface_ref_z_abs", _row_parse_float_strict),
+    ("quat_w", _row_parse_float_strict),
+    ("quat_x", _row_parse_float_strict),
+    ("quat_y", _row_parse_float_strict),
+    ("quat_z", _row_parse_float_strict),
 )
 
 # Lean-row placeholders for fields without a dataclass default (or whose lean
@@ -246,22 +260,28 @@ _RICH_FIELD_COERCERS: dict[str, Callable[[Mapping[str, Any]], Any]] = {
         OrientationType,
         str(_require_initial(row, "orientation_type")),
     ),
-    "face_flip": lambda row: _row_parse_bool(
-        _require_initial(row, "face_flip"), default=False
-    ),
+    "face_flip": lambda row: _row_parse_bool_strict(_require_initial(row, "face_flip")),
     "en_atom_index": lambda row: _row_int_or_none(_initial_cell(row, "en_atom_index")),
-    "site_index": lambda row: int(_require_initial(row, "site_index")),
+    "site_index": lambda row: _row_parse_int_strict(
+        _require_initial(row, "site_index")
+    ),
     "site_type": lambda row: _coerce_site_type(_initial_cell(row, "site_type")),
-    "tilt_deg": lambda row: float(_require_initial(row, "tilt_deg")),
-    "azimuth_deg": lambda row: float(_require_initial(row, "azimuth_deg")),
-    "azimuth_in_plane_deg": lambda row: float(
+    "tilt_deg": lambda row: _row_parse_float_strict(_require_initial(row, "tilt_deg")),
+    "azimuth_deg": lambda row: _row_parse_float_strict(
+        _require_initial(row, "azimuth_deg")
+    ),
+    "azimuth_in_plane_deg": lambda row: _row_parse_float_strict(
         _require_initial(row, "azimuth_in_plane_deg")
     ),
-    "z_fraction": lambda row: float(_require_initial(row, "z_fraction")),
-    "x": lambda row: float(_require_initial(row, "x")),
-    "y": lambda row: float(_require_initial(row, "y")),
-    "z_offset": lambda row: float(_require_initial(row, "z_offset")),
-    "surface_ref_z_abs": lambda row: float(_require_initial(row, "surface_ref_z_abs")),
+    "z_fraction": lambda row: _row_parse_float_strict(
+        _require_initial(row, "z_fraction")
+    ),
+    "x": lambda row: _row_parse_float_strict(_require_initial(row, "x")),
+    "y": lambda row: _row_parse_float_strict(_require_initial(row, "y")),
+    "z_offset": lambda row: _row_parse_float_strict(_require_initial(row, "z_offset")),
+    "surface_ref_z_abs": lambda row: _row_parse_float_strict(
+        _require_initial(row, "surface_ref_z_abs")
+    ),
     "shape": lambda row: str(_require_initial(row, "shape")),
     "slab_indices": lambda row: _coerce_slab_indices(
         _initial_cell(row, "slab_indices")
@@ -285,14 +305,20 @@ _RICH_FIELD_COERCERS: dict[str, Callable[[Mapping[str, Any]], Any]] = {
 }
 
 
+_RESOLVED_LEAN_PLACEHOLDERS: dict[str, Any] = {}
+
+
 def _lean_placeholder_values() -> dict[str, Any]:
-    values = {
-        f.name: f.default
-        for f in fields(PlacementDescriptor)
-        if f.default is not MISSING
-    }
-    values.update(_LEAN_PLACEHOLDER_DEFAULTS)
-    return values
+    if not _RESOLVED_LEAN_PLACEHOLDERS:
+        _RESOLVED_LEAN_PLACEHOLDERS.update(
+            {
+                f.name: f.default
+                for f in fields(PlacementDescriptor)
+                if f.default is not MISSING
+            }
+        )
+        _RESOLVED_LEAN_PLACEHOLDERS.update(_LEAN_PLACEHOLDER_DEFAULTS)
+    return dict(_RESOLVED_LEAN_PLACEHOLDERS)
 
 
 @dataclass
@@ -408,11 +434,11 @@ class PlacementDescriptor:
             for name, coerce in _LEAN_POSE_COLUMNS
         }
         if placement_index is not None:
-            pid = int(placement_index)
+            pid = _row_parse_int_strict(placement_index)
         elif "placement_id" in row and not _row_is_missing(row["placement_id"]):
-            pid = int(row["placement_id"])
+            pid = _row_parse_int_strict(row["placement_id"])
         elif "placement_index" in row and not _row_is_missing(row["placement_index"]):
-            pid = int(row["placement_index"])
+            pid = _row_parse_int_strict(row["placement_index"])
         else:
             raise ValueError(
                 "PlacementDescriptor.from_row requires placement_index=... "
@@ -964,6 +990,9 @@ class BOStepMemory:
     best_energy: float | None = None
     best_X_row: dict[str, float] | None = None
     step_ages: list[int] | None = None
+    molecule: str | None = None
+    smiles: str | None = None
+    label_kind: str = "e_ads"
 
 
 def windowed_bo_step_memories(
@@ -984,8 +1013,7 @@ def windowed_bo_step_memories(
         return merge_bo_step_memories(memories)
     if window <= 0:
         return None
-    recent = [mem for mem in memories[-window:] if mem is not None]
-    return merge_bo_step_memories(recent)
+    return merge_bo_step_memories(memories[-window:])
 
 
 def merge_bo_step_memories(
@@ -1002,10 +1030,22 @@ def merge_bo_step_memories(
     ys: list[float] = []
     ages: list[int] = []
     best: float | None = None
-    eligible = [mem for mem in memories if mem is not None and mem.observed_X_rows]
-    n_eligible = len(eligible)
-    for index, mem in enumerate(eligible):
-        step_age = n_eligible - 1 - index
+    best_row: dict[str, float] | None = None
+    mol: str | None = None
+    smi: str | None = None
+    label_kind: str = "e_ads"
+    n_total = len(memories)
+    for index, mem in enumerate(memories):
+        if mem is None:
+            continue
+        if len(mem.observed_X_rows) != len(mem.observed_y):
+            raise ValueError(
+                f"BOStepMemory X/y length mismatch at step index {index}: "
+                f"{len(mem.observed_X_rows)} vs {len(mem.observed_y)}"
+            )
+        if not mem.observed_X_rows:
+            continue
+        step_age = n_total - 1 - index
         rows.extend(mem.observed_X_rows)
         ys.extend(float(v) for v in mem.observed_y)
         n_obs = len(mem.observed_y)
@@ -1015,18 +1055,26 @@ def merge_bo_step_memories(
         else:
             ages.extend([step_age] * n_obs)
         if mem.best_energy is not None:
-            best = (
-                float(mem.best_energy)
-                if best is None
-                else min(best, float(mem.best_energy))
-            )
+            mem_best = float(mem.best_energy)
+            if best is None or mem_best < best:
+                best = mem_best
+                best_row = dict(mem.best_X_row) if mem.best_X_row is not None else None
+        if mem.molecule is not None:
+            mol = mem.molecule
+        if mem.smiles is not None:
+            smi = mem.smiles
+        label_kind = mem.label_kind
     if not rows:
         return None
     return BOStepMemory(
         observed_X_rows=rows,
         observed_y=ys,
         best_energy=best,
+        best_X_row=best_row,
         step_ages=ages,
+        molecule=mol,
+        smiles=smi,
+        label_kind=label_kind,
     )
 
 
@@ -1133,6 +1181,7 @@ class MultiMolSaturationStepResult:
         )
         rows: list[dict[str, Any]] = []
         for pmol, res_list in self.per_molecule_results.items():
+            safe_pmol = validate_safe_path_label(pmol, field_name="molecule_name")
             info = _require_step_transfer(
                 self.bo_transfer_enabled,
                 self.transfer_by_molecule.get(pmol),
@@ -1142,8 +1191,8 @@ class MultiMolSaturationStepResult:
                 _placement_rows_for_results(
                     res_list,
                     step=self.step,
-                    step_xyz=base_xyz / pmol,
-                    step_vasp=base_vasp / pmol if base_vasp is not None else None,
+                    step_xyz=base_xyz / safe_pmol,
+                    step_vasp=base_vasp / safe_pmol if base_vasp is not None else None,
                     context_row=context_row,
                     include_provenance=include_provenance,
                     extra={

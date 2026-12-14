@@ -106,9 +106,10 @@ def _write_campaign_run_settings(
     if n_configurations is not None:
         run_info["n_configurations"] = n_configurations
     if smiles_file is not None:
-        assert (
-            total_configs is not None and t_ref_s is not None and t_total_s is not None
-        )
+        if total_configs is None or t_ref_s is None or t_total_s is None:
+            raise ValueError(
+                "total_configs, t_ref_s, and t_total_s are required when smiles_file is set"
+            )
         run_info.update(
             _timing_extra_fields(
                 smiles_file=smiles_file,
@@ -121,15 +122,34 @@ def _write_campaign_run_settings(
     write_run_settings(surface_type, config, mode=mode, **run_info)
 
 
+def _needs_output_directories(
+    config: AdsorptionConfig, *, save_results: bool, write_settings: bool
+) -> bool:
+    return bool(
+        save_results
+        or write_settings
+        or config.debug_write_sites
+        or config.debug_write_initial_placements
+    )
+
+
 def _run_campaign_lifecycle(
     *,
     surface_type: str,
     config: AdsorptionConfig,
+    save_results: bool = True,
+    write_settings: bool = True,
     run: Callable[[], CampaignState],
     build_result: Callable[[CampaignState], Any],
 ) -> Any:
     """Drive setup, execution, and result construction for a campaign."""
-    setup_directories([surface_type], write_vasp_inputs=config.write_vasp_inputs)
+    if _needs_output_directories(
+        config, save_results=save_results, write_settings=write_settings
+    ):
+        setup_directories(
+            [surface_type],
+            write_vasp_inputs=bool(save_results and config.write_vasp_inputs),
+        )
     return build_result(run())
 
 
@@ -182,6 +202,7 @@ def _run_binding_campaign(
         summaries = []
         failure_summaries: dict[str, FailureSummary] = {}
         for smiles, molecule_name in molecule_pairs:
+            call_kwargs = {"reference_smiles": smiles, **process_kwargs}
             outcome = process_fn(
                 smiles,
                 molecule_name,
@@ -191,8 +212,7 @@ def _run_binding_campaign(
                 ts_model=bootstrap.ts_model,
                 config=config,
                 surface_type=surface_type,
-                reference_smiles=smiles,
-                **process_kwargs,
+                **call_kwargs,
             )
             results = outcome.results
             if outcome.failure_summary:
@@ -243,7 +263,7 @@ def _run_binding_campaign(
                 config,
                 campaign="multi_molecule_binding",
                 mode=mode,
-                molecule_names=[rr.molecule for rr in run_results],
+                molecule_names=[name for _, name in molecule_pairs],
                 n_configurations=total_configurations,
                 smiles_file=molecules_source,
                 total_configs=run_stats["total_configs"],
@@ -267,6 +287,8 @@ def _run_binding_campaign(
     return _run_campaign_lifecycle(
         surface_type=surface_type,
         config=config,
+        save_results=save_results,
+        write_settings=write_settings,
         run=_run,
         build_result=_build_result,
     )
@@ -463,15 +485,21 @@ def _run_saturation_campaign(
                 material_type=substrate.material_type,
             )
         if write_settings:
-            molecule_names = [
-                name
-                for run in runs
-                for name in (
-                    run.molecules
-                    if isinstance(run, MultiMolSaturationRunResult)
-                    else [run.molecule]
-                )
-            ]
+            screened_names = run_metadata.get("molecules")
+            if isinstance(screened_names, list) and all(
+                isinstance(n, str) for n in screened_names
+            ):
+                molecule_names = list(screened_names)
+            else:
+                molecule_names = [
+                    name
+                    for run in runs
+                    for name in (
+                        run.molecules
+                        if isinstance(run, MultiMolSaturationRunResult)
+                        else [run.molecule]
+                    )
+                ]
             _write_campaign_run_settings(
                 surface_type,
                 config,
@@ -493,6 +521,8 @@ def _run_saturation_campaign(
     return _run_campaign_lifecycle(
         surface_type=surface_type,
         config=config,
+        save_results=save_results,
+        write_settings=write_settings,
         run=_run,
         build_result=_build_result,
     )

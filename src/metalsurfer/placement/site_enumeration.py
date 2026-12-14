@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Callable
+from typing import cast
 
 import numpy as np
 from ase import Atoms
@@ -11,6 +12,7 @@ from .._logging import warn_once
 from .._messages import no_accessible_sites_message
 from .._numeric_defaults import DEFAULT_N_JOBS
 from .._utils import cell_has_volume
+from ..config import SITE_CLASSIFICATION_OPTIONS
 from ..exceptions import GeometryValidationError
 from ..symmetry import SymmetryAnalyzer
 from ._constants import (
@@ -52,6 +54,7 @@ from .site_coords import (
     _slab_plane_projectors,
     _top_layer_tolerance_from_mean_radius,
     _union_find_cluster,
+    _wrap_cartesian,
     _wrap_fractional,
     periodic_accessibility_tree,
     top_layer_mask_by_normal,
@@ -74,8 +77,17 @@ from .site_types import Site, site_sort_key
 from .site_voronoi import (
     _build_delaunay_classification_index,
 )
+from .site_wall_near_common import SidePolicy, _require_side_policy
 
 logger = logging.getLogger(__name__)
+
+
+def _require_site_classification_method(method: str) -> None:
+    if method not in SITE_CLASSIFICATION_OPTIONS:
+        raise ValueError(
+            f"Unknown site_classification_method {method!r}; "
+            f"expected one of {SITE_CLASSIFICATION_OPTIONS}"
+        )
 
 
 def _delaunay_classify_inputs(
@@ -110,11 +122,12 @@ def _delaunay_classify_inputs(
         raise ValueError(
             "slab_top_atom_indices must be set for Delaunay classification"
         )
-    top_positions_2d = _project_to_slab_plane(positions[slab_top_atom_indices], cell)
+    top_positions_3d = positions[slab_top_atom_indices]
+    top_positions_2d = _project_to_slab_plane(top_positions_3d, cell)
     tri = topology_primary_delaunay
     if tri is None:
         tri = try_delaunay(top_positions_2d, delaunay_cls=Delaunay)
-        if tri is None:
+        if tri is None and not (bool(pbc[0]) or bool(pbc[1])):
             return None
     class_index = _build_delaunay_classification_index(
         top_positions_2d,
@@ -125,7 +138,10 @@ def _delaunay_classify_inputs(
         expanded_xy=expanded_xy,
         expanded_origin=expanded_origin,
         expanded_tri=expanded_tri,
+        top_positions_3d=top_positions_3d,
     )
+    if len(class_index[0]) == 0:
+        return None
     return _DelaunayClassifyInputs(
         top_positions_2d,
         slab_top_atom_indices,
@@ -282,6 +298,8 @@ def _get_unified_sites_with_plugin_vertices(
     symbols = list(atoms.get_chemical_symbols())
     cell = np.asarray(atoms.get_cell(), dtype=float)
     pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
+    if np.any(pbc) and cell_has_volume(cell):
+        positions = _wrap_cartesian(positions, cell, pbc)
     derived_probe, derived_max = _derive_voronoi_distance_window(
         positions, symbols, pbc, cell
     )
@@ -349,14 +367,27 @@ def _enumerate_unified_sites(
     if len(atoms) == 0:
         raise GeometryValidationError("atoms must contain at least one atom")
     validate_material_type(material_type)
+    _require_site_classification_method(site_classification_method)
+    _require_side_policy(side_policy)
+    validated_side_policy = cast(SidePolicy, side_policy)
     plugin = resolve_site_generator(site_generator, material_type)
 
-    positions = atoms.get_positions()
+    positions = np.asarray(atoms.get_positions(), dtype=float)
     cell = np.asarray(atoms.get_cell(), dtype=float)
     # Geometry follows atoms PBC after the type/mask check; never rewrite flags.
     pbc_for_sites = require_atoms_pbc_matches_material(
         atoms, material_type, context="site enumeration"
     )
+
+    if not cell_has_volume(cell):
+        if np.any(pbc_for_sites):
+            raise GeometryValidationError(
+                "site enumeration: cell is degenerate while PBC is enabled; "
+                "provide a non-zero periodic cell during preparation."
+            )
+        cell = _bounding_box_cell(positions)
+    elif np.any(pbc_for_sites):
+        positions = _wrap_cartesian(positions, cell, pbc_for_sites)
 
     symbols = atoms.get_chemical_symbols()
     if top_layer_tolerance is None or pore_threshold is None:
@@ -372,14 +403,6 @@ def _enumerate_unified_sites(
         if planar_z_variance_threshold is not None
         else _DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD
     )
-
-    if not cell_has_volume(cell):
-        if np.any(pbc_for_sites):
-            raise GeometryValidationError(
-                "site enumeration: cell is degenerate while PBC is enabled; "
-                "provide a non-zero periodic cell during preparation."
-            )
-        cell = _bounding_box_cell(positions)
 
     if probe_radius is None or max_site_distance is None:
         derived_probe, derived_max = _derive_voronoi_distance_window(
@@ -405,7 +428,7 @@ def _enumerate_unified_sites(
         adaptive_grid_refine_levels=int(adaptive_grid_refine_levels),
         adaptive_grid_nms_framework_scale=adaptive_grid_nms_framework_scale,
         n_jobs=int(n_jobs),
-        side_policy=side_policy,
+        side_policy=validated_side_policy,
     )
     batch = plugin.generate(ctx, reuse=_reuse_topology)
 
@@ -486,6 +509,7 @@ def _enumerate_unified_sites(
         normals=normals,
         clearances=clearances,
         probe_radius=float(probe_radius) if probe_radius is not None else None,
+        side_policy=validated_side_policy,
     )
     if cell_has_volume(cell):
         # Deterministic fractional-xyz order for stable site_index / raw catalog.
@@ -814,6 +838,8 @@ def get_symmetry_aware_sites(
         Joblib-style parallelism for plugins that use it.
     """
     validate_material_type(material_type)
+    _require_site_classification_method(site_classification_method)
+    _require_side_policy(side_policy)
 
     if top_layer_tolerance is None:
         top_layer_tolerance = _derive_top_layer_tolerance(

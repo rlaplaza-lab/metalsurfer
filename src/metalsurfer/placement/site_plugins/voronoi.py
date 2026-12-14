@@ -15,9 +15,16 @@ from ..site_coords import (
     project_vertices_to_support_plane,
 )
 from ..site_voronoi import _generate_slab_topology_sites, _voronoi_sites
-from .base import SiteCandidateBatch, SiteGenerationContext, empty_candidate_batch
+from .base import (
+    SiteCandidateBatch,
+    SiteGenerationContext,
+    empty_candidate_batch,
+    slice_candidate_arrays,
+)
 from .helpers import (
+    apply_slab_height_mask,
     candidate_enrichment_frames,
+    deduplicate_projected_candidates,
     inject_atop_sites,
     remap_voronoi_atom_indices,
     slab_candidate_postprocess,
@@ -94,6 +101,47 @@ class VoronoiGenerator:
             full_n=len(positions),
             slab_top_atom_indices=slab_top_atom_indices,
         )
+
+        if (
+            material_type == "slab"
+            and len(vertices) > 0
+            and accessibility_tree is not None
+        ):
+            if len(voronoi_positions) != len(positions):
+                full_nn = np.asarray(
+                    accessibility_tree.query(
+                        np.asarray(vertices, dtype=np.float64).reshape(-1, 3), k=1
+                    )[0],
+                    dtype=float,
+                ).ravel()
+                acc_mask = (full_nn >= float(probe_radius)) & (
+                    full_nn <= float(max_site_distance)
+                )
+                vertices, nn_dists, source_hints, atom_indices, _, _ = (
+                    slice_candidate_arrays(
+                        vertices,
+                        full_nn,
+                        source_hints,
+                        atom_indices,
+                        acc_mask,
+                    )
+                )
+            (
+                vertices,
+                nn_dists,
+                source_hints,
+                atom_indices,
+                _,
+                _,
+            ) = apply_slab_height_mask(
+                vertices,
+                nn_dists,
+                source_hints,
+                atom_indices,
+                positions=positions,
+                cell=cell,
+                top_layer_tolerance=float(ctx.top_layer_tolerance),
+            )
 
         if len(vertices) == 0 and material_type == "porous":
             logger.warning(
@@ -174,6 +222,23 @@ class VoronoiGenerator:
             positions,
             cell=cell,
             pbc=pbc,
+        )
+        (
+            vertices,
+            nn_dists,
+            source_hints,
+            atom_indices,
+            normals,
+            clearances,
+        ) = deduplicate_projected_candidates(
+            vertices,
+            nn_dists,
+            source_hints,
+            atom_indices,
+            cell=cell,
+            pbc=pbc,
+            normals=normals,
+            clearances=clearances,
         )
 
         if do_slab_post:

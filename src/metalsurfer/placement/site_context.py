@@ -2,7 +2,6 @@
 
 import hashlib
 import logging
-import struct
 from dataclasses import dataclass
 
 import numpy as np
@@ -49,6 +48,7 @@ class SiteContext:
     raw_unclustered: list[Site] | None = None
     clustered_sites: list[Site] | None = None
     plugin_vertices: np.ndarray | None = None
+    ligand_geometry_key: bytes | None = None
 
 
 # Bounded FIFO cache for unique-sites (pre-symmetry) and resolved site contexts.
@@ -90,19 +90,7 @@ def _unique_sites_cache_key(
     """
     geometry_bytes = pack_atoms_geometry_bytes(slab, include_pbc=True)
     cfg_bytes = pack_voronoi_site_config_bytes(config, material_type)
-    scale_bytes = b""
-    if str(config.site_generator) == "adaptive_grid":
-        scale_bytes = (
-            b"\x00ags\x00"
-            + str(config.side_policy).encode()
-            + b"\x00"
-            + struct.pack("<d", float(config.adaptive_grid_spacing))
-            + struct.pack("<i", int(config.adaptive_grid_refine_levels))
-            + struct.pack("<d", float(config.adaptive_grid_nms_framework_scale))
-        )
-    elif str(config.site_generator) == "rolling_probe":
-        scale_bytes = b"\x00rps\x00" + str(config.side_policy).encode() + b"\x00"
-    return hashlib.sha256(geometry_bytes + cfg_bytes + scale_bytes).hexdigest()
+    return hashlib.sha256(geometry_bytes + cfg_bytes).hexdigest()
 
 
 def _sampling_symmetry_broken(
@@ -273,6 +261,28 @@ def _indexes_ligand(site: Site, n_substrate: int) -> bool:
     return any(int(i) >= int(n_substrate) for i in site.slab_indices)
 
 
+def _strip_ligand_sites(ctx: SiteContext, n_substrate: int) -> SiteContext:
+    base_sites = [s for s in ctx.sites if not _indexes_ligand(s, n_substrate)]
+    base_clustered = (
+        None
+        if ctx.clustered_sites is None
+        else [s for s in ctx.clustered_sites if not _indexes_ligand(s, n_substrate)]
+    )
+    use_sites = bool(base_sites)
+    source = ctx.source
+    if not use_sites and source == "ligand_local":
+        source = "no_sites"
+    return SiteContext(
+        sites=base_sites,
+        use_sites=use_sites,
+        source=source,
+        raw_unclustered=ctx.raw_unclustered,
+        clustered_sites=base_clustered,
+        plugin_vertices=ctx.plugin_vertices,
+        ligand_geometry_key=None,
+    )
+
+
 def attach_ligand_sites(
     ctx: SiteContext,
     slab: Atoms,
@@ -285,33 +295,63 @@ def attach_ligand_sites(
     The substrate catalog is left cached without these sites. Supports on a
     ligand atom use full-slab indices.
     """
-    if full_slab is None or len(full_slab) <= len(slab):
-        return ctx
     n_sub = len(slab)
-    if any(_indexes_ligand(site, n_sub) for site in ctx.sites):
+    has_existing_ligand = ctx.ligand_geometry_key is not None or any(
+        _indexes_ligand(site, n_sub) for site in ctx.sites
+    )
+    if full_slab is None or len(full_slab) <= n_sub:
+        return _strip_ligand_sites(ctx, n_sub) if has_existing_ligand else ctx
+    lig_key = hashlib.sha256(
+        pack_atoms_geometry_bytes(full_slab, include_pbc=True)
+    ).digest()
+    if ctx.ligand_geometry_key == lig_key and has_existing_ligand:
         return ctx
+    base_ctx = _strip_ligand_sites(ctx, n_sub) if has_existing_ligand else ctx
     extra = ligand_local_sites(slab, full_slab, material_type=material_type)
     if not extra:
-        return ctx
+        if not has_existing_ligand:
+            return base_ctx
+        return SiteContext(
+            sites=list(base_ctx.sites),
+            use_sites=base_ctx.use_sites,
+            source=base_ctx.source,
+            raw_unclustered=base_ctx.raw_unclustered,
+            clustered_sites=base_ctx.clustered_sites,
+            plugin_vertices=base_ctx.plugin_vertices,
+            ligand_geometry_key=lig_key,
+        )
     cell = np.asarray(full_slab.get_cell(), dtype=float)
     pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
     clustered = list(
-        ctx.clustered_sites if ctx.clustered_sites is not None else ctx.sites
+        base_ctx.clustered_sites
+        if base_ctx.clustered_sites is not None
+        else base_ctx.sites
     )
     # One extra list for both catalogs: dedupe against the sampling and the full
     # clustered base so ``sites`` and ``clustered_sites`` gain the same ligand sites.
     extra = drop_sites_near_catalog(
-        extra, list(ctx.sites) + clustered, cell=cell, pbc=pbc
+        extra, list(base_ctx.sites) + clustered, cell=cell, pbc=pbc
     )
     if not extra:
-        return ctx
+        if not has_existing_ligand:
+            return base_ctx
+        return SiteContext(
+            sites=list(base_ctx.sites),
+            use_sites=base_ctx.use_sites,
+            source=base_ctx.source,
+            raw_unclustered=base_ctx.raw_unclustered,
+            clustered_sites=base_ctx.clustered_sites,
+            plugin_vertices=base_ctx.plugin_vertices,
+            ligand_geometry_key=lig_key,
+        )
     return SiteContext(
-        sites=list(ctx.sites) + extra,
+        sites=list(base_ctx.sites) + extra,
         use_sites=True,
-        source=ctx.source if ctx.use_sites else "ligand_local",
-        raw_unclustered=ctx.raw_unclustered,
+        source=base_ctx.source if base_ctx.use_sites else "ligand_local",
+        raw_unclustered=base_ctx.raw_unclustered,
         clustered_sites=clustered + extra,
-        plugin_vertices=ctx.plugin_vertices,
+        plugin_vertices=base_ctx.plugin_vertices,
+        ligand_geometry_key=lig_key,
     )
 
 
@@ -383,11 +423,7 @@ def _get_unique_sites_for_specs(
     probe_radius = config.voronoi_probe_radius
     max_site_dist = config.voronoi_max_site_distance
 
-    if len(slab) < 4:
-        logger.warning(
-            "Slab has fewer than 4 atoms (%d); cannot detect adsorption sites",
-            len(slab),
-        )
+    if len(slab) == 0:
         return _store_site_context_cache(cache_key, _no_sites_context())
 
     raw_sites, plugin_vertices = _get_unified_sites_with_plugin_vertices(

@@ -40,6 +40,9 @@ jobs:
           PY
           mypy src/metalsurfer
 
+      - name: Vulture dead-code check
+        run: vulture --min-confidence 80 src/metalsurfer tests/
+
   # -----------------------------------------------------------------------
   # Quick unit + integration tests (default CI suite)
   # -----------------------------------------------------------------------
@@ -85,13 +88,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install minimal dependencies
+      - name: Install core package without MLIP extras
         run: |
           pip install --upgrade pip
-          pip install pytest numpy ase pandas rdkit scipy scikit-learn
-
-      - name: Install package (editable)
-        run: pip install -e .
+          pip install pytest
+          pip install -e .
+          python -c 'import importlib.util; assert all(importlib.util.find_spec(m) is None for m in ("torch", "torch_sim", "fairchem"))'
 
       - name: Run dependency behavior tests
         run: python -m pytest tests/ -m dependency_behavior -v --tb=short

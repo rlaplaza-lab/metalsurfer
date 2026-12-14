@@ -339,7 +339,6 @@ class TestProcessMoleculePhysicsSurvival:
             _ts_model,
             config=None,
             base_slab_for_frozen=None,
-            saturation_reuse=False,
         ):
             slab_size = len(slab.atoms)
             out: list[Atoms | None] = []
@@ -372,10 +371,6 @@ class TestProcessMoleculePhysicsSurvival:
         monkeypatch.setattr(
             "metalsurfer.workflow.shared.optimize_adsorbate_slab_batched",
             _fake_optimize,
-        )
-        monkeypatch.setattr(
-            "metalsurfer.workflow.shared.clear_autobatcher_cache",
-            lambda *a, **k: None,
         )
         monkeypatch.setattr(
             "metalsurfer.workflow.shared.create_conformers_from_smiles",

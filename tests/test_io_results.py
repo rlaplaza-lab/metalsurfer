@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pandas as pd
 import pytest
+from ase import Atoms
 from ase.build import fcc111
 from ase.io import read
 
@@ -189,6 +190,7 @@ def test_write_site_overlay_xyz_appends_z0_markers(tmp_path):
     _write_site_overlay_xyz(slab, markers, out)
 
     read_back = read(str(out))
+    assert isinstance(read_back, Atoms)
     assert len(read_back) == n_slab + 2
     numbers = read_back.get_atomic_numbers()
     assert np.all(numbers[n_slab:] == 0)
@@ -293,3 +295,397 @@ def test_write_saturation_step_xyz_link_reraises_unexpected_oserror(tmp_path):
     ):
         _write_saturation_step_xyz(best, str(mol_dir), step=1)
     assert exc_info.value.errno == errno.EIO
+
+
+def test_write_saturation_step_xyz_rerun_preserves_external_hardlink_inode_and_cleans_stale(
+    tmp_path,
+):
+    """Reruns allocate a fresh inode (never clobbering hard links) and remove stale Eads files."""
+    from .conftest import make_screening_result
+
+    slab1 = fcc111("Cu", size=(2, 2, 2), a=3.6, vacuum=5.0)
+    best1 = make_screening_result(
+        atoms=slab1, energy_adsorption=-1.0, slab_size=len(slab1)
+    )
+    mol_dir = tmp_path / "mol"
+    mol_dir.mkdir()
+
+    _write_saturation_step_xyz(best1, str(mol_dir), step=1)
+    primary = mol_dir / "step_001_best_slab.xyz"
+    first_eads = mol_dir / "step_001_Eads_-1.0000.xyz"
+    assert primary.stat().st_ino == first_eads.stat().st_ino
+    first_inode = first_eads.stat().st_ino
+    first_text = first_eads.read_text(encoding="utf-8")
+
+    # Hold an external hard link to the first run's file to verify in-place mutation never occurs.
+    snapshot_link = tmp_path / "snapshot_run1.xyz"
+    os.link(first_eads, snapshot_link)
+
+    slab2 = slab1.copy()
+    slab2.positions[0, 2] += 0.45
+    best2 = make_screening_result(
+        atoms=slab2, energy_adsorption=-1.5, slab_size=len(slab2)
+    )
+    _write_saturation_step_xyz(best2, str(mol_dir), step=1)
+
+    second_eads = mol_dir / "step_001_Eads_-1.5000.xyz"
+    assert second_eads.exists()
+    assert not first_eads.exists()
+    assert primary.stat().st_ino == second_eads.stat().st_ino
+    assert primary.stat().st_ino != first_inode
+    assert snapshot_link.stat().st_ino == first_inode
+    assert snapshot_link.read_text(encoding="utf-8") == first_text
+    assert primary.read_text(encoding="utf-8") != first_text
+
+
+def test_merge_preserves_na_and_numeric_molecule_names_and_multi_mol_rows(tmp_path):
+    """Molecule names 'NA' and '101' stay strings and single-mol merges keep multi-mol rows."""
+    path = tmp_path / "summary.csv"
+    pd.DataFrame(
+        [
+            {"molecule": "NA", "E_ads": -1.0},
+            {"molecule": "101", "E_ads": -2.0},
+        ]
+    ).to_csv(path, index=False)
+
+    merged = _merge_preserving_existing_molecules(
+        path,
+        pd.DataFrame([{"molecule": "water", "E_ads": -3.0}]),
+    )
+    assert merged["molecule"].tolist() == ["NA", "101", "water"]
+    assert all(isinstance(v, str) for v in merged["molecule"].tolist())
+
+    # Updating "101" replaces only "101" while keeping "NA".
+    merged.to_csv(path, index=False)
+    updated = _merge_preserving_existing_molecules(
+        path,
+        pd.DataFrame([{"molecule": "101", "E_ads": -9.5}]),
+    )
+    assert set(updated["molecule"].tolist()) == {"NA", "101", "water"}
+    assert updated.loc[updated["molecule"] == "101", "E_ads"].tolist() == [-9.5]
+
+    # Mixed single + multi-molecule table: single-molecule "water" merge must NOT
+    # delete multi-molecule rows whose "molecule" column is also "water".
+    details_path = tmp_path / "saturation_details.csv"
+    pd.DataFrame(
+        [
+            {"molecules": "water_CO2", "molecule": "water", "E_ads": -0.8},
+            {"molecules": "", "molecule": "water", "E_ads": -0.5},
+        ]
+    ).to_csv(details_path, index=False)
+
+    mixed = _merge_preserving_existing_molecules(
+        details_path,
+        pd.DataFrame([{"molecule": "water", "E_ads": -1.2}]),
+        key_col="molecule",
+    )
+    assert len(mixed) == 2
+    multi_rows = mixed[mixed["molecules"] == "water_CO2"]
+    assert len(multi_rows) == 1
+    assert multi_rows["E_ads"].tolist() == [-0.8]
+    single_rows = mixed[mixed["molecules"].isna()]
+    assert len(single_rows) == 1
+    assert single_rows["E_ads"].tolist() == [-1.2]
+
+
+def test_ntuplet_detail_rows_populate_row0_from_committed_unit_and_dedup_atoms(
+    tmp_path,
+    monkeypatch,
+):
+    """n-tuplet row 0 uses committed_units[0] (not composite best_result) and aggregates metadata."""
+    from metalsurfer.config import AdsorptionConfig
+    from metalsurfer.io_results import _read_csv_or_none, save_saturation_results
+    from metalsurfer.models import (
+        MultiMolSaturationRunResult,
+        MultiMolSaturationStepResult,
+        SaturationRunResult,
+        SaturationStepResult,
+    )
+    from metalsurfer.reporting import (
+        PlacementFailure,
+        format_failure_summary_text,
+        format_results_saved_line,
+    )
+
+    from .conftest import (
+        make_placement_descriptor,
+        make_screening_result,
+        make_slab,
+        make_water,
+        place_molecule_on_slab,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    slab = make_slab()
+    shared_composite = place_molecule_on_slab(slab, make_water())
+
+    composite_best = make_screening_result(
+        molecule="composite_placeholder",
+        placement_id=99,
+        energy_adsorption=-2.4,
+        atoms=shared_composite,
+        slab_size=len(slab),
+        distance=1.11,
+        placement_descriptor=make_placement_descriptor(placement_id=99, site_index=99),
+    )
+    unit0 = make_screening_result(
+        molecule="NA",
+        placement_id=4,
+        energy_adsorption=-1.1,
+        atoms=shared_composite,
+        slab_size=len(slab),
+        distance=2.45,
+        placement_descriptor=make_placement_descriptor(placement_id=4, site_index=4),
+    )
+    unit1 = make_screening_result(
+        molecule="101",
+        placement_id=7,
+        energy_adsorption=-1.3,
+        atoms=shared_composite,
+        slab_size=len(slab),
+        distance=2.85,
+        placement_descriptor=make_placement_descriptor(placement_id=7, site_index=7),
+    )
+    mm_step = MultiMolSaturationStepResult(
+        step=1,
+        winning_molecule="NA",
+        n_molecules_on_slab=2,
+        best_result=composite_best,
+        per_molecule_results={"NA": [unit0, unit1]},
+        per_molecule_budgets={"NA": 4, "101": 4},
+        n_added=2,
+        committed_results=[unit0, unit1],
+    )
+    mm_run = MultiMolSaturationRunResult(
+        molecules=["NA", "101"],
+        steps=[mm_step],
+        n_molecules_at_saturation=2,
+        final_slab_atoms=shared_composite,
+        molecule_counts={"NA": 1, "101": 1},
+    )
+
+    single_res = make_screening_result(
+        molecule="NA",
+        placement_id=0,
+        energy_adsorption=-0.9,
+        atoms=shared_composite.copy(),
+        slab_size=len(slab),
+        distance=2.2,
+        placement_descriptor=make_placement_descriptor(placement_id=0, site_index=0),
+    )
+    single_run = SaturationRunResult(
+        molecule="NA",
+        steps=[
+            SaturationStepResult(
+                step=1,
+                molecule="NA",
+                n_molecules_on_slab=1,
+                best_result=single_res,
+                all_results=[single_res],
+            )
+        ],
+        n_molecules_at_saturation=1,
+        final_slab_atoms=shared_composite.copy(),
+    )
+
+    save_saturation_results(
+        [mm_run, single_run],
+        surface_type="tuplet_row0",
+        config=AdsorptionConfig(),
+        material_type="slab",
+    )
+
+    out_dir = tmp_path / "results_tuplet_row0"
+    details = _read_csv_or_none(out_dir / "saturation_details.csv")
+    assert details is not None
+    assert len(details) == 3
+
+    mm_rows = details[details["molecules"] == "NA_101"].reset_index(drop=True)
+    assert len(mm_rows) == 2
+    assert mm_rows["committed_molecule"].tolist() == ["NA", "101"]
+    assert mm_rows["placement_id"].tolist() == [4, 7]
+    assert mm_rows["distance"].tolist() == pytest.approx([2.45, 2.85])
+    assert mm_rows["energy_adsorption"].tolist() == pytest.approx([-1.1, -1.3])
+
+    # Both placements sharing id(shared_composite) exist and share the same hard-linked inode.
+    p4 = (
+        out_dir
+        / "xyz_structures/NA_101_saturation/step_001_placements/NA/conformer_004.xyz"
+    )
+    p7 = (
+        out_dir
+        / "xyz_structures/NA_101_saturation/step_001_placements/NA/conformer_007.xyz"
+    )
+    assert p4.exists() and p7.exists()
+    assert p4.stat().st_ino == p7.stat().st_ino
+
+    meta = json.loads((out_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["n_molecules"] == 3
+    assert meta["total_steps"] == 2
+    assert meta["n_molecules_at_saturation"] == 3
+
+    # Verify reporting formatting fixes.
+    assert (
+        format_results_saved_line(results_dir="results_tuplet_row0")
+        == "Results saved to results_tuplet_row0/ (XYZ, CSV)"
+    )
+    failure_text = format_failure_summary_text(
+        PlacementFailure(
+            n_placements_attempted=4,
+            n_initial_placements=0,
+            generation_failures={"zeta": 2, "alpha": 2, "top": 3},
+        )
+    )
+    assert "    top: 3\n    alpha: 2\n    zeta: 2" in failure_text
+
+
+def test_vasp_incar_system_sanitization_and_invalid_cell_guards(tmp_path):
+    """_write_vasp_inputs strips INCAR injection chars and skips degenerate/left-handed cells."""
+    import numpy as np
+    from ase import Atoms
+
+    from metalsurfer.config import AdsorptionConfig
+    from metalsurfer.io_results import _write_vasp_inputs
+
+    slab = fcc111("Cu", size=(2, 2, 2), a=3.6, vacuum=5.0)
+    vasp_dir = tmp_path / "vasp_safe"
+    _write_vasp_inputs(
+        slab,
+        str(vasp_dir),
+        "water\nNSW = 9999; LWAVE = .TRUE. # comment ! bang",
+        system_name="Cu111\r\nISIF = 3",
+        config=AdsorptionConfig(write_vasp_inputs=True),
+    )
+    incar_lines = (vasp_dir / "INCAR").read_text(encoding="utf-8").splitlines()
+    system_lines = [line for line in incar_lines if line.startswith("SYSTEM = ")]
+    assert len(system_lines) == 1
+    assert all(ch not in system_lines[0] for ch in ("\r", "\n", ";", "#", "!"))
+    assert "NSW = 9999" in system_lines[0]
+    assert "NSW = 9999" not in incar_lines[1:]
+    assert "ISIF = 3" not in incar_lines[1:]
+
+    # Zero-volume cell is skipped cleanly.
+    zero_dir = tmp_path / "vasp_zero"
+    _write_vasp_inputs(
+        Atoms("Cu", positions=[[0.0, 0.0, 0.0]]),
+        str(zero_dir),
+        "Cu",
+        config=AdsorptionConfig(write_vasp_inputs=True),
+    )
+    assert not (zero_dir / "POSCAR").exists()
+
+    # Left-handed cell (det < 0) is skipped cleanly.
+    lh = slab.copy()
+    lh.set_cell(np.diag([5.0, 5.0, -10.0]))
+    lh_dir = tmp_path / "vasp_lh"
+    _write_vasp_inputs(
+        lh,
+        str(lh_dir),
+        "Cu",
+        config=AdsorptionConfig(write_vasp_inputs=True),
+    )
+    assert not (lh_dir / "POSCAR").exists()
+
+
+def test_public_io_and_reporting_entrypoints(tmp_path, monkeypatch):
+    """Exercise setup_directories, save_single_molecule_results, save_multi_mol_saturation_results, write_run_metadata, and reporting helpers."""
+    from ase.calculators.emt import EMT
+
+    from metalsurfer.config import AdsorptionConfig
+    from metalsurfer.io_results import (
+        _clean_atoms_for_xyz,
+        save_multi_mol_saturation_results,
+        save_single_molecule_results,
+        setup_directories,
+        write_run_metadata,
+    )
+    from metalsurfer.models import (
+        MultiMolSaturationRunResult,
+        MultiMolSaturationStepResult,
+    )
+    from metalsurfer.reporting import (
+        BO_FAILURE_PENALTY_STAGES,
+        ConformerFailure,
+        format_failures_by_molecule,
+        format_saturation_completion,
+    )
+
+    from .conftest import (
+        make_placement_descriptor,
+        make_screening_result,
+        make_slab,
+        make_water,
+        place_molecule_on_slab,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    cfg = AdsorptionConfig()
+    setup_directories(["pub_test"], write_vasp_inputs=False)
+    assert (tmp_path / "results_pub_test/xyz_structures").is_dir()
+
+    slab = make_slab()
+    adslab = place_molecule_on_slab(slab, make_water())
+    with_calc = fcc111("Cu", size=(1, 1, 1), a=3.6, vacuum=5.0)
+    with_calc.calc = EMT()
+    assert _clean_atoms_for_xyz(with_calc).calc is None
+
+    sr = make_screening_result(
+        molecule="water",
+        placement_id=0,
+        energy_adsorption=-1.0,
+        atoms=adslab,
+        slab_size=len(slab),
+        distance=2.4,
+        placement_descriptor=make_placement_descriptor(placement_id=0),
+    )
+    save_single_molecule_results(
+        "water",
+        [sr],
+        surface_type="pub_test",
+        config=cfg,
+        material_type="slab",
+    )
+    write_run_metadata(
+        "pub_test",
+        cfg,
+        "molecules.smi",
+        n_molecules=1,
+        total_configs=1,
+        t_ref_s=0.1,
+        t_total_s=0.5,
+    )
+    assert (tmp_path / "results_pub_test/run_metadata.json").is_file()
+
+    mm_run = MultiMolSaturationRunResult(
+        molecules=["water"],
+        steps=[
+            MultiMolSaturationStepResult(
+                step=1,
+                winning_molecule="water",
+                n_molecules_on_slab=1,
+                best_result=sr,
+                per_molecule_results={"water": [sr]},
+                per_molecule_budgets={"water": 4},
+            )
+        ],
+        n_molecules_at_saturation=1,
+        final_slab_atoms=adslab,
+        molecule_counts={"water": 1},
+    )
+    save_multi_mol_saturation_results(
+        mm_run,
+        surface_type="pub_test",
+        config=cfg,
+        material_type="slab",
+    )
+
+    assert "filter" in BO_FAILURE_PENALTY_STAGES
+    msg = format_failures_by_molecule({"water": ConformerFailure(reason="bad smiles")})
+    assert "Failures for water:" in msg
+    comp = format_saturation_completion(
+        label="Water",
+        n_molecules_at_saturation=1,
+        n_steps=1,
+        results_dir="results_pub_test",
+    )
+    assert "Results saved to results_pub_test/ (XYZ, CSV)" in comp

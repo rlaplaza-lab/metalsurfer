@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -46,12 +49,13 @@ def _jsonable(value: object) -> object:
 
 
 def _positions(atoms: Atoms) -> list[list[float]]:
-    return np.round(np.asarray(atoms.get_positions(), dtype=float), 6).tolist()
+    res: list[list[float]] = np.round(
+        np.asarray(atoms.get_positions(), dtype=float), 6
+    ).tolist()
+    return res
 
 
-def _pose_record(
-    pose: ScreeningResult, occupancy_count: int | None
-) -> dict[str, object]:
+def _pose_record(pose: ScreeningResult, occupancy_count: int | None) -> dict[str, Any]:
     adsorbate = pose.atoms[pose.slab_size :]
     return {
         "placement_id": int(pose.placement_id),
@@ -62,7 +66,7 @@ def _pose_record(
     }
 
 
-def _frame_record(atoms: Atoms) -> dict[str, object]:
+def _frame_record(atoms: Atoms) -> dict[str, Any]:
     return {
         "symbols": list(atoms.get_chemical_symbols()),
         "positions": _positions(atoms),
@@ -71,7 +75,7 @@ def _frame_record(atoms: Atoms) -> dict[str, object]:
     }
 
 
-def _catalog_record(info) -> dict[str, object]:
+def _catalog_record(info: Any) -> dict[str, Any]:
     counts = info.occupied_neighbor_counts or {}
     site_types = sorted(
         {str(info.unique_sites[int(index)].site_type) for index in info.site_indices}
@@ -91,10 +95,18 @@ def _catalog_record(info) -> dict[str, object]:
     }
 
 
-def _write(name: str, payload: dict[str, object]) -> None:
+def _write(name: str, payload: dict[str, Any]) -> None:
     SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
     path = SNAPSHOT_DIR / f"{name}.json"
-    path.write_text(json.dumps(payload), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(dir=SNAPSHOT_DIR, prefix=f".{name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload))
+        os.replace(tmp_name, path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
     print(f"wrote {path}", flush=True)
 
 
@@ -105,17 +117,17 @@ def joint_pose_pool_size(n_per_config: int, n_configs: int) -> int:
     return max(1, int(math.ceil(slots * oversample)))
 
 
-def load_snapshot(name: str) -> dict[str, object]:
+def load_snapshot(name: str) -> dict[str, Any]:
     """Load one materialized-placement snapshot."""
     path = SNAPSHOT_DIR / f"{name}.json"
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     version = int(payload.get("schema_version", SCHEMA_VERSION))
     if version != SCHEMA_VERSION:
         raise ValueError(f"{path.name} schema_version {version} != {SCHEMA_VERSION}")
     return payload
 
 
-def frame_atoms(record: dict[str, object]) -> Atoms:
+def frame_atoms(record: dict[str, Any]) -> Atoms:
     """Rebuild a slab or adsorbate stored in a snapshot."""
     return Atoms(
         symbols=list(record["symbols"]),
@@ -125,7 +137,7 @@ def frame_atoms(record: dict[str, object]) -> Atoms:
     )
 
 
-def pose_atoms(snapshot: dict[str, object], pose: dict[str, object]) -> Atoms:
+def pose_atoms(snapshot: dict[str, Any], pose: dict[str, Any]) -> Atoms:
     """Adsorbate geometry for one stored placement."""
     slab = snapshot["slab"]
     assert isinstance(slab, dict)
@@ -137,16 +149,14 @@ def pose_atoms(snapshot: dict[str, object], pose: dict[str, object]) -> Atoms:
     )
 
 
-def screening_result(
-    snapshot: dict[str, object], pose: dict[str, object]
-) -> ScreeningResult:
+def screening_result(snapshot: dict[str, Any], pose: dict[str, Any]) -> ScreeningResult:
     """Screening stub whose adsorbate is the stored materialized placement."""
     slab_record = snapshot["slab"]
     assert isinstance(slab_record, dict)
     slab = frame_atoms(slab_record)
     adsorbate = pose_atoms(snapshot, pose)
     combined = slab + adsorbate
-    descriptor = dict(pose["descriptor"])
+    descriptor: dict[str, Any] = dict(pose["descriptor"])
     for key in _DESCRIPTOR_TUPLES:
         if descriptor.get(key) is not None:
             descriptor[key] = tuple(descriptor[key])

@@ -1023,7 +1023,6 @@ def evaluate_composite_batch(
             ts_model,
             config=config,
             base_slab_for_frozen=base_slab,
-            saturation_reuse=True,
         )
         for group, opt_atoms in zip(config_groups, optimized, strict=True):
             rewritten, failure = _finalize_relaxed_composite(

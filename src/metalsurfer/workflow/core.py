@@ -54,7 +54,6 @@ def process_molecule(
     base_slab_for_frozen: Atoms | None = None,
     base_slab_for_sites: Atoms | None = None,
     slab_energy_override: float | None = None,
-    saturation_reuse: bool = False,
     symmetry_broken: bool = False,
     conformers: list[Atoms] | None = None,
     conformer_energies: list[float] | None = None,
@@ -91,8 +90,6 @@ def process_molecule(
         *base_slab_for_frozen* keeps the dual site+freeze role.
     slab_energy_override
         Override slab reference energy.
-    saturation_reuse
-        Whether to reuse saturation-optimized substrate.
     symmetry_broken
         Whether symmetry is broken.
     conformers
@@ -250,7 +247,6 @@ def process_molecule(
                 energies=(E_slab, E_mol),
                 molecule_name=molecule_name,
                 base_slab_for_frozen=effective_base_slab_for_frozen,
-                saturation_reuse=saturation_reuse,
                 surface_prefix_atoms=surface_prefix_atoms,
             )
         )

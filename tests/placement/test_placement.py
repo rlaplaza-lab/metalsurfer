@@ -28,7 +28,7 @@ from ._helpers import (
 
 
 def test_unified_sites_slab_tracks_the_top_layer():
-    """Atop matches the top layer, bridges are 3 per top atom, hollows are 3-fold."""
+    """(100) square-lattice slab has n_top atops, 2*n_top bridges, and n_top 4-fold hollows."""
     slab = make_slab()
     positions = np.asarray(slab.get_positions(), dtype=float)
     cell = np.asarray(slab.get_cell(), dtype=float)
@@ -36,11 +36,13 @@ def test_unified_sites_slab_tracks_the_top_layer():
     sites = get_unified_sites(slab, material_type="slab")
     counts = Counter(s.site_type for s in sites)
     assert counts["atop"] == n_top
-    assert counts["bridge"] == 3 * n_top
-    assert counts["hollow"] > 2 * n_top
+    assert counts["bridge"] == 2 * n_top
+    assert counts["hollow"] == n_top
     for site in sites:
-        expected = {"atop": 1, "bridge": 2, "hollow": 3}[site.site_type]
+        expected = {"atop": 1, "bridge": 2, "hollow": 4}[site.site_type]
         assert len(site.slab_indices) == expected, site.site_type
+        if site.site_type == "hollow":
+            assert site.hollow_order == 4
 
 
 @pytest.mark.parametrize("mode", ["spec", "pose"])

@@ -11,6 +11,24 @@ from .._numeric_defaults import DEFAULT_N_JOBS
 __all__ = ["DEFAULT_N_JOBS", "parallel_map", "resolve_materialize_workers"]
 
 
+def _available_cpu_count() -> int:
+    """Return process-usable CPU count respecting cgroup and affinity masks."""
+    proc_cpus = getattr(os, "process_cpu_count", None)
+    if callable(proc_cpus):
+        count = proc_cpus()
+        if isinstance(count, int) and count > 0:
+            return count
+    get_affinity = getattr(os, "sched_getaffinity", None)
+    if callable(get_affinity):
+        try:
+            affinity = get_affinity(0)
+            if len(affinity) > 0:
+                return len(affinity)
+        except OSError:
+            pass
+    return os.cpu_count() or 1
+
+
 def resolve_materialize_workers(
     n_jobs: int = DEFAULT_N_JOBS,
     *,
@@ -33,9 +51,9 @@ def resolve_materialize_workers(
     cpu_count
         Optional CPU count override.
     """
-    if n_jobs == 0:
-        raise ValueError("n_jobs must be != 0")
-    cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 1)
+    if isinstance(n_jobs, bool) or n_jobs == 0:
+        raise ValueError("n_jobs must be a non-zero integer")
+    cpus = cpu_count if cpu_count is not None else _available_cpu_count()
     cpus = max(int(cpus), 1)
     if n_jobs < 0:
         workers = cpus + 1 + int(n_jobs) if n_jobs < -1 else cpus
@@ -61,9 +79,19 @@ def parallel_map[T, R](
     task count for the cutoff.
     """
     sequenced = list(items)
+    if len(sequenced) <= 1:
+        return [fn(item) for item in sequenced]
     count = len(sequenced) if n_tasks is None else int(n_tasks)
     workers = resolve_materialize_workers(n_jobs, n_tasks=count)
+    workers = min(workers, len(sequenced))
     if workers <= 1 or count < min_tasks:
         return [fn(item) for item in sequenced]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(fn, sequenced))
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = [pool.submit(fn, item) for item in sequenced]
+        results = [fut.result() for fut in futures]
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
+    return results

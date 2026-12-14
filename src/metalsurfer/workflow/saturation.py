@@ -27,7 +27,6 @@ from ..models import (
     merge_bo_step_memories,
     windowed_bo_step_memories,
 )
-from ..optimization import clear_autobatcher_cache
 from ..placement._material import symmetry_mode_for_material
 from ..placement.generators import (
     distribute_placement_budget,
@@ -764,9 +763,6 @@ def _saturation_step_preamble(
     reference_analyzer: SymmetryAnalyzer,
 ) -> _SaturationStepPreamble:
     """Shared per-step setup before molecule screening."""
-    if step > 1 and not config.saturation_autobatcher_reuse:
-        clear_autobatcher_cache()
-
     if step > 1 and not symmetry_broken:
         # Substrate only: adsorbates would always flip the space-group fingerprint.
         substrate_for_symmetry = _build_surface_reference_slab(
@@ -838,7 +834,6 @@ def _screen_saturation_molecule(
         "conformers": conformers,
         "conformer_energies": conformer_energies,
         "skip_workload_autotune": skip_workload_autotune,
-        "saturation_reuse": True,
         "site_context": site_context,
         "debug_sites_step": debug_sites_step,
     }

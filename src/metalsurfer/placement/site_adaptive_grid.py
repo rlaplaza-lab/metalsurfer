@@ -67,7 +67,7 @@ from .geometry import (
 from .site_coords import (
     _cart_to_frac,
     _deduplicate_points,
-    _is_3d_pbc,
+    _reciprocal_plane_spacings,
     _wrap_cartesian,
     clearance_monotonic_mask,
     median_nn_or_fallback,
@@ -82,12 +82,14 @@ from .site_wall_near_common import (
     _best_per_support_key,
     _merge_by_radius,
     _nms_rank_order,
+    _normals_oppose,
     _require_side_policy,
     _side_policy_mask,
     _support_key,
     candidates_to_arrays,
     empty_adaptive_grid_result,
     shell_target_clearance,
+    should_keep_opposing_normals,
     wall_near_clearance_window,
 )
 
@@ -108,7 +110,8 @@ def _framework_median_nn(
 ) -> float:
     """MIC median nearest-neighbour spacing of framework atoms."""
     pts = np.asarray(positions, dtype=float)
-    if len(pts) < 2:
+    periodic = bool(np.any(pbc) and cell_has_volume(cell))
+    if len(pts) == 0 or (len(pts) < 2 and not periodic):
         return 0.0
     return float(
         median_nn_or_fallback(
@@ -157,6 +160,8 @@ def _wall_near_framework_setup(
     pbc = np.asarray(pbc, dtype=bool)
     _require_side_policy(side_policy)
     n_atoms = len(positions)
+    if n_atoms > 0 and np.any(pbc) and cell_has_volume(cell):
+        positions = _wrap_cartesian(positions, cell, pbc)
     if framework_radii is None:
         if symbols is not None and len(symbols) == n_atoms:
             framework_radii = framework_radii_from_symbols(symbols)
@@ -202,12 +207,18 @@ def _wall_near_framework_setup(
     )
 
 
-def _fine_target_spacing(characteristic_length: float) -> float:
+def _fine_target_spacing(
+    characteristic_length: float,
+    max_levels: int | None = None,
+) -> float:
     """Finest shell spacing targeted by adaptive-grid refinement."""
-    return max(
-        _ADAPTIVE_GRID_FINE_SCALE * float(characteristic_length),
-        _ADAPTIVE_GRID_H_MIN * 0.5,
-    )
+    if max_levels is not None and int(max_levels) > 2:
+        scale = float(0.5 ** int(max_levels))
+        floor = 0.02
+    else:
+        scale = float(_ADAPTIVE_GRID_FINE_SCALE)
+        floor = float(_ADAPTIVE_GRID_H_MIN) * 0.5
+    return max(scale * float(characteristic_length), floor)
 
 
 def adaptive_grid_spacing(
@@ -250,10 +261,10 @@ def adaptive_grid_spacing(
         )
     L = h0
 
-    h_target = _fine_target_spacing(L)
+    h_target = _fine_target_spacing(L, levels)
     h_fine = h0
     for _ in range(levels):
-        if h_fine <= h_target:
+        if h_fine <= h_target + 1e-12:
             break
         h_fine *= 0.5
     merge = max(
@@ -334,10 +345,19 @@ def _exact_pbc_union(
 
 def _shell_offsets(radius: float, spacing: float, *, r_min: float = 0.0) -> np.ndarray:
     """Lab-frame Cartesian shell offsets; skip the inaccessible inner ball."""
-    h = float(spacing)
-    if h <= 0.0 or radius <= 0.0:
+    raw_h = float(spacing)
+    if (
+        not np.isfinite(raw_h)
+        or not np.isfinite(radius)
+        or raw_h <= 0.0
+        or radius <= 0.0
+    ):
         return np.empty((0, 3), dtype=float)
-    n = int(np.ceil(radius / h))
+    h = max(raw_h, 0.05)
+    max_half_steps = 62  # (2 * 62 + 1)^3 < 2M grid points
+    if float(radius) / h > max_half_steps:
+        h = float(radius) / float(max_half_steps)
+    n = int(np.ceil(float(radius) / h))
     coords = np.arange(-n, n + 1, dtype=float) * h
     xx, yy, zz = np.meshgrid(coords, coords, coords, indexing="ij")
     local = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
@@ -353,19 +373,27 @@ def _clearance_query(
     n_atoms: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Atom-aware clearance ``c = min(||x-R_i|| - r_i)`` and nearest image xyz."""
-    if len(vertices) == 0:
+    pts = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
+    if len(pts) == 0:
         empty = np.empty((0, 3), dtype=float)
         return empty, np.empty(0, dtype=float), empty
-    k = min(max(1, _ADAPTIVE_GRID_MAX_SUPPORT), len(np.asarray(tree.data)))
-    dists, idxs = tree.query(vertices, k=k)
-    dists = np.atleast_2d(np.asarray(dists, dtype=float))
-    idxs = np.atleast_2d(np.asarray(idxs, dtype=int))
+    data = np.asarray(tree.data, dtype=float)
+    radii_arr = np.asarray(framework_radii, dtype=float)
+    if len(radii_arr) <= 1 or float(np.ptp(radii_arr)) <= 1e-12:
+        r0 = float(radii_arr[0]) if len(radii_arr) else 0.0
+        dists_1, idxs_1 = tree.query(pts, k=1)
+        d1 = np.asarray(dists_1, dtype=float).ravel()
+        i1 = np.asarray(idxs_1, dtype=int).ravel()
+        return vertices, d1 - r0, data[i1]
+    k = min(max(1, _ADAPTIVE_GRID_MAX_SUPPORT), len(data))
+    dists_raw, idxs_raw = tree.query(pts, k=k)
+    dists = np.asarray(dists_raw, dtype=float).reshape(len(pts), -1)
+    idxs = np.asarray(idxs_raw, dtype=int).reshape(len(pts), -1)
     atom_idx = idxs % n_atoms
-    effective = dists - framework_radii[atom_idx]
+    effective = dists - radii_arr[atom_idx]
     clearance = np.min(effective, axis=1)
     nearest_col = np.argmin(effective, axis=1)
-    nearest_img = idxs[np.arange(len(vertices)), nearest_col]
-    data = np.asarray(tree.data, dtype=float)
+    nearest_img = idxs[np.arange(len(pts)), nearest_col]
     return vertices, clearance, data[nearest_img]
 
 
@@ -434,9 +462,11 @@ def _support_environment(
     if len(vertices) == 0 or n_atoms == 0:
         return [], [], [], np.empty(0, dtype=float)
     k = min(max_support, len(np.asarray(tree.data)))
-    dists, image_indices = tree.query(vertices, k=k)
-    dists = np.atleast_2d(np.asarray(dists, dtype=float))
-    image_indices = np.atleast_2d(np.asarray(image_indices, dtype=int))
+    dists_raw, imgs_raw = tree.query(
+        np.asarray(vertices, dtype=np.float64).reshape(-1, 3), k=k
+    )
+    dists = np.asarray(dists_raw, dtype=float).reshape(len(vertices), -1)
+    image_indices = np.asarray(imgs_raw, dtype=int).reshape(len(vertices), -1)
     atom_indices = image_indices % n_atoms
     effective = dists - framework_radii[atom_indices]
     effective_min = np.min(effective, axis=1)
@@ -504,9 +534,25 @@ def _local_surface_normal(
     centroid = np.sum(weights[:, None] * support_positions, axis=0)
     centered = support_positions - centroid
     covariance = (centered * weights[:, None]).T @ centered
-    _, eigenvectors = np.linalg.eigh(covariance)
-    normal = eigenvectors[:, 0]
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
     outward = np.asarray(vertex, dtype=float) - centroid
+    if len(support_positions) == 2 or float(eigenvalues[1]) <= max(
+        1e-10, 1e-6 * float(eigenvalues[2])
+    ):
+        bond_axis = eigenvectors[:, 2]
+        normal = outward - float(np.dot(outward, bond_axis)) * bond_axis
+        nrm = float(np.linalg.norm(normal))
+        if nrm >= _VECTOR_NORM_EPS:
+            return normal / nrm
+        out_nrm = float(np.linalg.norm(outward))
+        if out_nrm >= _VECTOR_NORM_EPS:
+            return outward / out_nrm
+        perp = eigenvectors[:, 0]
+        perp_nrm = float(np.linalg.norm(perp))
+        if perp_nrm >= _VECTOR_NORM_EPS:
+            return perp / perp_nrm
+        return np.array([0.0, 0.0, 1.0], dtype=float)
+    normal = eigenvectors[:, 0]
     if float(np.dot(normal, outward)) < 0.0:
         normal = -normal
     nrm = float(np.linalg.norm(normal))
@@ -772,15 +818,16 @@ def _bin_prethin(
     bin_size: float,
     cell: np.ndarray,
     pbc: np.ndarray,
+    values: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """O(N) spatial hash: keep the best-scoring point per equal-width bin."""
     if len(vertices) == 0:
-        return vertices, scores
+        return vertices, (scores if values is None else values)
     h = max(float(bin_size), 1e-6)
     sc = np.asarray(scores, dtype=float)
     if np.any(pbc) and cell_has_volume(cell):
         frac = _cart_to_frac(vertices, cell)
-        spacings = np.linalg.norm(cell, axis=1)
+        spacings = _reciprocal_plane_spacings(cell)
         dfrac = np.maximum(h / np.maximum(spacings, 1e-12), 1e-9)
         keys = _fractional_bin_keys(frac, dfrac, pbc)
     else:
@@ -790,7 +837,8 @@ def _bin_prethin(
     _, first = np.unique(keys_sorted, axis=0, return_index=True)
     keep = order[first]
     keep.sort()
-    return vertices[keep], sc[keep]
+    kept_vals = sc[keep] if values is None else np.asarray(values)[keep]
+    return vertices[keep], kept_vals
 
 
 def _height_for_target_clearance(
@@ -814,17 +862,25 @@ def _height_for_target_clearance(
         np.asarray(anchor, dtype=float) if anchor is not None else np.mean(supp, axis=0)
     )
     radii = np.asarray(support_radii, dtype=float)
-    r_eff = float(np.mean(radii)) if len(radii) else 0.0
-    lat2 = 0.0
-    for p in supp:
+    if len(radii) != len(supp):
+        r_default = float(np.mean(radii)) if len(radii) else 0.0
+        radii = np.full(len(supp), r_default, dtype=float)
+    best_h: float | None = None
+    max_need = float(target_clearance)
+    for p, r_atom in zip(supp, radii, strict=True):
         d = p - origin
-        d_perp = d - float(np.dot(d, n_hat)) * n_hat
-        lat2 = max(lat2, float(np.dot(d_perp, d_perp)))
-    need = float(target_clearance) + r_eff
-    need2 = need * need
-    if need2 > lat2:
-        return float(np.sqrt(need2 - lat2))
-    return max(need, float(target_clearance), _VECTOR_NORM_EPS)
+        along = float(np.dot(d, n_hat))
+        d_perp = d - along * n_hat
+        lat2 = float(np.dot(d_perp, d_perp))
+        need = float(target_clearance) + float(r_atom)
+        max_need = max(max_need, need)
+        need2 = need * need
+        if need2 > lat2:
+            h_atom = along + float(np.sqrt(need2 - lat2))
+            best_h = h_atom if best_h is None else max(best_h, h_atom)
+    if best_h is not None:
+        return max(best_h, _VECTOR_NORM_EPS)
+    return max(max_need, float(target_clearance), _VECTOR_NORM_EPS)
 
 
 def _lateral_snap_candidates(
@@ -836,12 +892,18 @@ def _lateral_snap_candidates(
     cell: np.ndarray,
     pbc: np.ndarray,
     target_clearance: float,
+    min_clearance: float = 0.0,
+    max_clearance: float | None = None,
+    side_policy: SidePolicy | None = None,
 ) -> list[CandidateSite]:
     """Snap each candidate to its support lateral anchor at *target_clearance*."""
     if not candidates:
         return []
     n_atoms = len(positions)
-    out: list[CandidateSite] = []
+    periodic = bool(np.any(pbc) and cell_has_volume(cell))
+    pending: list[
+        tuple[CandidateSite, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    ] = []
     for c in candidates:
         supp = _support_positions_for_candidate(
             c.support_indices, c.support_image_shifts, positions, cell
@@ -855,7 +917,9 @@ def _lateral_snap_candidates(
         n_hat = normal / nrm
         idxs = list(c.support_indices)
         radii = np.asarray(framework_radii[idxs], dtype=float)
-        anchor = _support_lateral_anchor(supp, n_hat)
+        anchor = project_anchor_to_support_plane(
+            _support_lateral_anchor(supp, n_hat), n_hat, supp
+        )
         height = _height_for_target_clearance(
             supp,
             radii,
@@ -863,31 +927,54 @@ def _lateral_snap_candidates(
             float(target_clearance),
             anchor=anchor,
         )
-        anchor = project_anchor_to_support_plane(anchor, n_hat, supp)
         snapped = anchor + height * n_hat
-        if np.any(pbc) and cell_has_volume(cell):
+        if periodic:
             snapped = _wrap_cartesian(snapped.reshape(1, 3), cell, pbc)[0]
-        _, clearance, _ = _clearance_query(
-            snapped.reshape(1, 3), tree, framework_radii, n_atoms
+        anchor_out = np.asarray(anchor, dtype=float).copy()
+        if periodic:
+            anchor_out = _wrap_cartesian(anchor_out.reshape(1, 3), cell, pbc)[0]
+        pending.append((c, supp, n_hat, anchor_out, snapped))
+    if not pending:
+        return []
+
+    probe_arr = np.asarray([item[4] for item in pending], dtype=float)
+    normal_arr = np.asarray([item[2] for item in pending], dtype=float)
+    _, clearances, _ = _clearance_query(probe_arr, tree, framework_radii, n_atoms)
+    keep = clearances >= float(min_clearance) - 1e-6
+    if max_clearance is not None:
+        keep &= clearances <= float(max_clearance) + 1e-6
+    if side_policy is not None and np.any(keep):
+        keep &= _exposure_mask(
+            probe_arr,
+            normal_arr,
+            tree,
+            framework_radii,
+            n_atoms,
+            cell=cell,
+            pbc=pbc,
+            side_policy=side_policy,
+            positions=positions,
         )
-        if float(clearance[0]) < 0.0:
-            continue
+
+    out: list[CandidateSite] = []
+    for idx in np.flatnonzero(keep):
+        c, supp, n_hat, anchor_out, snapped = pending[int(idx)]
+        c_val = float(clearances[int(idx)])
         score = _candidate_geometry_score(
-            clearance=float(clearance[0]),
+            clearance=c_val,
             target_clearance=float(target_clearance),
             gradient=0.0,
             support_distances=c.support_distances,
             support_positions=supp,
         )
-        anchor_out = np.asarray(anchor, dtype=float).copy()
-        if np.any(pbc) and cell_has_volume(cell):
-            anchor_out = _wrap_cartesian(anchor_out.reshape(1, 3), cell, pbc)[0]
         out.append(
             replace(
                 c,
                 position=anchor_out,
-                clearance=float(clearance[0]),
+                clearance=c_val,
+                normal=n_hat.copy(),
                 score=float(score),
+                probe_position=snapped.copy(),
             )
         )
     return out
@@ -903,11 +990,14 @@ def _finalize_candidates(
     pbc: np.ndarray,
     merge_radius: float,
     target_clearance: float,
+    min_clearance: float = 0.0,
+    max_clearance: float | None = None,
+    side_policy: SidePolicy = "positive",
 ) -> list[CandidateSite]:
     """One site per support key, snap to target clearance, then merge_radius NMS."""
     unique = _best_per_support_key(
         candidates,
-        keep_opposing_normals=_is_3d_pbc(pbc),
+        keep_opposing_normals=should_keep_opposing_normals(pbc, side_policy),
     )
     snapped = _lateral_snap_candidates(
         unique,
@@ -917,6 +1007,9 @@ def _finalize_candidates(
         cell=cell,
         pbc=pbc,
         target_clearance=target_clearance,
+        min_clearance=min_clearance,
+        max_clearance=max_clearance,
+        side_policy=side_policy,
     )
     return _merge_by_radius(snapped, cell=cell, pbc=pbc, merge_radius=merge_radius)
 
@@ -997,6 +1090,7 @@ def _seed_chunk_candidates(
     pbc: np.ndarray,
     side_policy: SidePolicy,
     positions: np.ndarray,
+    target_clearance: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     if len(seeds) == 0 or len(offsets) == 0:
         return np.empty((0, 3), dtype=float), np.empty(0, dtype=float)
@@ -1024,7 +1118,23 @@ def _seed_chunk_candidates(
         side_policy=side_policy,
         positions=positions,
     )
-    return verts[keep], clearance[keep]
+    kept_verts = verts[keep]
+    kept_clear = clearance[keep]
+    if len(kept_verts) > _ADAPTIVE_GRID_BIN_PRETHIN:
+        tc = (
+            float(target_clearance)
+            if target_clearance is not None
+            else 0.5 * (float(min_clearance) + float(max_clearance))
+        )
+        kept_verts, kept_clear = _bin_prethin(
+            kept_verts,
+            -np.abs(kept_clear - tc),
+            bin_size=float(_ADAPTIVE_GRID_PRETHIN_BIN),
+            cell=cell,
+            pbc=pbc,
+            values=kept_clear,
+        )
+    return kept_verts, kept_clear
 
 
 def _parallel_shell_filter(
@@ -1041,6 +1151,7 @@ def _parallel_shell_filter(
     side_policy: SidePolicy,
     positions: np.ndarray,
     n_jobs: int,
+    target_clearance: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build centre+offset candidates and filter; chunk by work budget."""
     n = len(centres)
@@ -1064,6 +1175,7 @@ def _parallel_shell_filter(
             pbc=pbc,
             side_policy=side_policy,
             positions=positions,
+            target_clearance=target_clearance,
         )
 
     parts = parallel_map(_one, bounds, n_jobs=n_jobs)
@@ -1072,6 +1184,18 @@ def _parallel_shell_filter(
     if not verts:
         return np.empty((0, 3), dtype=float), np.empty(0, dtype=float)
     return np.vstack(verts), np.concatenate(dists)
+
+
+def _group_best_by_support(
+    candidates: list[CandidateSite],
+    *,
+    keep_opposing: bool,
+) -> dict[frozenset[tuple[int, tuple[int, int, int]]], list[CandidateSite]]:
+    out: dict[frozenset[tuple[int, tuple[int, int, int]]], list[CandidateSite]] = {}
+    for c in _best_per_support_key(candidates, keep_opposing_normals=keep_opposing):
+        key = _support_key(c.support_indices, c.support_image_shifts)
+        out.setdefault(key, []).append(c)
+    return out
 
 
 def _basin_converged(
@@ -1152,6 +1276,7 @@ def generate_adaptive_grid_sites(
     if len(offsets) == 0:
         return empty
 
+    target_c = shell_target_clearance(min_clearance, max_clearance, median_nn)
     raw_verts, shell_clearances = _parallel_shell_filter(
         positions,
         offsets,
@@ -1165,27 +1290,37 @@ def generate_adaptive_grid_sites(
         side_policy=side_policy,
         positions=positions,
         n_jobs=n_jobs,
+        target_clearance=target_c,
     )
     if len(raw_verts) == 0:
         return empty
-    # Keep shell clearances aligned through wrap/dedup (no second KDTree pass).
-    wrapped, keep = _wrap_dedup_mask(raw_verts, cell, pbc, inv_cell)
-    vertices = wrapped[keep]
-    clearances = np.asarray(shell_clearances, dtype=float)[keep]
-    if len(vertices) == 0:
-        return empty
-
-    # Optional bin prethin for huge clouds, then annotate.
-    if len(vertices) > _ADAPTIVE_GRID_BIN_PRETHIN:
-        vertices, clearances = _bin_prethin(
-            vertices,
-            clearances,
+    raw_clear = np.asarray(shell_clearances, dtype=float)
+    if len(raw_verts) > _ADAPTIVE_GRID_BIN_PRETHIN:
+        raw_verts, raw_clear = _bin_prethin(
+            raw_verts,
+            -np.abs(raw_clear - target_c),
             bin_size=float(_ADAPTIVE_GRID_PRETHIN_BIN),
             cell=cell,
             pbc=pbc,
+            values=raw_clear,
+        )
+    # Keep shell clearances aligned through wrap/dedup (no second KDTree pass).
+    wrapped, keep = _wrap_dedup_mask(raw_verts, cell, pbc, inv_cell)
+    vertices = wrapped[keep]
+    clearances = raw_clear[keep]
+    if len(vertices) == 0:
+        return empty
+
+    if len(vertices) > _ADAPTIVE_GRID_BIN_PRETHIN:
+        vertices, clearances = _bin_prethin(
+            vertices,
+            -np.abs(clearances - target_c),
+            bin_size=float(_ADAPTIVE_GRID_PRETHIN_BIN),
+            cell=cell,
+            pbc=pbc,
+            values=clearances,
         )
 
-    target_c = shell_target_clearance(min_clearance, max_clearance, median_nn)
     candidates = _annotate_candidates(
         vertices,
         clearances,
@@ -1217,15 +1352,14 @@ def generate_adaptive_grid_sites(
         return empty
 
     h = spacing.initial_spacing
-    h_target = _fine_target_spacing(spacing.characteristic_length)
+    h_target = _fine_target_spacing(spacing.characteristic_length, spacing.max_levels)
+    keep_opposing = should_keep_opposing_normals(pbc, side_policy)
     all_candidates = list(candidates)
     frontier = list(candidates)
-    prev_by_support: dict[
-        frozenset[tuple[int, tuple[int, int, int]]], CandidateSite
-    ] = {_support_key(c.support_indices, c.support_image_shifts): c for c in frontier}
+    prev_by_support = _group_best_by_support(frontier, keep_opposing=keep_opposing)
 
     for _ in range(spacing.max_levels):
-        if not frontier or h <= h_target:
+        if not frontier or h <= h_target + 1e-12:
             break
         frontier_reps = _merge_by_radius(
             frontier,
@@ -1256,7 +1390,7 @@ def generate_adaptive_grid_sites(
             ],
             dtype=float,
         )
-        raw_verts, _ = _parallel_shell_filter(
+        raw_verts, raw_child_clear = _parallel_shell_filter(
             f_verts,
             stencil,
             tree,
@@ -1269,16 +1403,20 @@ def generate_adaptive_grid_sites(
             side_policy=side_policy,
             positions=positions,
             n_jobs=n_jobs,
+            target_clearance=target_c,
         )
-        child_verts = _wrap_dedup(raw_verts, cell, pbc, inv_cell)
-        child_verts, child_clear, _ = _filter_accessible_clearance(
-            child_verts,
-            tree,
-            framework_radii,
-            n_atoms,
-            min_clearance,
-            max_clearance,
-        )
+        if len(raw_verts) > _ADAPTIVE_GRID_BIN_PRETHIN:
+            raw_verts, raw_child_clear = _bin_prethin(
+                raw_verts,
+                -np.abs(raw_child_clear - target_c),
+                bin_size=float(_ADAPTIVE_GRID_PRETHIN_BIN),
+                cell=cell,
+                pbc=pbc,
+                values=raw_child_clear,
+            )
+        wrapped_child, keep_child = _wrap_dedup_mask(raw_verts, cell, pbc, inv_cell)
+        child_verts = wrapped_child[keep_child]
+        child_clear = np.asarray(raw_child_clear, dtype=float)[keep_child]
         if len(child_verts) == 0:
             break
         child_cands = _annotate_candidates(
@@ -1336,6 +1474,24 @@ def generate_adaptive_grid_sites(
             pbc=pbc,
             target_clearance=target_c,
         )
+        if all_candidates:
+            u_arrays = candidates_to_arrays(all_candidates, compute_nn=False)
+            assert u_arrays is not None
+            uv, _, _, _, un = u_arrays
+            keep_u = _exposure_mask(
+                uv,
+                un,
+                tree,
+                framework_radii,
+                n_atoms,
+                cell=cell,
+                pbc=pbc,
+                side_policy=side_policy,
+                positions=positions,
+            )
+            all_candidates = [
+                c for c, k in zip(all_candidates, keep_u, strict=True) if k
+            ]
         all_candidates = _merge_by_radius(
             all_candidates,
             cell=cell,
@@ -1343,13 +1499,22 @@ def generate_adaptive_grid_sites(
             merge_radius=spacing.merge_radius,
         )
 
+        best_children = _best_per_support_key(
+            child_cands, keep_opposing_normals=keep_opposing
+        )
         new_frontier: list[CandidateSite] = []
-        for c in child_cands:
+        for c in best_children:
             key = _support_key(c.support_indices, c.support_image_shifts)
-            old = prev_by_support.get(key)
+            prev_group = prev_by_support.get(key, ())
+            old = next(
+                (p for p in prev_group if not _normals_oppose(p.normal, c.normal)),
+                None,
+            )
             if not _basin_converged(old, c, cell=cell, pbc=pbc):
                 new_frontier.append(c)
-            prev_by_support[key] = c
+        prev_by_support = _group_best_by_support(
+            all_candidates, keep_opposing=keep_opposing
+        )
         frontier = new_frontier
         h = h2
 
@@ -1365,6 +1530,9 @@ def generate_adaptive_grid_sites(
         pbc=pbc,
         merge_radius=spacing.merge_radius,
         target_clearance=target_c,
+        min_clearance=min_clearance,
+        max_clearance=max_clearance,
+        side_policy=side_policy,
     )
     if not clustered:
         return empty

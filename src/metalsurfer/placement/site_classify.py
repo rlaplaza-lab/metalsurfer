@@ -117,21 +117,28 @@ def _periodic_local_normals(
     if len(vertices) == 0:
         return np.empty((0, 3), dtype=float)
     if images is None or image_idx is None:
-        d_knn, _ = local_tree.query(vertices, k=k)
-        d_arr = np.asarray(d_knn, dtype=float)
-        if d_arr.ndim == 1:
-            d_arr = d_arr.reshape(-1, 1)
+        qry = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
+        k_local = min(k, len(np.asarray(local_tree.data)))
+        d_knn, _ = local_tree.query(qry, k=k_local)
+        d_arr = np.asarray(d_knn, dtype=float).reshape(len(qry), -1)
         # The non-periodic k-th neighbour distance upper-bounds the periodic one,
         # so it is a safe image margin.
         margin = float(np.max(d_arr[:, -1])) if d_arr.size else 0.0
+        if len(positions) < k and np.any(pbc):
+            margin = max(
+                margin,
+                float(
+                    np.max(np.linalg.norm(cell[np.asarray(pbc, dtype=bool)], axis=1))
+                ),
+            )
         images = _build_periodic_images(positions, cell, pbc, margin=margin)
         image_tree = KDTree(images)
-        _, idx = image_tree.query(vertices, k=min(k, len(images)))
+        _, idx = image_tree.query(qry, k=min(k, len(images)))
         idx_arr = np.asarray(idx, dtype=int)
     else:
         idx_arr = np.asarray(image_idx, dtype=int)
     if idx_arr.ndim == 1:
-        idx_arr = idx_arr.reshape(-1, 1)
+        idx_arr = idx_arr.reshape(len(vertices), -1)
     # A shared build may have queried a larger k; slice to the requested k.
     if idx_arr.shape[1] > k:
         idx_arr = idx_arr[:, :k]
@@ -169,10 +176,11 @@ def _site_normals_for_material(
         )
     # Nanoparticles (and degenerate/non-periodic frameworks): the plain
     # non-periodic k-nearest centroid is the correct outward estimate.
-    _, norm_idx = local_tree.query(vertices, k=k)
-    norm_idx_arr = np.asarray(norm_idx, dtype=int)
-    if norm_idx_arr.ndim == 1:
-        norm_idx_arr = norm_idx_arr.reshape(-1, 1)
+    k_use = min(k, len(np.asarray(local_tree.data)))
+    _, norm_idx = local_tree.query(
+        np.asarray(vertices, dtype=np.float64).reshape(-1, 3), k=k_use
+    )
+    norm_idx_arr = np.asarray(norm_idx, dtype=int).reshape(n_verts, -1)
     return _compute_local_normals_batch(vertices, positions, norm_idx_arr)
 
 
@@ -199,24 +207,29 @@ def _knn_under_pbc(
 ) -> tuple[np.ndarray, np.ndarray]:
     """``(dists, origin_idx)`` shaped ``(n_query, k_used)``, MIC when *pbc* is on."""
     pts = np.asarray(positions, dtype=float)
-    qry = np.asarray(query, dtype=float).reshape(-1, 3)
+    qry = np.asarray(query, dtype=np.float64).reshape(-1, 3)
     n_query = len(qry)
-    k_use = min(int(k), len(pts))
+    if n_query == 0 or len(pts) == 0:
+        return np.empty((n_query, 0), dtype=float), np.empty((n_query, 0), dtype=int)
+    k_prim = min(int(k), len(pts))
     pbc_arr = np.asarray(pbc, dtype=bool)
     search = pts
     if np.any(pbc_arr) and cell_has_volume(cell):
-        d0, _ = KDTree(pts).query(qry, k=k_use)
-        d0_arr = np.asarray(d0, dtype=float)
-        if d0_arr.ndim == 1:
-            d0_arr = d0_arr.reshape(n_query, -1)
+        d0, _ = KDTree(pts).query(qry, k=k_prim)
+        d0_arr = np.asarray(d0, dtype=float).reshape(n_query, -1)
         margin = float(np.max(d0_arr[:, -1])) + _KD_RADIUS_SEARCH_PADDING
+        if len(pts) < int(k):
+            cell_arr = np.asarray(cell, dtype=float)
+            margin = max(
+                margin,
+                float(np.max(np.linalg.norm(cell_arr[pbc_arr], axis=1)))
+                + _KD_RADIUS_SEARCH_PADDING,
+            )
         search = _build_periodic_images(pts, cell, pbc_arr, margin=margin)
-    dists, idx = KDTree(search).query(qry, k=k_use)
-    dist_arr = np.asarray(dists, dtype=float)
-    idx_arr = np.asarray(idx, dtype=int)
-    if dist_arr.ndim == 1:
-        dist_arr = dist_arr.reshape(n_query, -1)
-        idx_arr = idx_arr.reshape(n_query, -1)
+    k_search = min(int(k), len(search))
+    dists, idx = KDTree(search).query(qry, k=k_search)
+    dist_arr = np.asarray(dists, dtype=float).reshape(n_query, -1)
+    idx_arr = np.asarray(idx, dtype=int).reshape(n_query, -1)
     if len(search) != len(pts):
         idx_arr = idx_arr % len(pts)
     return dist_arr, idx_arr
@@ -250,11 +263,18 @@ def _build_classification_context(
     n_verts = len(vertices)
     vertex_2d = _project_to_slab_plane(vertices, cell) if n_verts else np.empty((0, 2))
 
-    k_class = min(_SITE_CLASSIFICATION_NEIGHBOURS, len(positions))
-    k_norm = min(_NORMAL_K_NEIGHBOURS, len(positions))
-    k_max = max(k_norm, k_class)
-
     use_periodic = n_verts > 0 and bool(np.any(pbc_arr)) and cell_has_volume(cell)
+    k_class = (
+        _SITE_CLASSIFICATION_NEIGHBOURS
+        if use_periodic
+        else min(_SITE_CLASSIFICATION_NEIGHBOURS, len(positions))
+    )
+    k_norm = (
+        _NORMAL_K_NEIGHBOURS
+        if use_periodic
+        else min(_NORMAL_K_NEIGHBOURS, len(positions))
+    )
+    k_max = max(k_norm, k_class)
     # Slab+Delaunay ignores images for normals/classification; skip the build.
     need_periodic_images = use_periodic and not (
         material_type == "slab" and delaunay is not None
@@ -269,22 +289,26 @@ def _build_classification_context(
     idx_img = None
     dists_img = None
     if need_periodic_images:
+        verts_q = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
         primary_tree = KDTree(positions)
-        d0, _ = primary_tree.query(vertices, k=k_max)
-        d0_arr = np.asarray(d0, dtype=float)
-        if d0_arr.ndim == 1:
-            d0_arr = d0_arr.reshape(-1, 1)
+        k_prim = min(k_max, len(positions))
+        d0, _ = primary_tree.query(verts_q, k=k_prim)
+        d0_arr = np.asarray(d0, dtype=float).reshape(n_verts, -1)
         margin = float(np.max(d0_arr[:, -1])) + _KD_RADIUS_SEARCH_PADDING
+        if len(positions) < k_max:
+            cell_arr = np.asarray(cell, dtype=float)
+            margin = max(
+                margin,
+                float(np.max(np.linalg.norm(cell_arr[pbc_arr], axis=1)))
+                + _KD_RADIUS_SEARCH_PADDING,
+            )
         images = _build_periodic_images(positions, cell, pbc_arr, margin=margin)
         image_tree = KDTree(images)
         # Shared query for normals + classifier:
         # so the classifier's slice is a prefix of these results.
-        d_img, idx_raw = image_tree.query(vertices, k=min(k_max, len(images)))
-        idx_img = np.asarray(idx_raw, dtype=int)
-        dists_img = np.asarray(d_img, dtype=float)
-        if idx_img.ndim == 1:
-            idx_img = idx_img.reshape(-1, 1)
-            dists_img = dists_img.reshape(-1, 1)
+        d_img, idx_raw = image_tree.query(verts_q, k=min(k_max, len(images)))
+        idx_img = np.asarray(idx_raw, dtype=int).reshape(n_verts, -1)
+        dists_img = np.asarray(d_img, dtype=float).reshape(n_verts, -1)
 
     normals = _site_normals_for_material(
         vertices,
@@ -305,15 +329,15 @@ def _build_classification_context(
             class_dists = dists_img[:, :k_slice]
             class_idx = idx_img[:, :k_slice] % len(positions)
         else:
-            dists_raw, idx_raw = local_tree.query(vertices, k=k_class)
-            class_dists = np.asarray(dists_raw, dtype=float)
-            class_idx = np.asarray(idx_raw, dtype=int)
             n_tree = len(np.asarray(local_tree.data))
+            k_tree = min(k_class, n_tree)
+            dists_raw, idx_raw = local_tree.query(
+                np.asarray(vertices, dtype=np.float64).reshape(-1, 3), k=k_tree
+            )
+            class_dists = np.asarray(dists_raw, dtype=float).reshape(n_verts, -1)
+            class_idx = np.asarray(idx_raw, dtype=int).reshape(n_verts, -1)
             if n_tree != len(positions):
                 class_idx = class_idx % len(positions)
-        if class_dists.ndim == 1:
-            class_dists = class_dists.reshape(-1, 1)
-            class_idx = class_idx.reshape(-1, 1)
     else:
         class_dists = None
         class_idx = None
@@ -321,7 +345,9 @@ def _build_classification_context(
     char_len: float | None = None
     cand_tree: KDTree | None = None
     if n_verts > 0 and delaunay is not None:
-        top_positions_2d = delaunay.top_positions_2d
+        top_positions_2d = np.asarray(
+            delaunay.top_positions_2d, dtype=np.float64
+        ).reshape(-1, 2)
         if len(top_positions_2d) >= 2:
             _top_tree = KDTree(top_positions_2d)
             _nn_d, _ = _top_tree.query(top_positions_2d, k=2)
@@ -385,7 +411,9 @@ def _classify_delaunay_vertices_batch(
     )
     bridge_cut = _DELAUNAY_BRIDGE_THRESHOLD_FRACTION * char_len
 
-    dists, idxs = cand_tree.query(np.asarray(ctx.vertex_2d, dtype=float), k=1)
+    dists, idxs = cand_tree.query(
+        np.asarray(ctx.vertex_2d, dtype=np.float64).reshape(-1, 2), k=1
+    )
     dists = np.asarray(dists, dtype=float).ravel()
     idxs = np.asarray(idxs, dtype=int).ravel()
 
@@ -599,6 +627,9 @@ def _outward_normals_batch(
     probe_radius: float | None,
     centroid: np.ndarray,
     material_type: str,
+    slab_outward: np.ndarray | None = None,
+    side_policy: str = "positive",
+    has_plugin_normals: bool = False,
 ) -> np.ndarray:
     """Return outward unit normals. Non-finite rows are buried or degenerate."""
     bases = np.asarray(xyz, dtype=float).reshape(-1, 3)
@@ -621,7 +652,7 @@ def _outward_normals_batch(
         )
     idx = np.flatnonzero(valid)
     hats = n_hat[idx]
-    samples = np.empty((len(idx) * 3, 3), dtype=float)
+    samples = np.empty((len(idx) * 3, 3), dtype=np.float64)
     samples[0::3] = bases[idx]
     samples[1::3] = bases[idx] + step * hats
     samples[2::3] = bases[idx] - step * hats
@@ -641,6 +672,17 @@ def _outward_normals_batch(
         if material_type == "porous":
             # COM often lies in a void; keep the plugin / support normal.
             chosen[wall] = hats[wall]
+        elif material_type == "slab" and slab_outward is not None:
+            if side_policy in ("all", "external") and has_plugin_normals:
+                chosen[wall] = hats[wall]
+            else:
+                target_n = np.asarray(slab_outward, dtype=float).reshape(3)
+                if side_policy == "negative":
+                    target_n = -target_n
+                dots = np.einsum("ij,j->i", hats[wall], target_n)
+                wall_hat = hats[wall].copy()
+                wall_hat[dots < 0.0] *= -1.0
+                chosen[wall] = wall_hat
         else:
             # ±step clear equally: orient away from the framework centroid.
             away = bases[idx[wall]] - np.asarray(centroid, dtype=float).reshape(3)
@@ -676,11 +718,13 @@ def _classify_vertices(
     normals: np.ndarray | None = None,
     clearances: np.ndarray | None = None,
     probe_radius: float | None = None,
+    side_policy: str = "positive",
 ) -> list[Site]:
     n = len(vertices)
     hints = list(source_hints) if source_hints is not None else ["voronoi"] * n
-    has_plugin_atoms = atom_indices is not None
-    provided_atoms = list(atom_indices) if has_plugin_atoms else [() for _ in range(n)]
+    provided_atoms: list[tuple[int, ...]] = (
+        list(atom_indices) if atom_indices is not None else [() for _ in range(n)]
+    )
     pbc = np.asarray(ctx.pbc, dtype=bool)
     # Framework atom spacing — not plugin vertex clearances / Voronoi nn_dists.
     # Reuse the top-layer subset when Delaunay supplies it (as topology_slab does).
@@ -739,7 +783,7 @@ def _classify_vertices(
         # Full-framework MIC (plugin nn may be top-layer-only on slabs).
         need_idx = np.asarray(need, dtype=int)
         fw = np.asarray(
-            local_tree.query(np.asarray(vertices, dtype=float)[need_idx], k=1)[0],
+            local_tree.query(np.asarray(vertices, dtype=np.float64)[need_idx], k=1)[0],
             dtype=float,
         ).ravel()
         still_need: list[int] = []
@@ -828,6 +872,11 @@ def _classify_vertices(
     if not prepared_xyz:
         return sites
     centroid = np.mean(np.asarray(positions, dtype=float), axis=0)
+    slab_outward = (
+        _slab_outward_normal(positions, cell)
+        if material_type == "slab" and cell_has_volume(cell) and len(positions) > 0
+        else None
+    )
     outward = _outward_normals_batch(
         np.stack(prepared_xyz),
         np.stack(prepared_normals),
@@ -835,7 +884,13 @@ def _classify_vertices(
         probe_radius=probe_radius,
         centroid=centroid,
         material_type=material_type,
+        slab_outward=slab_outward,
+        side_policy=side_policy,
+        has_plugin_normals=normals is not None,
     )
+    final_rows: list[
+        tuple[int, np.ndarray, np.ndarray, str, tuple[int, ...], tuple[float, ...]]
+    ] = []
     for row, (i, site_type, support, support_idx) in enumerate(prepared_meta):
         xyz = prepared_xyz[row]
         if site_type == "pore" or support_idx is None or support_idx.size == 0:
@@ -869,12 +924,20 @@ def _classify_vertices(
                     xyz, site_type, support_idx, positions, cell, pbc
                 )
                 dists = _support_mic_distances(xyz, positions, support, cell, pbc)
+        final_rows.append((i, xyz, normal, site_type, support, dists))
 
-        nn_distance = float(
-            np.asarray(
-                local_tree.query(xyz.reshape(1, 3), k=1)[0], dtype=float
-            ).ravel()[0]
-        )
+    if not final_rows:
+        return sites
+
+    final_xyz = np.asarray([item[1] for item in final_rows], dtype=np.float64).reshape(
+        -1, 3
+    )
+    nn_all = np.asarray(local_tree.query(final_xyz, k=1)[0], dtype=float).ravel()
+
+    for (i, xyz, normal, site_type, support, dists), nn_val in zip(
+        final_rows, nn_all, strict=True
+    ):
+        nn_distance = float(nn_val)
         if site_type == "pore" and nn_distance <= float(pore_threshold):
             continue
         side = _side_label_from_normal(normal, material_type=material_type, cell=cell)
@@ -891,7 +954,7 @@ def _classify_vertices(
                 env_fingerprint=env_fingerprint,
                 nn_distance=nn_distance,
                 hollow_order=(
-                    len(support) if site_type == "hollow" and support else None
+                    max(3, len(support)) if site_type == "hollow" and support else None
                 ),
                 clearance=clearance,
                 tangent_basis=tangent_basis_from_normal(normal),
@@ -917,6 +980,7 @@ def _build_site_records(
     normals: np.ndarray | None = None,
     clearances: np.ndarray | None = None,
     probe_radius: float | None = None,
+    side_policy: str = "positive",
 ) -> list[Site]:
     pretyped = _candidates_fully_pretyped(
         len(vertices),
@@ -948,4 +1012,5 @@ def _build_site_records(
         normals=normals,
         clearances=clearances,
         probe_radius=probe_radius,
+        side_policy=side_policy,
     )

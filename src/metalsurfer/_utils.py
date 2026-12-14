@@ -5,8 +5,8 @@ from math import isfinite
 
 import numpy as np
 
-# |det| below this → no usable volume (PBC distances disabled). Not the
-# Volume gate for MIC/PBC; surface-prep geometry uses SURFACE_CELL_GEOM_DET_EPS.
+# |det| at or below this → no usable 3D volume (MIC/PBC disabled).
+# Distinct from surface-prep geometry checks, which use SURFACE_CELL_GEOM_DET_EPS.
 CELL_DET_EPS: float = 1e-12
 
 
@@ -75,9 +75,10 @@ def cell_has_volume(cell, *, eps: float = CELL_DET_EPS) -> bool:
         Absolute determinant tolerance.
     """
     arr = np.asarray(cell, dtype=float)
-    if arr.shape != (3, 3):
+    if arr.shape != (3, 3) or not np.all(np.isfinite(arr)):
         return False
-    return abs(float(np.linalg.det(arr))) > eps
+    det = float(np.linalg.det(arr))
+    return bool(isfinite(det) and abs(det) > eps)
 
 
 def union_find_cluster(
