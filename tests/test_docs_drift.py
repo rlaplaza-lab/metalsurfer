@@ -7,7 +7,10 @@ v0.10.0 renamed APIs that must not reappear in user-facing text.
 
 from __future__ import annotations
 
+import ast
+import inspect
 import re
+import textwrap
 import tomllib
 from pathlib import Path
 
@@ -15,6 +18,12 @@ import pytest
 
 import metalsurfer
 from metalsurfer import campaign_schema
+from metalsurfer._numeric_defaults import DEFAULT_BO_ACQUISITION
+from metalsurfer.surface_prep import (
+    create_slab_from_bulk,
+    deposit_adatoms,
+    substitute_alloy,
+)
 
 _ROOT = Path(__file__).resolve().parents[1]
 _API_DIR = _ROOT / "docs" / "api"
@@ -179,6 +188,8 @@ def _drift_scan_paths() -> list[Path]:
     paths.extend((_ROOT / "examples").glob("*.py"))
     paths.extend((_ROOT / "examples").glob("*.yaml"))
     paths.extend((_ROOT / "scripts").rglob("*.py"))
+    for suffix in ("*.yaml", "*.yml"):
+        paths.extend((_ROOT / "scripts").rglob(suffix))
     return [p for p in paths if "__pycache__" not in p.parts]
 
 
@@ -217,3 +228,85 @@ def test_docs_do_not_revive_v010_renamed_apis():
             if runner_slab.search(span):
                 stale.append(f"{rel}: run_* called with slab=")
     assert not stale, "Revived 0.10.0 renamed APIs:\n" + "\n".join(sorted(set(stale)))
+
+
+# ---------------------------------------------------------------------------
+# current-API guards for acquisition defaults and guide snippets
+# ---------------------------------------------------------------------------
+
+_STALE_BO_ACQUISITION = re.compile(r"(?i)\bPI acquisition\b|\bdefault\s+(?:``)?PI\b")
+
+
+@pytest.mark.docs
+def test_docs_do_not_describe_pi_as_default_acquisition():
+    """Guide prose must follow the configured default BO acquisition."""
+    if DEFAULT_BO_ACQUISITION == "pi":
+        return
+    stale: list[str] = []
+    for path in _drift_scan_paths():
+        rel = path.relative_to(_ROOT).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if _STALE_BO_ACQUISITION.search(line):
+                stale.append(f"{rel}:{lineno}: {line.strip()}")
+    assert not stale, "Docs describe PI as the default acquisition:\n" + "\n".join(
+        stale
+    )
+
+
+_CODE_BLOCK = re.compile(
+    r"^\.\. code-block:: python[^\n]*\n((?:[ \t]*\n|[ ]{3,}[^\n]*\n)*)",
+    re.MULTILINE,
+)
+_REQUIRED_HELPER_KWARGS = {
+    name: tuple(
+        param.name
+        for param in inspect.signature(fn).parameters.values()
+        if param.kind is inspect.Parameter.KEYWORD_ONLY
+        and param.default is inspect.Parameter.empty
+    )
+    for name, fn in (
+        ("create_slab_from_bulk", create_slab_from_bulk),
+        ("substitute_alloy", substitute_alloy),
+        ("deposit_adatoms", deposit_adatoms),
+    )
+}
+
+
+def _guide_code_blocks() -> list[tuple[str, int, ast.Module]]:
+    blocks: list[tuple[str, int, ast.Module]] = []
+    for path in sorted((_ROOT / "docs").rglob("*.rst")):
+        if "_build" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        rel = path.relative_to(_ROOT).as_posix()
+        for match in _CODE_BLOCK.finditer(text):
+            lineno = text.count("\n", 0, match.start()) + 2
+            try:
+                tree = ast.parse(textwrap.dedent(match.group(1)))
+            except SyntaxError:
+                continue
+            blocks.append((rel, lineno, tree))
+    return blocks
+
+
+@pytest.mark.docs
+def test_guide_code_blocks_pass_required_helper_kwargs():
+    """Guide snippets must pass required keyword-only prep helper arguments."""
+    stale: list[str] = []
+    for rel, start, tree in _guide_code_blocks():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            required = _REQUIRED_HELPER_KWARGS.get(node.func.id)
+            if not required:
+                continue
+            passed = {kw.arg for kw in node.keywords}
+            if None in passed or any(isinstance(arg, ast.Starred) for arg in node.args):
+                continue
+            missing = [name for name in required if name not in passed]
+            if missing:
+                stale.append(
+                    f"{rel}:{start + node.lineno - 1}: {node.func.id}() "
+                    f"missing {', '.join(missing)}"
+                )
+    assert not stale, "Stale helper calls in docs code blocks:\n" + "\n".join(stale)

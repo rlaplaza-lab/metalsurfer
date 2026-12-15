@@ -355,6 +355,34 @@ def test_shipped_call_keywords_match_signatures() -> None:
     _assert_clean(errors)
 
 
+def test_shipped_calls_have_required_arguments() -> None:
+    errors: list[str] = []
+    signatures = {name: inspect.signature(fn) for name, fn in _TRACKED.items()}
+    for path, tree in _parsed_modules():
+        scope = _Scope(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            target = _call_target(node.func, scope)
+            if target is None:
+                continue
+            if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+                kw.arg is None for kw in node.keywords
+            ):
+                continue
+            kwargs: dict[str, object] = {}
+            for kw in node.keywords:
+                if kw.arg is not None:
+                    kwargs[kw.arg] = object()
+            try:
+                signatures[target].bind(*(object() for _ in node.args), **kwargs)
+            except TypeError as exc:
+                message = str(exc)
+                if "missing a required argument" in message:
+                    errors.append(f"{_rel(path)}:{node.lineno}: {target}() {message}")
+    _assert_clean(errors)
+
+
 def test_shipped_literal_configs_construct() -> None:
     errors: list[str] = []
     for path, tree in _parsed_modules():

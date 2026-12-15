@@ -265,7 +265,7 @@ surrogate. Use :func:`~metalsurfer.run_adsorption_bo`:
 
    config = AdsorptionConfig(
        seed=42,
-       # Defaults: gradient_boost surrogate, PI acquisition, autotuned batch sizes
+       # Defaults: gradient_boost surrogate, EI acquisition (acquisition_xi=0.01), autotuned batch sizes
    )
 
    substrate = prepare_substrate(

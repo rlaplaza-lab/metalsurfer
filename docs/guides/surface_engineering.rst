@@ -98,6 +98,8 @@ Fast structural modification
        bulk_id="mp-33",
        miller_indices=(0, 0, 1),
        results_dir="results_demo",
+       material_type="slab",
+       config=config,
    )
 
    slab = substitute_alloy(
@@ -105,12 +107,14 @@ Fast structural modification
        host_symbol="Ru",
        guest_symbol="Cu",
        guest_fraction=0.25,
+       config=config,
    )
 
    slab = deposit_adatoms(
        slab,
        adatom_symbol="Sn",
        coverage_fraction=0.20,
+       config=config,
    )
 
    substrate = finalize_substrate(slab, config, material_type="slab")
@@ -146,6 +150,8 @@ Energy-ranked variant selection
        bulk_id="mp-33",
        miller_indices=(0, 0, 1),
        results_dir="results_demo",
+       material_type="slab",
+       config=config,
    )
    calculator, _ = setup_single_model(config.model_name, config.device)
 
