@@ -37,34 +37,26 @@ from ._helpers import dissoc_placement_spec
 
 
 def test_dissociative_heights_are_evenly_spaced_contact_to_vdw():
-    """Fragments use the wall interval, not placement_z_range or a hollow offset."""
+    """Fragments use the contact-to-vdW wall interval, not a hollow offset."""
     slab = make_slab()
     h2 = make_h2()
-
-    def _offsets(z_range: tuple[float, float]) -> list[float]:
-        config = AdsorptionConfig(
-            skip_topology_check=True,
-            placement_z_range=z_range,
+    config = AdsorptionConfig(skip_topology_check=True)
+    offsets = []
+    for zf in (0.5, 0.7, 0.9):
+        result, reason = generate_placement_from_spec_with_reason(
+            dissoc_placement_spec(z_fraction=zf),
+            [h2],
+            slab,
+            config,
+            smiles="[H][H]",
+            material_type="slab",
         )
-        out = []
-        for zf in (0.5, 0.7, 0.9):
-            result, reason = generate_placement_from_spec_with_reason(
-                dissoc_placement_spec(z_fraction=zf),
-                [h2],
-                slab,
-                config,
-                smiles="[H][H]",
-                material_type="slab",
-            )
-            assert result is not None, f"dissociative H2 failed at z={zf}: {reason}"
-            out.append(float(result[1].z_offset))
-        return out
+        assert result is not None, f"dissociative H2 failed at z={zf}: {reason}"
+        offsets.append(float(result[1].z_offset))
 
-    offsets = _offsets((1.0, 1.5))
     step = offsets[1] - offsets[0]
     assert step == pytest.approx(offsets[2] - offsets[1], abs=1e-6)
     assert step > 0.3
-    assert _offsets((2.0, 4.0)) == pytest.approx(offsets, abs=1e-6)
 
 
 def test_hollow_site_pairs_found_for_slab():

@@ -12,12 +12,14 @@ All routines use the ASE row-vector cell convention: ``r_cart = r_frac @ cell``,
 with ``cell[0]``/``cell[1]``/``cell[2]`` the lattice vectors a/b/c as rows.
 """
 
+import threading
 from collections.abc import Sequence
 from itertools import product
 
 import numpy as np
 
 from ._numeric_defaults import (
+    AXIS_ALIGNMENT_SWITCH_DOT,
     SLAB_VACUUM_FACE_MARGIN_ANG,
     SURFACE_NORMAL_FALLBACK_NORM_EPS,
 )
@@ -29,6 +31,17 @@ _MIC_DIM_CORRECTIONS_CACHE: dict[int, np.ndarray] = {}
 _UNIT_CUBE_CORNERS: np.ndarray = np.asarray(
     list(product((0.0, 1.0), repeat=3)), dtype=float
 )
+# Bounded cache of Gauss-reduced periodic subspaces:
+# key = (cell_bytes, pbc_tuple) -> (b_red, pinv_b, corr_cart) or None (degenerate).
+_REDUCED_BASIS_MAX_ENTRIES: int = 64
+_REDUCED_BASIS_CACHE: dict[
+    tuple[bytes, tuple[bool, bool, bool]],
+    tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+] = {}
+_REDUCED_BASIS_LOCK = threading.Lock()
+# Allow float32 TorchSim cell round-trip drift (~1e-5) on 60° hexagonal cells.
+_WELL_REDUCED_DOT_RATIO: float = 0.5 + 1e-4
+_GAUSS_REDUCE_MAX_ITERS: int = 32
 
 
 def _mic_corrections_for_dim(dim: int) -> np.ndarray:
@@ -46,8 +59,7 @@ def _reduce_periodic_basis(basis: np.ndarray) -> np.ndarray:
     d = b.shape[0]
     if d <= 1:
         return b
-    for _ in range(32):
-        # Order rows by ascending Euclidean norm.
+    for _ in range(_GAUSS_REDUCE_MAX_ITERS):
         norms_sq = np.einsum("ij,ij->i", b, b)
         order = np.argsort(norms_sq)
         b = b[order]
@@ -68,14 +80,14 @@ def _reduce_periodic_basis(basis: np.ndarray) -> np.ndarray:
 
 
 def _is_well_reduced_3d(cell_arr: np.ndarray) -> bool:
-    """Return True if all 3 rows already satisfy pairwise |b_i·b_j| <= 0.5 ||b_i||^2."""
+    """Return True if all 3 rows satisfy pairwise |b_i·b_j| <= (0.5 + tol)||b_i||^2."""
     norms_sq = np.einsum("ij,ij->i", cell_arr, cell_arr)
     if np.any(norms_sq <= CELL_DET_EPS):
         return False
     for i in range(3):
         for j in range(3):
             if i != j and abs(float(np.dot(cell_arr[i], cell_arr[j]))) > (
-                0.500001 * float(norms_sq[i])
+                _WELL_REDUCED_DOT_RATIO * float(norms_sq[i])
             ):
                 return False
     return True
@@ -90,6 +102,47 @@ def _mic_corrections_for_pbc(pbc_arr: np.ndarray) -> np.ndarray:
     corrections = np.asarray(list(product(*options)), dtype=float)
     _MIC_CORRECTIONS_CACHE[key] = corrections
     return corrections
+
+
+def _cached_reduced_periodic_basis(
+    cell_arr: np.ndarray,
+    pbc_arr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Return cached ``(b_red, pinv_b, corr_cart)`` via closed-form Gram inverse."""
+    pbc_key = (bool(pbc_arr[0]), bool(pbc_arr[1]), bool(pbc_arr[2]))
+    cell_c = np.ascontiguousarray(cell_arr, dtype=np.float64) + 0.0
+    key = (cell_c.tobytes(), pbc_key)
+    with _REDUCED_BASIS_LOCK:
+        if key in _REDUCED_BASIS_CACHE:
+            return _REDUCED_BASIS_CACHE[key]
+
+    periodic_rows = cell_c[np.asarray(pbc_key, dtype=bool)]
+    b_red = _reduce_periodic_basis(periodic_rows)
+    valid_rows = np.einsum("ij,ij->i", b_red, b_red) > CELL_DET_EPS
+    b_red = b_red[valid_rows]
+    d = int(b_red.shape[0])
+    result: tuple[np.ndarray, np.ndarray, np.ndarray] | None
+    if d == 0:
+        result = None
+    elif d == 1:
+        norm_sq = float(np.dot(b_red[0], b_red[0]))
+        pinv_b = (b_red.T / norm_sq).astype(np.float64)
+        result = (b_red, pinv_b, _mic_corrections_for_dim(1) @ b_red)
+    else:
+        gram = b_red @ b_red.T
+        det_g = float(np.linalg.det(gram))
+        diag_prod = float(np.prod(np.diag(gram)))
+        if not np.isfinite(det_g) or det_g <= CELL_DET_EPS * max(diag_prod, 1.0):
+            result = None
+        else:
+            pinv_b = b_red.T @ np.linalg.inv(gram)
+            result = (b_red, pinv_b, _mic_corrections_for_dim(d) @ b_red)
+
+    with _REDUCED_BASIS_LOCK:
+        if len(_REDUCED_BASIS_CACHE) >= _REDUCED_BASIS_MAX_ENTRIES:
+            _REDUCED_BASIS_CACHE.pop(next(iter(_REDUCED_BASIS_CACHE)))
+        _REDUCED_BASIS_CACHE[key] = result
+    return result
 
 
 def project_out_normal(vectors: np.ndarray, n_hat: np.ndarray) -> np.ndarray:
@@ -182,33 +235,6 @@ def wrap_cartesian(
     return frac_to_cart(wrap_fractional(frac, pbc), cell)
 
 
-def minimum_image_fractional_delta(
-    delta_frac: np.ndarray, pbc: np.ndarray, *, copy: bool = True
-) -> np.ndarray:
-    """Apply the minimum-image convention to fractional coordinate differences.
-
-    With ``copy=False`` the folding is done in place and the input buffer is
-    returned. Only pass ``copy=False`` for a freshly allocated, caller-owned
-    array; it exists so large ``n x n x 3`` intermediates are not duplicated.
-
-    Parameters
-    ----------
-    delta_frac
-        Fractional coordinate differences.
-    pbc
-        Boolean periodic-boundary flags for each axis.
-    copy
-        Whether to copy the input before modifying.
-    """
-    delta = np.asarray(delta_frac, dtype=float)
-    if copy:
-        delta = delta.copy()
-    for dim in range(3):
-        if bool(pbc[dim]):
-            delta[..., dim] -= np.floor(delta[..., dim] + 0.5)
-    return delta
-
-
 def minimum_image_cartesian_delta(
     delta: np.ndarray,
     cell: np.ndarray,
@@ -218,11 +244,11 @@ def minimum_image_cartesian_delta(
 ) -> np.ndarray:
     """Return the shortest Cartesian image of *delta* under general PBC.
 
-    Extracts only the periodic lattice vectors, applies Gauss/Lagrange basis
-    reduction in ``R^3``, projects orthogonally onto the periodic subspace
-    (preventing a tilted non-periodic ``c`` vector from polluting in-plane
-    slab fractional coordinates), and searches ``{-1, 0, 1}^d`` around the
-    rounded reduced coordinates.
+    Extracts only the periodic lattice vectors, caches their Gauss/Lagrange
+    basis reduction and closed-form Gram pseudoinverse in ``R^3``, projects
+    orthogonally onto the periodic subspace (preventing a tilted non-periodic
+    ``c`` vector from polluting in-plane slab fractional coordinates), and
+    searches ``{-1, 0, 1}^d`` around the rounded reduced coordinates.
 
     Parameters
     ----------
@@ -245,39 +271,27 @@ def minimum_image_cartesian_delta(
         or not np.all(np.isfinite(cell_arr))
     ):
         return arr.copy()
+    if arr.size == 0:
+        return arr.copy()
 
     single = arr.ndim == 1
     flat = arr.reshape(-1, 3)
 
-    # Fast path for 3D PBC with an already-reduced cell.
-    if bool(np.all(pbc_arr)) and _is_well_reduced_3d(cell_arr):
-        inv = (
-            np.asarray(inv_cell, dtype=float)
-            if inv_cell is not None
-            else np.linalg.inv(cell_arr)
-        )
-        corrections = _mic_corrections_for_pbc(pbc_arr)
-        frac = flat @ inv
-        base = np.rint(frac)
-        shifted_frac = frac[:, None, :] - (base[:, None, :] + corrections[None, :, :])
-        shifts = shifted_frac @ cell_arr
+    # Fast path for 3D PBC with an already-reduced cell when inv_cell is given.
+    if inv_cell is not None and bool(np.all(pbc_arr)) and _is_well_reduced_3d(cell_arr):
+        inv = np.asarray(inv_cell, dtype=float)
+        corr_cart = _mic_corrections_for_pbc(pbc_arr) @ cell_arr
+        rem_cart = flat - np.rint(flat @ inv) @ cell_arr
+        shifts = rem_cart[:, None, :] - corr_cart[None, :, :]
     else:
-        periodic_rows = cell_arr[pbc_arr]
-        b_red = _reduce_periodic_basis(periodic_rows)
-        valid_rows = np.einsum("ij,ij->i", b_red, b_red) > CELL_DET_EPS
-        b_red = b_red[valid_rows]
-        if b_red.shape[0] == 0:
+        basis_entry = _cached_reduced_periodic_basis(cell_arr, pbc_arr)
+        if basis_entry is None:
             return arr.copy()
-        pinv_b = np.linalg.pinv(b_red)
-        if b_red.shape[0] > 1 and np.linalg.matrix_rank(b_red) < b_red.shape[0]:
-            return arr.copy()
-        frac_red = flat @ pinv_b
-        base_red = np.rint(frac_red)
-        corrections_d = _mic_corrections_for_dim(int(b_red.shape[0]))
-        lattice_shifts = (base_red[:, None, :] + corrections_d[None, :, :]) @ b_red
-        shifts = flat[:, None, :] - lattice_shifts
+        b_red, pinv_b, corr_cart = basis_entry
+        rem_cart = flat - np.rint(flat @ pinv_b) @ b_red
+        shifts = rem_cart[:, None, :] - corr_cart[None, :, :]
 
-    norms_sq = np.einsum("...i,...i->...", shifts, shifts)
+    norms_sq = np.einsum("ijk,ijk->ij", shifts, shifts)
     best = np.argmin(norms_sq, axis=1)
     out = shifts[np.arange(shifts.shape[0]), best]
 
@@ -334,7 +348,7 @@ def _slab_ortho_basis(cell: np.ndarray) -> np.ndarray:
     norm_b_perp = float(np.linalg.norm(b_perp))
     if norm_b_perp < SURFACE_NORMAL_FALLBACK_NORM_EPS:
         trial = np.array([0.0, 0.0, 1.0])
-        if abs(np.dot(trial, e1)) > 0.9:
+        if abs(np.dot(trial, e1)) > AXIS_ALIGNMENT_SWITCH_DOT:
             trial = np.array([0.0, 1.0, 0.0])
         b_perp = trial - np.dot(trial, e1) * e1
         norm_b_perp = float(np.linalg.norm(b_perp))

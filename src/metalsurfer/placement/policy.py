@@ -5,7 +5,7 @@ import logging
 import math
 import random
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 from .._logging import warn_once
@@ -17,6 +17,7 @@ from ._constants import (
     _EARLY_CAP_WORKING_SET_MULTIPLIER,
     _GRID_AXIS_KEY_DECIMALS,
     _GRID_BUILD_CAP,
+    _MAX_MATERIALIZED_SPECS_CAP,
     _PLACEMENT_GRID_COUNT_SEED,
     _POLICY_BRANCH_SEED_STEP,
     _POLICY_PRIOR_TILT_WEIGHT_PER_DEG,
@@ -77,9 +78,10 @@ def _working_set_flat_indices(n_total: int, cap: int, rng: random.Random) -> lis
 
 def _working_set_cap(n_desired: int, n_total: int | None = None) -> int:
     """Seeded working-set size, optionally clamped to the legal product."""
+    desired = min(max(0, int(n_desired)), _MAX_MATERIALIZED_SPECS_CAP)
     cap = min(
         _GRID_BUILD_CAP,
-        int(n_desired) * _EARLY_CAP_WORKING_SET_MULTIPLIER,
+        desired * _EARLY_CAP_WORKING_SET_MULTIPLIER,
     )
     if n_total is None:
         return cap
@@ -134,7 +136,10 @@ def _spread_pair_orientation_flats(
 ) -> list[int]:
     """One seeded orientation per pair, bins alternating, until *cap* fills."""
     pair_order = _drain_round_robin(_bin_pair_queues(n_pairs, pair_bins, rng))
-    leads_left = {pair: list(range(int(leading_size))) for pair in pair_order}
+    n_lead = int(leading_size)
+    if not pair_order or n_lead <= 0 or cap <= 0:
+        return []
+    leads_left = {pair: list(range(n_lead)) for pair in pair_order}
     for queue in leads_left.values():
         rng.shuffle(queue)
     flats: list[int] = []
@@ -405,29 +410,27 @@ def _working_set_pair_round_robin(
                 return flats
         lead += 1
 
-    pending: list[deque[tuple[int, int]]] = []
-    for count in counts_order:
-        for site_type in sorted(by_count[count]):
-            for _clearance, pairs in by_count[count][site_type]:
-                left = deque(
-                    (int(pair), int(orient))
-                    for orient in range(n_lead)
-                    for pair in pairs
-                    if (int(pair), int(orient)) not in emitted
-                )
-                if left:
-                    pending.append(left)
-    while len(flats) < cap and pending:
-        progressed = False
-        for waiting in pending:
-            if not waiting:
-                continue
-            pair, orient = waiting.popleft()
-            progressed = True
-            if not _emit(pair, orient):
-                return flats
-        if not progressed:
-            break
+    def _bundle_unemitted(pairs: Sequence[int]) -> Iterator[tuple[int, int]]:
+        for orient in range(n_lead):
+            for pair in pairs:
+                item = (int(pair), int(orient))
+                if item not in emitted:
+                    yield item
+
+    streams: deque[Iterator[tuple[int, int]]] = deque(
+        _bundle_unemitted(pairs)
+        for count in counts_order
+        for site_type in sorted(by_count[count])
+        for _clearance, pairs in by_count[count][site_type]
+    )
+    while len(flats) < cap and streams:
+        stream = streams.popleft()
+        nxt = next(stream, None)
+        if nxt is None:
+            continue
+        if not _emit(nxt[0], nxt[1]):
+            return flats
+        streams.append(stream)
     return flats
 
 
@@ -740,14 +743,26 @@ def _boltzmann_weights(
         return None
 
     finite = [(i, float(e)) for i, e in enumerate(energies) if math.isfinite(e)]
-    if len(finite) < 2:
+    if len(energies) < 2 or not finite:
         return None
+    has_non_finite = len(finite) < len(energies)
+    if len(finite) == 1:
+        if not has_non_finite:
+            return None
+        weights = [0.0] * len(energies)
+        weights[finite[0][0]] = 1.0
+        return weights
 
     finite_values = [e for _i, e in finite]
     e_min = min(finite_values)
     if max(finite_values) - e_min <= 0.0:
-        # Degenerate (all equal, e.g. unscored conformers): uniform is exact.
-        return None
+        if not has_non_finite:
+            # Degenerate (all equal, e.g. unscored conformers): uniform is exact.
+            return None
+        weights = [0.0] * len(energies)
+        for i, _e in finite:
+            weights[i] = 1.0
+        return weights
 
     kt = K_B_EV_PER_K * temperature
     weights = [0.0] * len(energies)
@@ -991,27 +1006,30 @@ def _round_robin_height_order(
     ranks: list[int],
     *,
     z_fraction_target: float,
-    site_index_weight: float,
+    round_robin_sites: bool,
     site_rank: Mapping[int, int],
-    diversify_axes: bool = False,
     cycle_conformer: bool = True,
     type_phase: int = 0,
 ) -> list[PlacementSpec]:
     """Order *bucket* so successive draws cycle ``z_fraction`` shells.
 
-    Within one shell, milder tilts still come first. When *site_index_weight*
-    is set, each shell also round-robins sites in span order before the next
-    shell. When *diversify_axes* is set, each shell round-robins site, then
-    azimuth, then conformer from a phased diagonal instead of the tilt-only
-    prior.
+    Within one shell, milder tilts come first. When *round_robin_sites* is
+    True (porous void draws), shells open from *z_fraction_target* outward and
+    round-robin sites in span order; otherwise each shell uses a phased
+    pose-axis round-robin across site, azimuth, and conformer.
     """
     by_z: dict[float, list[tuple[PlacementSpec, float]]] = defaultdict(list)
     for spec, rank in zip(bucket, ranks, strict=True):
         by_z[_grid_axis_key(spec.z_fraction)].append((spec, float(rank)))
+    z_keys = (
+        sorted(by_z, key=lambda z: (abs(z - float(z_fraction_target)), z))
+        if round_robin_sites
+        else sorted(by_z)
+    )
     columns: list[deque[PlacementSpec]] = []
-    for phase, z_key in enumerate(sorted(by_z)):
+    for phase, z_key in enumerate(z_keys):
         items = by_z[z_key]
-        if site_index_weight > 0.0:
+        if round_robin_sites:
             by_site: dict[int, list[tuple[PlacementSpec, float]]] = defaultdict(list)
             for spec_i, rank_f in items:
                 by_site[int(spec_i.site_index)].append((spec_i, rank_f))
@@ -1029,7 +1047,7 @@ def _round_robin_height_order(
                 )
                 site_queues.append(deque(spec_i for spec_i, _ in ordered))
             columns.append(deque(_drain_round_robin(site_queues)))
-        elif diversify_axes:
+        else:
             columns.append(
                 deque(
                     _diverse_shell_order(
@@ -1041,16 +1059,6 @@ def _round_robin_height_order(
                     )
                 )
             )
-        else:
-            ordered = sorted(
-                items,
-                key=lambda item: _spec_prior_key(
-                    item[0],
-                    item[1],
-                    z_fraction_target=z_fraction_target,
-                ),
-            )
-            columns.append(deque(spec for spec, _ in ordered))
     return _drain_round_robin(columns)
 
 
@@ -1071,7 +1079,7 @@ def _stratified_sample(
     *,
     preferred_site_types: tuple[str, ...] = (),
     z_fraction_target: float = _POLICY_PRIOR_Z_FRACTION_TARGET,
-    site_index_weight: float = 0.0,
+    round_robin_sites: bool = False,
     conformer_weights: list[float] | None = None,
     site_order: Sequence[int] | None = None,
     site_bin_for_index: Callable[[int], str] | None = None,
@@ -1086,7 +1094,7 @@ def _stratified_sample(
     first inside one shell, with a seeded tie-break so draws remain
     deterministic. When *preferred_site_types* is set (pores), those buckets
     are drawn first each round-robin pass. Occupancy counts are not preferred.
-    When *site_index_weight* > 0, each shell
+    When *round_robin_sites* is True, each shell
     round-robins *site_order* (numeric id if omitted). Otherwise each shell
     round-robins site, azimuth, and conformer from a phased diagonal. When
     *conformer_weights* is set, each bucket is additionally interleaved across
@@ -1129,9 +1137,8 @@ def _stratified_sample(
             bucket,
             ranks,
             z_fraction_target=z_fraction_target,
-            site_index_weight=site_index_weight,
+            round_robin_sites=round_robin_sites,
             site_rank=site_rank,
-            diversify_axes=site_index_weight <= 0.0,
             cycle_conformer=weights is None,
             type_phase=type_phase,
         )
@@ -1178,7 +1185,7 @@ def build_batch_placement_specs(
     seed: int = _PLACEMENT_GRID_COUNT_SEED,
     preferred_site_types: tuple[str, ...] = (),
     z_fraction_target: float = _POLICY_PRIOR_Z_FRACTION_TARGET,
-    site_index_weight: float = 0.0,
+    round_robin_sites: bool = False,
     conformer_energies: list[float] | None = None,
     conformer_weighting: str = "uniform",
     boltzmann_temperature: float = DEFAULT_BOLTZMANN_TEMPERATURE_K,
@@ -1199,6 +1206,9 @@ def build_batch_placement_specs(
     energies cannot support weighting. The dissociative branch pins
     ``conformer_index=0``, so it is never weighted.
     """
+    n_desired = min(max(0, int(n_desired)), _MAX_MATERIALIZED_SPECS_CAP)
+    if n_desired <= 0:
+        return []
     normalized_sites = site_indices if site_indices else [-1]
     conformer_weights = (
         None
@@ -1264,7 +1274,7 @@ def build_batch_placement_specs(
             sub_seed,
             preferred_site_types=preferred_site_types,
             z_fraction_target=z_fraction_target,
-            site_index_weight=site_index_weight,
+            round_robin_sites=round_robin_sites,
             conformer_weights=conformer_weights,
             site_order=site_order,
             site_bin_for_index=site_bin_for_index,

@@ -11,6 +11,7 @@ from ase import Atoms
 
 from .._geom_pbc import minimum_image_cartesian_delta
 from .._utils import cell_has_volume
+from ._cache_key import BoundedFifoCache
 from ._constants import (
     _BINDER_ALIGNMENT_TARGET_DOT,
     _BINDER_VECTOR_MIN_NORM,
@@ -73,6 +74,8 @@ class _SlabDistanceScratch:
     slab_cov_r: np.ndarray | None = None
     slab_vdw_r: np.ndarray | None = None
     pre_ads_pos: np.ndarray | None = None
+    pre_ads_atoms: Atoms | None = None
+    pre_ads_cov_r: np.ndarray | None = None
 
 
 def normalize_quaternion(quat: np.ndarray) -> np.ndarray:
@@ -368,6 +371,12 @@ def _type_groups(
     return groups
 
 
+_SHELL_GRAPH_CACHE_MAX_ENTRIES = 16
+_SHELL_GRAPH_CACHE: BoundedFifoCache[
+    tuple[dict[int, frozenset[int]], dict[int, float]]
+] = BoundedFifoCache(_SHELL_GRAPH_CACHE_MAX_ENTRIES)
+
+
 def _nearest_shell_graph(
     positions: Mapping[int, np.ndarray],
     cell: np.ndarray,
@@ -380,10 +389,36 @@ def _nearest_shell_graph(
     hollow, atop, or bridge lattice shell rather than the next mesh point.
     """
     ids = [int(sid) for sid in positions]
+    cell_arr = np.ascontiguousarray(np.asarray(cell, dtype=float), dtype="<f8")
+    pbc_list = [bool(flag) for flag in pbc]
+    coords_all = (
+        np.ascontiguousarray(
+            np.asarray([positions[sid] for sid in ids], dtype=float).reshape(
+                len(ids), 3
+            ),
+            dtype="<f8",
+        )
+        if ids
+        else np.empty((0, 3), dtype="<f8")
+    )
+    types_key = (
+        None
+        if site_types is None
+        else tuple(str(site_types.get(sid, "none")) for sid in ids)
+    )
+    cache_key = (
+        tuple(ids),
+        coords_all.tobytes(),
+        cell_arr.tobytes(),
+        tuple(pbc_list),
+        types_key,
+    )
+    cached = _SHELL_GRAPH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     adjacent: dict[int, set[int]] = {sid: set() for sid in ids}
     spacing: dict[int, float] = {}
-    cell_arr = np.asarray(cell, dtype=float)
-    pbc_list = [bool(flag) for flag in pbc]
     for group in _type_groups(ids, site_types).values():
         m = len(group)
         if m < 2:
@@ -409,9 +444,12 @@ def _nearest_shell_graph(
             b = group[int(c)]
             adjacent[a].add(b)
             adjacent[b].add(a)
-    return (
-        {sid: frozenset(neigh) for sid, neigh in adjacent.items()},
-        spacing,
+    return _SHELL_GRAPH_CACHE.store(
+        cache_key,
+        (
+            {sid: frozenset(neigh) for sid, neigh in adjacent.items()},
+            spacing,
+        ),
     )
 
 
@@ -434,13 +472,14 @@ def occupied_neighbor_counts(
     the floor; they are not added into the count.
     """
     adjacent, spacing = _nearest_shell_graph(positions, cell, pbc, site_types)
+    counts: dict[int, int] = dict.fromkeys(adjacent, 0)
     occupied_ids = {int(site) for site in occupied if int(site) in adjacent}
     limit = max(int(max_distance), 0)
-    counts: dict[int, int] = {}
-    for origin, neighbors in adjacent.items():
-        seen = {origin}
-        frontier = [node for node in neighbors if node not in seen]
-        found = 0
+    if not occupied_ids or limit == 0:
+        return counts
+    for occ in occupied_ids:
+        seen = {occ}
+        frontier = [node for node in adjacent[occ] if node not in seen]
         for _depth in range(limit):
             if not frontier:
                 break
@@ -449,12 +488,10 @@ def occupied_neighbor_counts(
                 if node in seen:
                     continue
                 seen.add(node)
-                if node in occupied_ids:
-                    found += 1
+                counts[node] += 1
                 nxt.extend(other for other in adjacent[node] if other not in seen)
             frontier = nxt
-        counts[origin] = found
-    if site_types is None or not occupied_ids:
+    if site_types is None:
         return counts
     candidates = [
         origin
@@ -598,14 +635,14 @@ def _binding_atom_candidates(
     When *exclusive* is True, only *marked_indices* are returned (used when
     the SMILES carries ``:1`` / ``:2`` / … tags so EN-down sampling focuses
     on those experimentally designated contact atoms). Otherwise the result
-    is the union of electronegative elements (O, N, S, halogens) and
+    is the union of electronegative elements (O, N, P, S, halogens) and
     *marked_indices*, in ascending index order.
     """
     n = len(symbols)
     extra = {int(i) for i in marked_indices if 0 <= int(i) < n}
     if exclusive:
         return sorted(extra)
-    binders = {"O", "N", "S", "F", "Cl", "Br", "I"}
+    binders = {"O", "N", "P", "S", "F", "Cl", "Br", "I"}
     return sorted({i for i, s in enumerate(symbols) if s in binders} | extra)
 
 
@@ -685,8 +722,12 @@ def _flat_orientation_from_principal_axis(
     pos = np.asarray(ads_pos, dtype=float).copy()
     com = np.mean(pos, axis=0)
     pos -= com
-    normal = np.asarray(normal, dtype=float) / (
-        np.linalg.norm(normal) + _VECTOR_NORM_EPS
+    normal_arr = np.asarray(normal, dtype=float)
+    nrm = float(np.linalg.norm(normal_arr))
+    normal = (
+        normal_arr / nrm
+        if nrm > _VECTOR_NORM_EPS
+        else np.array([0.0, 0.0, 1.0], dtype=float)
     )
 
     _, eigenvecs = _compute_inertia_tensor(pos)
@@ -728,8 +769,12 @@ def _surface_aligned_rotation(
     pos = np.asarray(ads_pos, dtype=float).copy()
     com = np.mean(pos, axis=0)
     pos -= com
-    normal = np.asarray(normal, dtype=float) / (
-        np.linalg.norm(normal) + _VECTOR_NORM_EPS
+    normal_arr = np.asarray(normal, dtype=float)
+    nrm = float(np.linalg.norm(normal_arr))
+    normal = (
+        normal_arr / nrm
+        if nrm > _VECTOR_NORM_EPS
+        else np.array([0.0, 0.0, 1.0], dtype=float)
     )
 
     R_total = np.eye(3)
@@ -894,12 +939,12 @@ def _principal_axis_rotation(
             _, principal_axes = _compute_inertia_tensor(pos)
             com = np.mean(pos, axis=0)
 
-    # Rotation sweep, fully vectorized: build the (3 * steps, 3, 3) rotation
-    # stack (ax-major / step-minor so the first-max tie-break matches the old
-    # sequential scan), apply every rotation in one einsum, and score by
-    # clearance along the surface normal.
+    # 1D harmonic sweep along *normal*: for each principal axis u and angle θ,
+    # (R(u, θ) x_j) · n = (u·n)(u·x_j) + cosθ [x_j·n - (u·n)(u·x_j)] + sinθ [(n×u)·x_j].
     n_steps = int(_PRINCIPAL_AXIS_ROTATION_STEPS)
     angles_deg = np.arange(n_steps) * float(_PRINCIPAL_AXIS_ROTATION_STEP_DEG)
+    theta = np.radians(angles_deg)
+    c, s = np.cos(theta), np.sin(theta)
 
     rot_axes = np.empty((3, 3), dtype=float)
     for ax_idx in range(3):
@@ -908,31 +953,25 @@ def _principal_axis_rotation(
             axis = -axis
         rot_axes[ax_idx] = axis
 
-    ax_flat = np.repeat(rot_axes, n_steps, axis=0)
-    theta = np.radians(np.tile(angles_deg, 3))
-    c, s = np.cos(theta), np.sin(theta)
-    K = np.zeros((len(theta), 3, 3), dtype=float)
-    K[:, 0, 1] = -ax_flat[:, 2]
-    K[:, 0, 2] = ax_flat[:, 1]
-    K[:, 1, 0] = ax_flat[:, 2]
-    K[:, 1, 2] = -ax_flat[:, 0]
-    K[:, 2, 0] = -ax_flat[:, 1]
-    K[:, 2, 1] = ax_flat[:, 0]
-    R_stack = (
-        np.eye(3, dtype=float)[None, :, :]
-        + s[:, None, None] * K
-        + (1.0 - c)[:, None, None] * (K @ K)
-    )
-
     centered = pos - com
-    tests = np.einsum("kij,nj->kni", R_stack, centered) + com
-    scores = (tests @ normal).min(axis=1)
+    u_dot_n = rot_axes @ normal
+    x_dot_n = centered @ normal
+    u_dot_x = rot_axes @ centered.T
+    const_term = u_dot_n[:, None] * u_dot_x
+    cos_coeff = x_dot_n[None, :] - const_term
+    sin_coeff = np.cross(normal, rot_axes) @ centered.T
+    proj = (
+        const_term[:, None, :]
+        + c[None, :, None] * cos_coeff[:, None, :]
+        + s[None, :, None] * sin_coeff[:, None, :]
+    )
+    scores = (proj.min(axis=2) + float(np.dot(com, normal))).ravel()
     best_k = int(np.argmax(scores))
-    best_score = float(scores[best_k])
-    best_positions = tests[best_k]
-    best_R = R_stack[best_k] @ R_total
-
-    # re-centre at origin so caller controls the final offset
+    best_ax, best_step = divmod(best_k, n_steps)
+    R_win = _rotation_around_axis(rot_axes[best_ax], float(angles_deg[best_step]))
+    best_positions = (R_win @ centered.T).T
+    best_score = float(((best_positions + com) @ normal).min())
+    best_R = R_win @ R_total
     best_positions = best_positions - np.mean(best_positions, axis=0)
 
     return best_positions, best_score, best_R

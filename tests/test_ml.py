@@ -41,8 +41,8 @@ from metalsurfer.models import PlacementDescriptor, PlacementSpec, ScreeningResu
 from tests.factories import make_placement_record, make_random_placement_records
 
 
-def test_schema_version_is_3_2():
-    assert SCHEMA_VERSION == "3.2"
+def test_schema_version_is_4_0():
+    assert SCHEMA_VERSION == "4.0"
 
 
 def test_ml_package_exports_expanded_surface():
@@ -74,7 +74,7 @@ def test_computation_context_defaults_match_numeric_defaults():
         ctx.planar_z_variance_threshold
         == numeric_defaults.DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD
     )
-    assert ctx.stage2_steps == numeric_defaults.DEFAULT_STAGE2_STEPS
+    assert ctx.relaxation_steps == numeric_defaults.DEFAULT_RELAXATION_STEPS
     assert ctx.top_layer_tolerance == numeric_defaults.DEFAULT_TOP_LAYER_TOLERANCE
     lean_ctx_row = config_to_context_row(AdsorptionConfig(), material_type="slab")
     assert lean_ctx_row["context_hash"] == ctx.settings_hash()
@@ -92,7 +92,7 @@ class TestComputationContext:
 
     def test_default_settings_hash_pinned(self):
         assert (
-            ComputationContext(material_type="slab").settings_hash() == "80193d9cd8af"
+            ComputationContext(material_type="slab").settings_hash() == "7c2af4b8e84a"
         )
 
     def test_from_config(self):
@@ -140,15 +140,13 @@ class TestComputationContext:
         d = ctx.to_dict()
         assert d["fmax"] == 0.02
         assert d["seed"] == 99
-        assert isinstance(d["placement_z_range"], list)
+        assert d["relaxation_steps"] == 200
 
     def test_nondefault_rich_csv_context_roundtrip(self):
         ctx = ComputationContext(
             model_name="other",
             fmax=0.02,
-            stage1_steps=7,
-            placement_z_range=(0.4, 1.1),
-            placement_z_scale_by_covalent_radius=False,
+            relaxation_steps=7,
             material_type="slab",
         )
         r = make_placement_record(0)
@@ -158,9 +156,7 @@ class TestComputationContext:
         assert r2.context.settings_hash() == ctx.settings_hash()
         assert r2.context.model_name == "other"
         assert r2.context.fmax == 0.02
-        assert r2.context.stage1_steps == 7
-        assert r2.context.placement_z_range == (0.4, 1.1)
-        assert r2.context.placement_z_scale_by_covalent_radius is False
+        assert r2.context.relaxation_steps == 7
 
 
 class TestPlacementRecord:
@@ -266,12 +262,9 @@ class TestPlacementRecord:
             model_name="m",
             task_name="oc20",
             fmax=0.02,
-            stage1_steps=12,
-            stage2_steps=34,
+            relaxation_steps=46,
             device="cpu",
             seed=9,
-            placement_z_range=(1.8, 2.9),
-            placement_z_scale_by_covalent_radius=False,
             min_initial_distance=1.2,
             min_contact_ratio=0.7,
             top_layer_tolerance=0.4,
@@ -279,8 +272,7 @@ class TestPlacementRecord:
         )
         r2 = PlacementRecord.from_flat_dict(r.to_flat_dict(include_provenance=True))
         assert r2.context.device == "cpu"
-        assert r2.context.placement_z_range == (1.8, 2.9)
-        assert r2.context.placement_z_scale_by_covalent_radius is False
+        assert r2.context.relaxation_steps == 46
         assert r2.context.model_name == "m"
         assert r2.context.task_name == "oc20"
 
@@ -776,20 +768,17 @@ def test_from_flat_dict_rejects_incomplete_ctx_columns():
         PlacementRecord.from_flat_dict(flat)
 
 
-def test_from_flat_dict_rejects_malformed_ctx_float_pair():
+def test_from_flat_dict_rejects_malformed_ctx_int_and_bool():
     r = make_placement_record(0)
     flat = r.to_flat_dict(include_provenance=True)
-    flat["ctx_placement_z_range"] = "not-a-pair"
-    with pytest.raises(ValueError, match="malformed float pair"):
+    flat["ctx_relaxation_steps"] = "not-an-int"
+    with pytest.raises(ValueError, match="invalid integer"):
         PlacementRecord.from_flat_dict(flat)
 
-
-def test_from_flat_dict_rejects_malformed_ctx_bool():
-    r = make_placement_record(0)
-    flat = r.to_flat_dict(include_provenance=True)
-    flat["ctx_placement_z_scale_by_covalent_radius"] = "maybe"
+    bad_bool = r.to_flat_dict(include_provenance=True)
+    bad_bool["initial_face_flip"] = "maybe"
     with pytest.raises(ValueError, match="unrecognised boolean"):
-        PlacementRecord.from_flat_dict(flat)
+        PlacementRecord.from_flat_dict(bad_bool)
 
 
 def test_record_hash_invariant_across_negative_zero_and_near_zero_quat_w():

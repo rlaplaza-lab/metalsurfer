@@ -8,6 +8,7 @@ from numbers import Real
 from typing import Any, Literal, cast, get_args
 
 from ._numeric_defaults import (
+    ACQUISITION_XI_DEFAULT,
     ADAPTIVE_GRID_DEFAULT_REFINE_LEVELS,
     ADAPTIVE_GRID_DEFAULT_SPACING,
     ADAPTIVE_GRID_NMS_FRAMEWORK_SCALE,
@@ -15,29 +16,45 @@ from ._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
     BO_TRANSFER_MAE_TOLERANCE_DEFAULT,
     BO_TRANSFER_MIN_SIMILARITY_DEFAULT,
+    BO_TRANSFER_PROXIMITY_FLOOR_DEFAULT,
     BO_TRANSFER_RECENCY_LENGTHSCALE_DEFAULT,
     BO_TRANSFER_TRUST_PATIENCE_DEFAULT,
     BO_TRANSFER_WEIGHT_CAP_DEFAULT,
     CONTACT_COVALENT_SCALE_DEFAULT,
     CONTACT_MAX_CLOSEST_APPROACH_ANGSTROM,
+    DEFAULT_BO_ACQUISITION,
+    DEFAULT_BO_MIN_STEP_OBSERVATIONS,
+    DEFAULT_BO_N_ESTIMATORS,
+    DEFAULT_BO_PROXIMITY_LENGTHSCALE,
     DEFAULT_BO_SIMILARITY_LENGTHSCALE,
+    DEFAULT_BO_TOTAL_BATCHES,
     DEFAULT_BOLTZMANN_TEMPERATURE_K,
+    DEFAULT_CONNECTIVITY_MULTIPLIER,
     DEFAULT_DEVICE,
     DEFAULT_DISPERSION,
+    DEFAULT_FLAT_AROMATIC_PARALLEL_FRACTION,
     DEFAULT_FMAX,
+    DEFAULT_MAX_ADSORPTION_ENERGY_EV,
+    DEFAULT_MIN_INTERATOMIC_DISTANCE_ANG,
     DEFAULT_MODEL_NAME,
     DEFAULT_N_JOBS,
-    DEFAULT_PLACEMENT_Z_RANGE,
+    DEFAULT_NUM_CONFORMERS,
+    DEFAULT_PLACEMENT_RETRY_OVERSAMPLE_MAX,
+    DEFAULT_PLACEMENT_XY_RANGE,
     DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD,
+    DEFAULT_REFERENCE_OPTIMIZATION_STEPS,
+    DEFAULT_RELAXATION_STEPS,
     DEFAULT_SEED,
     DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
-    DEFAULT_STAGE1_STEPS,
-    DEFAULT_STAGE2_STEPS,
+    DEFAULT_SLAB_RELAXATION_STEPS,
+    DEFAULT_STEPS_BETWEEN_SWAPS,
     DEFAULT_SYMMETRY_TOLERANCE,
     DEFAULT_TASK_NAME,
     DEFAULT_TOP_LAYER_TOLERANCE,
     DEFAULT_TRANSFER_EXPLORATION_FRACTION,
     DEFAULT_UCB_KAPPA,
+    DEFAULT_VACUUM_BOX_SIZE_ANG,
+    DEFAULT_VDW_OVERLAP_SCALE,
     ENERGY_DEDUP_THRESHOLD_DEFAULT_EV,
     MIN_ADSORBATE_SEPARATION_DEFAULT_ANGSTROM,
     MIN_CONTACT_RATIO_DEFAULT,
@@ -141,15 +158,15 @@ class BOTransferConfig:
 
     enabled: bool = True
     mode: BOTransferMode = "weighted"
-    min_step_observations: int = 5
+    min_step_observations: int = DEFAULT_BO_MIN_STEP_OBSERVATIONS
     weight_cap: float = BO_TRANSFER_WEIGHT_CAP_DEFAULT
     similarity_lengthscale: float = DEFAULT_BO_SIMILARITY_LENGTHSCALE
     min_similarity: float = BO_TRANSFER_MIN_SIMILARITY_DEFAULT
     trust_patience: int = BO_TRANSFER_TRUST_PATIENCE_DEFAULT
     mae_tolerance: float = BO_TRANSFER_MAE_TOLERANCE_DEFAULT
     exploration_fraction: float = DEFAULT_TRANSFER_EXPLORATION_FRACTION
-    proximity_lengthscale: float = 1.0
-    proximity_floor: float = 0.0
+    proximity_lengthscale: float = DEFAULT_BO_PROXIMITY_LENGTHSCALE
+    proximity_floor: float = BO_TRANSFER_PROXIMITY_FLOOR_DEFAULT
     prior_step_window: int | None = 2
     recency_lengthscale: float = BO_TRANSFER_RECENCY_LENGTHSCALE_DEFAULT
 
@@ -161,11 +178,12 @@ class BOConfig:
     initial_random: int | None = None
     initial_sampling: BOInitialSampling = "spread_xyz"
     batch_size: int | None = None
-    total_batches: int = 18
+    total_batches: int = DEFAULT_BO_TOTAL_BATCHES
     ucb_kappa: float = DEFAULT_UCB_KAPPA
-    acquisition: BOAcquisition = "pi"
+    acquisition: BOAcquisition = DEFAULT_BO_ACQUISITION
+    acquisition_xi: float = ACQUISITION_XI_DEFAULT
     surrogate: BOSurrogate = "gradient_boost"
-    n_estimators: int = 100
+    n_estimators: int = DEFAULT_BO_N_ESTIMATORS
     candidate_pool_size: int | None = None
     include_failure_negatives: bool = True
     failure_penalty_default: float = 10.0
@@ -204,6 +222,22 @@ _REMOVED_CONFIG_KEYS: dict[str, tuple[str, str]] = {
     "saturation_autobatcher_reuse_growth_fraction": (
         "0.12.0",
         "TorchSim 0.7 memory scalers no longer depend on per-step atom growth",
+    ),
+    "placement_z_range": (
+        "0.13.0",
+        "initial placement heights are solved from pairwise contact clearances",
+    ),
+    "placement_z_scale_by_covalent_radius": (
+        "0.13.0",
+        "initial placement heights are solved from pairwise contact clearances",
+    ),
+    "stage1_steps": (
+        "0.13.0",
+        "use relaxation_steps for single-pass TorchSim relaxation",
+    ),
+    "stage2_steps": (
+        "0.13.0",
+        "use relaxation_steps for single-pass TorchSim relaxation",
     ),
 }
 
@@ -681,9 +715,6 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
     ):
         _check_positive(pos_name, pos_value)
 
-    root.placement_z_range = _check_range_tuple(
-        "placement_z_range", root.placement_z_range
-    )
     root.placement_x_range = _check_range_tuple(
         "placement_x_range", root.placement_x_range, allow_equal=True
     )
@@ -726,10 +757,6 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
         ("voronoi_auto_widen", root.voronoi_auto_widen),
         ("occupancy_use_footprint", root.occupancy_use_footprint),
         ("placement_clash_descent", root.placement_clash_descent),
-        (
-            "placement_z_scale_by_covalent_radius",
-            root.placement_z_scale_by_covalent_radius,
-        ),
         ("placement_distance_recovery", root.placement_distance_recovery),
         ("adaptive_parallel_fraction", root.adaptive_parallel_fraction),
         ("strict_initial_placement", root.strict_initial_placement),
@@ -796,8 +823,7 @@ def validate_site_generator_for_material(
 
 def _validate_relaxation(root: "AdsorptionConfig") -> None:
     for int_name, int_value in (
-        ("stage1_steps", root.stage1_steps),
-        ("stage2_steps", root.stage2_steps),
+        ("relaxation_steps", root.relaxation_steps),
         ("reference_optimization_steps", root.reference_optimization_steps),
         ("steps_between_swaps", root.steps_between_swaps),
     ):
@@ -884,6 +910,7 @@ def _validate_bo(root: "AdsorptionConfig") -> None:
         _check_positive_int("bo.batch_size", bo.batch_size)
     _check_positive_int("bo.total_batches", bo.total_batches)
     _check_non_negative("bo.ucb_kappa", bo.ucb_kappa)
+    _check_non_negative("bo.acquisition_xi", bo.acquisition_xi)
     _check_choice(
         "bo.initial_sampling",
         bo.initial_sampling,
@@ -1027,17 +1054,14 @@ class AdsorptionConfig:
     # Off by default. ``"d3"`` adds TorchSim DFT-D3(BJ) for base ``omat`` (PBE)
     # or ``uma-s-1p2p1-ft-r2scan`` only.
     dispersion: DispersionSetting = DEFAULT_DISPERSION
-    num_conformers: int = 10
+    num_conformers: int = DEFAULT_NUM_CONFORMERS
     num_placements: int | None = None
     device: str = DEFAULT_DEVICE
     fmax: float = DEFAULT_FMAX
-    stage1_steps: int = DEFAULT_STAGE1_STEPS
-    stage2_steps: int = DEFAULT_STAGE2_STEPS
-    reference_optimization_steps: int = 100
-    placement_x_range: tuple[float, float] = (-0.5, 0.5)
-    placement_y_range: tuple[float, float] = (-0.5, 0.5)
-    placement_z_range: tuple[float, float] = DEFAULT_PLACEMENT_Z_RANGE
-    placement_z_scale_by_covalent_radius: bool = True
+    relaxation_steps: int = DEFAULT_RELAXATION_STEPS
+    reference_optimization_steps: int = DEFAULT_REFERENCE_OPTIMIZATION_STEPS
+    placement_x_range: tuple[float, float] = DEFAULT_PLACEMENT_XY_RANGE
+    placement_y_range: tuple[float, float] = DEFAULT_PLACEMENT_XY_RANGE
     placement_distance_recovery: bool = True
     # Rigid-body clash descent in recovery / n-tuplet packing; False → XY jitter only.
     placement_clash_descent: bool = True
@@ -1065,7 +1089,7 @@ class AdsorptionConfig:
     placement_filter: Callable[[PlacementSpec], bool] | None = field(
         default=None, repr=False
     )
-    flat_aromatic_parallel_fraction: float = 0.5
+    flat_aromatic_parallel_fraction: float = DEFAULT_FLAT_AROMATIC_PARALLEL_FRACTION
     adaptive_parallel_fraction: bool = True
     # Absolute Å floor on mol–substrate pairs; the covalent ratio can raise it.
     min_initial_distance: float = MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM
@@ -1076,13 +1100,13 @@ class AdsorptionConfig:
     symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE
     site_equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE
     planar_z_variance_threshold: float = DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD
-    min_interatomic_distance: float = 0.5
+    min_interatomic_distance: float = DEFAULT_MIN_INTERATOMIC_DISTANCE_ANG
     max_force_convergence: float = DEFAULT_FMAX
     binding_distance_threshold: float = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM
     strict_initial_placement: bool = False
     # Also reject d <= vdw_overlap_scale * (R_i + R_j) on van der Waals radii.
     reject_vdw_overlaps: bool = False
-    vdw_overlap_scale: float = 1.0
+    vdw_overlap_scale: float = DEFAULT_VDW_OVERLAP_SCALE
     # In-plane site occupancy clearance (not adsorbate–adsorbate bonding).
     min_adsorbate_separation: float = MIN_ADSORBATE_SEPARATION_DEFAULT_ANGSTROM
     # Under coverage, prune occupied anchors; footprint ranks survivors only.
@@ -1094,7 +1118,7 @@ class AdsorptionConfig:
     # An adsorbate atom counts as in contact when d <= scale * (r_i + r_j).
     contact_covalent_scale: float = CONTACT_COVALENT_SCALE_DEFAULT
     require_multiple_contact: bool = False
-    max_adsorption_energy: float = 5.0
+    max_adsorption_energy: float = DEFAULT_MAX_ADSORPTION_ENERGY_EV
     energy_dedup_threshold: float = ENERGY_DEDUP_THRESHOLD_DEFAULT_EV
     # Local-pose RMSD (Å) after centering. The same geometry on another site
     # is one pose. Heavy atoms are matched within each element when the
@@ -1102,12 +1126,12 @@ class AdsorptionConfig:
     # conformer dedup distance (Kabsch on every atom).
     rmsd_dedup_threshold: float = RMSD_DEDUP_THRESHOLD_DEFAULT_ANGSTROM
     # Bonded when d <= m*(ri+rj). Same cutoff for adsorbate–adsorbate fusion.
-    connectivity_multiplier: float = 1.3
+    connectivity_multiplier: float = DEFAULT_CONNECTIVITY_MULTIPLIER
     seed: int = DEFAULT_SEED
     # Weighting T (K) for boltzmann prior only — NOT a stochastic pre-filter.
     boltzmann_temperature: float = DEFAULT_BOLTZMANN_TEMPERATURE_K
     min_pbc_image_separation: float = MIN_PBC_IMAGE_SEPARATION_DEFAULT_ANGSTROM
-    vacuum_box_size: float = 20.0
+    vacuum_box_size: float = DEFAULT_VACUUM_BOX_SIZE_ANG
     vasp_encut: int = 400
     vasp_ediff: float = 1e-6
     vasp_ediffg: float = -0.02
@@ -1140,7 +1164,7 @@ class AdsorptionConfig:
     # One diversity retry excluding failed-spec keys / overlap sites / bad-z families.
     placement_retry_enabled: bool = True
     # Cap on specs requested for one-shot fill as a multiple of the target count.
-    placement_retry_oversample_max: float = 2.0
+    placement_retry_oversample_max: float = DEFAULT_PLACEMENT_RETRY_OVERSAMPLE_MAX
     # Clamp fill target to enumerable spec capacity when True.
     placement_fill_clamp_to_capacity: bool = True
     # Global CPU parallelism (joblib): 1 serial, -1 all CPUs, -2 all but one.
@@ -1148,11 +1172,11 @@ class AdsorptionConfig:
     # Placement-materialization thread-pool override; None inherits n_jobs.
     placement_materialize_workers: int | None = None
     ts_optimizer: TSOptimizer = "fire"
-    steps_between_swaps: int = 5
+    steps_between_swaps: int = DEFAULT_STEPS_BETWEEN_SWAPS
     slab_relaxation_mode: SLAB_RELAXATION_MODE = "ionic_only"
     slab_relaxation_optimizer: SLAB_RELAXATION_OPTIMIZER = "lbfgs"
     slab_relaxation_fmax: float | None = None
-    slab_relaxation_steps: int = 200
+    slab_relaxation_steps: int = DEFAULT_SLAB_RELAXATION_STEPS
     autobatcher_max_memory_padding: float = AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT
     autobatcher_max_memory_scaler: float | None = None
     autobatcher_max_atoms_to_try: int | None = None

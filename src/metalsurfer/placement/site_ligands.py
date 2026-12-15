@@ -10,6 +10,7 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 
+from .._numeric_defaults import CONTACT_COVALENT_SCALE_DEFAULT
 from .._utils import cell_has_volume
 from ._constants import (
     _NP_NN_BOND_MAX_SCALE,
@@ -71,8 +72,13 @@ def ligand_local_sites(
         cell=cell,
         pbc=pbc,
     )
-    min_bond = _NP_NN_BOND_MIN_SCALE * float(median_nn)
-    max_bond = _NP_NN_BOND_MAX_SCALE * float(median_nn)
+    radii = framework_radii_from_symbols(symbols)
+    min_metal_bond = _NP_NN_BOND_MIN_SCALE * float(median_nn)
+    max_bond = max(
+        _NP_NN_BOND_MAX_SCALE * float(median_nn),
+        CONTACT_COVALENT_SCALE_DEFAULT
+        * float(np.max(radii[:n_sub]) + np.max(radii[n_sub:])),
+    )
     margin = float(max_bond)
     if cell_has_volume(cell):
         margin = max(margin, float(np.max(np.linalg.norm(cell, axis=1))))
@@ -95,7 +101,6 @@ def ligand_local_sites(
             for ai, j in zip(lig_idx, nearest_j, strict=True)
         ]
     )
-    radii = framework_radii_from_symbols(symbols)
     exposed = ray_exposure_mask(
         positions[lig_idx],
         normals,
@@ -135,7 +140,13 @@ def ligand_local_sites(
             seen.add(j)
             delta = _periodic_delta(atom_pos - sub_pos[int(j)], cell, pbc)
             dist = float(np.linalg.norm(delta))
-            if dist < min_bond or dist > max_bond:
+            cov_sum = float(radii[int(ai)] + radii[int(j)])
+            min_pair_bond = min(min_metal_bond, _NP_NN_BOND_MIN_SCALE * cov_sum)
+            max_pair_bond = max(
+                _NP_NN_BOND_MAX_SCALE * float(median_nn),
+                CONTACT_COVALENT_SCALE_DEFAULT * cov_sum,
+            )
+            if dist < min_pair_bond or dist > max_pair_bond:
                 continue
             mid = atom_pos - 0.5 * delta
             if periodic:
@@ -194,19 +205,21 @@ def drop_sites_near_catalog(
     tolerance: float = _VORONOI_DEDUP_TOLERANCE,
 ) -> list[Site]:
     """Drop *extra* sites within *tolerance* of an existing catalog anchor."""
-    if not extra or not existing:
-        return list(extra)
+    if not extra:
+        return []
+    tol_sq = float(tolerance) * float(tolerance)
     kept: list[Site] = []
-    anchors = [np.asarray(site.xyz, dtype=float) for site in existing]
+    anchors: np.ndarray = (
+        np.asarray([site.xyz for site in existing], dtype=float).reshape(-1, 3)
+        if existing
+        else np.empty((0, 3), dtype=float)
+    )
     for site in extra:
-        xyz = np.asarray(site.xyz, dtype=float)
-        too_close = False
-        for anchor in anchors:
-            delta = _periodic_delta(xyz - anchor, cell, pbc)
-            if float(np.linalg.norm(delta)) <= float(tolerance):
-                too_close = True
-                break
-        if not too_close:
-            kept.append(site)
-            anchors.append(xyz)
+        xyz = np.asarray(site.xyz, dtype=float).reshape(3)
+        if len(anchors) > 0:
+            deltas = _periodic_delta(xyz[None, :] - anchors, cell, pbc)
+            if bool(np.any(np.einsum("ij,ij->i", deltas, deltas) <= tol_sq)):
+                continue
+        kept.append(site)
+        anchors = np.vstack([anchors, xyz.reshape(1, 3)])
     return kept

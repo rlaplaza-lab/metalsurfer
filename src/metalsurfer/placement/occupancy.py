@@ -87,11 +87,12 @@ def incoming_inplane_radius(
     *,
     footprint_scale: float = OCCUPANCY_FOOTPRINT_SCALE_DEFAULT,
 ) -> float:
-    """COM-centred in-plane envelope after dropping the molecular thickness axis.
+    """COM-centred in-plane envelope after dropping the standing/thickness axis.
 
-    Projects perpendicular to the largest-inertia principal axis
-    (``eigenvecs[:, 2]``, minimum spatial thickness for planar, linear, and 3D
-    conformers alike). Returns ``footprint_scale * max||p_perp||``.
+    Flat molecules drop the plane normal (``eigenvecs[:, 2]``, largest inertia);
+    linear and 3D/chain conformers drop their longest molecular axis
+    (``eigenvecs[:, 0]``, smallest inertia) so upright/tilted chains keep their
+    cross-sectional cylinder radius. Returns ``footprint_scale * max||p_perp||``.
 
     Parameters
     ----------
@@ -101,13 +102,11 @@ def incoming_inplane_radius(
         Scale applied to the raw envelope radius.
     """
     pos = np.asarray(conformer.get_positions(), dtype=float)
-    if len(pos) == 0:
+    if len(pos) <= 1:
         return 0.0
     centered = pos - np.mean(pos, axis=0)
-    if len(centered) == 1:
-        return 0.0
-    _, eigenvecs = geom._compute_inertia_tensor(centered)
-    axis = eigenvecs[:, 2]
+    shape, _, eigenvecs = geom._classify_molecule_shape(centered)
+    axis = eigenvecs[:, 2] if shape == "flat" else eigenvecs[:, 0]
     proj = centered - np.outer(centered @ axis, axis)
     norms = np.linalg.norm(proj, axis=1)
     return float(footprint_scale) * float(np.max(norms))

@@ -14,6 +14,7 @@ from ._numeric_defaults import (
 )
 from ._rdkit import require_rdkit_allchem, require_rdkit_chem
 from .config import AdsorptionConfig
+from .placement._parallel import resolve_materialize_workers
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +29,16 @@ def is_single_atom_pack(conformers: list[Atoms]) -> bool:
 
 
 def _estimate_spin_multiplicity(mol: Any) -> int:
-    """Return ``2S + 1`` estimated from RDKit radical-electron counts."""
-    total_radicals = sum(int(atom.GetNumRadicalElectrons()) for atom in mol.GetAtoms())
+    """Return ``2S + 1`` estimated from RDKit radical-electron counts (triplet for O2)."""
+    atoms = list(mol.GetAtoms())
+    total_radicals = sum(int(atom.GetNumRadicalElectrons()) for atom in atoms)
+    if (
+        total_radicals == 0
+        and len(atoms) == 2
+        and [int(a.GetAtomicNum()) for a in atoms] == [8, 8]
+        and sum(int(a.GetFormalCharge()) for a in atoms) == 0
+    ):
+        return 3
     return 1 + total_radicals
 
 
@@ -117,15 +126,16 @@ def _deduplicate_rdkit_conformers(
 
     for cid, conf, energy in valid:
         is_duplicate = False
-        for ucid, ue in zip(unique_cids, unique_energies, strict=True):
-            if not (abs(energy - ue) < energy_threshold):
-                continue
+        for idx in range(len(unique_energies) - 1, -1, -1):
+            ue = unique_energies[idx]
+            if energy - ue >= energy_threshold:
+                break
             rmsd = float(
                 rdMolAlign.GetBestRMS(
                     prb_mol,
                     mol,
                     prbId=cid,
-                    refId=ucid,
+                    refId=unique_cids[idx],
                     map=automorphism_maps,
                 )
             )
@@ -198,6 +208,16 @@ def create_conformers_from_smiles(
             mol, numConfs=config.num_conformers, randomSeed=rdkit_seed
         )
     ]
+    if len(conf_ids) == 0 and config.num_conformers > 1:
+        conf_ids = [
+            int(cid)
+            for cid in AllChem.EmbedMultipleConfs(
+                mol,
+                numConfs=config.num_conformers,
+                randomSeed=rdkit_seed,
+                useRandomCoords=True,
+            )
+        ]
     if len(conf_ids) == 0:
         logger.warning(
             "Could not generate conformers for %s, trying single conformer", smiles
@@ -208,9 +228,10 @@ def create_conformers_from_smiles(
             return None
         conf_ids = [int(conf.GetId()) for conf in mol.GetConformers()]
 
+    ff_threads = resolve_materialize_workers(config.n_jobs, n_tasks=len(conf_ids))
     mmff_props = AllChem.MMFFGetMoleculeProperties(mol)
     if mmff_props is not None:
-        ff_results = list(AllChem.MMFFOptimizeMoleculeConfs(mol, numThreads=1))
+        ff_results = list(AllChem.MMFFOptimizeMoleculeConfs(mol, numThreads=ff_threads))
         for conf_id, (status, _ff_energy) in zip(conf_ids, ff_results, strict=False):
             if status == 1:
                 logger.debug(
@@ -224,7 +245,9 @@ def create_conformers_from_smiles(
             smiles,
         )
         try:
-            ff_results = list(AllChem.UFFOptimizeMoleculeConfs(mol, numThreads=1))
+            ff_results = list(
+                AllChem.UFFOptimizeMoleculeConfs(mol, numThreads=ff_threads)
+            )
         except Exception:
             logger.debug(
                 "UFF conformer optimization failed for %s", smiles, exc_info=True
@@ -273,7 +296,7 @@ def create_conformers_from_smiles(
         # Lazy: importing metalsurfer.optimization pulls torch via _deps.
         from .optimization import batch_static
 
-        results = batch_static(conformers, score_model)
+        results = batch_static(conformers, score_model, require_finite_energy=False)
         energies = [e for e, _f in results]
     elif calculator is not None and not score_single_atom:
         energies = []
@@ -353,14 +376,13 @@ def remove_duplicate_conformers(
 
     for conformer, energy, centered_pos, syms in valid_records:
         is_duplicate = False
-        for uc_centered, ue, u_syms in zip(
-            unique_centered, unique_energies, unique_symbols, strict=True
-        ):
-            if syms != u_syms:
+        for idx in range(len(unique_energies) - 1, -1, -1):
+            ue = unique_energies[idx]
+            if energy - ue >= energy_threshold:
+                break
+            if syms != unique_symbols[idx]:
                 continue
-            if not (abs(energy - ue) < energy_threshold):
-                continue
-            rmsd = _kabsch_rmsd(centered_pos, uc_centered, centered=True)
+            rmsd = _kabsch_rmsd(centered_pos, unique_centered[idx], centered=True)
             if rmsd < distance_threshold:
                 is_duplicate = True
                 break

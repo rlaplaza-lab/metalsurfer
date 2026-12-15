@@ -993,6 +993,7 @@ class BOStepMemory:
     molecule: str | None = None
     smiles: str | None = None
     label_kind: str = "e_ads"
+    observed_is_penalty: list[bool] | None = None
 
 
 def windowed_bo_step_memories(
@@ -1029,6 +1030,8 @@ def merge_bo_step_memories(
     rows: list[dict[str, float]] = []
     ys: list[float] = []
     ages: list[int] = []
+    penalties: list[bool] = []
+    has_penalties = False
     best: float | None = None
     best_row: dict[str, float] | None = None
     mol: str | None = None
@@ -1049,6 +1052,14 @@ def merge_bo_step_memories(
         rows.extend(mem.observed_X_rows)
         ys.extend(float(v) for v in mem.observed_y)
         n_obs = len(mem.observed_y)
+        if (
+            mem.observed_is_penalty is not None
+            and len(mem.observed_is_penalty) == n_obs
+        ):
+            penalties.extend(bool(p) for p in mem.observed_is_penalty)
+            has_penalties = True
+        else:
+            penalties.extend([False] * n_obs)
         if mem.step_ages is not None and len(mem.step_ages) == n_obs:
             # Already-merged memory: keep its internal ages, shifted by distance.
             ages.extend(int(a) + step_age for a in mem.step_ages)
@@ -1075,6 +1086,7 @@ def merge_bo_step_memories(
         molecule=mol,
         smiles=smi,
         label_kind=label_kind,
+        observed_is_penalty=penalties if has_penalties else None,
     )
 
 

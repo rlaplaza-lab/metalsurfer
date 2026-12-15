@@ -19,9 +19,6 @@ from .._csv_coerce import (
     parse_bool_strict as _parse_bool_strict,
 )
 from .._csv_coerce import (
-    parse_float_pair_strict as _parse_float_pair_strict,
-)
-from .._csv_coerce import (
     parse_float_strict as _parse_float_strict,
 )
 from .._csv_coerce import (
@@ -37,17 +34,16 @@ from .._numeric_defaults import (
     DEFAULT_DISPERSION,
     DEFAULT_FMAX,
     DEFAULT_MODEL_NAME,
-    DEFAULT_PLACEMENT_Z_RANGE,
     DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD,
+    DEFAULT_RELAXATION_STEPS,
     DEFAULT_SEED,
     DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
-    DEFAULT_STAGE1_STEPS,
-    DEFAULT_STAGE2_STEPS,
     DEFAULT_SYMMETRY_TOLERANCE,
     DEFAULT_TASK_NAME,
     DEFAULT_TOP_LAYER_TOLERANCE,
     MIN_CONTACT_RATIO_DEFAULT,
     MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
+    XYZ_HASH_DECIMALS,
 )
 from .._utils import is_finite_number as _is_finite_number
 from ..config import AdsorptionConfig
@@ -62,14 +58,14 @@ from ..placement._constants import _QUATERNION_NORM_EPS
 from ..placement.geometry import normalize_quaternion
 from ..reporting import FailureStage
 
-SCHEMA_VERSION = "3.2"
+SCHEMA_VERSION = "4.0"
 _ALLOWED_FAILURE_STAGES: frozenset[str] = frozenset(get_args(FailureStage))
 _SPEC_PLACEHOLDER_TAG = "spec_placeholder"
 
 
 def _round6(value: float) -> float:
-    """Round *value* to 6 decimal places and collapse IEEE ``-0.0`` to ``0.0``."""
-    return round(float(value), 6) + 0.0
+    """Round *value* to ``XYZ_HASH_DECIMALS`` places and collapse ``-0.0`` to ``0.0``."""
+    return round(float(value), XYZ_HASH_DECIMALS) + 0.0
 
 
 def _require_finite_float(value: Any, field_name: str) -> float:
@@ -101,7 +97,7 @@ def _is_spec_placeholder(descriptor: PlacementDescriptor) -> bool:
 @dataclass(frozen=True)
 class _ContextField:
     name: str
-    kind: Literal["str", "int", "float", "bool", "float_pair"]
+    kind: Literal["str", "int", "float", "bool"]
 
 
 # Order matches ComputationContext fields; settings_hash depends on it.
@@ -111,12 +107,9 @@ _CONTEXT_FIELDS: tuple[_ContextField, ...] = (
     _ContextField("dispersion", "str"),
     _ContextField("material_type", "str"),
     _ContextField("fmax", "float"),
-    _ContextField("stage1_steps", "int"),
-    _ContextField("stage2_steps", "int"),
+    _ContextField("relaxation_steps", "int"),
     _ContextField("device", "str"),
     _ContextField("seed", "int"),
-    _ContextField("placement_z_range", "float_pair"),
-    _ContextField("placement_z_scale_by_covalent_radius", "bool"),
     _ContextField("min_initial_distance", "float"),
     _ContextField("min_contact_ratio", "float"),
     _ContextField("contact_covalent_scale", "float"),
@@ -152,9 +145,7 @@ def _parse_context_field(spec: _ContextField, value: Any) -> Any:
         return _parse_int_strict(value)
     if spec.kind == "float":
         return _parse_float_strict(value)
-    if spec.kind == "bool":
-        return _parse_bool_strict(value)
-    return _parse_float_pair_strict(value)
+    return _parse_bool_strict(value)
 
 
 def _require_descriptor_pose(
@@ -352,12 +343,9 @@ class ComputationContext:
     dispersion: str = DEFAULT_DISPERSION
     material_type: str = field(kw_only=True)
     fmax: float = DEFAULT_FMAX
-    stage1_steps: int = DEFAULT_STAGE1_STEPS
-    stage2_steps: int = DEFAULT_STAGE2_STEPS
+    relaxation_steps: int = DEFAULT_RELAXATION_STEPS
     device: str = DEFAULT_DEVICE
     seed: int = DEFAULT_SEED
-    placement_z_range: tuple[float, float] = DEFAULT_PLACEMENT_Z_RANGE
-    placement_z_scale_by_covalent_radius: bool = True
     min_initial_distance: float = MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM
     min_contact_ratio: float = MIN_CONTACT_RATIO_DEFAULT
     contact_covalent_scale: float = CONTACT_COVALENT_SCALE_DEFAULT
@@ -399,9 +387,7 @@ class ComputationContext:
         -------
         dict[str, Any]
         """
-        d = asdict(self)
-        d["placement_z_range"] = list(d["placement_z_range"])
-        return d
+        return asdict(self)
 
     def settings_hash(self) -> str:
         """Deterministic hash of computation settings (first 12 hex chars)."""
@@ -670,7 +656,7 @@ class PlacementRecord:
             smiles=smiles,
             surface_id=surface_id,
             placement_id=pid,
-            descriptor=_normalized_descriptor(descriptor, placement_index=pid),
+            descriptor=descriptor,
             context=_context_for_record(config, material_type=material_type),
         )
 

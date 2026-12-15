@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 from ase import Atoms
 
+from ._csv_coerce import PANDAS_NA_VALUES as _PANDAS_DEFAULT_NA_VALUES
 from ._messages import (
     EXISTING_CSV_MISSING_KEY_COL_WARNING,
     NO_RESULTS_TO_SAVE,
@@ -63,27 +64,6 @@ logger = logging.getLogger(__name__)
 
 _STRING_KEY_COLUMNS: frozenset[str] = frozenset(
     {"molecule", "molecules", "winning_molecule", "committed_molecule"}
-)
-_PANDAS_DEFAULT_NA_VALUES: tuple[str, ...] = (
-    "",
-    "#N/A",
-    "#N/A N/A",
-    "#NA",
-    "-1.#IND",
-    "-1.#QNAN",
-    "-NaN",
-    "-nan",
-    "1.#IND",
-    "1.#QNAN",
-    "<NA>",
-    "N/A",
-    "NA",
-    "NULL",
-    "NaN",
-    "None",
-    "n/a",
-    "nan",
-    "null",
 )
 _VASP_INCAR_UNSAFE_RE = re.compile(r"[\r\n;#!]+")
 
@@ -203,6 +183,9 @@ def _link_or_copy_replace(src: Path | str, dst: Path | str) -> None:
             if exc.errno in (
                 errno.EXDEV,
                 errno.EPERM,
+                errno.EACCES,
+                errno.EMLINK,
+                errno.EINVAL,
                 errno.EOPNOTSUPP,
                 getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
             ):
@@ -569,6 +552,8 @@ def _merge_preserving_existing_molecules(
     existing = _read_csv_or_none(path)
     if existing is None:
         return new_df
+    if new_df.empty:
+        return existing
     if key_col not in new_df.columns:
         return new_df
     if key_col not in existing.columns:

@@ -627,8 +627,6 @@ class TestFeatureBuilding:
             slab,
             config,
             smiles="O",
-            molecule="water",
-            surface_id="test_surface",
             material_type="slab",
         )
         assert isinstance(X, pd.DataFrame)
@@ -1030,8 +1028,7 @@ def test_bayesian_two_generations_on_defect_surface(tmp_path):
         # Tiny defect slab: allow near-contact survivors so BO can finish two rounds.
         skip_desorption_check=True,
         min_interatomic_distance=0.45,
-        stage1_steps=75,
-        stage2_steps=200,
+        relaxation_steps=275,
     )
     calculator, ts_model = load_uma(config.model_name, config.device, config.task_name)
     ref = calculate_reference_energies(
@@ -1763,3 +1760,48 @@ def test_acquisition_sigma_scale_nan_guard_empty_pool_and_stratified_spread() ->
     assert len(picked) == 4
     assert len(set(strat_df.iloc[picked]["conformer_index"].astype(int))) == 2
     assert 0 in picked or 10 in picked
+
+
+def test_rejected_transfer_reuses_oof_residuals_and_ignores_penalty_mae(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rejected transfer rounds reuse trust-gate OOF residuals without a second CV."""
+    from metalsurfer.ml.bayesian import surrogate as surrogate_mod
+
+    rng = np.random.default_rng(23)
+    X_curr = pd.DataFrame(
+        rng.normal(size=(12, len(_BO_FEATURES))), columns=_BO_FEATURES
+    )
+    y_curr = np.array(X_curr["x"] - 0.3 * X_curr["y"], dtype=float)
+    is_pen = np.zeros(len(y_curr), dtype=bool)
+    is_pen[-1] = True
+    y_curr[-1] = 25.0
+
+    X_prev = pd.DataFrame(
+        rng.normal(size=(16, len(_BO_FEATURES))), columns=_BO_FEATURES
+    )
+    y_prev = np.asarray(-4.0 * X_prev["x"] + 6.0, dtype=float)
+
+    oof_calls = {"count": 0}
+    real_oof = surrogate_mod._out_of_fold_residual_std
+
+    def _spy_oof(*args: Any, **kwargs: Any) -> float | None:
+        oof_calls["count"] += 1
+        return real_oof(*args, **kwargs)
+
+    monkeypatch.setattr(surrogate_mod, "_out_of_fold_residual_std", _spy_oof)
+    res = build_transfer_surrogate(
+        X_curr,
+        y_curr,
+        X_prev,
+        y_prev,
+        surrogate="gradient_boost",
+        n_estimators=10,
+        min_similarity=0.0,
+        mae_tolerance=0.05,
+        trust_patience=1,
+        current_is_penalty=is_pen,
+    )
+    assert not res.transfer_used_this_round
+    assert res.transfer_disabled
+    assert oof_calls["count"] == 0

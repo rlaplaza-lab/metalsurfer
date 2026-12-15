@@ -60,12 +60,12 @@ def test_pyridone_sequential_first_placements_can_hbond() -> None:
         has_hbond_contact(anchor, pose_atoms(snapshot, pose), cell=cell)
         for pose in placements
     )
-    assert hits == 4
+    assert hits == 2
     catalog = snapshot["catalog"]
     assert isinstance(catalog, dict)
     explored = {int(pose["descriptor"]["site_index"]) for pose in placements}
-    assert len(explored & set(catalog["positive_sites"])) == 51
-    assert len(explored & set(catalog["open_atops"])) == 19
+    assert len(explored & set(catalog["positive_sites"])) == 55
+    assert len(explored & set(catalog["open_atops"])) == 17
 
 
 def _catalog_positions(snapshot: dict[str, object]) -> dict[int, np.ndarray]:
@@ -152,7 +152,7 @@ def _screened_hbond_edges(snapshot: dict[str, object]) -> list[int]:
 def test_pyridone_pair_budget_assembles_an_hbond() -> None:
     """Pair configs from the full-lattice pool include an NH···O contact."""
     edges = _screened_hbond_edges(load_snapshot("pyridone_pair"))
-    assert edges.count(1) == 2
+    assert edges.count(1) == 3
 
 
 @pytest.mark.slow
@@ -160,7 +160,7 @@ def test_pyridone_trimer_budget_assembles_a_connected_hbond() -> None:
     """Trimer configs include one pack with two NH···O contacts."""
     edges = _screened_hbond_edges(load_snapshot("pyridone_trimer"))
     assert edges.count(2) == 1
-    assert edges.count(1) == 2
+    assert edges.count(1) == 4
 
 
 def test_oleic_first_placements_point_carboxyl_down() -> None:

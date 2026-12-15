@@ -257,8 +257,6 @@ def test_slab_enumeration_and_generation_have_high_success_and_site_coverage():
     slab = make_slab()
     config = adsorption_config_factory(
         num_placements=50,
-        # Scaled covalent z puts (1.5, 2.0) in the physical contact band (~3–4 Å).
-        placement_z_range=(1.5, 2.0),
         reject_vdw_overlaps=True,
     )
     results = _generate_placements(

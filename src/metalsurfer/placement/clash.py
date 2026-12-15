@@ -14,11 +14,15 @@ import numpy as np
 from ase import Atoms
 from scipy.optimize import minimize
 
+from .._geom_pbc import minimum_image_cartesian_delta
+from .._utils import cell_has_volume
 from ..config import AdsorptionConfig
 from . import geometry as geom
 from ._constants import (
     _CLASH_AZIMUTH_DELTA_EPS_DEG,
+    _CLASH_AZIMUTH_MIN_LEVER_ARM_ANGSTROM,
     _CLASH_DESCENT_AZIMUTH_BOUND_DEG,
+    _CLASH_DESCENT_MAXFUN,
     _CLASH_DESCENT_MAXITER,
     _CLASH_LATERAL_FOOTPRINT_SCALE,
     _DISTANCE_ZERO_EPS,
@@ -257,6 +261,19 @@ def overlap_penalty(
     return f
 
 
+def _mic_vectors(
+    mov: np.ndarray,
+    fix: np.ndarray,
+    cell: np.ndarray,
+    pbc: list[bool],
+) -> np.ndarray:
+    """Return minimum-image displacement vectors ``(n_mov, n_fix, 3)`` without ``sqrt``."""
+    diffs = mov[:, None, :] - fix[None, :, :]
+    if cell_has_volume(cell) and np.any(pbc):
+        return minimum_image_cartesian_delta(diffs, cell, np.asarray(pbc, dtype=bool))
+    return diffs
+
+
 def _overlap_penalty_and_pos_grad(
     moving_pos: np.ndarray,
     moving_radii: np.ndarray,
@@ -281,14 +298,17 @@ def _overlap_penalty_and_pos_grad(
             f"moving {r_m.shape[0]} vs {mov.shape[0]}, "
             f"fixed {r_f.shape[0]} vs {fix.shape[0]}"
         )
-    mic_vecs, dists = geom._mol_slab_pairwise_mic(mov, fix, cell, pbc)
+    mic_vecs = _mic_vectors(mov, fix, cell, pbc)
+    dists_sq = np.einsum("ijk,ijk->ij", mic_vecs, mic_vecs)
     acceptance = _acceptance_thresholds(r_m, r_f, pair_scales, thresholds)
     thresh = acceptance + _MERIT_CLEARANCE_PAD_ANGSTROM
-    overlap = np.maximum(0.0, thresh * thresh - dists * dists)
-    f = float(np.sum(overlap * overlap))
-    # df/dp_i = sum_j -4 * o_ij * mic_vec_ij  for overlapping pairs.
-    weights = -4.0 * overlap  # (n, m)
-    grad = np.einsum("ij,ijk->ik", weights, mic_vecs)
+    overlap = thresh * thresh - dists_sq
+    active = overlap > 0.0
+    if not np.any(active):
+        return 0.0, np.zeros_like(mov)
+    overlap_pos = np.where(active, overlap, 0.0)
+    f = float(np.sum(overlap_pos * overlap_pos))
+    grad = np.einsum("ij,ijk->ik", -4.0 * overlap_pos, mic_vecs)
     return f, grad
 
 
@@ -343,53 +363,6 @@ def _apply_rigid_state(
         centered = (R @ centered.T).T
     shift = site_frame @ np.array([dx, dy, dz], dtype=float)
     return centered + origin + shift
-
-
-def _rigid_state_objective_and_jac(
-    state: np.ndarray,
-    *,
-    base_pos: np.ndarray,
-    origin: np.ndarray,
-    site_frame: np.ndarray,
-    normal: np.ndarray,
-    moving_radii: np.ndarray,
-    fixed_pos: np.ndarray,
-    fixed_radii: np.ndarray,
-    cell: np.ndarray,
-    pbc: list[bool],
-    pair_scales: np.ndarray | Sequence[float] | float | None,
-    thresholds: np.ndarray | None,
-) -> tuple[float, np.ndarray]:
-    """Value and analytic Jacobian of the Packmol merit wrt rigid state."""
-    pos = _apply_rigid_state(base_pos, origin, site_frame, normal, state)
-    f, pos_grad = _overlap_penalty_and_pos_grad(
-        pos,
-        moving_radii,
-        fixed_pos,
-        fixed_radii,
-        cell=cell,
-        pbc=pbc,
-        pair_scales=pair_scales,
-        thresholds=thresholds,
-    )
-    # d(pos)/d(local translation k) equals the k-th site-frame basis vector.
-    jac = np.zeros(4, dtype=float)
-    for k in range(3):
-        jac[k] = float(np.sum(pos_grad * site_frame[:, k]))
-    # Azimuth in degrees: rotate the COM-centred base positions about *normal*.
-    d_az = float(state[3])
-    centered0 = np.asarray(base_pos, dtype=float) - origin
-    theta = np.radians(d_az)
-    # Rodrigues derivative: dR/dθ = cosθ K + sinθ K² for skew-symmetric K(n).
-    nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
-    K = np.array(
-        [[0.0, -nz, ny], [nz, 0.0, -nx], [-ny, nx, 0.0]],
-        dtype=float,
-    )
-    dR_dtheta = np.cos(theta) * K + np.sin(theta) * (K @ K)
-    dpos_daz = (dR_dtheta @ centered0.T).T * (np.pi / 180.0)
-    jac[3] = float(np.sum(pos_grad * dpos_daz))
-    return f, jac
 
 
 def resolve_rigid_clash(
@@ -450,29 +423,68 @@ def resolve_rigid_clash(
         return base_pos.copy(), 0.0 if rotate_azimuth else None, True
 
     x_range, y_range, dz_b = bounds or clash_bounds_for_adsorbate(adsorbate, config)
-    az_b = float(_CLASH_DESCENT_AZIMUTH_BOUND_DEG) if rotate_azimuth else 0.0
+    centered0 = base_pos - origin_arr
+    perp0 = centered0 - np.outer(centered0 @ normal, normal)
+    r_gyr = (
+        float(np.sqrt(np.mean(np.einsum("ij,ij->i", perp0, perp0))))
+        if centered0.size > 0
+        else 0.0
+    )
+    can_rotate = bool(rotate_azimuth and r_gyr > _DISTANCE_ZERO_EPS)
+    r_scale = max(r_gyr, _CLASH_AZIMUTH_MIN_LEVER_ARM_ANGSTROM) if can_rotate else 1.0
+    arc_b = (
+        r_scale * float(np.radians(_CLASH_DESCENT_AZIMUTH_BOUND_DEG))
+        if can_rotate
+        else 0.0
+    )
     bounds_list = [
         (float(x_range[0]), float(x_range[1])),
         (float(y_range[0]), float(y_range[1])),
         (-float(dz_b), float(dz_b)),
-        (-az_b, az_b),
+        (-arc_b, arc_b),
     ]
+    merit = acceptance + _MERIT_CLEARANCE_PAD_ANGSTROM
+    merit_sq = merit * merit
+    nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
+    K = np.array(
+        [[0.0, -nz, ny], [nz, 0.0, -nx], [-ny, nx, 0.0]],
+        dtype=float,
+    )
+    K2 = K @ K
+    rot_eps_rad = float(np.radians(_CLASH_AZIMUTH_DELTA_EPS_DEG))
 
     def objective(state: np.ndarray) -> tuple[float, np.ndarray]:
-        return _rigid_state_objective_and_jac(
-            state,
-            base_pos=base_pos,
-            origin=origin_arr,
-            site_frame=frame,
-            normal=normal,
-            moving_radii=moving_radii,
-            fixed_pos=fix,
-            fixed_radii=fix_r,
-            cell=cell,
-            pbc=pbc,
-            pair_scales=None,
-            thresholds=acceptance,
+        dx, dy, dz, s_az = (
+            float(state[0]),
+            float(state[1]),
+            float(state[2]),
+            float(state[3]),
         )
+        theta = s_az / r_scale if can_rotate else 0.0
+        if can_rotate and abs(theta) > rot_eps_rad:
+            c_t, s_t = float(np.cos(theta)), float(np.sin(theta))
+            R_az = np.eye(3, dtype=float) + s_t * K + (1.0 - c_t) * K2
+            rotated = (R_az @ centered0.T).T
+        else:
+            c_t, s_t = 1.0, 0.0
+            rotated = centered0
+        pos = rotated + (origin_arr + frame @ np.array([dx, dy, dz], dtype=float))
+        mic_vecs = _mic_vectors(pos, fix, cell, pbc)
+        dists_sq = np.einsum("ijk,ijk->ij", mic_vecs, mic_vecs)
+        overlap = merit_sq - dists_sq
+        active = overlap > 0.0
+        if not np.any(active):
+            return 0.0, np.zeros(4, dtype=float)
+        overlap_pos = np.where(active, overlap, 0.0)
+        f_val = float(np.sum(overlap_pos * overlap_pos))
+        pos_grad = np.einsum("ij,ijk->ik", -4.0 * overlap_pos, mic_vecs)
+        jac = np.zeros(4, dtype=float)
+        jac[:3] = pos_grad.sum(axis=0) @ frame
+        if can_rotate:
+            dR_dtheta = c_t * K + s_t * K2
+            dpos_ds = ((dR_dtheta @ centered0.T).T) / r_scale
+            jac[3] = float(np.sum(pos_grad * dpos_ds))
+        return f_val, jac
 
     result = minimize(
         objective,
@@ -480,10 +492,19 @@ def resolve_rigid_clash(
         method="L-BFGS-B",
         jac=True,
         bounds=bounds_list,
-        options={"maxiter": int(_CLASH_DESCENT_MAXITER)},
+        options={
+            "maxiter": int(_CLASH_DESCENT_MAXITER),
+            "maxfun": int(_CLASH_DESCENT_MAXFUN),
+        },
     )
     best_state = np.asarray(result.x, dtype=float)
-    best_pos = _apply_rigid_state(base_pos, origin_arr, frame, normal, best_state)
+    best_az_deg = (
+        float(np.degrees(float(best_state[3]) / r_scale)) if can_rotate else 0.0
+    )
+    deg_state = np.array(
+        [best_state[0], best_state[1], best_state[2], best_az_deg], dtype=float
+    )
+    best_pos = _apply_rigid_state(base_pos, origin_arr, frame, normal, deg_state)
     f_best, viol, ok = _overlap_f_and_max_violation(
         best_pos,
         moving_radii,
@@ -493,7 +514,7 @@ def resolve_rigid_clash(
         pbc=pbc,
         thresholds=acceptance,
     )
-    az_delta = float(best_state[3]) if rotate_azimuth else None
+    az_delta = best_az_deg if rotate_azimuth else None
     if not ok:
         logger.debug(
             "clash descent failed: f=%.3e violation=%.4f A",

@@ -22,8 +22,7 @@ from ase import Atoms
 from .._logging import log_context
 from .._messages import missing_reference_energy
 from ..config import AdsorptionConfig, require_resolved_bo_batch_fields
-from ..ml.features import extract_features
-from ..ml.schema import PlacementRecord
+from ..ml.features import extract_descriptor_features
 from ..models import (
     BOStepMemory,
     BOTransferInfo,
@@ -508,23 +507,38 @@ def screen_joint_tuplet_multi(
             for pose in pool
         ]
         positions, types = _catalog_site_geometry(site_context, site_ids)
+        working_pools: dict[str, list[ScreeningResult]] = {
+            mol: list(pool) for mol, pool in pools.items()
+        }
         for quotas, n_share in zip(compositions, per_comp_budgets, strict=True):
             if n_share <= 0:
                 continue
             active_quotas = {mol: int(c) for mol, c in quotas.items() if int(c) > 0}
-            groups.extend(
-                assemble_quota_joint_configs(
-                    pools,
-                    quotas=active_quotas,
-                    n_configs=n_share,
-                    slab_atoms=current_slab.atoms,
-                    config=config,
-                    material_type=current_slab.material_type,
-                    n_substrate=len(base_slab),
-                    site_positions=positions,
-                    site_types=types,
-                )
+            comp_groups = assemble_quota_joint_configs(
+                working_pools,
+                quotas=active_quotas,
+                n_configs=n_share,
+                slab_atoms=current_slab.atoms,
+                config=config,
+                material_type=current_slab.material_type,
+                n_substrate=len(base_slab),
+                site_positions=positions,
+                site_types=types,
             )
+            if comp_groups:
+                used_by_mol: dict[str, set[int]] = {mol: set() for mol in active_quotas}
+                for group in comp_groups:
+                    for row in group:
+                        if row.molecule in used_by_mol:
+                            used_by_mol[row.molecule].add(int(row.placement_id))
+                for mol, used_ids in used_by_mol.items():
+                    if used_ids and len(working_pools[mol]) > len(used_ids):
+                        working_pools[mol] = [
+                            pose
+                            for pose in working_pools[mol]
+                            if int(pose.placement_id) not in used_ids
+                        ]
+            groups.extend(comp_groups)
     return _relax_groups(
         groups,
         slab_atoms=current_slab.atoms,
@@ -789,8 +803,6 @@ def process_joint_tuplet_bayesian(
             slab_for_sites=slab_for_sites,
             config=config,
             smiles=smiles,
-            molecule_name=molecule_name,
-            surface_type=surface_type,
             site_context=site_context,
             conformer_energies=conformer_energies,
             pool_prep_fn=prepare_bo_pool,
@@ -843,18 +855,10 @@ def process_joint_tuplet_bayesian(
                 pressure=pressure,
             ) / len(group)
             for row in group:
-                features = extract_features(
-                    PlacementRecord.from_descriptor(
-                        row.placement_descriptor,
-                        molecule=molecule_name,
-                        smiles=smiles,
-                        surface_id=surface_type,
-                        config=config,
-                        material_type=slab.material_type,
-                    )
-                )
+                features = extract_descriptor_features(row.placement_descriptor)
                 acq_state.observed_X_rows.append(features)
                 acq_state.observed_y.append(label)
+                acq_state.observed_is_penalty.append(False)
                 if label < acq_state.best_energy:
                     acq_state.best_energy = label
                     acq_state.best_X_row = dict(features)

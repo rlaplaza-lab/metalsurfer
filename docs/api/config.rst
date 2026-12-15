@@ -272,20 +272,6 @@ Placement generation
    leave lateral travel to the footprint-derived box when clash is on, or
    disable discrete XY when clash is off.
 
-``placement_z_range``
-   **Type:** ``tuple[float, float]`` · **Default:** ``(0.7, 1.25)``
-
-   Lower and upper bounds for initial adsorbate height. When
-   ``placement_z_scale_by_covalent_radius`` is ``True``, values are scale factors
-   on ``(r_adsorbate + r_surface)``; when ``False``, literal Å offsets above the
-   surface reference.
-
-``placement_z_scale_by_covalent_radius``
-   **Type:** ``bool`` · **Default:** ``True``
-
-   Derive initial *z* offsets from adsorbate and surface covalent radii (all
-   placement paths). Set ``False`` to interpret ``placement_z_range`` as absolute Å.
-
 ``placement_distance_recovery``
    **Type:** ``bool`` · **Default:** ``True``
 
@@ -537,11 +523,10 @@ Relaxation and MLIP
    reject threshold; set ``max_force_convergence`` as well if you want looser
    acceptance after optimization.
 
-``stage1_steps``, ``stage2_steps``
-   **Type:** ``int`` · **Default:** ``50``, ``150``
+``relaxation_steps``
+   **Type:** ``int`` · **Default:** ``200``
 
-   Two-stage TorchSim relaxation: coarse then fine optimization of adsorbate–slab
-   complexes.
+   Maximum TorchSim optimization steps for adsorbate–slab relaxations.
 
 ``reference_optimization_steps``
    **Type:** ``int`` · **Default:** ``100``
@@ -724,42 +709,48 @@ Used by :func:`~metalsurfer.run_adsorption_bo` and
    **Type:** ``float`` · **Default:** ``1.96``
 
    Exploration parameter for **LCB** acquisition only (``bo.acquisition="lcb"``).
-   Must be finite and non-negative. Ignored for ``"ei"`` and for the default
-   ``"pi"``.
+   Must be finite and non-negative. Ignored for ``"ei"`` and ``"pi"``.
 
 ``bo.acquisition``
-   **Type:** ``Literal["lcb", "ei", "pi"]`` · **Default:** ``"pi"``
+   **Type:** ``Literal["lcb", "ei", "pi"]`` · **Default:** ``"ei"``
 
-   Acquisition function: lower confidence bound, expected improvement, or probability
-   of improvement. Default ``"pi"`` is from an offline bipyridine-pool sweep
-   (AURC@50 vs ``"ei"``).
+   Acquisition function: lower confidence bound, expected improvement, or
+   probability of improvement.
+
+``bo.acquisition_xi``
+   **Type:** ``float`` · **Default:** ``0.01`` (eV)
+
+   Exploration jitter :math:`\xi \ge 0` subtracted from the incumbent energy in
+   expected improvement (``"ei"``) and probability of improvement (``"pi"``).
+   Ignored for ``"lcb"``.
 
 ``bo.surrogate``
    **Type:** ``Literal["random_forest", "extra_trees", "gradient_boost", "ridge", "gaussian_process", "ensemble"]`` · **Default:** ``"gradient_boost"``
 
    Surrogate regressor mapping placement geometry features to adsorption energy.
-   Continuous kernel, linear, residual-NN, and diversity metrics embed unit
-   quaternions via the antipodal-invariant rotation-matrix map
-   :math:`\tfrac{1}{2}\operatorname{vec}(R(q))`, while tree surrogates split
-   directly on the 8-D pose features. ``"gaussian_process"`` does not support
-   sample weights and is incompatible with ``bo.transfer.enabled=True`` (and is
-   automatically omitted from ``"ensemble"`` when sample weights are passed).
-   Transfer-capable surrogates are ``random_forest``, ``extra_trees``,
-   ``gradient_boost``, ``ridge``, and ``ensemble``.
+   Orientations embed unit quaternions via the antipodal-invariant rotation-matrix
+   map :math:`\tfrac{1}{2}\operatorname{vec}(R(q))`. ``"gaussian_process"`` does
+   not support sample weights and is incompatible with
+   ``bo.transfer.enabled=True`` (and is automatically omitted from ``"ensemble"``
+   when sample weights are passed). Transfer-capable surrogates are
+   ``random_forest``, ``extra_trees``, ``gradient_boost``, ``ridge``, and
+   ``ensemble``.
 
 ``bo.n_estimators``
    **Type:** ``int`` · **Default:** ``100``
 
-   Number of estimators for tree-based surrogates (``random_forest``,
-   ``extra_trees``) and ensemble members; ignored by the other surrogates.
+   Number of estimators (or boosting iterations) for tree-based surrogates
+   (``random_forest``, ``extra_trees``, ``gradient_boost``) and ensemble members;
+   ignored by ``ridge`` and ``gaussian_process``.
 
 ``bo.candidate_pool_size``
    **Type:** ``int | None`` · **Default:** ``None``
 
    Cap on the number of unexecuted placement specs considered during each
-   acquisition step. When ``None``, the enumerated placement capacity is used.
-   If that capacity is ``<= 0``, the BO step fails with an empty-pool outcome
-   instead of inventing a synthetic pool size.
+   acquisition step. When ``None``, the enumerated placement capacity is capped
+   at ``max(2500, 4 * resolved_bo_eval_budget)``. If capacity is ``<= 0``, the
+   BO step fails with an empty-pool outcome instead of inventing a synthetic
+   pool size.
 
 ``bo.include_failure_negatives``
    **Type:** ``bool`` · **Default:** ``True``
@@ -800,10 +791,8 @@ Used by :func:`~metalsurfer.run_adsorption_bo` and
 ``bo.transfer.weight_cap``
    **Type:** ``float`` · **Default:** ``0.35``
 
-   Maximum total weight contributed by transferred prior-step observations.
-   Campaigns pass this value into both weighted transfer and cumulative refit.
-   ``build_cumulative_refit_surrogate`` without this argument uses
-   ``BO_CUMULATIVE_REFIT_WEIGHT_CAP_DEFAULT`` (``0.5``).
+   Maximum total weight contributed by transferred prior-step observations in
+   both weighted transfer and cumulative refit.
 
 ``bo.transfer.similarity_lengthscale``
    **Type:** ``float`` · **Default:** ``4.0``
@@ -846,9 +835,7 @@ Used by :func:`~metalsurfer.run_adsorption_bo` and
 ``bo.transfer.proximity_floor``
    **Type:** ``float`` · **Default:** ``0.0``
 
-   Minimum sample weight for prior rows after proximity decay. Campaigns and
-   ``build_cumulative_refit_surrogate`` share
-   ``BO_CUMULATIVE_REFIT_PROXIMITY_FLOOR_DEFAULT`` (``0.0``).
+   Minimum sample weight for prior rows after proximity decay.
 
 ``bo.transfer.prior_step_window``
    **Type:** ``int | None`` · **Default:** ``2``

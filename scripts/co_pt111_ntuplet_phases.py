@@ -554,8 +554,7 @@ def run_job(
         min_pbc_image_separation=2.0,
         min_adsorbate_separation=MIN_ADSORBATE_SEPARATION,
         placement_retry_oversample_max=PLACEMENT_OVERSAMPLE,
-        stage1_steps=50,
-        stage2_steps=150,
+        relaxation_steps=200,
         seed=42,
     )
 

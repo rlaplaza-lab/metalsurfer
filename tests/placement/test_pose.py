@@ -320,7 +320,7 @@ def test_rotated_slab_pose_round_trip():
     )
     cell[:3] = rot @ cell[:3]
     slab.set_cell(cell)
-    config = adsorption_config_factory(num_placements=20, placement_z_range=(2.0, 3.0))
+    config = adsorption_config_factory(num_placements=20)
     spec, result = _first_successful_placement(
         water_conformers(), slab, config, "O", n_desired=20
     )
@@ -334,7 +334,7 @@ def test_rotated_slab_pose_round_trip():
 def test_tilted_slab_pose_round_trip():
     """Slab tilted so the surface normal is not Cartesian +z."""
     slab = _tilted_make_slab()
-    config = adsorption_config_factory(num_placements=20, placement_z_range=(2.0, 3.0))
+    config = adsorption_config_factory(num_placements=20)
     spec, result = _first_successful_placement(
         water_conformers(), slab, config, "O", n_desired=20
     )
@@ -372,7 +372,7 @@ def test_generate_placement_from_spec_invalid_conformer_index():
 @pytest.mark.parametrize(
     "mol_factory, smiles, n_desired, extra_cfg",
     [
-        (make_ethanol, "CCO", 20, {"placement_z_range": (2.0, 3.0)}),
+        (make_ethanol, "CCO", 20, {}),
         (make_water, "O", 24, {}),
     ],
 )

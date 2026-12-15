@@ -69,7 +69,7 @@ def test_pyridone_step2_short_draw_explores_a_neighbor_site() -> None:
     poses = _placements(snapshot)
     for pose in poses:
         assert_intact(pose_atoms(snapshot, pose), _PYRIDONE_FORMULA, config)
-    _assert_neighbor_snapshot(snapshot, n_positive=7, n_open=3)
+    _assert_neighbor_snapshot(snapshot, n_positive=8, n_open=5)
 
 
 def test_pyridone_pool_short_draw_reaches_contact_height() -> None:
@@ -104,4 +104,4 @@ def test_oleic_step2_short_draw_has_a_carboxyl_down_neighbor() -> None:
     assert hits == 10
     for pose in poses:
         assert_intact(pose_atoms(snapshot, pose), _OLEIC_FORMULA, config)
-    _assert_neighbor_snapshot(snapshot, n_positive=6, n_open=3)
+    _assert_neighbor_snapshot(snapshot, n_positive=6, n_open=4)

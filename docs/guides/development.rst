@@ -88,6 +88,18 @@ Three suites (``quick`` / ``cpu`` / ``gpu`` are applied automatically in
 Pyridone pair and trimer checks are marked ``slow``. They assemble the joint
 configs a run would screen, so they run in the CPU phase and not in ``quick``.
 
+Edge-chemistry tests (oleic, pyridone, PMe\ :sub:`3`) pin exact counts read
+from the snapshots in ``tests/data/edge_placements``. Any change to site
+detection, placement policy, or pose heights must refresh them:
+
+.. code-block:: bash
+
+   PYTHONPATH=. python tests/edge_placement_snapshots.py
+
+The ``slow`` test ``tests/test_edge_snapshots_fresh.py`` regenerates every
+snapshot and fails, naming the stale files, when the committed fixtures no
+longer match the code.
+
 CPU MLIP tests (``cpu and mlip``) need ``pip install -e ".[mlip]"`` and a
 HuggingFace token for the gated UMA model. CI runs them in ``test-mlip-cpu``
 when ``HF_TOKEN`` is set. GPU tests run locally via ``./scripts/run_gpu_tests.sh``

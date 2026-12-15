@@ -16,6 +16,7 @@ from ..site_np import (
 )
 from .base import SiteCandidateBatch, SiteGenerationContext
 from .helpers import (
+    PlanarWidenScratch,
     candidate_enrichment_frames,
     inject_atop_sites,
 )
@@ -34,12 +35,15 @@ class TopologyNPGenerator:
         reuse: Any = None,
     ) -> SiteCandidateBatch:
         """Enumerate hull topology candidates for *ctx*."""
-        _ = reuse  # no Qhull reuse
         positions = ctx.positions
         cell = ctx.cell
         pbc = ctx.pbc
         local_tree = KDTree(positions)
-        hull = _try_convex_hull(positions)
+        hull = (
+            reuse.np_hull
+            if isinstance(reuse, PlanarWidenScratch) and reuse.np_hull is not None
+            else _try_convex_hull(positions)
+        )
         if hull is not None:
             surface_idx = np.nonzero(_convex_hull_surface_mask(positions, hull=hull))[0]
             ref_positions = (
@@ -66,6 +70,7 @@ class TopologyNPGenerator:
             pbc=pbc,
             symbols=list(ctx.symbols),
             hull=hull,
+            local_tree=local_tree,
         )
         topo_vertices = topo.vertices
         topo_dists = topo.nn_dists
@@ -122,6 +127,7 @@ class TopologyNPGenerator:
             source_hints=list(topo_sources),
             atom_indices=atom_indices,
             accessibility_tree=local_tree,
+            reuse=PlanarWidenScratch(np_hull=topo.hull),
             normals=normals,
             clearances=clearances,
         )

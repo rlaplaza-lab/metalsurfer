@@ -14,7 +14,7 @@ from ..site_coords import (
     periodic_accessibility_tree,
     project_vertices_to_support_plane,
 )
-from ..site_voronoi import _generate_slab_topology_sites, _voronoi_sites
+from ..site_voronoi import _generate_slab_topology_sites, _voronoi_sites_with_tree
 from .base import (
     SiteCandidateBatch,
     SiteGenerationContext,
@@ -64,6 +64,7 @@ class VoronoiGenerator:
         voronoi_positions = positions
         slab_top_atom_indices: np.ndarray | None = None
         accessibility_tree = None
+        accessibility_tree_margin: float | None = None
         do_slab_post = False
         topology_primary_delaunay = None
         topology_expanded_xy = None
@@ -74,7 +75,10 @@ class VoronoiGenerator:
 
         if material_type == "slab":
             _, slab_top_atom_indices, voronoi_positions = slab_top_voronoi_inputs(
-                positions, cell, float(ctx.top_layer_tolerance)
+                positions,
+                cell,
+                float(ctx.top_layer_tolerance),
+                pbc=pbc,
             )
             accessibility_tree = periodic_accessibility_tree(
                 positions,
@@ -82,18 +86,24 @@ class VoronoiGenerator:
                 pbc,
                 float(max_site_distance),
             )
+            accessibility_tree_margin = float(max_site_distance) + 0.1
             do_slab_post = True
 
-        vertices, nn_dists, local_atoms = _voronoi_sites(
-            voronoi_positions,
-            cell,
-            pbc,
-            probe_radius=probe_radius,
-            max_distance=max_site_distance,
-            enrich=ctx.enrich,
-            symbols=ctx.symbols,
-            n_jobs=int(ctx.n_jobs),
+        vertices, nn_dists, local_atoms, vor_tree, vor_margin = (
+            _voronoi_sites_with_tree(
+                voronoi_positions,
+                cell,
+                pbc,
+                probe_radius=probe_radius,
+                max_distance=max_site_distance,
+                enrich=ctx.enrich,
+                symbols=ctx.symbols,
+                n_jobs=int(ctx.n_jobs),
+            )
         )
+        if accessibility_tree is None and len(voronoi_positions) == len(positions):
+            accessibility_tree = vor_tree
+            accessibility_tree_margin = vor_margin if vor_tree is not None else None
         source_hints = ["voronoi"] * len(vertices)
         atom_indices = remap_voronoi_atom_indices(
             list(local_atoms),
@@ -203,6 +213,7 @@ class VoronoiGenerator:
                 pbc,
                 float(max_site_distance),
             )
+            accessibility_tree_margin = float(max_site_distance) + 0.1
         normals: np.ndarray | None
         clearances: np.ndarray | None
         normals, clearances = candidate_enrichment_frames(
@@ -290,6 +301,7 @@ class VoronoiGenerator:
                 atom_indices=atom_indices,
                 normals=normals,
                 clearances=clearances,
+                symbols=ctx.symbols,
             )
 
         return SiteCandidateBatch(
@@ -299,6 +311,7 @@ class VoronoiGenerator:
             atom_indices=atom_indices,
             slab_top_atom_indices=slab_top_atom_indices,
             accessibility_tree=accessibility_tree,
+            accessibility_tree_margin=accessibility_tree_margin,
             topology_primary_delaunay=topology_primary_delaunay,
             topology_expanded_xy=topology_expanded_xy,
             topology_expanded_origin=topology_expanded_origin,

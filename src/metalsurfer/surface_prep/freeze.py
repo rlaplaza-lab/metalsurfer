@@ -158,15 +158,17 @@ def identify_relaxable_surface_indices(
         )
 
     boundary: set[int] = set()
-    for site, pt in zip(pore_sites, site_pts, strict=True):
+    d_raw_all, _ = neighbor_tree.query(
+        np.asarray(site_pts, dtype=np.float64).reshape(-1, 3), k=1
+    )
+    d_min_all = np.asarray(d_raw_all, dtype=float).reshape(-1)
+    for site, pt, d_min in zip(pore_sites, site_pts, d_min_all, strict=True):
         for raw_idx in site.slab_indices:
             idx = int(raw_idx)
             if 0 <= idx < n_atoms:
                 boundary.add(idx)
-        d_raw, _ = neighbor_tree.query(pt, k=1)
-        d_min = float(np.asarray(d_raw).reshape(-1)[0])
-        if np.isfinite(d_min):
-            for hit in neighbor_tree.query_ball_point(pt, r=d_min + tol + 1e-9):
+        if np.isfinite(float(d_min)):
+            for hit in neighbor_tree.query_ball_point(pt, r=float(d_min) + tol + 1e-9):
                 idx = int(hit) % n_atoms
                 if 0 <= idx < n_atoms:
                     boundary.add(idx)

@@ -260,17 +260,16 @@ def test_valid_custom_config():
         num_conformers=5,
         num_placements=50,
         fmax=0.01,
-        placement_z_range=(1.5, 4.0),
+        relaxation_steps=250,
     )
     assert config.num_conformers == 5
-    assert config.placement_z_range == (1.5, 4.0)
+    assert config.relaxation_steps == 250
 
 
 @pytest.mark.parametrize(
     "field, default, override",
     [
         ("adaptive_parallel_fraction", True, False),
-        ("placement_z_scale_by_covalent_radius", True, False),
         ("export_placement_provenance", False, True),
         ("voronoi_site_enrichment", True, False),
         ("debug_write_sites", False, True),
@@ -446,8 +445,7 @@ def test_autobatcher_invalid_rejected(kwargs, error_match):
     [
         "num_conformers",
         "num_placements",
-        "stage1_steps",
-        "stage2_steps",
+        "relaxation_steps",
         "reference_optimization_steps",
         "vasp_nsw",
         "vasp_encut",
@@ -465,8 +463,7 @@ def test_zero_positive_int_rejected(field):
     [
         "num_conformers",
         "num_placements",
-        "stage1_steps",
-        "stage2_steps",
+        "relaxation_steps",
         "min_contact_atoms",
         "saturation_molecules_per_step",
     ],
@@ -622,8 +619,6 @@ def test_nonfinite_dedup_threshold_rejected(field, bad):
     [
         ({"placement_x_range": (1.0,)}, "placement_x_range.*2-tuple.*length"),
         ({"placement_x_range": (1.0, 2.0, 3.0)}, "placement_x_range.*2-tuple.*length"),
-        ({"placement_z_range": (5.0, 2.0)}, "placement_z_range.*lower bound"),
-        ({"placement_z_range": (2.0, 2.0)}, "placement_z_range.*lower bound"),
         ({"placement_x_range": (4.0, -4.0)}, "placement_x_range.*lower bound"),
         ({"placement_y_range": (1.0, -1.0)}, "placement_y_range.*lower bound"),
         ({"placement_y_range": (1.0,)}, "placement_y_range.*2-tuple.*length"),
@@ -972,7 +967,8 @@ def test_bo_defaults():
     assert c.bo.batch_size is None
     assert c.bo.total_batches == 18
     assert c.bo.ucb_kappa == 1.96
-    assert c.bo.acquisition == "pi"
+    assert c.bo.acquisition == "ei"
+    assert c.bo.acquisition_xi == 0.01
     assert c.bo.surrogate == "gradient_boost"
     assert c.bo.candidate_pool_size is None
     assert c.bo.include_failure_negatives is True
@@ -1049,6 +1045,7 @@ def test_bo_eval_helpers_require_resolved_batch_fields(fn):
             "bo.initial_sampling",
         ),
         ({"bo": BOConfig(ucb_kappa=-1.0)}, "bo.ucb_kappa"),
+        ({"bo": BOConfig(acquisition_xi=-0.1)}, "bo.acquisition_xi"),
         ({"bo": BOConfig(acquisition=cast(Any, "invalid"))}, "bo.acquisition"),
         ({"bo": BOConfig(surrogate=cast(Any, "invalid"))}, "bo.surrogate"),
         ({"bo": BOConfig(candidate_pool_size=0)}, "bo.candidate_pool_size"),
@@ -1266,9 +1263,9 @@ def test_voronoi_max_site_distance_and_overlap_scales_validated():
 def test_placement_filter_kpoints_device_and_bo_typo_hints():
     with pytest.raises(ValueError, match="placement_filter must be callable"):
         AdsorptionConfig(placement_filter="not_callable")
-    cfg = AdsorptionConfig(vasp_kpoints=[2, 3, 1], placement_z_range=[1.5, 3.5])
+    cfg = AdsorptionConfig(vasp_kpoints=[2, 3, 1], placement_x_range=[-1.5, 1.5])
     assert cfg.vasp_kpoints == (2, 3, 1)
-    assert cfg.placement_z_range == (1.5, 3.5)
+    assert cfg.placement_x_range == (-1.5, 1.5)
     with pytest.raises(ValueError, match="vasp_kpoints"):
         AdsorptionConfig(vasp_kpoints=[2, True, 1])
     with pytest.raises(ValueError, match="device"):

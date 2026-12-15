@@ -30,7 +30,7 @@ from .._csv_coerce import (
 from .._csv_coerce import (
     parse_int_strict as _parse_int_strict,
 )
-from ..models import PlacementPose
+from ..models import PlacementDescriptor, PlacementPose
 from ..placement._constants import _QUATERNION_NORM_EPS
 from ..placement.geometry import normalize_quaternion, normalize_quaternions
 from .schema import PlacementRecord, _is_spec_placeholder
@@ -105,15 +105,19 @@ def _finite_quaternion(
     return normalize_quaternion(arr)
 
 
-def extract_features(record: PlacementRecord) -> dict[str, float]:
-    """Extract the 8-D initial-pose feature block from a PlacementRecord.
+def extract_descriptor_features(descriptor: PlacementDescriptor) -> dict[str, float]:
+    """Extract the 8-D initial-pose feature block directly from a descriptor.
 
     Parameters
     ----------
-    record
-        Placement record to extract features from.
+    descriptor
+        Materialized placement descriptor with absolute pose geometry.
+
+    Returns
+    -------
+    dict[str, float]
+        Mapping matching :data:`FEATURE_NAMES`.
     """
-    descriptor = record.descriptor
     if _is_spec_placeholder(descriptor):
         raise ValueError(
             "Cannot extract features from an unmaterialized spec_placeholder "
@@ -133,6 +137,17 @@ def extract_features(record: PlacementRecord) -> dict[str, float]:
     for i, name in enumerate(_QUAT_FEATURE_NAMES):
         features[name] = float(quat[i])
     return features
+
+
+def extract_features(record: PlacementRecord) -> dict[str, float]:
+    """Extract the 8-D initial-pose feature block from a PlacementRecord.
+
+    Parameters
+    ----------
+    record
+        Placement record to extract features from.
+    """
+    return extract_descriptor_features(record.descriptor)
 
 
 def placement_pose_from_features(

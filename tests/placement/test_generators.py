@@ -416,10 +416,7 @@ def test_deposit_adatoms_then_generate_placement_from_spec():
         relaxation_mode="none",
         config=AdsorptionConfig(),
     )
-    config = AdsorptionConfig(
-        num_placements=8,
-        placement_z_range=(2.0, 3.0),
-    )
+    config = AdsorptionConfig(num_placements=8)
     result = create_conformers_from_smiles(
         "O", config=AdsorptionConfig(num_conformers=1)
     )

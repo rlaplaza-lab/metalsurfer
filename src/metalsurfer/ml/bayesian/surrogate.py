@@ -1,6 +1,7 @@
 """Surrogate training, ensembles, and uncertainty prediction."""
 
 import logging
+from collections.abc import Sequence
 from typing import Any, cast
 
 import joblib
@@ -9,6 +10,7 @@ import pandas as pd
 from scipy.spatial import KDTree
 from scipy.spatial.distance import cdist
 from sklearn.base import BaseEstimator, RegressorMixin, clone
+from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import ConstantKernel, Matern
 from sklearn.model_selection import KFold
@@ -16,6 +18,7 @@ from sklearn.neighbors import NearestNeighbors
 from sklearn.pipeline import Pipeline
 
 from ..._numeric_defaults import (
+    DEFAULT_BO_N_ESTIMATORS,
     DEFAULT_N_JOBS,
     DEFAULT_SEED,
     RESIDUAL_SIGMA_DISTANCE_TEMPER,
@@ -31,7 +34,7 @@ from .types import DEFAULT_ENSEMBLE_MEMBERS, SurrogateType
 
 logger = logging.getLogger(__name__)
 
-_PARALLEL_TREE_PREDICT_MIN_WORK = 50_000
+_PARALLEL_TREE_PREDICT_MIN_WORK = 250_000
 
 
 def matern_length_scale_for_n_features(n_features: int) -> float:
@@ -86,7 +89,7 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
     def __init__(
         self,
         member_surrogates: tuple[str, ...] = DEFAULT_ENSEMBLE_MEMBERS,
-        n_estimators: int = 100,
+        n_estimators: int = DEFAULT_BO_N_ESTIMATORS,
         random_state: int = DEFAULT_SEED,
         n_jobs: int = DEFAULT_N_JOBS,
     ) -> None:
@@ -257,14 +260,20 @@ def _residual_oof_kfold(n: int, random_state: int) -> KFold:
     return KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
 
 
-def _median_nn_lengthscale(points: np.ndarray, *, use_kdtree: bool = False) -> float:
+def _median_nn_lengthscale(
+    points: np.ndarray,
+    *,
+    use_kdtree: bool = False,
+    kdtree: KDTree | None = None,
+) -> float:
     """Median 1-NN separation; ``1.0`` if fewer than two rows."""
     arr = np.asarray(points, dtype=float)
     if len(arr) < 2:
         return 1.0
-    if use_kdtree:
+    if kdtree is not None or use_kdtree:
         query = np.asarray(arr, dtype=np.float64)
-        nn_dist = np.asarray(cast(Any, KDTree(query)).query(query, k=2)[0])[:, 1]
+        tree = kdtree if kdtree is not None else KDTree(query)
+        nn_dist = np.asarray(cast(Any, tree).query(query, k=2)[0])[:, 1]
     else:
         nn_dist, _ = NearestNeighbors(n_neighbors=2).fit(arr).kneighbors(arr)
         nn_dist = nn_dist[:, 1]
@@ -352,6 +361,7 @@ def _attach_residual_uncertainty(
     random_state: int = DEFAULT_SEED,
     sample_weight: np.ndarray | None = None,
     precomputed_oof_residuals: np.ndarray | None = None,
+    is_penalty: Sequence[bool] | np.ndarray | None = None,
 ) -> None:
     """Store residual RMSE and scaled training features for distance-aware σ.
 
@@ -380,13 +390,26 @@ def _attach_residual_uncertainty(
         if float(np.sum(w_cand)) > 0.0:
             w_arr = w_cand
 
+    y_sp, w_sp = y_arr, w_arr
+    if is_penalty is not None:
+        pen = np.asarray(is_penalty, dtype=bool).ravel()
+        if pen.shape[0] == n and int(np.count_nonzero(~pen)) >= 2:
+            y_sp = y_arr[~pen]
+            w_sp = (
+                w_arr[~pen]
+                if w_arr is not None and float(np.sum(w_arr[~pen])) > 0.0
+                else None
+            )
+
+    if len(y_sp) <= 1:
+        spread = 0.0
+    elif w_sp is not None:
+        y_mean = float(np.average(y_sp, weights=w_sp))
+        spread = float(np.sqrt(np.average(np.square(y_sp - y_mean), weights=w_sp)))
+    else:
+        spread = float(np.std(y_sp))
+
     if w_arr is not None:
-        y_mean = float(np.average(y_arr, weights=w_arr))
-        spread = (
-            float(np.sqrt(np.average(np.square(y_arr - y_mean), weights=w_arr)))
-            if n > 1
-            else 0.0
-        )
         w_sum = float(np.sum(w_arr))
         w_sq_sum = float(np.sum(np.square(w_arr)))
         n_eff = (w_sum * w_sum / w_sq_sum) if w_sq_sum > 0.0 else 1.0
@@ -394,32 +417,36 @@ def _attach_residual_uncertainty(
         weighted_mse = float(np.average(np.square(resid), weights=w_arr))
         in_sample_std = float(np.sqrt(weighted_mse * bessel))
     else:
-        spread = float(np.std(y_arr)) if n > 1 else 0.0
-        dof = max(n - 1, 1)
-        in_sample_std = float(np.sqrt(np.sum(np.square(resid)) / dof))
+        in_sample_std = float(np.sqrt(np.sum(np.square(resid)) / max(n - 1, 1)))
 
     floor = max(_RESIDUAL_STD_FLOOR, _RESIDUAL_STD_RELATIVE_FLOOR * spread)
     residual_std = in_sample_std
-    if in_sample_std <= floor:
-        oof_std: float | None = None
-        if precomputed_oof_residuals is not None:
-            oof_arr = np.asarray(precomputed_oof_residuals, dtype=float).ravel()
-            if oof_arr.size > 0 and np.all(np.isfinite(oof_arr)):
-                oof_std = float(np.sqrt(np.mean(np.square(oof_arr))))
-        if oof_std is None:
-            oof_std = _out_of_fold_residual_std(
-                pipeline,
-                X,
-                y_arr,
-                random_state=random_state,
-                sample_weight=w_arr,
-            )
-        if oof_std is not None:
-            residual_std = oof_std
+    oof_std: float | None = None
+    if precomputed_oof_residuals is not None:
+        oof_arr = np.asarray(precomputed_oof_residuals, dtype=float).ravel()
+        if oof_arr.size > 0 and np.all(np.isfinite(oof_arr)):
+            oof_std = float(np.sqrt(np.mean(np.square(oof_arr))))
+    if oof_std is None and (
+        in_sample_std <= floor or isinstance(regressor, HistGradientBoostingRegressor)
+    ):
+        oof_std = _out_of_fold_residual_std(
+            pipeline,
+            X,
+            y_arr,
+            random_state=random_state,
+            sample_weight=w_arr,
+        )
+    if oof_std is not None:
+        residual_std = oof_std
 
     regressor.bo_residual_std_ = max(residual_std, floor)
 
-    sigma_scaler = _PoseMetricScaler().fit(X, sample_weight=w_arr)
+    pipe_scaler = pipeline.named_steps.get("scaler")
+    sigma_scaler = (
+        pipe_scaler
+        if isinstance(pipe_scaler, _PoseMetricScaler)
+        else _PoseMetricScaler().fit(X, sample_weight=w_arr)
+    )
     regressor.bo_sigma_scaler_ = sigma_scaler
 
     if w_arr is not None:
@@ -434,10 +461,11 @@ def _attach_residual_uncertainty(
 
     X_anchor_scaled = np.asarray(sigma_scaler.transform(X_anchor), dtype=np.float64)
     regressor.bo_X_train_scaled_ = X_anchor_scaled
-    regressor.bo_X_train_kdtree_ = (
-        KDTree(X_anchor_scaled) if len(X_anchor_scaled) > 0 else None
+    kdtree = KDTree(X_anchor_scaled) if len(X_anchor_scaled) > 0 else None
+    regressor.bo_X_train_kdtree_ = kdtree
+    regressor.bo_lengthscale_ = _median_nn_lengthscale(
+        X_anchor_scaled, use_kdtree=True, kdtree=kdtree
     )
-    regressor.bo_lengthscale_ = _median_nn_lengthscale(X_anchor_scaled, use_kdtree=True)
 
 
 def _sigma_from_residual(
@@ -481,22 +509,23 @@ def train_surrogate(
     X: pd.DataFrame | np.ndarray,
     y: pd.Series | np.ndarray,
     surrogate: SurrogateType = "random_forest",
-    n_estimators: int = 100,
+    n_estimators: int = DEFAULT_BO_N_ESTIMATORS,
     random_state: int = DEFAULT_SEED,
     sample_weight: np.ndarray | None = None,
     attach_uncertainty: bool = True,
     n_jobs: int = DEFAULT_N_JOBS,
     *,
     precomputed_oof_residuals: np.ndarray | None = None,
+    is_penalty: Sequence[bool] | np.ndarray | None = None,
 ) -> Pipeline:
     """Fit a surrogate on observed placement data.
 
-    Tree ensembles (``random_forest``, ``extra_trees``) and ``gradient_boost``
-    fit directly on native 8-D pose features with dynamic small-*N* leaf
-    clamping. ``ridge`` and ``gaussian_process`` scale inputs through
-    :class:`~metalsurfer.ml.regression._PoseMetricScaler`. Per-sample
-    ``sample_weight`` is supported for tree ensembles, ``ridge``,
-    ``gradient_boost``, and ``ensemble``.
+    All surrogates scale inputs through
+    :class:`~metalsurfer.ml.regression._PoseMetricScaler` so orientation uses
+    antipodal-invariant ``0.5 * vec(R(q))`` coordinates. Tree ensembles
+    (``random_forest``, ``extra_trees``) and ``gradient_boost`` also apply
+    dynamic small-*N* leaf clamping. Per-sample ``sample_weight`` is supported
+    for tree ensembles, ``ridge``, ``gradient_boost``, and ``ensemble``.
 
     Parameters
     ----------
@@ -521,6 +550,9 @@ def train_surrogate(
     precomputed_oof_residuals
         Optional held-out current-step residuals reused from the transfer OOF
         trust gate to avoid running a redundant cross-validation pass.
+    is_penalty
+        Optional boolean mask marking synthetic failure-penalty observations so
+        target spread floors are calibrated on physical energies.
     """
     n_samples = len(X)
     if surrogate in ("random_forest", "extra_trees"):
@@ -534,7 +566,7 @@ def train_surrogate(
             n_jobs=n_jobs,
             n_samples=n_samples,
         )
-        pipeline = Pipeline([("regressor", reg)])
+        pipeline = Pipeline([("scaler", _PoseMetricScaler()), ("regressor", reg)])
         pipeline.fit(X, y, **_pipeline_fit_kwargs(pipeline, sample_weight))
         logger.info(
             "Trained %s surrogate on %d samples (%d trees)",
@@ -547,6 +579,7 @@ def train_surrogate(
         pipeline = _build_estimator(
             surrogate,
             random_state=random_state,
+            max_iter=n_estimators,
             n_samples=n_samples,
         )
         pipeline.fit(X, y, **_pipeline_fit_kwargs(pipeline, sample_weight))
@@ -558,6 +591,7 @@ def train_surrogate(
                 random_state=random_state,
                 sample_weight=sample_weight,
                 precomputed_oof_residuals=precomputed_oof_residuals,
+                is_penalty=is_penalty,
             )
         logger.info(
             "Trained %s surrogate on %d samples (residual_std=%s)",
@@ -655,21 +689,32 @@ def predict_with_uncertainty(
             if n_jobs is not None
             else int(getattr(regressor, "n_jobs", DEFAULT_N_JOBS))
         )
+        use_fast_tree = (
+            X_tree.ndim == 2
+            and bool(estimators)
+            and all(hasattr(t, "tree_") for t in estimators)
+        )
+        X_in = (
+            np.ascontiguousarray(X_tree, dtype=np.float32) if use_fast_tree else X_tree
+        )
+        pred_fn = (
+            (lambda tr: tr.tree_.predict(X_in).ravel())
+            if use_fast_tree
+            else (lambda tr: tr.predict(X_in))
+        )
         if (
             len(estimators) > 1
             and workers != 1
-            and len(X_tree) * len(estimators) >= _PARALLEL_TREE_PREDICT_MIN_WORK
+            and len(X_in) * len(estimators) >= _PARALLEL_TREE_PREDICT_MIN_WORK
         ):
             tree_preds = np.asarray(
                 joblib.Parallel(n_jobs=workers, backend="threading")(
-                    joblib.delayed(t.predict)(X_tree) for t in estimators
+                    joblib.delayed(pred_fn)(t) for t in estimators
                 ),
                 dtype=float,
             )
         else:
-            tree_preds = np.asarray(
-                [t.predict(X_tree) for t in estimators], dtype=float
-            )
+            tree_preds = np.asarray([pred_fn(t) for t in estimators], dtype=float)
         mu = tree_preds.mean(axis=0)
         sigma = tree_preds.std(axis=0)
     else:

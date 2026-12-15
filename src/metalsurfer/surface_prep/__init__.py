@@ -20,7 +20,7 @@ Step-by-step alternative: ``create_slab_from_*`` → ``substitute_alloy`` /
 ``deposit_adatoms`` → optional :func:`relax_substrate` → :func:`finalize_substrate`.
 
 Prep-time ASE relaxation (``slab_relaxation_*``) is separate from TorchSim placement
-relaxation (``fmax``, ``stage1_steps``, ``stage2_steps``).
+relaxation (``fmax``, ``relaxation_steps``).
 """
 
 import importlib

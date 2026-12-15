@@ -697,12 +697,7 @@ def test_clearance_aware_height_raises_protruding_pose():
     from metalsurfer.placement.pose import _pose_from_spec
 
     slab = make_slab()
-    config = AdsorptionConfig(
-        num_placements=1,
-        placement_z_range=(2.0, 3.0),
-        placement_z_scale_by_covalent_radius=False,
-        seed=0,
-    )
+    config = AdsorptionConfig(num_placements=1, seed=0)
     # Elongated chain; binder-aligned orientation uses O as contact atom.
     chain = Atoms(
         "OCC",

@@ -50,7 +50,7 @@ from ..placement.geometry import (
 from ..placement.occupancy import incoming_inplane_radius
 from ..placement.site_coords import _slab_normal
 from ..surface_prep.freeze import check_frozen_substrate_displacement
-from .shared import _combine_slab_adsorbate, _copy_with_material_pbc, _validate_geometry
+from .shared import _copy_with_material_pbc, _validate_geometry
 
 logger = logging.getLogger(__name__)
 
@@ -84,11 +84,9 @@ def build_composite_candidate(
         constraints refer to the untouched substrate prefix.
     """
     composite = slab_atoms.copy()
-    if not adsorbates:
-        composite.set_pbc(calculator_pbc_for_atoms(composite))
-        return composite
     for adsorbate in adsorbates:
-        composite = _combine_slab_adsorbate(composite, adsorbate)
+        composite.extend(adsorbate)
+    composite.set_pbc(calculator_pbc_for_atoms(composite))
     return composite
 
 
@@ -246,6 +244,95 @@ def _try_rescue_suffix(
     )
 
 
+def _append_to_packed_tuplet(
+    packed: Sequence[ScreeningResult],
+    winner: ScreeningResult,
+    slab_atoms: Atoms,
+    config: AdsorptionConfig,
+    *,
+    material_type: str,
+    n_substrate: int | None = None,
+) -> ScreeningResult | None:
+    """Validate (and optionally clash-rescue) *winner* against already-packed units."""
+    substrate_n = len(slab_atoms) if n_substrate is None else int(n_substrate)
+    if substrate_n < 0 or substrate_n > len(slab_atoms):
+        raise ValueError(
+            f"n_substrate ({substrate_n}) must be in [0, {len(slab_atoms)}] "
+            "(coverage slab length)"
+        )
+    if not packed:
+        return winner
+
+    cell = np.asarray(slab_atoms.get_cell(), dtype=float)
+    pbc = material_aware_pbc(material_type)
+    adsorbate_scale = float(config.connectivity_multiplier)
+    fragments = [prev.atoms[prev.slab_size :] for prev in packed]
+    cand_frag = winner.atoms[winner.slab_size :]
+    if all(
+        adsorbates_mutually_disconnected(
+            cand_frag,
+            prev_frag,
+            adsorbate_scale,
+            material_type=material_type,
+            cell=cell,
+        )
+        for prev_frag in fragments
+    ):
+        return winner
+    if not config.placement_clash_descent:
+        return None
+
+    suffix = np.asarray(cand_frag.get_positions(), dtype=float)
+    suffixes = [np.asarray(f.get_positions(), dtype=float) for f in fragments]
+    fixed_syms = [s for f in fragments for s in f.get_chemical_symbols()]
+    clearance_targets = list(suffixes)
+    if substrate_n < len(slab_atoms):
+        fixed_syms.extend(slab_atoms.get_chemical_symbols()[substrate_n:])
+        pre_ads = np.asarray(slab_atoms.get_positions()[substrate_n:], dtype=float)
+        if pre_ads.size:
+            clearance_targets.append(pre_ads)
+    if _min_dist_to_suffixes(
+        suffix, clearance_targets, cell=cell, pbc=pbc
+    ) < tuplet_clash_rescue_floor(list(cand_frag.get_chemical_symbols()), fixed_syms):
+        return None
+
+    fixed_pos, fixed_radii = _fixed_cloud_from_coverage_and_results(
+        slab_atoms, packed, suffixes
+    )
+    rescued = _try_rescue_suffix(
+        winner,
+        fixed_pos,
+        fixed_radii,
+        n_substrate=substrate_n,
+        slab_atoms=slab_atoms,
+        cell=cell,
+        pbc=pbc,
+        config=config,
+    )
+    if rescued is None:
+        return None
+    rescued_frag = rescued.atoms[rescued.slab_size :]
+    still_clear = all(
+        adsorbates_mutually_disconnected(
+            rescued_frag,
+            prev_frag,
+            adsorbate_scale,
+            material_type=material_type,
+            cell=cell,
+        )
+        for prev_frag in fragments
+    )
+    if still_clear and substrate_n < len(slab_atoms):
+        still_clear = adsorbates_mutually_disconnected(
+            rescued_frag,
+            slab_atoms[substrate_n:],
+            adsorbate_scale,
+            material_type=material_type,
+            cell=cell,
+        )
+    return rescued if still_clear else None
+
+
 def pack_exact_tuplet(
     winners: Sequence[ScreeningResult],
     slab_atoms: Atoms,
@@ -254,118 +341,28 @@ def pack_exact_tuplet(
     material_type: str,
     n_substrate: int | None = None,
 ) -> list[ScreeningResult] | None:
-    """Pack *winners* into one exact-length tuplet or return ``None``.
-
-    Unit 1 stays at its screened pose. Each later unit must either be mutually
-    disconnected under ``connectivity_multiplier`` against the packed set, or
-    (when ``placement_clash_descent`` is on) be rescued by rigid-body descent
-    against the coverage slab + packed units and then re-validated with the same
-    connectivity rule. Overlap with clash descent off, or a failed rescue /
-    post-rescue bond, rejects the whole pack. Partial packs are never returned.
-
-    *n_substrate* is the bare-substrate atom count used for per-atom clash
-    scales (defaults to ``len(slab_atoms)`` when the coverage frame is bare).
-    """
+    """Pack *winners* into one exact-length tuplet or return ``None``."""
     if not winners:
         return None
     if len(winners) == 1:
         return [winners[0]]
-
-    substrate_n = len(slab_atoms) if n_substrate is None else int(n_substrate)
-    if substrate_n < 0 or substrate_n > len(slab_atoms):
-        raise ValueError(
-            f"n_substrate ({substrate_n}) must be in [0, {len(slab_atoms)}] "
-            "(coverage slab length)"
-        )
-
-    cell = np.asarray(slab_atoms.get_cell(), dtype=float)
-    pbc = material_aware_pbc(material_type)
-    adsorbate_scale = float(config.connectivity_multiplier)
-    clash_on = bool(config.placement_clash_descent)
-
     packed: list[ScreeningResult] = [winners[0]]
-    packed_suffixes: list[np.ndarray] = [_suffix_positions(winners[0])]
-
     for winner in winners[1:]:
-        suffix = _suffix_positions(winner)
-        clear = all(
-            adsorbates_mutually_disconnected(
-                winner.atoms[winner.slab_size :],
-                prev.atoms[prev.slab_size :],
-                adsorbate_scale,
-                material_type=material_type,
-                cell=cell,
-            )
-            for prev in packed
-        )
-        if clear:
-            packed.append(winner)
-            packed_suffixes.append(suffix)
-            continue
-
-        if not clash_on:
-            return None
-
-        cand_syms = list(winner.atoms.get_chemical_symbols()[winner.slab_size :])
-        fixed_syms: list[str] = []
-        for prev in packed:
-            fixed_syms.extend(list(prev.atoms.get_chemical_symbols()[prev.slab_size :]))
-        clearance_targets: list[np.ndarray] = list(packed_suffixes)
-        if substrate_n < len(slab_atoms):
-            fixed_syms.extend(list(slab_atoms.get_chemical_symbols()[substrate_n:]))
-            pre_ads = np.asarray(slab_atoms.get_positions()[substrate_n:], dtype=float)
-            if pre_ads.size:
-                clearance_targets.append(pre_ads)
-        rescue_floor = tuplet_clash_rescue_floor(cand_syms, fixed_syms)
-        if (
-            _min_dist_to_suffixes(suffix, clearance_targets, cell=cell, pbc=pbc)
-            < rescue_floor
-        ):
-            return None
-
-        fixed_pos, fixed_radii = _fixed_cloud_from_coverage_and_results(
-            slab_atoms,
+        accepted = _append_to_packed_tuplet(
             packed,
-            packed_suffixes,
-        )
-        rescued = _try_rescue_suffix(
             winner,
-            fixed_pos,
-            fixed_radii,
-            n_substrate=substrate_n,
-            slab_atoms=slab_atoms,
-            cell=cell,
-            pbc=pbc,
-            config=config,
+            slab_atoms,
+            config,
+            material_type=material_type,
+            n_substrate=n_substrate,
         )
-        if rescued is None:
+        if accepted is None:
             return None
-        # Descent clears its own thresholds; accept only when the shared
-        # disconnect predicate agrees.
-        still_clear = all(
-            adsorbates_mutually_disconnected(
-                rescued.atoms[rescued.slab_size :],
-                prev.atoms[prev.slab_size :],
-                adsorbate_scale,
-                material_type=material_type,
-                cell=cell,
-            )
-            for prev in packed
-        )
-        if still_clear and substrate_n < len(slab_atoms):
-            still_clear = adsorbates_mutually_disconnected(
-                rescued.atoms[rescued.slab_size :],
-                slab_atoms[substrate_n:],
-                adsorbate_scale,
-                material_type=material_type,
-                cell=cell,
-            )
-        if not still_clear:
-            return None
-        packed.append(rescued)
-        packed_suffixes.append(_suffix_positions(rescued))
-
+        packed.append(accepted)
     return packed
+
+
+_DEFAULT_PACK_EXACT_TUPLET = pack_exact_tuplet
 
 
 def _pose_site(pose: ScreeningResult) -> int:
@@ -429,10 +426,18 @@ def _accept_packed_pose(
     if site is None or int(site) in packed_sites:
         return None
     pose = pose_at(index)
-    if pose is None:
+    if pose is None or _pose_site(pose) in packed_sites:
         return None
-    if _pose_site(pose) in packed_sites:
-        return None
+    if pack_exact_tuplet is _DEFAULT_PACK_EXACT_TUPLET:
+        accepted = _append_to_packed_tuplet(
+            group,
+            pose,
+            slab_atoms,
+            config,
+            material_type=material_type,
+            n_substrate=n_substrate,
+        )
+        return ([*group, accepted], index) if accepted is not None else None
     packed = pack_exact_tuplet(
         [*group, pose],
         slab_atoms,
@@ -440,9 +445,7 @@ def _accept_packed_pose(
         material_type=material_type,
         n_substrate=n_substrate,
     )
-    if packed is None:
-        return None
-    return packed, index
+    return (packed, index) if packed is not None else None
 
 
 def _typed_catalog(
@@ -568,12 +571,7 @@ def _grow_packed_group(
     n_target: int,
     site_types: Mapping[int, str] | None = None,
 ) -> tuple[list[ScreeningResult], list[int], int]:
-    """Extend *group* up to *n_target*.
-
-    *positions_at* receives the group so far and the indices already consumed.
-    *site_types* labels every catalog waypoint. Occupied nodes stay the sites
-    already in the group.
-    """
+    """Extend *group* up to *n_target*."""
     packed = list(group)
     chosen: list[int] = []
     blocked: set[int] = set()
@@ -729,11 +727,11 @@ def assemble_quota_joint_configs(
     n_total = sum(int(q) for q in quotas.values())
     if n_total <= 0 or n_configs <= 0:
         return []
-    if len(quotas) == 1 and int(next(iter(quotas.values()))) == 2:
+    if len(quotas) == 1:
         mol = next(iter(quotas))
         return assemble_joint_config_groups(
             pools.get(mol, []),
-            n_per_config=2,
+            n_per_config=n_total,
             n_configs=n_configs,
             slab_atoms=slab_atoms,
             config=config,

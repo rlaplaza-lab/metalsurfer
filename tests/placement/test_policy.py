@@ -20,7 +20,6 @@ from metalsurfer.placement._constants import (
     _AZIMUTH,
     _AZIMUTH_IN_PLANE,
     _EARLY_CAP_WORKING_SET_MULTIPLIER,
-    _POROUS_SITE_INDEX_WEIGHT,
     _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
     _TILT_FULL,
     _WALL_Z_FRACTIONS,
@@ -875,11 +874,12 @@ def test_porous_short_draw_follows_span_order():
     specs = _span_draw(
         site_indices,
         lambda _idx: "pore",
-        site_index_weight=_POROUS_SITE_INDEX_WEIGHT,
+        round_robin_sites=True,
         site_is_void_for_index=lambda _idx: True,
     )
     n_z = len(_Z_FRACTIONS)
     assert [s.site_index for s in specs[:n_z]] == [site_indices[0]] * n_z
+    assert specs[0].z_fraction == pytest.approx(0.5)
     assert specs[n_z].site_index == site_indices[1]
 
 

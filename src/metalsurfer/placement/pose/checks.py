@@ -27,15 +27,25 @@ def _build_slab_distance_scratch(
     mat_type: str,
 ) -> geom._SlabDistanceScratch:
     """Build the invariant slab-side slice used across candidate validations."""
-    slab_syms = list(slab.get_chemical_symbols())
+    all_syms = list(slab.get_chemical_symbols())
     all_pos = np.asarray(slab.get_positions(), dtype=float)
     if exclude_n is not None:
         slab_pos = all_pos[:exclude_n]
-        slab_syms = slab_syms[:exclude_n]
+        slab_syms = all_syms[:exclude_n]
         pre_ads_pos = all_pos[exclude_n:]
+        pre_ads_atoms = slab[exclude_n:] if exclude_n < len(slab) else None
+        pre_ads_syms = all_syms[exclude_n:]
+        pre_ads_cov_r = (
+            geom.radii_array(pre_ads_syms, kind="covalent")
+            if pre_ads_syms
+            else np.empty(0, dtype=float)
+        )
     else:
         slab_pos = all_pos
+        slab_syms = all_syms
         pre_ads_pos = None
+        pre_ads_atoms = None
+        pre_ads_cov_r = None
     cell = np.asarray(slab.get_cell(), dtype=float)
     pbc = material_aware_pbc(mat_type)
     slab_cov_r = geom.radii_array(slab_syms, kind="covalent")
@@ -48,6 +58,8 @@ def _build_slab_distance_scratch(
         slab_cov_r=slab_cov_r,
         slab_vdw_r=slab_vdw_r,
         pre_ads_pos=pre_ads_pos,
+        pre_ads_atoms=pre_ads_atoms,
+        pre_ads_cov_r=pre_ads_cov_r,
     )
 
 
@@ -110,7 +122,11 @@ def _validate_posed_adsorbate(
         return dist_reason
 
     if exclude_n is not None and exclude_n < len(slab):
-        pre_ads = slab[exclude_n:]
+        pre_ads = (
+            slab_scratch.pre_ads_atoms
+            if slab_scratch.pre_ads_atoms is not None
+            else slab[exclude_n:]
+        )
         if len(pre_ads) > 0:
             # filters imports this package while it is still initializing.
             from ...filters import adsorbates_mutually_disconnected
@@ -120,7 +136,7 @@ def _validate_posed_adsorbate(
                 pre_ads,
                 float(config.connectivity_multiplier),
                 material_type=mat_type,
-                cell=np.asarray(slab.get_cell(), dtype=float),
+                cell=slab_scratch.cell,
             ):
                 return "adsorbate_overlap"
 

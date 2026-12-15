@@ -96,6 +96,7 @@ def _finalize_placement(
     slab_for_sites: Atoms | None = None,
     allow_distance_recovery: bool = False,
     pose_cache: _PoseBatchCache | None = None,
+    slab_scratch: geom._SlabDistanceScratch | None = None,
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
     """Translate the pre-rotated positions, validate, and build a descriptor."""
     pose = ctx.pose
@@ -111,8 +112,9 @@ def _finalize_placement(
     )
 
     # Share slab scratch across first validation and any recovery attempts.
-    exclude_n = _saturation_exclude_count(slab, slab_for_sites)
-    slab_scratch = _build_slab_distance_scratch(slab, exclude_n, ctx.mat_type)
+    if slab_scratch is None:
+        exclude_n = _saturation_exclude_count(slab, slab_for_sites)
+        slab_scratch = _build_slab_distance_scratch(slab, exclude_n, ctx.mat_type)
 
     fail_reason = _validate_posed_adsorbate(
         adsorbate,

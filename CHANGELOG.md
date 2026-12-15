@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- ``AdsorptionConfig`` fields ``placement_z_range``,
+  ``placement_z_scale_by_covalent_radius``, ``stage1_steps`` and
+  ``stage2_steps``. Initial heights are solved from pairwise contact
+  clearances, and TorchSim relaxation is a single pass controlled by
+  ``relaxation_steps`` (default ``200``). Old keys raise an actionable
+  migration error.
+- ``minimum_image_fractional_delta``, ``BO_CUMULATIVE_REFIT_WEIGHT_CAP_DEFAULT``
+  and the unused ``molecule`` / ``surface_id`` parameters of
+  ``build_spec_features_geometry_aware``. The ML record schema is now ``4.0``.
+
+### Changed
+
+- ``bo.acquisition`` defaults to ``"ei"`` (was ``"pi"``), with a new
+  ``bo.acquisition_xi`` (default ``0.01``) forwarded to EI and PI.
+- Auto-sized BO candidate pools are capped at 2,500 specs (or four per BO
+  evaluation, whichever is larger) when ``bo.candidate_pool_size`` is unset.
+- Cross-step BO transfer uses a single ``weight_cap`` (``0.35``) and measures
+  similarity with the antipodal-invariant ``_PoseMetricScaler`` metric, which
+  tree and gradient-boosting surrogates now also use internally.
+- Numerical literals across placement, site detection, BO and workflow paths
+  are named constants in ``_numeric_defaults`` / ``placement._constants``;
+  ``k_B`` uses the exact CODATA 2018 value.
+
+### Fixed
+
+- Wall-site pose heights no longer double-apply the lateral clearance lift,
+  and void heights use exact closed-form intervals instead of bisection.
+- Under coverage, chain and 3D adsorbates project their footprint across the
+  long molecular axis (not the plate normal), so upright oleic acid no longer
+  looks like a 10 Å disc that blocks every neighbour site.
+- Penalty rows no longer leak into the transfer trust-gate MAE, residual
+  spread floors, or best-observation recomputation; failed BO batches no
+  longer crash in ``PlacementRecord.from_spec``.
+- ``fairchem-core<=2.26`` on TorchSim 0.7 received no ``charge`` / ``spin``
+  when ``Atoms.info`` omitted them; they now default to ``0`` per system.
+- ``batch_static`` shares the progressive OOM backoff (halve the failed
+  memory scaler, then fall back to ``max_n_atoms``) used by batched relaxation.
+
+### Performance
+
+- SVD-free cached reduced PBC basis, direct minimum-image nearest neighbours
+  for small point sets, and batched ray-exposure queries in site detection.
+- Occupancy neighbour counts run a BFS from occupied sites over a cached
+  shell graph; tuplet packing appends incrementally.
+- Random-forest / extra-trees uncertainty reads tree predictions directly.
+
+### Tests
+
+- Edge-placement snapshots regenerated from current code with exact pins, plus
+  ``tests/test_edge_snapshots_fresh.py`` (``slow``) that fails when committed
+  fixtures drift from what the code generates.
+- Stricter ``co2_mof`` GPU gate (every start unique, one site per structure,
+  best E_ads below −0.27 eV) and a deterministic ligand-pruning check.
+
 ## [0.12.0] - 2026-12-14
 
 ### Added

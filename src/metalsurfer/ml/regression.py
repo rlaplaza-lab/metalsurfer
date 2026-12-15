@@ -13,14 +13,18 @@ from sklearn.ensemble import (
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline
 
-from .._numeric_defaults import DEFAULT_N_JOBS, DEFAULT_SEED
+from .._numeric_defaults import (
+    DEFAULT_BO_N_ESTIMATORS,
+    DEFAULT_N_JOBS,
+    DEFAULT_SEED,
+)
 from ..placement._constants import _QUATERNION_NORM_EPS
 from .features import _QUAT_FEATURE_NAMES, FEATURE_NAMES
 
 ModelType = Literal["ridge", "gradient_boost"]
 TreeSurrogateKind = Literal["random_forest", "extra_trees"]
 
-_POSE_SCALER_STD_FLOOR = 1e-6
+_POSE_SCALER_STD_FLOOR = 1e-2
 
 
 def _quat_to_half_rotmat_vec(quats: np.ndarray) -> np.ndarray:
@@ -136,7 +140,9 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
                 std = np.std(lead, axis=0)
             self.mean_ = np.where(np.isfinite(mean), mean, 0.0)
             self.scale_ = np.where(
-                np.isfinite(std) & (std >= float(self.scale_floor)), std, 1.0
+                np.isfinite(std) & (std > 0.0),
+                np.maximum(std, float(self.scale_floor)),
+                1.0,
             )
         else:
             self.mean_ = np.empty(0, dtype=float)
@@ -260,8 +266,8 @@ def _build_estimator(
     random_state: int = DEFAULT_SEED,
     *,
     alpha: float = 1.0,
-    max_iter: int = 300,
-    max_depth: int | None = 6,
+    max_iter: int = DEFAULT_BO_N_ESTIMATORS,
+    max_depth: int | None = 4,
     learning_rate: float = 0.1,
     min_samples_leaf: int = 5,
     n_samples: int | None = None,
@@ -308,5 +314,5 @@ def _build_estimator(
             min_samples_leaf=leaf,
             random_state=random_state,
         )
-        return Pipeline([("regressor", hgb)])
+        return Pipeline([("scaler", _PoseMetricScaler()), ("regressor", hgb)])
     raise ValueError(f"Unknown model_type: {model_type!r}")

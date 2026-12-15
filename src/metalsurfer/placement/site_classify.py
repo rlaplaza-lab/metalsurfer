@@ -245,6 +245,7 @@ def _build_classification_context(
     pbc: np.ndarray,
     delaunay: _DelaunayClassifyInputs | None,
     skip_neighbor_index: bool = False,
+    local_tree_margin: float | None = None,
 ) -> _ClassificationContext:
     pbc_arr = np.asarray(pbc, dtype=bool)
     if skip_neighbor_index:
@@ -302,8 +303,18 @@ def _build_classification_context(
                 float(np.max(np.linalg.norm(cell_arr[pbc_arr], axis=1)))
                 + _KD_RADIUS_SEARCH_PADDING,
             )
-        images = _build_periodic_images(positions, cell, pbc_arr, margin=margin)
-        image_tree = KDTree(images)
+        local_data = np.asarray(local_tree.data, dtype=float)
+        if (
+            local_tree_margin is not None
+            and float(local_tree_margin) >= margin
+            and len(local_data) >= len(positions)
+            and len(local_data) % max(1, len(positions)) == 0
+        ):
+            images = local_data
+            image_tree = local_tree
+        else:
+            images = _build_periodic_images(positions, cell, pbc_arr, margin=margin)
+            image_tree = KDTree(images)
         # Shared query for normals + classifier:
         # so the classifier's slice is a prefix of these results.
         d_img, idx_raw = image_tree.query(verts_q, k=min(k_max, len(images)))
@@ -351,7 +362,7 @@ def _build_classification_context(
         if len(top_positions_2d) >= 2:
             _top_tree = KDTree(top_positions_2d)
             _nn_d, _ = _top_tree.query(top_positions_2d, k=2)
-            char_len = float(np.mean(np.asarray(_nn_d, dtype=float)[:, 1]))
+            char_len = float(np.median(np.asarray(_nn_d, dtype=float)[:, 1]))
         cand_xy, _cand_types, _cand_indices = delaunay.class_index
         cand_tree = KDTree(cand_xy) if len(cand_xy) > 0 else None
 
@@ -407,7 +418,7 @@ def _classify_delaunay_vertices_batch(
     char_len = (
         float(ctx.char_len)
         if ctx.char_len is not None
-        else _SURFACE_COVALENT_RADIUS_FALLBACK
+        else 2.0 * _SURFACE_COVALENT_RADIUS_FALLBACK
     )
     bridge_cut = _DELAUNAY_BRIDGE_THRESHOLD_FRACTION * char_len
 
@@ -981,6 +992,7 @@ def _build_site_records(
     clearances: np.ndarray | None = None,
     probe_radius: float | None = None,
     side_policy: str = "positive",
+    local_tree_margin: float | None = None,
 ) -> list[Site]:
     pretyped = _candidates_fully_pretyped(
         len(vertices),
@@ -997,6 +1009,7 @@ def _build_site_records(
         pbc=pbc,
         delaunay=delaunay,
         skip_neighbor_index=pretyped,
+        local_tree_margin=local_tree_margin,
     )
     return _classify_vertices(
         ctx,

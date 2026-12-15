@@ -91,7 +91,6 @@ class TestPlacementPhysicsGates:
             seed=42,
             num_conformers=1,
             num_placements=4,
-            placement_z_range=(2.0, 3.0),
             placement_distance_recovery=False,
         )
         ctx = _get_unique_sites_for_specs(slab, config, material_type="slab")

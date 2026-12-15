@@ -486,7 +486,7 @@ def _e2e_common_kwargs(
     n_jobs: int,
     num_placements: int | None,
     fmax: float,
-    stage2_steps: int,
+    relaxation_steps: int,
     memory_padding: float,
 ) -> dict:
     """Shared AdsorptionConfig fields for GPU-full single-batch e2e demos."""
@@ -497,7 +497,7 @@ def _e2e_common_kwargs(
         "num_placements": num_placements,  # None → GPU autotune (one full batch)
         "n_jobs": n_jobs,
         "fmax": float(fmax),
-        "stage2_steps": int(stage2_steps),
+        "relaxation_steps": int(relaxation_steps),
         "slab_relaxation_mode": "none",
         # Fill the GPU; do not pin an artificial scaler / atom cap.
         "autobatcher_max_memory_padding": float(memory_padding),
@@ -515,7 +515,7 @@ def run_e2e(
     *,
     n_jobs: int = 1,
     fmax: float = 0.05,
-    stage2_steps: int = 200,
+    relaxation_steps: int = 250,
     bo_budget: int = 5,
     memory_padding: float = 0.8,
     baseline_csv: Path | None = None,
@@ -523,14 +523,14 @@ def run_e2e(
     """GPU binding demos: auto vs adaptive_grid vs rolling_probe.
 
     When *num_placements* is ``None``, workload autotune sets it to the probed
-    single-batch GPU capacity. Relaxations use *fmax* / *stage2_steps*.
+    single-batch GPU capacity. Relaxations use *fmax* / *relaxation_steps*.
     Camphor BO uses *bo_budget* acquisition rounds with auto initial/batch sizes.
     """
     place_label = "auto(GPU)" if num_placements is None else str(num_placements)
     print("\n" + "=" * 72)
     print(
         f"End-to-end demos (num_placements={place_label}, fmax={fmax}, "
-        f"stage2_steps={stage2_steps}, bo_budget={bo_budget}, "
+        f"relaxation_steps={relaxation_steps}, bo_budget={bo_budget}, "
         f"memory_padding={memory_padding}, n_jobs={n_jobs})"
     )
     print("=" * 72)
@@ -550,7 +550,7 @@ def run_e2e(
                 n_jobs=n_jobs,
                 num_placements=num_placements,
                 fmax=fmax,
-                stage2_steps=stage2_steps,
+                relaxation_steps=relaxation_steps,
                 memory_padding=memory_padding,
             ),
             enable_dissociative_placement=True,
@@ -583,7 +583,7 @@ def run_e2e(
                 n_jobs=n_jobs,
                 num_placements=num_placements,
                 fmax=fmax,
-                stage2_steps=stage2_steps,
+                relaxation_steps=relaxation_steps,
                 memory_padding=memory_padding,
             ),
             enable_dissociative_placement=True,
@@ -616,7 +616,7 @@ def run_e2e(
                 n_jobs=n_jobs,
                 num_placements=num_placements,
                 fmax=fmax,
-                stage2_steps=stage2_steps,
+                relaxation_steps=relaxation_steps,
                 memory_padding=memory_padding,
             ),
         )
@@ -646,7 +646,7 @@ def run_e2e(
                 n_jobs=n_jobs,
                 num_placements=num_placements,
                 fmax=fmax,
-                stage2_steps=stage2_steps,
+                relaxation_steps=relaxation_steps,
                 memory_padding=memory_padding,
             ),
         )
@@ -676,11 +676,9 @@ def run_e2e(
                 n_jobs=n_jobs,
                 num_placements=num_placements,
                 fmax=fmax,
-                stage2_steps=stage2_steps,
+                relaxation_steps=relaxation_steps,
                 memory_padding=memory_padding,
             ),
-            placement_z_range=(2.0, 3.5),
-            placement_z_scale_by_covalent_radius=False,
             binding_distance_threshold=5.0,
             top_layer_tolerance=2.1,
             bo=BOConfig(
@@ -844,10 +842,10 @@ def main() -> int:
         help="Force convergence for placement relaxations (default 0.05)",
     )
     parser.add_argument(
-        "--stage2-steps",
+        "--relaxation-steps",
         type=int,
-        default=200,
-        help="Max optimizer steps for placement relaxations (default 200)",
+        default=250,
+        help="Max optimizer steps for placement relaxations (default 250)",
     )
     parser.add_argument(
         "--bo-budget",
@@ -891,7 +889,7 @@ def main() -> int:
             csv_path=args.csv,
             n_jobs=args.n_jobs,
             fmax=args.fmax,
-            stage2_steps=args.stage2_steps,
+            relaxation_steps=args.relaxation_steps,
             bo_budget=args.bo_budget,
             memory_padding=args.memory_padding,
             baseline_csv=args.baseline_csv,

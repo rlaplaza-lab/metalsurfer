@@ -21,11 +21,12 @@ from ..models import PlacementDescriptor, PlacementSpec
 from . import geometry as geom
 from . import policy
 from ._constants import (
+    _GRID_AXIS_KEY_DECIMALS,
+    _PARALLEL_MATERIALIZE_MIN_TASKS,
     _POLICY_BRANCH_SEED_STEP,
     _PORE_SITE_CAP_FLOOR,
     _PORE_SITE_CAP_MULTIPLIER,
     _PORE_SITE_CAP_NUM_PLACEMENTS_DEFAULT,
-    _POROUS_SITE_INDEX_WEIGHT,
     _SITE_CAP_WALL_RESERVE_FRACTION,
     _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
 )
@@ -54,6 +55,7 @@ from .pose import (
     _PoseBatchCache,
     build_pose_batch_cache,
 )
+from .pose.checks import _build_slab_distance_scratch, _saturation_exclude_count
 from .site_context import (
     SiteContext,
     site_context_for_sampling,
@@ -120,15 +122,41 @@ def generate_placements_from_specs(
     if not specs:
         return []
 
+    workers_setting = (
+        config.placement_materialize_workers
+        if config.placement_materialize_workers is not None
+        else config.n_jobs
+    )
     placement_ref = slab_for_sites if slab_for_sites is not None else slab
-    if pose_cache is None and (
-        materialization_cache is None
-        or any(
-            materialization_cache.get(int(spec.placement_index)) is None
-            for spec in specs
+    has_uncached = materialization_cache is None or any(
+        materialization_cache.get(int(spec.placement_index)) is None for spec in specs
+    )
+    if has_uncached:
+        if pose_cache is None:
+            pose_cache = build_pose_batch_cache(placement_ref, conformers)
+        will_thread = (
+            len(specs) >= _PARALLEL_MATERIALIZE_MIN_TASKS
+            and resolve_materialize_workers(workers_setting, n_tasks=len(specs)) > 1
         )
-    ):
-        pose_cache = build_pose_batch_cache(placement_ref, conformers)
+        if (
+            will_thread
+            and site_context is None
+            and any(int(spec.site_index) >= 0 for spec in specs)
+        ):
+            site_context = site_context_for_sampling(
+                placement_ref,
+                config,
+                None,
+                material_type=material_type,
+                full_slab=slab if slab_for_sites is not None else None,
+            )
+        shared_scratch = _build_slab_distance_scratch(
+            slab,
+            _saturation_exclude_count(slab, slab_for_sites),
+            material_type,
+        )
+    else:
+        shared_scratch = None
 
     def _one(
         spec: PlacementSpec,
@@ -150,15 +178,16 @@ def generate_placements_from_specs(
             site_context=site_context,
             slab_for_sites=slab_for_sites,
             pose_cache=pose_cache,
+            slab_scratch=shared_scratch,
             material_type=material_type,
         )
 
-    workers_setting = (
-        config.placement_materialize_workers
-        if config.placement_materialize_workers is not None
-        else config.n_jobs
+    return parallel_map(
+        _one,
+        specs,
+        n_jobs=workers_setting,
+        min_tasks=_PARALLEL_MATERIALIZE_MIN_TASKS,
     )
-    return parallel_map(_one, specs, n_jobs=workers_setting)
 
 
 @dataclass
@@ -705,7 +734,7 @@ def _pose_identity(spec: PlacementSpec) -> tuple[object, ...]:
         float(spec.tilt_deg),
         float(spec.azimuth_deg),
         float(spec.azimuth_in_plane_deg),
-        round(float(spec.z_fraction), 5),
+        round(float(spec.z_fraction), _GRID_AXIS_KEY_DECIMALS),
         bool(spec.face_flip),
         None if spec.en_atom_index is None else int(spec.en_atom_index),
     )
@@ -784,7 +813,7 @@ def _enumerate_reserved_substrate_and_ligand(
                 conformer_weighting=conformer_weighting,
                 boltzmann_temperature=boltzmann_temperature,
                 preferred_site_types=preferred,
-                site_index_weight=(_POROUS_SITE_INDEX_WEIGHT if prefer_pores else 0.0),
+                round_robin_sites=prefer_pores,
                 dissociative=False,
                 n_hollow_pairs=0,
                 site_indices=list(indices),
@@ -824,7 +853,7 @@ def _grid_batch_kwargs(
     conformer_weighting: str,
     boltzmann_temperature: float,
     preferred_site_types: tuple[str, ...] = (),
-    site_index_weight: float = 0.0,
+    round_robin_sites: bool = False,
     dissociative: bool | None = None,
     n_hollow_pairs: int | None = None,
     site_indices: list[int] | None = None,
@@ -850,7 +879,7 @@ def _grid_batch_kwargs(
         ),
         "seed": seed,
         "preferred_site_types": preferred_site_types,
-        "site_index_weight": site_index_weight,
+        "round_robin_sites": round_robin_sites,
         "conformer_energies": conformer_energies,
         "conformer_weighting": conformer_weighting,
         "boltzmann_temperature": boltzmann_temperature,
@@ -910,7 +939,7 @@ def _enumerate_covered_specs(
                 conformer_weighting=conformer_weighting,
                 boltzmann_temperature=boltzmann_temperature,
                 preferred_site_types=(),
-                site_index_weight=0.0,
+                round_robin_sites=False,
                 dissociative=False,
                 n_hollow_pairs=0,
             )
@@ -1075,7 +1104,7 @@ def enumerate_placement_specs(
             conformer_weighting=config.conformer_weighting,
             boltzmann_temperature=config.boltzmann_temperature,
             preferred_site_types=preferred,
-            site_index_weight=(_POROUS_SITE_INDEX_WEIGHT if prefer_pores else 0.0),
+            round_robin_sites=prefer_pores,
         )
     )
 
@@ -1272,6 +1301,7 @@ def generate_placement_from_spec_with_reason(
     pose_cache: _PoseBatchCache | None = None,
     *,
     material_type: str,
+    slab_scratch: geom._SlabDistanceScratch | None = None,
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
     """Generate placement from spec and provide a failure reason when unavailable.
 
@@ -1355,6 +1385,7 @@ def generate_placement_from_spec_with_reason(
         slab_for_sites=slab_for_sites,
         allow_distance_recovery=True,
         pose_cache=pose_cache,
+        slab_scratch=slab_scratch,
     )
     if result is not None:
         return result, None

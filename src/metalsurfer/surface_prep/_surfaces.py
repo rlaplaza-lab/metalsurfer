@@ -13,15 +13,22 @@ from ase.filters import UnitCellFilter
 from ase.optimize import BFGS, FIRE, LBFGS
 from scipy.spatial.distance import pdist
 
-from .._geom_pbc import reciprocal_plane_spacings, slab_normal
+from .._geom_pbc import (
+    minimum_image_cartesian_delta,
+    reciprocal_plane_spacings,
+    slab_normal,
+)
 from .._numeric_defaults import (
+    CELL_C_PERP_TOL_ANG,
     DEFAULT_BOTTOM_ANCHOR_MAX_OFFSET_ANG,
+    DEFAULT_BOTTOM_ANCHOR_TRANSLATE_EPS,
     DEFAULT_SLAB_TOP_VACUUM_ANG,
     DEFAULT_TOP_LAYER_TOLERANCE,
     MIN_CALCULATOR_CELL_C_ANG,
     MIN_PBC_IMAGE_SEPARATION_DEFAULT_ANGSTROM,
     SLAB_VACUUM_FACE_MARGIN_ANG,
     SURFACE_CELL_GEOM_DET_EPS,
+    SURFACE_NORMAL_FALLBACK_NORM_EPS,
 )
 from .._utils import CELL_DET_EPS, cell_has_volume
 from ..config import (
@@ -36,9 +43,6 @@ from ..exceptions import (
     OptimizationError,
 )
 from ..io_results import _write_clean_xyz
-from ..placement._constants import (
-    _SURFACE_NORMAL_FALLBACK_NORM_EPS,
-)
 from ..placement._material import (
     calculator_pbc_for_atoms,
     material_aware_pbc,
@@ -82,7 +86,7 @@ def _work_copy_for_calculator(
     if bool(np.all(work.get_pbc())):
         cell = np.asarray(work.get_cell(), dtype=float)
         c_perp = _c_perp_height(cell)
-        if c_perp + 1e-9 < MIN_CALCULATOR_CELL_C_ANG:
+        if c_perp + CELL_C_PERP_TOL_ANG < MIN_CALCULATOR_CELL_C_ANG:
             raise error_cls(
                 f"{context}: periodic perpendicular c-spacing too small "
                 f"({c_perp:.3f} A). Increase vacuum to at least "
@@ -196,7 +200,7 @@ def ensure_slab_z_alignment(
                 vacuum_above,
             )
 
-    if h_min != 0.0:
+    if abs(h_min) > DEFAULT_BOTTOM_ANCHOR_TRANSLATE_EPS:
         pos = pos.copy() - h_min * n_hat
         # FairChem slabs may carry FixAtoms; bypass so the whole slab shifts.
         aligned.set_positions(pos, apply_constraint=False)
@@ -430,7 +434,7 @@ def validate_substrate(
                 f"Call ensure_slab_z_alignment with at least "
                 f"{DEFAULT_SLAB_TOP_VACUUM_ANG:.0f} A top vacuum."
             )
-        if c_perp + 1e-9 < MIN_CALCULATOR_CELL_C_ANG:
+        if c_perp + CELL_C_PERP_TOL_ANG < MIN_CALCULATOR_CELL_C_ANG:
             raise GeometryValidationError(
                 f"Slab perpendicular c-spacing ({c_perp:.1f} A) is below the minimum "
                 f"{MIN_CALCULATOR_CELL_C_ANG:.0f} A required by the calculator. "
@@ -761,6 +765,7 @@ def create_slab_from_bulk(
             optimizer_name=opt_name,
             fmax=fmax,
             steps=steps,
+            config=config,
             context="create_slab_from_bulk",
         )
 
@@ -1057,7 +1062,7 @@ def _relax_slab_structure(
     relaxed.set_pbc(calculator_pbc_for_atoms(relaxed))
     if bool(np.all(relaxed.get_pbc())):
         c_perp = _c_perp_height(np.asarray(relaxed.get_cell(), dtype=float))
-        if c_perp + 1e-9 < MIN_CALCULATOR_CELL_C_ANG:
+        if c_perp + CELL_C_PERP_TOL_ANG < MIN_CALCULATOR_CELL_C_ANG:
             raise OptimizationError(
                 f"{context} relaxation: periodic perpendicular c-spacing too small "
                 f"({c_perp:.3f} A). Increase vacuum to at least "
@@ -1134,7 +1139,12 @@ def _rank_alloy_variants(
             _work_copy_for_calculator(v, context=context) for v in variants
         ]
         try:
-            results = batch_static(work_variants, ts_model, require_energy=False)
+            results = batch_static(
+                work_variants,
+                ts_model,
+                require_energy=False,
+                require_finite_energy=False,
+            )
         except (RuntimeError, MemoryError, OSError) as exc:
             logger.warning("Batched %s scoring failed: %s", context.lower(), exc)
             ranking_failure = exc
@@ -1304,25 +1314,32 @@ def substitute_alloy(
         )
 
     variants: list[Atoms] = []
+    seen_subsets: set[frozenset[int]] = set()
     for _v in range(n_variants):
-        if enforce_top_layer_fraction:
-            top_choice = (
-                rng.choice(top_host_indices, size=n_top_replace, replace=False)
-                if n_top_replace > 0
-                else np.array([], dtype=int)
-            )
-            sub_choice = (
-                rng.choice(
-                    subsurface_host_indices,
-                    size=n_sub_replace,
-                    replace=False,
+        replace_idx: np.ndarray = np.empty(0, dtype=int)
+        for _attempt in range(8):
+            if enforce_top_layer_fraction:
+                top_choice = (
+                    rng.choice(top_host_indices, size=n_top_replace, replace=False)
+                    if n_top_replace > 0
+                    else np.array([], dtype=int)
                 )
-                if n_sub_replace > 0
-                else np.array([], dtype=int)
-            )
-            replace_idx = np.concatenate([top_choice, sub_choice]).astype(int)
-        else:
-            replace_idx = rng.choice(host_indices, size=n_replace, replace=False)
+                sub_choice = (
+                    rng.choice(
+                        subsurface_host_indices,
+                        size=n_sub_replace,
+                        replace=False,
+                    )
+                    if n_sub_replace > 0
+                    else np.array([], dtype=int)
+                )
+                replace_idx = np.concatenate([top_choice, sub_choice]).astype(int)
+            else:
+                replace_idx = rng.choice(host_indices, size=n_replace, replace=False)
+            subset_key = frozenset(int(x) for x in replace_idx.tolist())
+            if subset_key not in seen_subsets:
+                seen_subsets.add(subset_key)
+                break
         variant = base.copy()
         syms = variant.get_chemical_symbols()
         for i in replace_idx:
@@ -1369,6 +1386,7 @@ def substitute_alloy(
                 optimizer_name=opt_name,
                 fmax=fmax,
                 steps=steps,
+                config=config,
                 context="substitute_alloy",
             )
             if _has_valid_cached_energy(best_atoms):
@@ -1387,7 +1405,7 @@ def substitute_alloy(
         except (RuntimeError, ValueError) as exc:
             raise OptimizationError(f"Alloy slab relaxation failed: {exc}") from exc
 
-    label = f"{host_symbol}_{guest_symbol}_{int(guest_fraction * 100)}"
+    label = f"{host_symbol}_{guest_symbol}_{int(round(guest_fraction * 100))}"
     _save_reference_slab_artifacts(
         best_atoms,
         results_dir=results_dir,
@@ -1555,55 +1573,75 @@ def deposit_adatoms(
 
     rng = np.random.RandomState(seed)
     candidate_variants: list[Atoms] = []
+    variant_counts: list[int] = []
 
-    pbc = list(material_aware_pbc(slab.material_type))
-    image_offsets = np.asarray(
-        _periodic_image_offsets(
-            cell, np.asarray(pbc, dtype=bool), min_adatom_separation
-        ),
-        dtype=float,
-    )
+    pbc_arr = np.asarray(material_aware_pbc(slab.material_type), dtype=bool)
+    n_cand = len(candidate_sites)
+    cand_pos = np.empty((n_cand, 3), dtype=float)
+    for idx_s, site in enumerate(candidate_sites):
+        normal = np.asarray(site.normal, dtype=float)
+        nrm = float(np.linalg.norm(normal))
+        normal = (
+            normal / nrm
+            if nrm > SURFACE_NORMAL_FALLBACK_NORM_EPS
+            else np.array([0.0, 0.0, 1.0])
+        )
+        cand_pos[idx_s] = site.xyz + float(adsorption_height) * normal
 
-    for _v in range(n_variants):
-        # Greedily accept candidate hollow sites whose adatom position keeps at
-        # least ``min_adatom_separation`` from every already-accepted adatom
-        # (under MIC). Random ``rng.choice`` can pack adatoms 0.78 A apart.
-        accepted_buf = np.empty((n_place, 3), dtype=float)
-        n_accepted = 0
-        order = rng.permutation(len(candidate_sites))
-        for i in order:
-            site = candidate_sites[int(i)]
-            normal = np.asarray(site.normal, dtype=float)
-            nrm = float(np.linalg.norm(normal))
-            normal = (
-                normal / nrm
-                if nrm > _SURFACE_NORMAL_FALLBACK_NORM_EPS
-                else np.array([0.0, 0.0, 1.0])
+    sep_sq = float(min_adatom_separation) * float(min_adatom_separation)
+    if bool(np.any(pbc_arr)) and cell_has_volume(cell):
+        min_pbc = float(np.min(np.linalg.norm(cell[pbc_arr], axis=1)))
+        if min_adatom_separation < 0.5 * min_pbc:
+            mic_d = minimum_image_cartesian_delta(
+                cand_pos[:, None, :] - cand_pos[None, :, :], cell, pbc_arr
             )
-            pos = site.xyz + float(adsorption_height) * normal
-            if n_accepted > 0:
-                acc = accepted_buf[:n_accepted]
-                deltas = (
-                    pos.reshape(1, 1, 3)
-                    - acc.reshape(-1, 1, 3)
-                    - image_offsets.reshape(1, -1, 3)
-                )
-                if (
-                    float(np.min(np.linalg.norm(deltas, axis=-1)))
-                    < min_adatom_separation
-                ):
+            clashes = np.einsum("ijk,ijk->ij", mic_d, mic_d) < sep_sq
+        else:
+            image_offsets = np.asarray(
+                _periodic_image_offsets(cell, pbc_arr, min_adatom_separation),
+                dtype=float,
+            )
+            deltas = (
+                cand_pos[:, None, None, :]
+                - cand_pos[None, :, None, :]
+                - image_offsets[None, None, :, :]
+            )
+            clashes = (
+                np.min(np.einsum("ijkl,ijkl->ijk", deltas, deltas), axis=2) < sep_sq
+            )
+    else:
+        diffs = cand_pos[:, None, :] - cand_pos[None, :, :]
+        clashes = np.einsum("ijk,ijk->ij", diffs, diffs) < sep_sq
+
+    seen_adatom_subsets: set[frozenset[int]] = set()
+    for _v in range(n_variants):
+        best_indices: list[int] = []
+        best_is_new = False
+        for _attempt in range(8):
+            order = rng.permutation(n_cand)
+            chosen: list[int] = []
+            for raw_i in order:
+                i_int = int(raw_i)
+                if any(bool(clashes[i_int, prev]) for prev in chosen):
                     continue
-            accepted_buf[n_accepted] = pos
-            n_accepted += 1
-            if n_accepted >= n_place:
+                chosen.append(i_int)
+                if len(chosen) >= n_place:
+                    break
+            subset_key = frozenset(chosen)
+            is_new = subset_key not in seen_adatom_subsets
+            if (len(chosen), is_new) > (len(best_indices), best_is_new):
+                best_indices = chosen
+                best_is_new = is_new
+            if len(chosen) >= n_place and is_new:
                 break
-        accepted = accepted_buf[:n_accepted]
+        n_accepted = len(best_indices)
         if n_accepted == 0:
             raise GeometryValidationError(
                 "deposit_adatoms: could not place any adatoms at min separation "
                 f"{min_adatom_separation:.2f} A "
-                f"(requested {n_place} of {len(candidate_sites)} candidate sites)"
+                f"(requested {n_place} of {n_cand} candidate sites)"
             )
+        seen_adatom_subsets.add(frozenset(best_indices))
         if n_accepted < n_place:
             logger.warning(
                 "deposit_adatoms: achieved coverage %d/%d sites at min separation "
@@ -1616,12 +1654,21 @@ def deposit_adatoms(
         variant = base.copy()
         adatoms = Atoms(
             symbols=[adatom_symbol] * n_accepted,
-            positions=accepted.copy(),
+            positions=cand_pos[best_indices].copy(),
         )
         adatoms.set_cell(variant.get_cell())
         adatoms.set_pbc(variant.get_pbc())
         variant += adatoms
         candidate_variants.append(variant)
+        variant_counts.append(n_accepted)
+
+    if len(set(variant_counts)) > 1:
+        max_accepted = max(variant_counts)
+        candidate_variants = [
+            var
+            for var, cnt in zip(candidate_variants, variant_counts, strict=True)
+            if cnt == max_accepted
+        ]
 
     relaxed_variants: list[Atoms] = []
     if calculator is not None and mode != "none":
@@ -1659,6 +1706,7 @@ def deposit_adatoms(
                         optimizer_name=opt_name,
                         fmax=fmax,
                         steps=steps,
+                        config=config,
                         context=f"deposit_adatoms variant {v}",
                     )
                 )

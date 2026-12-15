@@ -31,7 +31,10 @@ from scipy.sparse.csgraph import connected_components
 from ._geom_pbc import minimum_image_cartesian_delta
 from ._logging import warn_once
 from ._messages import SKIP_TOPOLOGY_CHECK_WARNING, warn_skip_desorption_check
-from ._numeric_defaults import BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM
+from ._numeric_defaults import (
+    BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
+    DEFAULT_CONNECTIVITY_MULTIPLIER,
+)
 from ._rdkit import Chem, require_rdkit_chem
 from ._utils import cell_has_volume
 from .config import AdsorptionConfig
@@ -264,7 +267,7 @@ def _validate_base_slab_len(atoms: Atoms, base_slab_len: int) -> None:
 def count_adsorbate_connected_components(
     atoms: Atoms,
     base_slab_len: int,
-    connectivity_multiplier: float = 1.25,
+    connectivity_multiplier: float = DEFAULT_CONNECTIVITY_MULTIPLIER,
     *,
     material_type: str = "slab",
 ) -> int:
@@ -798,10 +801,10 @@ def _cached_pose_assignment_rmsd(
             diff = left[0] - right[0]
             total += float(np.dot(diff, diff))
         else:
-            cost = np.linalg.norm(left[:, None, :] - right[None, :, :], axis=2)
-            rows, cols = linear_sum_assignment(cost)
-            chosen = cost[rows, cols]
-            total += float(np.dot(chosen, chosen))
+            diff = left[:, None, :] - right[None, :, :]
+            cost_sq = np.einsum("ijk,ijk->ij", diff, diff)
+            rows, cols = linear_sum_assignment(cost_sq)
+            total += float(np.sum(cost_sq[rows, cols]))
     return float(np.sqrt(total / pose1.n_local))
 
 

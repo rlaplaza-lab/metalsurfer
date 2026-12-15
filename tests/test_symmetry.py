@@ -9,10 +9,7 @@ import spglib
 from ase import Atoms
 from ase.build import bulk, fcc111, graphene
 
-from metalsurfer._geom_pbc import (
-    minimum_image_cartesian_delta,
-    minimum_image_fractional_delta,
-)
+from metalsurfer._geom_pbc import minimum_image_cartesian_delta
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.placement import get_symmetry_aware_sites, get_unified_sites
 from metalsurfer.placement.site_types import Site
@@ -692,33 +689,6 @@ def test_geom_pbc_is_the_single_source_of_cell_frame_helpers():
     assert site_coords._slab_normal is _geom_pbc.slab_normal
     assert site_coords._cart_to_frac is _geom_pbc.cart_to_frac
     assert site_coords._wrap_cartesian is _geom_pbc.wrap_cartesian
-    assert (
-        site_coords._minimum_image_fractional_delta
-        is _geom_pbc.minimum_image_fractional_delta
-    )
-
-
-@pytest.mark.parametrize(
-    ("delta", "expected"),
-    [
-        (0.5, -0.5),
-        (-0.5, -0.5),
-        (1.5, -0.5),
-        (-1.5, -0.5),
-        (0.0, 0.0),
-        (0.25, 0.25),
-    ],
-)
-def test_minimum_image_fractional_delta_half_integers(delta, expected):
-    from metalsurfer._geom_pbc import minimum_image_fractional_delta
-
-    folded = minimum_image_fractional_delta(
-        np.array([delta, 0.0, 0.0]),
-        pbc=np.array([True, True, True]),
-    )
-    assert folded[0] == pytest.approx(expected)
-    assert folded[1] == pytest.approx(0.0)
-    assert folded[2] == pytest.approx(0.0)
 
 
 def test_geom_pbc_imports_without_placement_or_scipy():
@@ -857,11 +827,8 @@ def test_skewed_cell_orbit_matches_cartesian_mic_not_fractional_fold():
     )
     pbc = np.array([True, True, True])
     raw = np.array([0.4, 0.4, 0.0]) @ cell
-    long_len = float(
-        np.linalg.norm(
-            minimum_image_fractional_delta(raw @ np.linalg.inv(cell), pbc) @ cell
-        )
-    )
+    raw_frac = raw @ np.linalg.inv(cell)
+    long_len = float(np.linalg.norm((raw_frac - np.floor(raw_frac + 0.5)) @ cell))
     short_len = float(np.linalg.norm(minimum_image_cartesian_delta(raw, cell, pbc)))
     assert short_len < long_len
     tol = 0.5 * (short_len + long_len)

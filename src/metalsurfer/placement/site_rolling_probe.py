@@ -27,11 +27,13 @@ from ._constants import (
     _ADAPTIVE_GRID_EXPOSURE_N_STEPS,
     _ROLLING_PROBE_ATOP_SAMPLES,
     _ROLLING_PROBE_BRIDGE_SAMPLES,
+    _ROLLING_PROBE_BURY_CN,
     _ROLLING_PROBE_CLASH_TOL,
     _ROLLING_PROBE_MIN_CLEARANCE_FLOOR_ANG,
     _ROLLING_PROBE_NEIGHBOR_K,
     _ROLLING_PROBE_POROUS_EXPOSURE_N_STEPS,
     _ROLLING_SLAB_NORMAL_DOT_MIN,
+    _ROTATION_ALIGN_AXIS_SWITCH_DOT,
     _VECTOR_NORM_EPS,
 )
 from ._parallel import DEFAULT_N_JOBS, parallel_map
@@ -98,7 +100,7 @@ def _orthonormal_basis(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         )
     a = a / nrm
     ref = np.array([0.0, 0.0, 1.0], dtype=float)
-    if abs(float(np.dot(a, ref))) > 0.9:
+    if abs(float(np.dot(a, ref))) > _ROTATION_ALIGN_AXIS_SWITCH_DOT:
         ref = np.array([1.0, 0.0, 0.0], dtype=float)
     u = np.cross(a, ref)
     u /= float(np.linalg.norm(u))
@@ -195,6 +197,18 @@ def _two_sphere_circle_samples(
     )
 
 
+def _fibonacci_covering_chord_scale(dirs: np.ndarray) -> float:
+    """Conservative upper bound on unit-sphere chord distance to nearest *dirs* ray."""
+    if len(dirs) <= 1:
+        return 2.0
+    dots = dirs @ dirs.T
+    np.fill_diagonal(dots, -2.0)
+    min_nn_cos = float(np.min(np.max(dots, axis=1)))
+    # Any point on S^2 lies within the nearest-neighbour spacing of a quasi-uniform
+    # Fibonacci lattice; use full NN chord (not half-chord) as a safe bound.
+    return float(np.sqrt(max(0.0, 2.0 * (1.0 - min_nn_cos))))
+
+
 def _clash_free(
     points: np.ndarray,
     tree: KDTree,
@@ -222,9 +236,13 @@ def _clash_free(
         ignore = np.asarray(list(ignore_image_indices), dtype=int)
         clashing = clashing & ~np.isin(idxs, ignore)
     if per_point_ignore is not None:
-        for row_i, row_ignore in enumerate(per_point_ignore):
-            for ign in row_ignore:
-                clashing[row_i] &= idxs[row_i] != int(ign)
+        max_ign = max((len(ig) for ig in per_point_ignore), default=0)
+        if max_ign > 0:
+            ign_mat = np.full((len(pts), max_ign), -1, dtype=int)
+            for row_i, row_ig in enumerate(per_point_ignore):
+                for col_j, val in enumerate(row_ig):
+                    ign_mat[row_i, col_j] = int(val)
+            clashing &= ~np.any(idxs[:, :, None] == ign_mat[:, None, :], axis=2)
     return ~np.any(clashing, axis=1)
 
 
@@ -236,6 +254,7 @@ def _atom_contacts(
     tree: KDTree,
     skin: float,
     atop_dirs: np.ndarray,
+    covering_chord_scale: float = 2.0,
 ) -> list[_Contact]:
     """Collect clash-free contacts seeded from framework atom *atom_i*."""
     n_atoms = len(positions)
@@ -270,6 +289,25 @@ def _atom_contacts(
 
     atop_pts = pos_i + r_i * atop_dirs
     if len(atop_pts) > 0:
+        if len(nbrs) >= _ROLLING_PROBE_BURY_CN:
+            nbr_pos_arr = np.asarray([p for _, _, p in nbrs], dtype=float)
+            nbr_r_arr = np.asarray(
+                [float(framework_radii[b]) + float(skin) for _, b, _ in nbrs],
+                dtype=float,
+            )
+            d_atop_nbr = np.linalg.norm(
+                atop_pts[:, None, :] - nbr_pos_arr[None, :, :], axis=2
+            )
+            max_pen_per_sample = np.max(
+                nbr_r_arr[None, :] - float(_ROLLING_PROBE_CLASH_TOL) - d_atop_nbr,
+                axis=1,
+            )
+            # Exact spherical-cap bound: every point on sphere(pos_i, r_i) lies
+            # within r_i * covering_chord_scale of an atop sample, so if every
+            # atop sample is buried deeper than that chord, no tangent contact
+            # on sphere(pos_i, r_i) can be clash-free.
+            if float(np.min(max_pen_per_sample)) > r_i * float(covering_chord_scale):
+                return []
         cand_chunks.append(atop_pts)
         cand_supports.extend([(self_img,)] * len(atop_pts))
         cand_ignores.extend([self_ignore] * len(atop_pts))
@@ -349,22 +387,19 @@ def _contacts_to_candidates(
     tree_data = np.asarray(tree.data, dtype=float)
     periodic = bool(np.any(pbc) and cell_has_volume(cell))
     cell_inv = np.linalg.inv(np.asarray(cell, dtype=float)) if periodic else None
+    raw_verts = np.asarray([c.position for c in contacts], dtype=float).reshape(-1, 3)
+    wrapped_verts = (
+        _wrap_cartesian(raw_verts, cell, pbc, inv_cell=cell_inv)
+        if periodic
+        else raw_verts.copy()
+    )
     out: list[CandidateSite] = []
     seen: set[
         tuple[tuple[int, ...], tuple[tuple[int, int, int], ...], tuple[float, ...]]
     ] = set()
-    for contact in contacts:
-        raw_vert = np.asarray(contact.position, dtype=float).reshape(3)
-        vert = (
-            _wrap_cartesian(
-                raw_vert.reshape(1, 3),
-                cell,
-                pbc,
-                inv_cell=cell_inv,
-            )[0]
-            if periodic
-            else raw_vert.copy()
-        )
+    for c_idx, contact in enumerate(contacts):
+        raw_vert = raw_verts[c_idx]
+        vert = wrapped_verts[c_idx]
         if periodic and cell_inv is not None:
             wrap_frac = (raw_vert - vert) @ cell_inv
             wrap_shift = (
@@ -523,6 +558,7 @@ def generate_rolling_probe_sites(
         max(float(min_clearance), _ROLLING_PROBE_MIN_CLEARANCE_FLOOR_ANG),
     )
     atop_dirs = _fibonacci_sphere(_ROLLING_PROBE_ATOP_SAMPLES)
+    chord_scale = _fibonacci_covering_chord_scale(atop_dirs)
 
     def _one(atom_index: int):
         return _atom_contacts(
@@ -532,6 +568,7 @@ def generate_rolling_probe_sites(
             tree=tree,
             skin=skin,
             atop_dirs=atop_dirs,
+            covering_chord_scale=chord_scale,
         )
 
     chunks = parallel_map(_one, range(n_atoms), n_jobs=n_jobs, min_tasks=4)

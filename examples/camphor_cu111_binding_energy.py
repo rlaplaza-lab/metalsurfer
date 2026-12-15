@@ -231,9 +231,6 @@ def build_config(*, device: str) -> AdsorptionConfig:
     return AdsorptionConfig(
         num_conformers=1,
         device=device,
-        # Clearance-aware height: nearest adsorbate atom sits in this window.
-        placement_z_range=(2.0, 3.5),
-        placement_z_scale_by_covalent_radius=False,
         # Bulky physisorption can sit slightly past the default 4 Å chemisorption gate.
         binding_distance_threshold=5.0,
         slab_relaxation_mode="none",

@@ -34,7 +34,6 @@ def test_flat_aromatic_specs_include_parallel_and_en_down_when_applicable():
     slab = make_slab()
     config = AdsorptionConfig(
         num_placements=24,
-        placement_z_range=(2.0, 3.0),
         flat_aromatic_parallel_fraction=0.5,
     )
     result = create_conformers_from_smiles(
@@ -232,7 +231,6 @@ def _run_merged_binder_end_to_end(
     slab = make_slab()
     config = AdsorptionConfig(
         num_placements=24,
-        placement_z_range=(2.0, 3.0),
         flat_aromatic_parallel_fraction=0.5,
     )
     result = create_conformers_from_smiles(

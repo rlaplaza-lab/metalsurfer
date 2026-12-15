@@ -152,12 +152,46 @@ def _is_planar_quad(pts: np.ndarray, *, tol: float) -> bool:
     return abs(float(np.dot(p[3] - p[0], normal / nrm))) < float(tol)
 
 
+def _fallback_cluster_normals(positions: np.ndarray) -> np.ndarray:
+    """Outward unit normals when 3D ``ConvexHull`` fails (1D/2D/<4-atom clusters)."""
+    pos = np.asarray(positions, dtype=float).reshape(-1, 3)
+    n = len(pos)
+    if n == 0:
+        return np.empty((0, 3), dtype=float)
+    if n == 1:
+        return np.array([[0.0, 0.0, 1.0]], dtype=float)
+    centered = pos - np.mean(pos, axis=0)
+    eigvals, eigvecs = np.linalg.eigh(centered.T @ centered)
+    top_eig = max(float(eigvals[2]), 1e-12)
+    # Planar 2D cluster (two in-plane principal axes, zero thickness): lift along plane normal.
+    if float(eigvals[0]) <= 1e-6 * top_eig and float(eigvals[1]) > 1e-6 * top_eig:
+        n_hat = np.asarray(eigvecs[:, 0], dtype=float)
+        if n_hat[2] < 0.0 or (abs(n_hat[2]) < 1e-8 and n_hat[1] < 0.0):
+            n_hat = -n_hat
+        return np.broadcast_to(n_hat.reshape(1, 3), (n, 3)).copy()
+    # 1D collinear wire / dimer: radial outward along axis, perpendicular for centre atom.
+    out = _normalize_rows(centered)
+    missing = np.linalg.norm(out, axis=1) < _SURFACE_NORMAL_FALLBACK_NORM_EPS
+    if np.any(missing):
+        axis = np.asarray(eigvecs[:, 2], dtype=float)
+        ref = (
+            np.array([0.0, 0.0, 1.0], dtype=float)
+            if abs(float(axis[2])) <= 0.9
+            else np.array([1.0, 0.0, 0.0], dtype=float)
+        )
+        perp = np.cross(axis, ref)
+        perp /= max(float(np.linalg.norm(perp)), _SURFACE_NORMAL_FALLBACK_NORM_EPS)
+        out[missing] = perp
+    return out
+
+
 def _local_dent_normals(
     positions: np.ndarray,
     dent_idx: np.ndarray,
     *,
     neighbor_radius: float,
     com: np.ndarray,
+    local_tree: KDTree | None = None,
 ) -> np.ndarray:
     """Outward unit normals for near-hull dent atoms from local missing-neighbour lift."""
     dent_arr = np.asarray(dent_idx, dtype=int).reshape(-1)
@@ -166,7 +200,7 @@ def _local_dent_normals(
     pos = np.asarray(positions, dtype=float)
     out = np.zeros((len(dent_arr), 3), dtype=float)
     if float(neighbor_radius) > 0.0 and len(pos) >= 2:
-        full_tree = KDTree(pos)
+        full_tree = local_tree if local_tree is not None else KDTree(pos)
         for row, ai in enumerate(dent_arr):
             hits = [
                 int(h)
@@ -202,6 +236,7 @@ def _generate_nanoparticle_topology_sites(
     pbc: np.ndarray,
     symbols: list[str],
     hull: ConvexHull | None = None,
+    local_tree: KDTree | None = None,
 ) -> _NPTopologyResult:
     """Atop / bridge / hollow sites on the outer hull skin.
 
@@ -222,14 +257,15 @@ def _generate_nanoparticle_topology_sites(
 
     if hull is None:
         hull = _try_convex_hull(positions)
+    surf_idx: np.ndarray
     if hull is None:
-        return empty
-
-    surf_idx = np.nonzero(_convex_hull_surface_mask(positions, hull=hull))[0].astype(
-        int
-    )
-    if len(surf_idx) == 0:
-        return empty._replace(hull=hull)
+        surf_idx = np.arange(len(positions), dtype=int)
+    else:
+        surf_idx = np.nonzero(_convex_hull_surface_mask(positions, hull=hull))[
+            0
+        ].astype(int)
+        if len(surf_idx) == 0:
+            return empty._replace(hull=hull)
 
     com = np.mean(positions, axis=0)
     hull_idx = np.asarray(surf_idx, dtype=int)
@@ -255,6 +291,7 @@ def _generate_nanoparticle_topology_sites(
             near_idx,
             neighbor_radius=max_bond,
             com=com,
+            local_tree=local_tree,
         )
         # An atom at the centre of mass has no outward direction. A zero
         # ray is stationary and would look "exposed".
@@ -274,31 +311,35 @@ def _generate_nanoparticle_topology_sites(
         extra_normals = outward[exposed]
     else:
         extra_idx = np.zeros(0, dtype=int)
+    base_normals = (
+        _fallback_cluster_normals(positions)[hull_idx]
+        if hull is None
+        else _surface_atom_normals(positions, hull_idx, hull)
+    )
     if len(extra_idx) > 0:
         surf_idx = np.concatenate([hull_idx, np.asarray(extra_idx, dtype=int)])
-        atom_out = np.vstack(
-            [
-                _surface_atom_normals(positions, hull_idx, hull),
-                extra_normals,
-            ]
-        )
+        atom_out = np.vstack([base_normals, extra_normals])
     else:
         surf_idx = hull_idx
-        atom_out = _surface_atom_normals(positions, surf_idx, hull)
+        atom_out = base_normals
     surf_pos = positions[surf_idx]
     local_to_global = {int(i): int(g) for i, g in enumerate(surf_idx)}
 
     adj: dict[int, set[int]] = defaultdict(set)
     edges: list[tuple[int, int]] = []
     if len(surf_pos) >= 2:
-        for i, j in KDTree(surf_pos).query_pairs(r=max_bond):
-            d = float(np.linalg.norm(surf_pos[i] - surf_pos[j]))
-            if d < min_bond:
-                continue
-            adj[i].add(j)
-            adj[j].add(i)
-            edges.append((i, j) if i < j else (j, i))
-        edges = sorted(set(edges))
+        raw_pairs = sorted(KDTree(surf_pos).query_pairs(r=max_bond))
+        if raw_pairs:
+            pair_arr = np.asarray(raw_pairs, dtype=int)
+            pair_d = np.linalg.norm(
+                surf_pos[pair_arr[:, 0]] - surf_pos[pair_arr[:, 1]], axis=1
+            )
+            for (i, j), d in zip(raw_pairs, pair_d, strict=True):
+                if float(d) < min_bond:
+                    continue
+                adj[i].add(j)
+                adj[j].add(i)
+                edges.append((i, j))
 
     pending_pts: list[np.ndarray] = []
     pending_probes: list[np.ndarray] = []
@@ -377,11 +418,12 @@ def _generate_nanoparticle_topology_sites(
 
     seen_quads: set[tuple[int, ...]] = set()
     for i, j in edges:
+        # Canonicalize on i == min(i, a, b, j) so each 4-cycle is visited at most twice.
         for a in adj[i]:
-            if a == j:
+            if a <= i or a == j:
                 continue
             for b in adj[j]:
-                if b in (i, a) or b not in adj[a]:
+                if b <= i or b == a or b not in adj[a]:
                     continue
                 # Chordless 4-cycle i–a–b–j–i.
                 if b in adj[i] or a in adj[j]:

@@ -14,6 +14,7 @@ from ._constants import (
     _ATOP_INJECTION_HEIGHT_FACTOR,
     _DISTANCE_ZERO_EPS,
     _VECTOR_NORM_EPS,
+    _XYZ_HASH_DECIMALS,
 )
 from .site_coords import (
     _cart_to_frac,
@@ -277,12 +278,12 @@ def _candidate_rank_key(
     nrm = np.asarray(c.normal, dtype=float).reshape(3)
     return (
         -float(c.score),
-        round(float(pos[0]), 6),
-        round(float(pos[1]), 6),
-        round(float(pos[2]), 6),
-        -round(float(nrm[2]), 6),
-        -round(float(nrm[1]), 6),
-        -round(float(nrm[0]), 6),
+        round(float(pos[0]), _XYZ_HASH_DECIMALS),
+        round(float(pos[1]), _XYZ_HASH_DECIMALS),
+        round(float(pos[2]), _XYZ_HASH_DECIMALS),
+        -round(float(nrm[2]), _XYZ_HASH_DECIMALS),
+        -round(float(nrm[1]), _XYZ_HASH_DECIMALS),
+        -round(float(nrm[0]), _XYZ_HASH_DECIMALS),
     )
 
 

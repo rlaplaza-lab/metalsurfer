@@ -592,6 +592,31 @@ def test_torchsim_calculator_ase_subclass_extras_and_pbc_cache(
         calc.get_property("dipole", atoms)
 
 
+def test_atoms_to_sim_state_defaults_missing_charge_and_spin_per_system():
+    """FairChem reads charge/spin on every system; absent info keys default to 0."""
+    pytest.importorskip("torch_sim")
+    torch = pytest.importorskip("torch")
+
+    def _h2(**info: int) -> Atoms:
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[8, 8, 8])
+        atoms.set_pbc(True)
+        atoms.info.update(info)
+        return atoms
+
+    def _extras(atoms_or_list: Atoms | list[Atoms]) -> tuple[list[float], list[float]]:
+        state = _model._atoms_to_sim_state(
+            atoms_or_list, device=torch.device("cpu"), dtype=torch.float64
+        )
+        return state.charge.tolist(), state.spin.tolist()
+
+    assert _extras(_h2()) == ([0.0], [0.0])
+    assert _extras([_h2(charge=-1, spin=2), _h2()]) == ([-1.0, 0.0], [2.0, 0.0])
+    assert _extras([_h2(charge=1, spin=1), _h2(charge=0, spin=3)]) == (
+        [1.0, 0.0],
+        [1.0, 3.0],
+    )
+
+
 def test_torchsim_calculator_from_precomputed_and_matches_setup(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -698,8 +723,22 @@ def test_batch_static_forwards_extras_and_uses_binning_autobatcher_on_cuda(
     assert out[1][1] is not None and out[1][1].shape == (4, 3)
     assert seen["extras_map"] == {"charge": "charge", "spin": "spin"}
     assert isinstance(seen["autobatcher"], _FakeBinning)
-    key = _optimize._scaler_key(cuda_model, device="cuda:0", padding=0.6)
+    key = _optimize._scaler_key(
+        cuda_model,
+        device="cuda:0",
+        padding=0.6,
+        mode="static",
+        periodic_3d=True,
+        optimizer_name="none",
+    )
     assert _optimize._get_cached_scaler(key) == 512.0
+    # 3D optimize and 0D isolated keys stay segregated from static cache entry.
+    assert (
+        _optimize._get_cached_scaler(
+            _optimize._scaler_key(cuda_model, device="cuda:0", padding=0.6)
+        )
+        is None
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -970,11 +1009,12 @@ def test_optimize_adsorbate_slab_batched_oom_retry_and_fixatoms_restoration(
         combined,
         slab,
         ts_model=cuda_model,
-        config=AdsorptionConfig(device="cuda", stage1_steps=4, stage2_steps=4),
+        config=AdsorptionConfig(device="cuda", relaxation_steps=8),
     )
     gc.collect()
     assert calls["n"] == 2
-    assert seen_scalers == [999.0, float(len(slab))]
+    assert seen_scalers == [999.0, 499.5]
+    assert _optimize._get_cached_scaler(key) == pytest.approx(499.5)
     assert state_refs[0]() is None
     assert len(out) == 2
     assert out[0] is not None and out[1] is None
@@ -1089,7 +1129,7 @@ def test_real_uma_torchsim_07_single_point_and_batched_optimize():
         steps=3,
         config=AdsorptionConfig(device="cpu"),
     )
-    assert len(out) == 1 and np.isfinite(out[0][1])
+    assert len(out) == 1 and out[0] is not None and np.isfinite(out[0][1])
 
 
 @gpu_mlip_test
@@ -1103,8 +1143,7 @@ def test_real_uma_gpu_autobatching_and_adatom_prep(tmp_path):
         model_name="uma-s-1p1",
         task_name="oc20",
         device="cuda",
-        stage1_steps=3,
-        stage2_steps=3,
+        relaxation_steps=6,
         slab_relaxation_mode="ionic_only",
         slab_relaxation_steps=4,
     )

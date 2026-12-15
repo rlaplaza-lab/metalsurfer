@@ -10,6 +10,7 @@ from ...config import AdsorptionConfig
 from .. import geometry as geom
 from .._constants import (
     _CONTACT_CLEARANCE_PAD_ANGSTROM,
+    _CONTACT_SHELL_MARGIN_ANGSTROM,
     _DISTANCE_RECOVERY_XY_ATTEMPTS,
     _DISTANCE_ZERO_EPS,
     _LATERAL_OFFSET_REF_SWITCH_DOT,
@@ -158,6 +159,7 @@ def _analytic_height_recovery(
     *,
     slab_for_sites: Atoms | None,
     slab_scratch: geom._SlabDistanceScratch | None,
+    penetration: tuple[float, float] | None = None,
 ) -> tuple[np.ndarray, float] | None:
     """One signed height nudge along the placement normal; None if nothing to fix."""
     pose = ctx.pose
@@ -181,13 +183,19 @@ def _analytic_height_recovery(
     if float(com_hi) + _DISTANCE_ZERO_EPS < float(com_lo):
         return None
 
-    actual, max_pen = _contact_penetration(
-        adsorbate,
-        slab,
-        config,
-        material_type=ctx.mat_type,
-        slab_scratch=slab_scratch,
-        slab_for_sites=slab_for_sites,
+    n_hat = _placement_normal(ctx, slab)
+    com_h = float(np.dot(origin, n_hat))
+    actual, max_pen = (
+        penetration
+        if penetration is not None
+        else _contact_penetration(
+            adsorbate,
+            slab,
+            config,
+            material_type=ctx.mat_type,
+            slab_scratch=slab_scratch,
+            slab_for_sites=slab_for_sites,
+        )
     )
     # Void sites: nudge toward the free-volume centre when too close. Wall:
     # raise away from the support plane. Keyed on site.kind, not material_type.
@@ -195,7 +203,11 @@ def _analytic_height_recovery(
     if height_mode == "too_close":
         if max_pen <= _DISTANCE_ZERO_EPS:
             return None
-        signed = -max_pen if is_void else max_pen
+        if is_void and ctx.site is not None:
+            void_centre_h = float(np.dot(np.asarray(ctx.site.xyz, dtype=float), n_hat))
+            signed = max_pen if com_h < void_centre_h - _DISTANCE_ZERO_EPS else -max_pen
+        else:
+            signed = max_pen
     elif height_mode == "contact_distance_too_large":
         target = float(config.max_closest_approach)
         excess = actual - target
@@ -220,8 +232,6 @@ def _analytic_height_recovery(
                 return None
             signed = excess if is_void else -excess
 
-    n_hat = _placement_normal(ctx, slab)
-    com_h = float(np.dot(origin, n_hat))
     new_com_h = float(min(float(com_hi), max(float(com_lo), com_h + float(signed))))
     clipped_center = origin + (new_com_h - com_h) * n_hat
     new_zf = _z_fraction_from_com_height(
@@ -241,15 +251,29 @@ def _xy_recovery_offsets(
     y_lo, y_hi = config.placement_y_range
     if abs(x_hi - x_lo) < _DISTANCE_ZERO_EPS and abs(y_hi - y_lo) < _DISTANCE_ZERO_EPS:
         return []
-    rng = random.Random(
+    raw_seed = (
         (int(config.seed) * _XY_RECOVERY_SEED_MIXER)
         ^ (int(placement_index) * _XY_RECOVERY_PLACEMENT_MIXER)
         ^ (int(site_index) * _XY_RECOVERY_SITE_MIXER)
+    ) & 0xFFFFFFFFFFFFFFFF
+    raw_seed = ((raw_seed ^ (raw_seed >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    raw_seed = ((raw_seed ^ (raw_seed >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    rng = random.Random(raw_seed ^ (raw_seed >> 31))
+    x_mid = 0.5 * (x_lo + x_hi)
+    y_mid = 0.5 * (y_lo + y_hi)
+    quadrants = (
+        (x_lo, x_mid, y_lo, y_mid),
+        (x_mid, x_hi, y_lo, y_mid),
+        (x_lo, x_mid, y_mid, y_hi),
+        (x_mid, x_hi, y_mid, y_hi),
     )
-    return [
-        (rng.uniform(x_lo, x_hi), rng.uniform(y_lo, y_hi))
-        for _ in range(_DISTANCE_RECOVERY_XY_ATTEMPTS)
-    ]
+    order = list(range(len(quadrants)))
+    rng.shuffle(order)
+    offsets: list[tuple[float, float]] = []
+    for k in range(_DISTANCE_RECOVERY_XY_ATTEMPTS):
+        qx_lo, qx_hi, qy_lo, qy_hi = quadrants[order[k % len(quadrants)]]
+        offsets.append((rng.uniform(qx_lo, qx_hi), rng.uniform(qy_lo, qy_hi)))
+    return offsets
 
 
 def _apply_lateral_offset(
@@ -364,6 +388,7 @@ def _recover_distance_failure(
             height_mode,
             slab_for_sites=slab_for_sites,
             slab_scratch=slab_scratch,
+            penetration=(_actual, max_pen),
         )
         if height_shift is not None:
             work_center, work_zf = height_shift
@@ -390,11 +415,13 @@ def _recover_distance_failure(
 
     _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, work_center)
 
+    ran_clash_descent = False
     if config.placement_clash_descent and last_reason in (
         "adsorbate_overlap",
         "vdw_overlap",
         "too_close",
     ):
+        ran_clash_descent = True
         ctx_out, last_reason = _try_clash_descent_recovery(
             ctx,
             adsorbate,
@@ -411,6 +438,13 @@ def _recover_distance_failure(
         if last_reason not in RECOVERABLE_DISTANCE_REASONS:
             return ctx, last_reason
         _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, work_center)
+
+    if ran_clash_descent and last_reason in (
+        "adsorbate_overlap",
+        "vdw_overlap",
+        "too_close",
+    ):
+        return ctx, last_reason
 
     for dx, dy in _xy_recovery_offsets(
         config,
@@ -520,7 +554,51 @@ def _try_clash_descent_recovery(
     )
     if moving_r.size == 0:
         raise ValueError("clash recovery requires a non-empty adsorbate")
-    cutoff = 2.0 * float(np.max(moving_r)) + z_window
+    bounds = clash_bounds_for_adsorbate(
+        adsorbate,
+        config,
+        z_window=z_window,
+        footprint_radius=footprint,
+        moving_radii=moving_r,
+    )
+    x_range, y_range, dz_b = bounds
+    max_dx = max(abs(float(x_range[0])), abs(float(x_range[1])))
+    max_dy = max(abs(float(y_range[0])), abs(float(y_range[1])))
+    max_shift = float(np.sqrt(max_dx * max_dx + max_dy * max_dy + float(dz_b) ** 2))
+    mol_extent = (
+        float(np.max(np.linalg.norm(np.asarray(ctx.rotated_pos, dtype=float), axis=1)))
+        if len(ctx.rotated_pos) > 0
+        else 0.0
+    )
+    max_mov_r = float(np.max(moving_r))
+    sub_r_arr = slab_scratch.slab_vdw_r if use_vdw else slab_scratch.slab_cov_r
+    max_sub_r = (
+        float(np.max(sub_r_arr))
+        if sub_r_arr is not None and sub_r_arr.size > 0
+        else max_mov_r
+    )
+    max_thresh = (
+        float(config.vdw_overlap_scale) * (max_mov_r + max_sub_r)
+        if use_vdw
+        else max(
+            float(config.min_initial_distance),
+            float(config.min_contact_ratio) * (max_mov_r + max_sub_r),
+        )
+    )
+    if slab_scratch.pre_ads_cov_r is not None and slab_scratch.pre_ads_cov_r.size > 0:
+        mov_cov = (
+            max_mov_r
+            if not use_vdw
+            else float(
+                np.max(atom_radii_for_symbols(list(adsorbate.get_chemical_symbols())))
+            )
+        )
+        max_thresh = max(
+            max_thresh,
+            float(config.connectivity_multiplier)
+            * (mov_cov + float(np.max(slab_scratch.pre_ads_cov_r))),
+        )
+    cutoff = mol_extent + max_shift + max_thresh + _CONTACT_SHELL_MARGIN_ANGSTROM
     fixed_pos, fixed_radii, n_substrate = _clash_recovery_fixed_cloud(
         slab,
         slab_scratch,
@@ -537,14 +615,6 @@ def _try_clash_descent_recovery(
         n_substrate=n_substrate,
         use_vdw=use_vdw,
         config=config,
-    )
-
-    bounds = clash_bounds_for_adsorbate(
-        adsorbate,
-        config,
-        z_window=z_window,
-        footprint_radius=footprint,
-        moving_radii=moving_r,
     )
     site_frame = geom.compute_surface_site_frame(
         _placement_normal(ctx, slab),
@@ -644,14 +714,19 @@ def _clash_recovery_fixed_cloud(
         near_pre = _nearby_mask(slab_scratch.pre_ads_pos)
         if np.any(near_pre):
             fixed_chunks.append(slab_scratch.pre_ads_pos[near_pre])
-            exclude_n = len(slab_scratch.slab_pos)
-            pre_syms = list(slab.get_chemical_symbols()[exclude_n:])
-            pre_syms_near = [
-                s for s, keep in zip(pre_syms, near_pre, strict=True) if keep
-            ]
-            # Fusion stays on covalent radii. Van der Waals radii are only
-            # the substrate steric gate.
-            radius_chunks.append(atom_radii_for_symbols(pre_syms_near, use_vdw=False))
+            if (
+                slab_scratch.pre_ads_cov_r is not None
+                and slab_scratch.pre_ads_cov_r.shape[0]
+                == slab_scratch.pre_ads_pos.shape[0]
+            ):
+                pre_r = np.asarray(slab_scratch.pre_ads_cov_r, dtype=float)[near_pre]
+            else:
+                pre_syms = slab.get_chemical_symbols()[len(slab_scratch.slab_pos) :]
+                pre_r = atom_radii_for_symbols(
+                    [s for s, k in zip(pre_syms, near_pre, strict=True) if k],
+                    use_vdw=False,
+                )
+            radius_chunks.append(pre_r)
 
     if not fixed_chunks:
         return None, None, None

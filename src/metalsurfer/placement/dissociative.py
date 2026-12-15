@@ -18,12 +18,13 @@ from ._cache_key import (
     pack_voronoi_site_config_bytes,
 )
 from ._constants import (
-    _ATOP_INJECTION_HEIGHT_FACTOR,
     _DISSOCIATIVE_MAX_ADJACENT_SEP_CAP_ANGSTROM,
     _DISSOCIATIVE_MAX_ADJACENT_SEP_FLOOR_ANGSTROM,
     _DISSOCIATIVE_MAX_ADJACENT_SEP_NN_SCALE,
     _DISSOCIATIVE_MIN_FRAGMENT_SEP_FLOOR_ANGSTROM,
+    _DISSOCIATIVE_MIN_FRAGMENT_SEP_NN_SCALE,
     _DISSOCIATIVE_MIN_FRAGMENT_SEP_RADIUS_SCALE,
+    _SITE_NEIGHBOR_REL_TOL,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
     _VECTOR_NORM_EPS,
     _WALL_VDW_Z_FRACTION,
@@ -381,7 +382,7 @@ def _compute_dissociative_site_pairs(
     atomic_constraint = _DISSOCIATIVE_MIN_FRAGMENT_SEP_RADIUS_SCALE * (
         2.0 * mean_top_radius
     )
-    surface_constraint = _ATOP_INJECTION_HEIGHT_FACTOR * mean_nn_sep
+    surface_constraint = _DISSOCIATIVE_MIN_FRAGMENT_SEP_NN_SCALE * mean_nn_sep
     adaptive_min = min(atomic_constraint, surface_constraint)
     min_fragment_sep = max(_DISSOCIATIVE_MIN_FRAGMENT_SEP_FLOOR_ANGSTROM, adaptive_min)
     max_adjacent_sep = float(
@@ -394,7 +395,9 @@ def _compute_dissociative_site_pairs(
     # Hollow-only NP catalogs can have mean NN just above the global cap
     # (large-metal icosahedra). Keep nearest neighbors of the pairing set
     # eligible without widening beyond that local spacing.
-    max_adjacent_sep = max(max_adjacent_sep, mean_nn_sep)
+    max_adjacent_sep = max(
+        max_adjacent_sep, (1.0 + _SITE_NEIGHBOR_REL_TOL) * mean_nn_sep
+    )
 
     if np.any(pbc):
         pair_distances = _periodic_site_pair_candidates(

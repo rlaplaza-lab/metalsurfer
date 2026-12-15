@@ -22,6 +22,8 @@ from .._numeric_defaults import (
     DEFAULT_DISPERSION,
     DEFAULT_FMAX,
     DEFAULT_MODEL_NAME,
+    DEFAULT_REFERENCE_OPTIMIZATION_STEPS,
+    DEFAULT_SLAB_RELAXATION_STEPS,
     DEFAULT_TASK_NAME,
 )
 from ..config import SLAB_RELAXATION_MODE, AdsorptionConfig
@@ -69,6 +71,10 @@ class _ScalerKey:
     model_id: int
     device: str
     padding: float
+    mode: str = "optimize"
+    periodic_3d: bool = True
+    include_cell_forces: bool = False
+    optimizer_name: str = "fire"
 
 
 _SCALER_CACHE: dict[_ScalerKey, float] = {}
@@ -85,11 +91,24 @@ def _valid_positive_scaler(value: Any) -> float | None:
     return fval
 
 
-def _scaler_key(ts_model: Any, *, device: Any, padding: float) -> _ScalerKey:
+def _scaler_key(
+    ts_model: Any,
+    *,
+    device: Any,
+    padding: float,
+    mode: str = "optimize",
+    periodic_3d: bool = True,
+    include_cell_forces: bool = False,
+    optimizer_name: str = "fire",
+) -> _ScalerKey:
     return _ScalerKey(
         model_id=id(ts_model),
         device=_device_key(device),
         padding=float(padding),
+        mode=str(mode),
+        periodic_3d=bool(periodic_3d),
+        include_cell_forces=bool(include_cell_forces),
+        optimizer_name=str(optimizer_name),
     )
 
 
@@ -149,8 +168,7 @@ def _pop_scaler(key: _ScalerKey | None) -> float | None:
 
 def _drain_cuda() -> None:
     """Run ``gc.collect`` and drain the CUDA caching allocator."""
-    for _ in range(3):
-        gc.collect()
+    gc.collect()
     torch = _deps.torch
     if torch is not None and torch.cuda.is_available():  # pragma: no cover - needs GPU
         with contextlib.suppress(RuntimeError):
@@ -238,6 +256,40 @@ def _is_cuda_oom_error(exc: BaseException) -> bool:
 def _is_batcher_capacity_error(exc: BaseException) -> bool:
     """Return True when TorchSim's batcher refused a system larger than ``max_metric``."""
     return "greater than max_metric" in str(exc)
+
+
+def _is_autobatcher_oom_or_capacity(exc: BaseException) -> bool:
+    return (
+        _is_cuda_oom_error(exc)
+        if isinstance(exc, RuntimeError)
+        else _is_batcher_capacity_error(exc)
+    )
+
+
+def _progressive_retry_scalers(
+    batcher: Any, seeded_scaler: float | None, max_n_atoms: int
+) -> list[float]:
+    failed = (
+        _valid_positive_scaler(getattr(batcher, "max_memory_scaler", None))
+        or seeded_scaler
+    )
+    floor = float(max(1, max_n_atoms))
+    halved = (
+        max(floor, 0.5 * failed) if failed is not None and failed > floor else floor
+    )
+    return [halved, floor] if halved > floor else [floor]
+
+
+def _is_capacity_probe_error(exc: BaseException) -> bool:
+    """Return True when *exc* is a memory/capacity failure during batch-size probing."""
+    if isinstance(exc, (MemoryError, OSError)):
+        return True
+    if _is_cuda_oom_error(exc) or _is_batcher_capacity_error(exc):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return "oom" in msg.split() or "memory" in msg or "alloc" in msg
+    return False
 
 
 def _resolve_autobatcher_max_atoms_to_try(
@@ -418,7 +470,15 @@ def estimate_parallel_relaxation_capacity(
         )
         model_device = _resolve_model_device(ts_model, config)
         padding = float(config.autobatcher_max_memory_padding)
-        key = _scaler_key(ts_model, device=model_device, padding=padding)
+        key = _scaler_key(
+            ts_model,
+            device=model_device,
+            padding=padding,
+            mode="optimize",
+            periodic_3d=bool(np.any(representative_atoms.get_pbc())),
+            include_cell_forces=False,
+            optimizer_name=config.ts_optimizer,
+        )
 
         with torchsim_output_capture():
             state = _build_constrained_sim_state(
@@ -456,6 +516,8 @@ def estimate_parallel_relaxation_capacity(
                     max_atoms=resolved_max_atoms_to_try,
                 )
             except _deps._CAPACITY_PROBE_ERRORS as probe_exc:
+                if not _is_capacity_probe_error(probe_exc):
+                    raise
                 logger.warning(
                     "determine_max_batch_size failed (%s); using single-system "
                     "capacity with scaler=max_n_atoms=%d (not cached)",
@@ -481,6 +543,8 @@ def estimate_parallel_relaxation_capacity(
     except (OptimizationError, DependencyMissingError):
         raise
     except _deps._CAPACITY_PROBE_ERRORS as exc:
+        if not _is_capacity_probe_error(exc):
+            raise
         serial = ParallelCapacity(
             n_systems=1,
             max_memory_scaler=float(max(1, max_n_atoms)),
@@ -495,12 +559,78 @@ def estimate_parallel_relaxation_capacity(
         return serial
 
 
+def _invoke_with_autobatcher_backoff(
+    invoke_fn: Callable[[Any], Any],
+    *,
+    initial_batcher: Any,
+    make_retry_batcher: Callable[[float], Any],
+    key: _ScalerKey | None,
+    seeded_scaler: float | None,
+    max_n_atoms: int,
+    ts_model: Any,
+    record_cache: bool,
+    context: str,
+) -> Any:
+    """Invoke *invoke_fn* with progressive ``0.5 * failed -> max_n_atoms`` OOM backoff."""
+    if initial_batcher is None:
+        return invoke_fn(None)
+    try:
+        out = invoke_fn(initial_batcher)
+        if record_cache:
+            _record_scaler(
+                key,
+                getattr(initial_batcher, "max_memory_scaler", None),
+                ts_model=ts_model,
+            )
+        return out
+    except (RuntimeError, ValueError) as exc:
+        if not _is_autobatcher_oom_or_capacity(exc):
+            raise
+        last_exc: Exception = exc.with_traceback(None)
+
+    retry_targets = _progressive_retry_scalers(
+        initial_batcher, seeded_scaler, max_n_atoms
+    )
+    _pop_scaler(key)
+    for idx, attempt_scaler in enumerate(retry_targets):
+        _drain_cuda()
+        logger.warning(
+            "GPU capacity failure during %s (%s: %s); retrying with scaler=%.3g",
+            context,
+            type(last_exc).__name__,
+            str(last_exc)[:500],
+            attempt_scaler,
+        )
+        retry_ab = make_retry_batcher(attempt_scaler)
+        if retry_ab is None:
+            raise OptimizationError(
+                "Could not create autobatcher after OOM"
+            ) from last_exc
+        try:
+            out = invoke_fn(retry_ab)
+            if record_cache:
+                _record_scaler(
+                    key,
+                    getattr(retry_ab, "max_memory_scaler", None) or attempt_scaler,
+                    ts_model=ts_model,
+                )
+            return out
+        except (RuntimeError, ValueError) as exc2:
+            if not _is_autobatcher_oom_or_capacity(exc2) or idx + 1 >= len(
+                retry_targets
+            ):
+                raise
+            last_exc = exc2.with_traceback(None)
+    raise AssertionError("retry_targets must be non-empty")
+
+
 def batch_static(
     atoms_list: list[Atoms],
     ts_model: Any,
     *,
     validate_pbc: bool = True,
     require_energy: bool = True,
+    require_finite_energy: bool = True,
     max_memory_padding: float = AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT,
 ) -> list[tuple[float, np.ndarray | None]]:
     """Evaluate a batch of single points via ``ts.static()``.
@@ -519,6 +649,9 @@ def batch_static(
         Validate per-system PBC before running the model.
     require_energy
         Raise if a system returns no energy when ``True``, else substitute ``NaN``.
+    require_finite_energy
+        Raise if a system returns non-finite energy when ``True`` (and
+        *require_energy* is ``True``).
     max_memory_padding
         Safety factor applied to ``BinningAutoBatcher`` GPU memory scaling.
     """
@@ -531,47 +664,70 @@ def batch_static(
         _validate_systems_pbc(atoms_list, "batch_static system")
 
     model_dev = getattr(ts_model, "device", None)
-    sys_arg = _atoms_to_sim_state(
-        atoms_list,
-        device=model_dev,
-        dtype=getattr(ts_model, "dtype", None),
-    )
+    dtype = getattr(ts_model, "dtype", None)
+    periodic_3d = any(bool(np.any(a.get_pbc())) for a in atoms_list)
+    max_n_atoms = max(len(a) for a in atoms_list)
 
     binning_ab: Any = None
     key: _ScalerKey | None = None
+    seeded_scaler: float | None = None
     if (
         len(atoms_list) > 1
         and _device_is_cuda(model_dev)
         and _deps.BinningAutoBatcher is not None
     ):
-        key = _scaler_key(ts_model, device=model_dev, padding=float(max_memory_padding))
+        key = _scaler_key(
+            ts_model,
+            device=model_dev,
+            padding=float(max_memory_padding),
+            mode="static",
+            periodic_3d=periodic_3d,
+            optimizer_name="none",
+        )
+        seeded_scaler = _get_cached_scaler(key)
         binning_ab = _deps.BinningAutoBatcher(
             ts_model,
             memory_scales_with="n_atoms",
             max_memory_padding=float(max_memory_padding),
-            max_memory_scaler=_get_cached_scaler(key),
+            max_memory_scaler=seeded_scaler,
         )
 
-    with torchsim_output_capture():
-        if binning_ab is not None:
-            result_list = ts.static(
-                system=sys_arg, model=ts_model, autobatcher=binning_ab
-            )
-            _record_scaler(
-                key,
-                getattr(binning_ab, "max_memory_scaler", None),
-                ts_model=ts_model,
-            )
-        else:
-            result_list = ts.static(system=sys_arg, model=ts_model)
+    def _invoke_static(batcher: Any) -> Any:
+        state = _atoms_to_sim_state(atoms_list, device=model_dev, dtype=dtype)
+        with torchsim_output_capture():
+            if batcher is not None:
+                return ts.static(system=state, model=ts_model, autobatcher=batcher)
+            return ts.static(system=state, model=ts_model)
+
+    result_list = _invoke_with_autobatcher_backoff(
+        _invoke_static,
+        initial_batcher=binning_ab,
+        make_retry_batcher=lambda retry_scaler: _deps.BinningAutoBatcher(
+            ts_model,
+            memory_scales_with="n_atoms",
+            max_memory_padding=float(max_memory_padding),
+            max_memory_scaler=retry_scaler,
+        ),
+        key=key,
+        seeded_scaler=seeded_scaler,
+        max_n_atoms=max_n_atoms,
+        ts_model=ts_model,
+        record_cache=True,
+        context="batch_static",
+    )
 
     if len(result_list) != len(atoms_list):
         raise OptimizationError(
             "ML model returned mismatched batch size in ts.static: "
             f"expected {len(atoms_list)}, got {len(result_list)}."
         )
+    enforce_finite = bool(require_energy and require_finite_energy)
     return [
-        _unpack_static_energy_forces(res, require_energy=require_energy)
+        _unpack_static_energy_forces(
+            res,
+            require_energy=require_energy,
+            require_finite_energy=enforce_finite,
+        )
         for res in result_list
     ]
 
@@ -747,6 +903,7 @@ def _run_batched_optimize(
             ts_model,
             validate_pbc=False,
             require_energy=False,
+            require_finite_energy=False,
             max_memory_padding=config.autobatcher_max_memory_padding,
         )
         return (
@@ -756,17 +913,19 @@ def _run_batched_optimize(
             model_device,
         )
 
-    optimizer = _resolve_ts_optimizer(optimizer_name or config.ts_optimizer)
+    resolved_opt_name = str(optimizer_name or config.ts_optimizer)
+    optimizer = _resolve_ts_optimizer(resolved_opt_name)
     conv = _make_convergence_fn(ts, fmax=fmax, include_cell_forces=include_cell_forces)
-    _maybe_clear_cuda_cache(ts_model)
 
     items = list(systems)
+    periodic_3d = any(bool(np.any(a.get_pbc())) for a in items)
     max_n_atoms = max(len(a) for a in items)
     effective_swaps = max(1, min(int(config.steps_between_swaps), int(max_steps)))
     use_autobatcher = _device_is_cuda(model_device) and len(items) > 1
 
     ab: Any = None
     key: _ScalerKey | None = None
+    seeded_scaler: float | None = None
     padding = float(config.autobatcher_max_memory_padding)
     max_atoms_to_try = _DYNAMIC_AUTOBATCHER_CAP_MAX
     if use_autobatcher:
@@ -785,7 +944,15 @@ def _run_batched_optimize(
                 max_n_atoms,
                 len(items),
             )
-        key = _scaler_key(ts_model, device=model_device, padding=padding)
+        key = _scaler_key(
+            ts_model,
+            device=model_device,
+            padding=padding,
+            mode="optimize",
+            periodic_3d=periodic_3d,
+            include_cell_forces=bool(include_cell_forces),
+            optimizer_name=resolved_opt_name,
+        )
         seeded_scaler = _valid_positive_scaler(
             config.autobatcher_max_memory_scaler
         ) or _get_cached_scaler(key)
@@ -823,49 +990,23 @@ def _run_batched_optimize(
             )
             return ts.optimize(**opt_kwargs)
 
-    retry_exc: Exception | None = None
-    retry_msg = ""
-    try:
-        final_state = _invoke(ab)
-        if ab is not None and config.autobatcher_max_memory_scaler is None:
-            _record_scaler(
-                key, getattr(ab, "max_memory_scaler", None), ts_model=ts_model
-            )
-    except (RuntimeError, ValueError) as exc:
-        is_capacity = (
-            _is_cuda_oom_error(exc)
-            if isinstance(exc, RuntimeError)
-            else _is_batcher_capacity_error(exc)
-        )
-        if ab is None or not is_capacity:
-            raise
-        retry_msg = str(exc)
-        retry_exc = exc.with_traceback(None)
-
-    if retry_exc is not None:
-        _pop_scaler(key)
-        gc.collect()
-        _maybe_clear_cuda_cache(ts_model)
-        logger.warning(
-            "GPU capacity failure during %s (%s: %s); cleared cached scaler "
-            "and retrying once with single-system scaler=%d",
-            context,
-            type(retry_exc).__name__,
-            retry_msg[:500],
-            max_n_atoms,
-        )
-        retry_ab = _make_inflight_autobatcher(
+    final_state = _invoke_with_autobatcher_backoff(
+        _invoke,
+        initial_batcher=ab,
+        make_retry_batcher=lambda attempt_scaler: _make_inflight_autobatcher(
             ts_model,
             device=model_device,
             padding=padding,
             max_atoms_to_try=max_atoms_to_try,
-            max_memory_scaler=float(max(1, max_n_atoms)),
-        )
-        if retry_ab is None:
-            raise OptimizationError(
-                "Could not create autobatcher after OOM"
-            ) from retry_exc
-        final_state = _invoke(retry_ab)
+            max_memory_scaler=attempt_scaler,
+        ),
+        key=key,
+        seeded_scaler=seeded_scaler,
+        max_n_atoms=max_n_atoms,
+        ts_model=ts_model,
+        record_cache=config.autobatcher_max_memory_scaler is None,
+        context=context,
+    )
 
     atoms_list = final_state.to_atoms()
     if len(atoms_list) != len(items):
@@ -888,11 +1029,14 @@ def optimize_isolated_molecules_batched(
     conformers: list[Atoms],
     ts_model: Any,
     fmax: float = DEFAULT_FMAX,
-    steps: int = 100,
+    steps: int = DEFAULT_REFERENCE_OPTIMIZATION_STEPS,
     *,
     config: AdsorptionConfig,
-) -> list[tuple[Atoms, float]]:
+) -> list[tuple[Atoms, float] | None]:
     """Batch-optimise isolated molecule conformers without constraints.
+
+    Returned entries align 1-to-1 with *conformers*; non-finite systems map to
+    ``None`` at their input index.
 
     Parameters
     ----------
@@ -922,21 +1066,24 @@ def optimize_isolated_molecules_batched(
     )
     bad_energy_idxs: list[int] = []
     bad_force_idxs: list[int] = []
-    results: list[tuple[Atoms, float]] = []
+    results: list[tuple[Atoms, float] | None] = []
     for i, atoms in enumerate(atoms_list):
         e_val = float(energy_arr[i])
         if not np.isfinite(e_val):
             bad_energy_idxs.append(i)
+            results.append(None)
             continue
         forces_i = forces_list[i]
         if forces_i is not None and not bool(np.all(np.isfinite(forces_i))):
             bad_force_idxs.append(i)
+            results.append(None)
             continue
         results.append((atoms, e_val))
 
     _warn_dropped_systems("non-finite isolated energy", bad_energy_idxs)
     _warn_dropped_systems("non-finite isolated forces", bad_force_idxs)
-    logger.info("Isolated optimisation complete: %d conformers", len(results))
+    n_ok = sum(1 for item in results if item is not None)
+    logger.info("Isolated optimisation complete: %d/%d conformers", n_ok, len(results))
     return results
 
 
@@ -997,7 +1144,7 @@ def optimize_adsorbate_slab_batched(
         ts_model=ts_model,
         config=config,
         fmax=config.fmax,
-        max_steps=config.stage1_steps + config.stage2_steps,
+        max_steps=config.relaxation_steps,
         context="optimize_adsorbate_slab_batched",
         frozen_indices_per_system=[frozen_indices] * len(combined_atoms_list),
         require_constraints=True,
@@ -1050,7 +1197,7 @@ def relax_structures_batched(
     mode: SLAB_RELAXATION_MODE = "ionic_only",
     optimizer_name: str = "lbfgs",
     fmax: float = DEFAULT_FMAX,
-    steps: int = 100,
+    steps: int = DEFAULT_SLAB_RELAXATION_STEPS,
     frozen_indices_per_system: Sequence[Sequence[int]] | None = None,
     context: str = "slab",
 ) -> list[tuple[Atoms, float, np.ndarray | None] | None]:

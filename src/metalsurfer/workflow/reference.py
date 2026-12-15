@@ -91,32 +91,6 @@ def _predictor_atom_refs(ts_model: object, calculator: object) -> object:
     return None
 
 
-def _attribute_partial_batch_by_symbols(
-    opt_results: list[tuple[Atoms, float]],
-    slices: list[tuple[str, int, int, tuple[str, ...]]],
-) -> dict[str, list[tuple[Atoms, float]]] | None:
-    """Map a partially dropped multi-SMILES batch back to SMILES when symbols are unique."""
-    expected_symbols = [sym_tuple for _, _, _, sym_tuple in slices]
-    if len(set(expected_symbols)) != len(expected_symbols):
-        return None
-    smiles_by_syms = {sym_tuple: smi for smi, _, _, sym_tuple in slices}
-    order_by_syms = {sym_tuple: idx for idx, sym_tuple in enumerate(expected_symbols)}
-    grouped: dict[str, list[tuple[Atoms, float]]] = {smi: [] for smi, _, _, _ in slices}
-    max_counts = {smi: end - start for smi, start, end, _ in slices}
-    last_order = -1
-    for atoms, energy in opt_results:
-        syms = tuple(atoms.get_chemical_symbols())
-        order = order_by_syms.get(syms)
-        if order is None or order < last_order:
-            return None
-        last_order = order
-        smi = smiles_by_syms[syms]
-        if len(grouped[smi]) >= max_counts[smi]:
-            return None
-        grouped[smi].append((atoms, energy))
-    return grouped
-
-
 def calculate_reference_energies(
     slab: Substrate,
     calculator,
@@ -215,7 +189,7 @@ def calculate_reference_energies(
             continue
         multi_atom_mols_by_smiles.setdefault(smiles, []).append(mol_name)
 
-    opt_by_smiles: dict[str, list[tuple[Atoms, float]]] = {}
+    opt_by_smiles: dict[str, list[tuple[Atoms, float] | None]] = {}
     if multi_atom_mols_by_smiles:
         if resolved_ts_model is None:
             for smiles in multi_atom_mols_by_smiles:
@@ -237,16 +211,14 @@ def calculate_reference_energies(
                 )
         else:
             batched_conformers: list[Atoms] = []
-            slices: list[tuple[str, int, int, tuple[str, ...]]] = []
+            slices: list[tuple[str, int, int]] = []
             for smiles in multi_atom_mols_by_smiles:
                 raw_pack = raw_by_smiles[smiles]
                 assert raw_pack is not None
                 confs, _ = raw_pack
                 start = len(batched_conformers)
                 batched_conformers.extend(confs)
-                end = len(batched_conformers)
-                sym_tuple = tuple(confs[0].get_chemical_symbols()) if confs else ()
-                slices.append((smiles, start, end, sym_tuple))
+                slices.append((smiles, start, len(batched_conformers)))
 
             batched_opt = optimize_isolated_molecules_batched(
                 batched_conformers,
@@ -256,32 +228,18 @@ def calculate_reference_energies(
                 config=config,
             )
             if len(batched_opt) == len(batched_conformers):
-                for smiles, start, end, _ in slices:
+                for smiles, start, end in slices:
                     opt_by_smiles[smiles] = batched_opt[start:end]
-            elif not batched_opt:
-                for smiles, _, _, _ in slices:
-                    opt_by_smiles[smiles] = []
             else:
-                attributed = _attribute_partial_batch_by_symbols(batched_opt, slices)
-                if attributed is not None:
-                    opt_by_smiles.update(attributed)
-                else:
-                    for smiles in multi_atom_mols_by_smiles:
-                        raw_pack = raw_by_smiles[smiles]
-                        assert raw_pack is not None
-                        confs, _ = raw_pack
-                        opt_by_smiles[smiles] = optimize_isolated_molecules_batched(
-                            confs,
-                            resolved_ts_model,
-                            fmax=config.fmax,
-                            steps=config.reference_optimization_steps,
-                            config=config,
-                        )
+                for smiles, _, _ in slices:
+                    opt_by_smiles[smiles] = []
 
     for smiles, mol_names in multi_atom_mols_by_smiles.items():
         opt_results = opt_by_smiles.get(smiles, [])
         finite_opt = [
-            (atoms, float(e)) for atoms, e in opt_results if math.isfinite(float(e))
+            (item[0], float(item[1]))
+            for item in opt_results
+            if item is not None and math.isfinite(float(item[1]))
         ]
         if not finite_opt:
             for mol_name in mol_names:

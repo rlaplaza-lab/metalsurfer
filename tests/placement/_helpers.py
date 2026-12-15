@@ -28,8 +28,8 @@ from ..conftest import (
 TEST_SEED = 0
 
 _LOCAL_SITE_MATERIAL_PARAMS = [
-    ("nanoparticle", make_nanoparticle, 20, (1.5, 2.5), 20),
-    ("porous", make_porous_framework, 12, (1.5, 3.0), 12),
+    ("nanoparticle", make_nanoparticle, 20, 20),
+    ("porous", make_porous_framework, 12, 12),
 ]
 
 _MATERIAL_FACTORIES = {

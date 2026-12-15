@@ -9,6 +9,7 @@ from ase import Atoms
 
 from ..config import AdsorptionConfig
 from ..models import PlacementDescriptor, PlacementSpec
+from ..placement._constants import _PLACEMENT_RETRY_SEED_STEP
 from ..placement.generators import (
     _spec_grid_info,
     _SpecGridInfo,
@@ -261,6 +262,14 @@ def materialize_specs(
     placement_ids: list[int] = []
     descriptors: list[PlacementDescriptor] = []
     failures: list[PlacementFailureEvent] = []
+    pose_cache = (
+        build_pose_batch_cache(
+            slab_for_sites if slab_for_sites is not None else slab_atoms,
+            conformers,
+        )
+        if materialization_cache is None
+        else None
+    )
     offset = 0
     n_specs = len(specs)
     while offset < n_specs and len(combined) < n_target:
@@ -277,6 +286,7 @@ def materialize_specs(
             site_context=site_context,
             slab_for_sites=slab_for_sites,
             materialization_cache=materialization_cache,
+            pose_cache=pose_cache,
             material_type=material_type,
         )
         take = min(need, len(new_combined))
@@ -527,7 +537,7 @@ def fill_materialized_placements(
                 n_request=_pool_request_count(
                     remaining, oversample_max, capacity=retry_capacity
                 ),
-                seed=config.seed + 1,
+                seed=config.seed + _PLACEMENT_RETRY_SEED_STEP,
                 exclude_failed=True,
             )
         )

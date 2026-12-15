@@ -948,9 +948,10 @@ class TestDepositAdatoms(_ModifierTestBase):
             optimizer_name,
             fmax,
             steps,
+            config=None,
             context,
         ):
-            _ = optimizer_name
+            _ = optimizer_name, config
             calls.append((mode, int(steps), len(atoms)))
             return atoms
 

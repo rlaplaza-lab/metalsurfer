@@ -86,10 +86,24 @@ def parallel_map[T, R](
     workers = min(workers, len(sequenced))
     if workers <= 1 or count < min_tasks:
         return [fn(item) for item in sequenced]
+    target_batches = max(1, 4 * workers)
+    batch_size = max(1, (len(sequenced) + target_batches - 1) // target_batches)
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
-        futures = [pool.submit(fn, item) for item in sequenced]
-        results = [fut.result() for fut in futures]
+        if batch_size == 1:
+            futures = [pool.submit(fn, item) for item in sequenced]
+            results = [fut.result() for fut in futures]
+        else:
+
+            def _run_batch(batch: list[T]) -> list[R]:
+                return [fn(item) for item in batch]
+
+            batches = [
+                sequenced[idx : idx + batch_size]
+                for idx in range(0, len(sequenced), batch_size)
+            ]
+            batch_futures = [pool.submit(_run_batch, b) for b in batches]
+            results = [res for fut in batch_futures for res in fut.result()]
     except BaseException:
         pool.shutdown(wait=True, cancel_futures=True)
         raise

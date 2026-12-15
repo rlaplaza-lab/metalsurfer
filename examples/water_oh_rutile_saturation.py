@@ -69,7 +69,7 @@ def main() -> int:
         multi_molecule_saturation=True,
         saturation_molecules_per_step=2,
         saturation_max_steps=3,
-        stage2_steps=300,
+        relaxation_steps=350,
     )
 
     slab = prepare_substrate(

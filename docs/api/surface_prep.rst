@@ -201,7 +201,7 @@ batch and caching final energies via ``TorchSimCalculator.from_precomputed``),
 falling back automatically to ASE for plain ASE calculators, custom
 non-``FixAtoms`` constraints, or 2D slab masked cell relaxations
 (``UnitCellFilter``). Prep equilibration knobs remain separate from placement
-relaxation knobs (``fmax``, ``stage1_steps``, ``stage2_steps``, ``ts_optimizer``
+relaxation knobs (``fmax``, ``relaxation_steps``, ``ts_optimizer``
 on :class:`~metalsurfer.AdsorptionConfig`).
 
 :func:`~metalsurfer.surface_prep.prepare_substrate` accepts knobs named like

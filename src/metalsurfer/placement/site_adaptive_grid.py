@@ -207,17 +207,21 @@ def _wall_near_framework_setup(
     )
 
 
+_ADAPTIVE_GRID_SHELL_FLOOR_ANG: float = 0.05
+
+
 def _fine_target_spacing(
     characteristic_length: float,
     max_levels: int | None = None,
 ) -> float:
     """Finest shell spacing targeted by adaptive-grid refinement."""
-    if max_levels is not None and int(max_levels) > 2:
-        scale = float(0.5 ** int(max_levels))
-        floor = 0.02
-    else:
-        scale = float(_ADAPTIVE_GRID_FINE_SCALE)
-        floor = float(_ADAPTIVE_GRID_H_MIN) * 0.5
+    levels = max(0, int(max_levels)) if max_levels is not None else 0
+    scale = float(0.5**levels) if levels > 2 else float(_ADAPTIVE_GRID_FINE_SCALE)
+    floor = (
+        _ADAPTIVE_GRID_SHELL_FLOOR_ANG
+        if levels > 2
+        else float(_ADAPTIVE_GRID_H_MIN) * 0.5
+    )
     return max(scale * float(characteristic_length), floor)
 
 
@@ -318,31 +322,6 @@ def _wrap_dedup_mask(
     return wrapped, keep
 
 
-def _wrap_dedup(
-    points: np.ndarray,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    inv_cell: np.ndarray | None = None,
-) -> np.ndarray:
-    wrapped, keep = _wrap_dedup_mask(points, cell, pbc, inv_cell)
-    return wrapped[keep]
-
-
-def _exact_pbc_union(
-    a: np.ndarray,
-    b: np.ndarray,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    inv_cell: np.ndarray | None = None,
-) -> np.ndarray:
-    """Union of two point sets with numerical PBC deduplication."""
-    if len(a) == 0:
-        return _wrap_dedup(b, cell, pbc, inv_cell) if len(b) else a
-    if len(b) == 0:
-        return _wrap_dedup(a, cell, pbc, inv_cell)
-    return _wrap_dedup(np.vstack([a, b]), cell, pbc, inv_cell)
-
-
 def _shell_offsets(radius: float, spacing: float, *, r_min: float = 0.0) -> np.ndarray:
     """Lab-frame Cartesian shell offsets; skip the inaccessible inner ball."""
     raw_h = float(spacing)
@@ -353,7 +332,7 @@ def _shell_offsets(radius: float, spacing: float, *, r_min: float = 0.0) -> np.n
         or radius <= 0.0
     ):
         return np.empty((0, 3), dtype=float)
-    h = max(raw_h, 0.05)
+    h = max(raw_h, _ADAPTIVE_GRID_SHELL_FLOOR_ANG)
     max_half_steps = 62  # (2 * 62 + 1)^3 < 2M grid points
     if float(radius) / h > max_half_steps:
         h = float(radius) / float(max_half_steps)
@@ -379,13 +358,17 @@ def _clearance_query(
         return empty, np.empty(0, dtype=float), empty
     data = np.asarray(tree.data, dtype=float)
     radii_arr = np.asarray(framework_radii, dtype=float)
-    if len(radii_arr) <= 1 or float(np.ptp(radii_arr)) <= 1e-12:
+    r_spread = float(np.ptp(radii_arr)) if len(radii_arr) > 1 else 0.0
+    if r_spread <= 1e-12:
         r0 = float(radii_arr[0]) if len(radii_arr) else 0.0
         dists_1, idxs_1 = tree.query(pts, k=1)
         d1 = np.asarray(dists_1, dtype=float).ravel()
         i1 = np.asarray(idxs_1, dtype=int).ravel()
         return vertices, d1 - r0, data[i1]
-    k = min(max(1, _ADAPTIVE_GRID_MAX_SUPPORT), len(data))
+    # Expand k on wide covalent-radius spreads (e.g. H + heavy metal MOFs) so a
+    # cluster of small H/C atoms cannot hide a larger-radius metal atom behind k=8.
+    k_need = 24 if r_spread > 0.5 else _ADAPTIVE_GRID_MAX_SUPPORT
+    k = min(max(1, k_need), len(data))
     dists_raw, idxs_raw = tree.query(pts, k=k)
     dists = np.asarray(dists_raw, dtype=float).reshape(len(pts), -1)
     idxs = np.asarray(idxs_raw, dtype=int).reshape(len(pts), -1)
@@ -1311,16 +1294,6 @@ def generate_adaptive_grid_sites(
     if len(vertices) == 0:
         return empty
 
-    if len(vertices) > _ADAPTIVE_GRID_BIN_PRETHIN:
-        vertices, clearances = _bin_prethin(
-            vertices,
-            -np.abs(clearances - target_c),
-            bin_size=float(_ADAPTIVE_GRID_PRETHIN_BIN),
-            cell=cell,
-            pbc=pbc,
-            values=clearances,
-        )
-
     candidates = _annotate_candidates(
         vertices,
         clearances,
@@ -1387,6 +1360,7 @@ def generate_adaptive_grid_sites(
                 for dx in (-h2, 0.0, h2)
                 for dy in (-h2, 0.0, h2)
                 for dz in (-h2, 0.0, h2)
+                if not (dx == 0.0 and dy == 0.0 and dz == 0.0)
             ],
             dtype=float,
         )
@@ -1446,58 +1420,13 @@ def generate_adaptive_grid_sites(
             positions=positions,
         )
         child_cands = [c for c, k in zip(child_cands, keep_c, strict=True) if k]
-
-        union_verts = _exact_pbc_union(
-            np.asarray([c.position for c in all_candidates], dtype=float),
-            np.asarray([c.position for c in child_cands], dtype=float)
-            if child_cands
-            else np.empty((0, 3), dtype=float),
-            cell,
-            pbc,
-            inv_cell,
-        )
-        union_verts, union_clear, _ = _filter_accessible_clearance(
-            union_verts,
-            tree,
-            framework_radii,
-            n_atoms,
-            min_clearance,
-            max_clearance,
-        )
-        all_candidates = _annotate_candidates(
-            union_verts,
-            union_clear,
-            positions=positions,
-            framework_radii=framework_radii,
-            tree=tree,
-            cell=cell,
-            pbc=pbc,
-            target_clearance=target_c,
-        )
-        if all_candidates:
-            u_arrays = candidates_to_arrays(all_candidates, compute_nn=False)
-            assert u_arrays is not None
-            uv, _, _, _, un = u_arrays
-            keep_u = _exposure_mask(
-                uv,
-                un,
-                tree,
-                framework_radii,
-                n_atoms,
+        if child_cands:
+            all_candidates = _merge_by_radius(
+                all_candidates + child_cands,
                 cell=cell,
                 pbc=pbc,
-                side_policy=side_policy,
-                positions=positions,
+                merge_radius=spacing.merge_radius,
             )
-            all_candidates = [
-                c for c, k in zip(all_candidates, keep_u, strict=True) if k
-            ]
-        all_candidates = _merge_by_radius(
-            all_candidates,
-            cell=cell,
-            pbc=pbc,
-            merge_radius=spacing.merge_radius,
-        )
 
         best_children = _best_per_support_key(
             child_cands, keep_opposing_normals=keep_opposing

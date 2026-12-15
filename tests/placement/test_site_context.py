@@ -129,28 +129,27 @@ def test_unique_sites_cache_key_includes_site_generator():
     )
 
 
-def test_side_policy_cache_key_for_wall_near_plugins():
-    """side_policy splits the cache for adaptive_grid and rolling_probe, not topology."""
+def test_side_policy_cache_key_for_all_plugins():
+    """side_policy splits the unique-sites cache across all site generators."""
     from metalsurfer.placement.site_context import _unique_sites_cache_key
 
     slab = make_slab(nx=2, ny=2)
-    topo_pos = AdsorptionConfig(site_generator="topology", side_policy="positive")
-    topo_all = AdsorptionConfig(site_generator="topology", side_policy="all")
-    assert _unique_sites_cache_key(
-        slab, topo_pos, material_type="slab"
-    ) == _unique_sites_cache_key(
-        slab,
-        topo_all,
-        material_type="slab",
-    )
-    for plugin in ("adaptive_grid", "rolling_probe"):
+    for plugin in ("auto", "topology", "voronoi", "adaptive_grid", "rolling_probe"):
         pos = AdsorptionConfig(site_generator=plugin, side_policy="positive")
+        neg = AdsorptionConfig(site_generator=plugin, side_policy="negative")
         all_sides = AdsorptionConfig(site_generator=plugin, side_policy="all")
         assert _unique_sites_cache_key(
             slab, pos, material_type="slab"
         ) != _unique_sites_cache_key(
             slab,
             all_sides,
+            material_type="slab",
+        )
+        assert _unique_sites_cache_key(
+            slab, pos, material_type="slab"
+        ) != _unique_sites_cache_key(
+            slab,
+            neg,
             material_type="slab",
         )
 
@@ -324,7 +323,7 @@ def test_surface_reference_uses_prefix_not_symbols():
 def test_tilted_slab_site_xy_frac_uses_full_3d_projection():
     """Descriptor frac a/b are crystal fractions of the full COM, not [x, y, 0]."""
     slab = _tilted_make_slab()
-    config = adsorption_config_factory(num_placements=20, placement_z_range=(2.0, 3.0))
+    config = adsorption_config_factory(num_placements=20)
     spec, result = _first_successful_placement(
         water_conformers(), slab, config, "O", n_desired=20
     )

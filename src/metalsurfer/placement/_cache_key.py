@@ -49,18 +49,18 @@ def pack_voronoi_site_config_bytes(
         + b"\x00"
         + str(material_type).encode("utf-8")
         + b"\x00"
+        + str(config.side_policy).encode("utf-8")
+        + b"\x00"
     )
     if generator == "adaptive_grid":
         tail += (
             b"ags\x00"
-            + str(config.side_policy).encode("utf-8")
-            + b"\x00"
             + _pack_optional_float(config.adaptive_grid_spacing)
             + struct.pack("<i", int(config.adaptive_grid_refine_levels))
             + _pack_optional_float(config.adaptive_grid_nms_framework_scale)
         )
     elif generator == "rolling_probe":
-        tail += b"rps\x00" + str(config.side_policy).encode("utf-8") + b"\x00"
+        tail += b"rps\x00"
     cfg_bytes = (
         equiv + head + tail if equivalence_tolerance_leading else head + equiv + tail
     )

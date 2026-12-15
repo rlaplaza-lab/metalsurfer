@@ -25,9 +25,6 @@ from .._geom_pbc import (
     minimum_image_cartesian_delta as _minimum_image_cartesian_delta,
 )
 from .._geom_pbc import (
-    minimum_image_fractional_delta as _minimum_image_fractional_delta,
-)
-from .._geom_pbc import (
     project_to_slab_plane as _project_to_slab_plane,
 )
 from .._geom_pbc import (
@@ -57,6 +54,7 @@ from ._constants import (
     _ADAPTIVE_GRID_EXPOSURE_N_STEPS,
     _ADAPTIVE_GRID_EXPOSURE_STEP,
     _EXPOSED_SHADOW_NN_SCALE,
+    _MIC_NN_DIRECT_MAX_POINTS,
     _PORE_THRESHOLD_COVALENT_SCALE,
     _PORE_THRESHOLD_MIN_ANGSTROM,
     _STEP_TERRACE_MAX_GAP_ANGSTROM,
@@ -80,7 +78,6 @@ __all__ = [
     "_frac_to_cart",
     "_height_along_slab_normal",
     "_minimum_image_cartesian_delta",
-    "_minimum_image_fractional_delta",
     "_project_to_slab_plane",
     "_reciprocal_plane_spacings",
     "_slab_normal",
@@ -274,31 +271,54 @@ def mic_nn_distances(
         return np.empty(0, dtype=float)
 
     if not has_pbc or cell is None:
-        offsets = [np.zeros(3, dtype=float)]
+        tree = KDTree(pts)
+        dists_raw, _ = tree.query(np.asarray(pts, dtype=np.float64).reshape(-1, 3), k=2)
+        return np.asarray(dists_raw, dtype=float).reshape(n, 2)[:, 1]
+
+    cell_arr = np.asarray(cell, dtype=float)
+    pts = _wrap_cartesian(pts, cell_arr, pbc_arr)
+    if n == 1:
+        min_pbc = (
+            float(np.min(np.linalg.norm(cell_arr[pbc_arr], axis=1)))
+            if margin is None
+            else float(margin)
+        )
+        offsets = _periodic_image_offsets(cell_arr, pbc_arr, min_pbc)
+        non_zero = [
+            float(np.linalg.norm(off))
+            for off in offsets
+            if float(np.dot(off, off)) > 1e-24
+        ]
+        return np.array([min(non_zero) if non_zero else np.inf], dtype=float)
+
+    if margin is None and n <= _MIC_NN_DIRECT_MAX_POINTS:
+        deltas = _minimum_image_cartesian_delta(
+            pts[:, None, :] - pts[None, :, :], cell_arr, pbc_arr
+        )
+        d_sq = np.einsum("ijk,ijk->ij", deltas, deltas)
+        np.fill_diagonal(d_sq, np.inf)
+        return np.sqrt(np.min(d_sq, axis=1))
+
+    if margin is None:
+        intra_d, _ = KDTree(pts).query(
+            np.asarray(pts, dtype=np.float64).reshape(-1, 3), k=2
+        )
+        resolved_margin = float(np.max(np.asarray(intra_d, dtype=float)[:, 1]))
     else:
-        cell_arr = np.asarray(cell, dtype=float)
-        pts = _wrap_cartesian(pts, cell_arr, pbc_arr)
-        if margin is None:
-            margin = float(np.max(np.linalg.norm(cell_arr[pbc_arr], axis=1)))
-        offsets = _periodic_image_offsets(cell_arr, pbc_arr, float(margin))
-    zero_off_idx = next(
-        (idx for idx, off in enumerate(offsets) if float(np.dot(off, off)) <= 1e-24),
-        0,
+        resolved_margin = float(margin)
+    offsets = _periodic_image_offsets(cell_arr, pbc_arr, resolved_margin)
+    short_self_images = sum(
+        1 for off in offsets if float(np.linalg.norm(off)) <= resolved_margin + 1e-9
     )
     ext = np.vstack([pts + off for off in offsets])
     tree = KDTree(ext)
-    k = min(len(ext), len(offsets) + 1)
+    k = min(len(ext), max(2, short_self_images + 1))
     dists_raw, idxs_raw = tree.query(
         np.asarray(pts, dtype=np.float64).reshape(-1, 3), k=k
     )
-    # ``query`` drops the k axis for k == 1; keep (n, k) so the self-pair is masked.
     dists = np.asarray(dists_raw, dtype=float).reshape(n, -1)
     idxs = np.asarray(idxs_raw, dtype=int).reshape(n, -1)
-    if n == 1:
-        self_ext_idx = zero_off_idx * n + np.arange(n, dtype=int)[:, None]
-        valid = idxs != self_ext_idx
-    else:
-        valid = (idxs % n) != np.arange(n, dtype=int)[:, None]
+    valid = (idxs % n) != np.arange(n, dtype=int)[:, None]
     return np.where(valid, dists, np.inf).min(axis=1)
 
 
@@ -332,7 +352,7 @@ def median_nn_or_fallback(
         finite = nn[np.isfinite(nn)]
         if len(finite) > 0:
             return float(np.median(finite))
-    return _VORONOI_MAX_DISTANCE_COVALENT_SCALE * _SURFACE_COVALENT_RADIUS_FALLBACK
+    return 2.0 * _SURFACE_COVALENT_RADIUS_FALLBACK
 
 
 def periodic_accessibility_tree(
@@ -865,22 +885,39 @@ def exposed_lower_band_indices(
     radii = framework_radii_from_symbols(symbols)
     # Rim atoms sit above a vacancy floor or a step edge. They must not veto
     # the outward ray; the shadow test is what rejects a covered second layer.
-    ray_ok = np.zeros(len(cand), dtype=bool)
-    for i, ai in enumerate(cand):
-        at_or_inward = hout <= float(hout[int(ai)]) + 1e-6
-        fw = np.nonzero(at_or_inward)[0]
-        local_ex = int(np.nonzero(fw == int(ai))[0][0])
-        ray_ok[i] = bool(
-            ray_exposure_mask(
-                pos[int(ai)].reshape(1, 3),
-                n_hat.reshape(1, 3),
-                pos[fw],
-                radii[fw],
-                exclude_indices=np.array([local_ex], dtype=int),
-                cell=cell,
-                pbc=pbc,
-            )[0]
+    max_cand_h = float(np.max(hout[cand])) + 1e-6
+    fw = np.nonzero(hout <= max_cand_h)[0]
+    fw_hout = hout[fw]
+    cand_hout = hout[cand]
+    # Fast batch pass when all candidate floor atoms share one terrace height.
+    if float(np.ptp(cand_hout)) <= 1e-6:
+        local_ex = np.searchsorted(fw, cand)
+        normals_batch = np.broadcast_to(n_hat.reshape(1, 3), (len(cand), 3))
+        ray_ok = ray_exposure_mask(
+            pos[cand],
+            normals_batch,
+            pos[fw],
+            radii[fw],
+            exclude_indices=local_ex,
+            cell=cell,
+            pbc=pbc,
         )
+    else:
+        ray_ok = np.zeros(len(cand), dtype=bool)
+        for i, ai in enumerate(cand):
+            sub_fw = fw[fw_hout <= float(hout[int(ai)]) + 1e-6]
+            local_ex_i = int(np.searchsorted(sub_fw, int(ai)))
+            ray_ok[i] = bool(
+                ray_exposure_mask(
+                    pos[int(ai)].reshape(1, 3),
+                    n_hat.reshape(1, 3),
+                    pos[sub_fw],
+                    radii[sub_fw],
+                    exclude_indices=np.array([local_ex_i], dtype=int),
+                    cell=cell,
+                    pbc=pbc,
+                )[0]
+            )
     higher_indices = np.concatenate([primary, cand])
     shadow = shadowed_by_higher_mask(
         cand,

@@ -94,8 +94,7 @@ def _tiny_config(**overrides: Any) -> AdsorptionConfig:
         "num_conformers": 1,
         "num_placements": 8,
         "device": "cpu",
-        "stage1_steps": 2,
-        "stage2_steps": 2,
+        "relaxation_steps": 4,
         "max_force_convergence": 1.0,
     }
     defaults.update(overrides)

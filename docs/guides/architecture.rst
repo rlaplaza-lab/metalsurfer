@@ -536,8 +536,7 @@ Enumeration / materialization
   covalent contact, 0.7 is halfway, and 0.9 is the van der Waals standoff
   (``vdw_overlap_scale`` times the summed van der Waals radii, at least
   0.8 Å above the contact). Values below 0.5 still repeat the contact on
-  walls and are dropped. Flat-aromatic ``placement_z_range`` shrink does not
-  change this interval. Void sites stay on the free-volume centre; their
+  walls and are dropped. Void sites stay on the free-volume centre; their
   half-width makes a 0.2 ``z_fraction`` step the same distance as the wall
   step from 0.5 to 0.7. When a ligand suffix is present, pair clearance
   includes those atoms. Empty intervals fail as ``infeasible_pose``;
@@ -627,7 +626,7 @@ The surrogate sees **resolved absolute geometry**, not discrete site IDs.
    * - ``PlacementDescriptor`` / ``PlacementPose``
      - ``x_abs``, ``y_abs``, ``z_abs``, quat, …
    * - ``PlacementRecord``
-     - ML row (schema **3.2**); stores a ``descriptor: PlacementDescriptor``
+     - ML row (schema **4.0**); stores a ``descriptor: PlacementDescriptor``
        plus energies/labels/context (CSV still flattens)
    * - ``extract_features``
      - **8 features:** x, y, z, ``conformer_index``, quat_w/x/y/z
@@ -643,8 +642,8 @@ Replay paths (all tested): spec → descriptor → pose →
 ``PlacementRecord.to_placement_descriptor`` (returns ``record.descriptor``);
 sklearn row → ``placement_pose_from_features`` →
 ``generate_placement_from_pose``. BO candidates use
-``build_spec_features_geometry_aware`` (materialize → record →
-``extract_features``).
+``build_spec_features_geometry_aware`` (materialize → descriptor →
+``extract_descriptor_features``).
 
 Determinism: fractional site ordering, order-independent site dedup/clustering,
 geometry-keyed site caches, seeded stratified subsample. Within a fixed
@@ -677,11 +676,11 @@ early.
      - Chunked init + inflight wave packing with early non-finite eviction
    * - ``estimate_parallel_relaxation_capacity``
      - One GPU memory probe; returns parallel width plus ``max_memory_scaler``
-   * - ``(model_id, device, padding)`` scaler cache
+   * - ``(model_id, device, padding, regime, ...)`` scaler cache
      - Reused automatically across BO rounds and growing saturation slabs
    * - ``resolve_workload_config`` / ``resolve_saturation_step_workload_config``
      - Autotune ``num_placements`` / BO batches and persist the probed scaler
-   * - ``stage1_steps`` + ``stage2_steps``
+   * - ``relaxation_steps``
      - Total FIRE/LBFGS/BFGS step budget (default FIRE)
 
 Leaving ``num_placements`` (and BO batch fields) as ``None`` is intentional:

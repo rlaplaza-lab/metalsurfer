@@ -8,8 +8,30 @@ import numpy as np
 
 from ._messages import missing_required_column
 
+# Canonical pandas NA strings (case-preserved for pandas ``na_values=...``).
+PANDAS_NA_VALUES: tuple[str, ...] = (
+    "",
+    "#N/A",
+    "#N/A N/A",
+    "#NA",
+    "-1.#IND",
+    "-1.#QNAN",
+    "-NaN",
+    "-nan",
+    "1.#IND",
+    "1.#QNAN",
+    "<NA>",
+    "N/A",
+    "NA",
+    "NULL",
+    "NaN",
+    "None",
+    "n/a",
+    "nan",
+    "null",
+)
 # Case-insensitive missing tokens after strip; empty string is always missing.
-_MISSING_TOKENS = frozenset({"", "nan", "none", "null", "n/a"})
+_MISSING_TOKENS: frozenset[str] = frozenset(t.lower() for t in PANDAS_NA_VALUES)
 _BOOL_TRUE_TOKENS = frozenset({"true", "1", "yes", "y", "t"})
 _BOOL_FALSE_TOKENS = frozenset({"false", "0", "no", "n", "f"})
 
@@ -118,28 +140,6 @@ def require_key(row: Any, key: str) -> Any:
     return row[key]
 
 
-def parse_bool(value: Any, default: bool = False) -> bool:
-    """Parse a CSV cell as a boolean.
-
-    Parameters
-    ----------
-    value
-        Cell value to parse.
-    default
-        Fallback when *value* is missing or unrecognised.
-    """
-    if is_missing(value):
-        return default
-    if isinstance(value, (int, float)):
-        return bool(value)
-    text = _normalized_cell_text(value)
-    if text in _BOOL_TRUE_TOKENS:
-        return True
-    if text in _BOOL_FALSE_TOKENS:
-        return False
-    return default
-
-
 def parse_bool_strict(value: Any) -> bool:
     """Parse a required CSV boolean cell; raise on missing or unrecognised tokens."""
     if is_missing(value):
@@ -156,44 +156,6 @@ def parse_bool_strict(value: Any) -> bool:
     if text in _BOOL_FALSE_TOKENS:
         return False
     raise ValueError(f"unrecognised boolean value: {value!r}")
-
-
-def _try_parse_float_pair(value: Any) -> tuple[float, float] | None:
-    """Return a finite float pair when *value* parses, else ``None``."""
-    if isinstance(value, (list, tuple)):
-        if len(value) != 2:
-            return None
-        try:
-            return parse_float_strict(value[0]), parse_float_strict(value[1])
-        except ValueError:
-            return None
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if (text.startswith("(") and text.endswith(")")) or (
-        text.startswith("[") and text.endswith("]")
-    ):
-        text = text[1:-1].strip()
-    raw_parts = text.split(",")
-    if len(raw_parts) != 2:
-        return None
-    p0, p1 = raw_parts[0].strip(), raw_parts[1].strip()
-    if not p0 or not p1:
-        return None
-    try:
-        return parse_float_strict(p0), parse_float_strict(p1)
-    except ValueError:
-        return None
-
-
-def parse_float_pair_strict(value: Any) -> tuple[float, float]:
-    """Parse a required CSV float pair; raise on missing or malformed cells."""
-    if is_missing(value):
-        raise ValueError(f"missing float pair: {value!r}")
-    parsed = _try_parse_float_pair(value)
-    if parsed is None:
-        raise ValueError(f"malformed float pair: {value!r}")
-    return parsed
 
 
 def parse_fragment_positions(

@@ -8,10 +8,7 @@ from ase.build import fcc111
 from scipy.spatial import KDTree, Voronoi
 
 import metalsurfer.placement.site_voronoi as site_voronoi_module
-from metalsurfer._geom_pbc import (
-    minimum_image_cartesian_delta,
-    minimum_image_fractional_delta,
-)
+from metalsurfer._geom_pbc import minimum_image_cartesian_delta
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.placement._constants import (
     _SITE_CLASSIFICATION_NEIGHBOURS,
@@ -234,7 +231,9 @@ def test_enrich_edge_follows_cartesian_mic_on_skewed_cell():
     v0 = np.zeros(3, dtype=float)
     v1 = np.array([0.4, 0.4, 0.0]) @ cell
     delta = v1 - v0
-    long_vec = minimum_image_fractional_delta(delta @ inv, pbc) @ cell
+    delta_frac = delta @ inv
+    delta_frac[:2] -= np.floor(delta_frac[:2] + 0.5)
+    long_vec = delta_frac @ cell
     short_vec = minimum_image_cartesian_delta(delta, cell, pbc, inv_cell=inv)
     assert float(np.linalg.norm(np.cross(short_vec, long_vec))) > 1e-3
 

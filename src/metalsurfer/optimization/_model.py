@@ -35,6 +35,9 @@ from . import _deps
 
 logger = logging.getLogger(__name__)
 
+# Per-system ``Atoms.info`` keys forwarded to TorchSim (FairChem reads both).
+_SYSTEM_EXTRA_KEYS: tuple[str, ...] = ("charge", "spin")
+
 
 def _validate_model_pbc(atoms: Atoms, *, context: str) -> None:
     """Reject mixed-PBC systems before passing them to UMA/FairChem."""
@@ -73,7 +76,9 @@ def _resolve_device(device: str | None) -> str | None:
         return "cpu"
     try:
         if not torch.cuda.is_available():
-            logger.info("CUDA requested but not available; using CPU")
+            logger.warning(
+                "CUDA requested (%s) but not available; falling back to CPU", device
+            )
             return "cpu"
     except (RuntimeError, AttributeError) as exc:
         logger.warning("CUDA probe failed (%s); falling back to CPU", exc)
@@ -97,20 +102,40 @@ def _atoms_to_sim_state(
     device: Any,
     dtype: Any,
 ) -> Any:
-    """Convert one or more ASE Atoms to a TorchSim SimState with charge/spin extras."""
+    """Convert ASE Atoms to a TorchSim SimState carrying per-system charge/spin.
+
+    ``ts.io.atoms_to_state`` only reads an extra when *every* system sets it in
+    ``Atoms.info``; FairChem reads ``charge``/``spin`` unconditionally. Missing
+    values therefore default to ``0`` per system so mixed and bare batches work.
+    """
     ts = _deps.ts
     atoms_to_state_fn = getattr(getattr(ts, "io", None), "atoms_to_state", None)
-    if callable(atoms_to_state_fn):
-        return atoms_to_state_fn(
-            atoms_or_list,
-            device=device,
-            dtype=dtype,
-            system_extras_map={"charge": "charge", "spin": "spin"},
+    if not callable(atoms_to_state_fn):
+        init_fn = getattr(ts, "initialize_state", None)
+        if callable(init_fn):
+            return init_fn(atoms_or_list, device=device, dtype=dtype)
+        return atoms_or_list
+    state = atoms_to_state_fn(
+        atoms_or_list,
+        device=device,
+        dtype=dtype,
+        system_extras_map={key: key for key in _SYSTEM_EXTRA_KEYS},
+    )
+    sys_extras = getattr(state, "_system_extras", None)
+    torch = _deps.torch
+    if isinstance(sys_extras, dict) and torch is not None:
+        atoms_list = (
+            [atoms_or_list] if isinstance(atoms_or_list, Atoms) else atoms_or_list
         )
-    init_fn = getattr(ts, "initialize_state", None)
-    if callable(init_fn):
-        return init_fn(atoms_or_list, device=device, dtype=dtype)
-    return atoms_or_list
+        positions = state.positions
+        for key in _SYSTEM_EXTRA_KEYS:
+            if key not in sys_extras:
+                sys_extras[key] = torch.tensor(
+                    [float(at.info.get(key) or 0) for at in atoms_list],
+                    dtype=positions.dtype,
+                    device=positions.device,
+                )
+    return state
 
 
 def _unpack_static_energy_forces(

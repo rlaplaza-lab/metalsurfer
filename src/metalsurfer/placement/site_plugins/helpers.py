@@ -31,12 +31,14 @@ from ..site_coords import (
     _slab_vacuum_face_sign,
     _union_find_cluster,
     _wrap_cartesian,
+    framework_radii_from_symbols,
     median_nn_or_fallback,
     mic_support_positions,
     top_layer_mask_by_normal,
 )
 from ..site_np import (
     _convex_hull_surface_mask,
+    _fallback_cluster_normals,
     _surface_atom_normals,
     _try_convex_hull,
 )
@@ -49,13 +51,16 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class PlanarWidenScratch:
-    """Topology Qhull objects retained for planar-slab auto-widen reuse."""
+    """Topology Qhull objects and derived window retained for auto-widen reuse."""
 
     planar_skip_voronoi: bool = False
     primary_delaunay: Delaunay | None = None
     exp_xy: np.ndarray | None = None
     exp_origin: list[int] | None = None
     exp_tri: Delaunay | None = None
+    resolved_probe_radius: float | None = None
+    resolved_max_distance: float | None = None
+    np_hull: ConvexHull | None = None
 
 
 def _slice_optional_enrichment(
@@ -569,6 +574,7 @@ def inject_atop_sites(
     normals: np.ndarray | None = None,
     clearances: np.ndarray | None = None,
     hull: ConvexHull | None = None,
+    symbols: Sequence[str] | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -618,13 +624,15 @@ def inject_atop_sites(
         if hull is None:
             hull = _try_convex_hull(positions)
         if hull is None:
-            return vertices, nn_dists, source_hints, atoms, normals, clearances
-        top_atom_indices = np.nonzero(_convex_hull_surface_mask(positions, hull=hull))[
-            0
-        ].astype(int)
-        if len(top_atom_indices) == 0:
-            return vertices, nn_dists, source_hints, atoms, normals, clearances
-        atom_normals = _surface_atom_normals(positions, top_atom_indices, hull)
+            top_atom_indices = np.arange(len(positions), dtype=int)
+            atom_normals = _fallback_cluster_normals(positions)
+        else:
+            top_atom_indices = np.nonzero(
+                _convex_hull_surface_mask(positions, hull=hull)
+            )[0].astype(int)
+            if len(top_atom_indices) == 0:
+                return vertices, nn_dists, source_hints, atoms, normals, clearances
+            atom_normals = _surface_atom_normals(positions, top_atom_indices, hull)
     else:
         # Porous: inject for atoms with no wall site within ~1 bond.
         atom_normals = None
@@ -633,8 +641,15 @@ def inject_atop_sites(
             [vertices[i] for i, support in enumerate(atoms) if support],
             dtype=float,
         ).reshape(-1, 3)
+        min_cov_r = float(_SURFACE_COVALENT_RADIUS_FALLBACK)
+        if (
+            symbols is not None
+            and len(symbols) == len(positions)
+            and len(positions) > 0
+        ):
+            min_cov_r = float(np.min(framework_radii_from_symbols(list(symbols))))
         cover_radius = max(
-            CONTACT_COVALENT_SCALE_DEFAULT * float(_SURFACE_COVALENT_RADIUS_FALLBACK),
+            CONTACT_COVALENT_SCALE_DEFAULT * min_cov_r,
             0.55 * float(median_nn),
         )
         candidate_ids = np.asarray(
@@ -705,6 +720,17 @@ def inject_atop_sites(
                 atom_pos, positions, nbrs, cell=cell, pbc=pbc
             )
             lift = unit_lift_from_centroid(atom_pos, nbr_pos)
+            if lift is None and len(nbr_pos) >= 2:
+                rel = nbr_pos - atom_pos
+                _, eigvecs = np.linalg.eigh(rel.T @ rel)
+                axis = np.asarray(eigvecs[:, 0], dtype=float)
+                step_pts = np.asarray(
+                    [atom_pos + 0.25 * axis, atom_pos - 0.25 * axis],
+                    dtype=np.float64,
+                ).reshape(2, 3)
+                step_d, _ = gate_tree.query(step_pts, k=1)
+                d_arr = np.asarray(step_d, dtype=float).ravel()
+                lift = axis if d_arr[0] >= d_arr[1] else -axis
             if lift is None:
                 continue
             n_hat = lift
@@ -852,14 +878,20 @@ def slab_top_voronoi_inputs(
     positions: np.ndarray,
     cell: np.ndarray,
     top_layer_tolerance: float,
+    *,
+    pbc: np.ndarray | Sequence[bool] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return ``(top_mask, top_atom_indices, voronoi_positions)`` for a slab.
 
-    When the top layer has at least four atoms, Voronoi runs on that subset;
-    otherwise it uses the full position array.
+    Periodic slabs expand in-plane images before 3D Voronoi, so a non-empty top
+    layer suffices; non-periodic fallbacks require at least four points.
     """
     top_mask = top_layer_mask_by_normal(positions, cell, float(top_layer_tolerance))
     top_atom_indices = np.nonzero(top_mask)[0]
     top_only = positions[top_mask]
-    voronoi_positions = top_only if len(top_only) >= 4 else positions
+    has_inplane_pbc = (
+        pbc is not None and (bool(pbc[0]) or bool(pbc[1])) and cell_has_volume(cell)
+    )
+    min_top = 1 if has_inplane_pbc else 4
+    voronoi_positions = top_only if len(top_only) >= min_top else positions
     return top_mask, top_atom_indices, voronoi_positions

@@ -24,6 +24,7 @@ from ._surfaces import (
     Substrate,
     _relax_slab_structure,
     _resolve_slab_relaxation_settings,
+    _save_reference_slab_artifacts,
     apply_surface_constraints,
     auto_resize_substrate_for_molecule,
     coerce_substrate,
@@ -198,6 +199,7 @@ def relax_substrate(
         optimizer_name=opt_name,
         fmax=fmax,
         steps=steps,
+        config=config,
         context=context,
     )
     container.finalized = False
@@ -506,6 +508,7 @@ def prepare_substrate(
             **slab_relax.as_kwargs(),
         )
 
+    ref_stem: str | None = None if from_loaded else "clean_slab"
     if has_alloy:
         assert alloy_guest is not None
         host = alloy_host
@@ -531,6 +534,7 @@ def prepare_substrate(
             top_layer_tolerance=top_layer_tolerance,
             **slab_relax.as_kwargs(),
         )
+        ref_stem = f"clean_{host}_{alloy_guest}_{int(round(alloy_fraction * 100))}_slab"
 
     if has_adatoms:
         assert adatom_symbol is not None
@@ -544,6 +548,7 @@ def prepare_substrate(
             top_layer_tolerance=top_layer_tolerance,
             **adatom_relax.as_kwargs(),
         )
+        ref_stem = f"clean_slab_{adatom_symbol}{int(round(adatom_coverage * 100))}"
 
     if material_type == "slab" and should_align:
         slab_container.atoms = ensure_slab_z_alignment(slab_container.atoms)
@@ -560,6 +565,13 @@ def prepare_substrate(
         freeze_symbols=freeze_symbols,
         top_layer_tolerance=top_layer_tolerance,
     )
+    if ref_stem is not None and (Path(results_dir) / f"{ref_stem}.xyz").is_file():
+        _save_reference_slab_artifacts(
+            finalized.atoms,
+            results_dir=results_dir,
+            stem=ref_stem,
+            write_vasp=config.write_vasp_inputs,
+        )
     if calculator is not None:
         # finalize copies atoms and drops calc; reattach for campaign reuse.
         finalized.atoms.calc = calculator

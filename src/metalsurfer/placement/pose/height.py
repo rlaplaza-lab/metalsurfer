@@ -16,14 +16,19 @@ from .._constants import (
     _CONTACT_CLEARANCE_PAD_ANGSTROM,
     _CONTACT_SHELL_MARGIN_ANGSTROM,
     _DISTANCE_ZERO_EPS,
-    _HEIGHT_INTERVAL_BISECT_STEPS,
     _VECTOR_NORM_EPS,
     _WALL_SHELL_MIN_GAP_ANGSTROM,
     _WALL_VDW_Z_FRACTION,
+    _WALL_Z_FRACTIONS,
+    _Z_FRACTIONS,
 )
 from .._material import material_aware_pbc
 from ..cutoffs import pair_thresholds, tabulated_radii, within_cutoff
-from ..site_coords import mic_support_positions
+from ..site_coords import (
+    _periodic_image_offsets,
+    _reciprocal_plane_spacings,
+    mic_support_positions,
+)
 from ..site_enumeration import _height_along_slab_normal
 from ..site_types import Site
 from .context import _HeightInterval
@@ -68,13 +73,18 @@ def _com_hi_for_vdw_landing(nominal: float, landing: float) -> float:
 
 
 def _void_half_width_for_wall_step(gap: float) -> float:
-    """Half-width whose 0.2 ``z_fraction`` step matches the wall 0.5→0.7 step.
-
-    The wall step is half of *gap*. On a symmetric void window a 0.2 step is
-    ``0.4 × half_width``.
-    """
-    wall_step = 0.5 * max(float(gap), 0.0)
-    return wall_step / 0.4
+    """Half-width whose first void ``z_fraction`` step matches the wall step."""
+    wall_step_frac = (
+        float(_WALL_Z_FRACTIONS[1] - _WALL_Z_FRACTIONS[0])
+        if len(_WALL_Z_FRACTIONS) >= 2
+        else 0.2
+    )
+    wall_full_frac = max(_WALL_VDW_Z_FRACTION - 0.5, _DISTANCE_ZERO_EPS)
+    wall_step = (wall_step_frac / wall_full_frac) * max(float(gap), 0.0)
+    void_step_frac = (
+        float(_Z_FRACTIONS[1] - _Z_FRACTIONS[0]) if len(_Z_FRACTIONS) >= 2 else 0.2
+    )
+    return wall_step / max(2.0 * void_step_frac, _DISTANCE_ZERO_EPS)
 
 
 def _height_interval_family_key(spec: PlacementSpec) -> tuple:
@@ -276,7 +286,11 @@ def _com_height_from_frame(
         rel_h = frame.rotated @ frame.n_hat
         i_low = int(np.argmin(rel_h))
         j_near = int(np.argmin(lateral[i_low]))
-        h_needed = frame.base_h + float(allowed[i_low, j_near]) - float(rel_h[i_low])
+        h_needed = (
+            frame.base_h
+            - float(frame.mic_n[i_low, j_near])
+            + float(allowed[i_low, j_near])
+        )
     if apply_anchor_floor:
         h_needed = max(
             float(h_needed),
@@ -359,12 +373,16 @@ def _void_height_interval_analytic(
     pbc: list[bool],
     config: AdsorptionConfig,
     diversity: float,
+    frame: _ContactFrame | None = None,
+    allowed: np.ndarray | None = None,
 ) -> tuple[float, float, float]:
-    """Return ``(com_lo, com_nominal, com_hi)`` for a void site.
+    """Return ``(com_lo, com_nominal, com_hi)`` for a void site in closed form.
 
-    Nominal is the void centre when it clears; otherwise the nearest cleared
-    height inside ``[centre ± ½·diversity]``. Bounds expand from the nominal
-    by bisection. If nothing clears, collapse to the least-penetrating height.
+    Each active pair ``lateral_ij < allowed_ij`` blocks the open 1D shift
+    interval ``(-mic_n_ij - v_ij, -mic_n_ij + v_ij)`` along *place_normal*,
+    where ``v_ij = sqrt(allowed_ij² - lateral_ij²)``. Merging those open
+    intervals yields the exact cleared sub-intervals inside
+    ``[centre ± ½·diversity]`` without iterative MIC bisections.
     """
     n_hat = _placement_normal_hat(place_normal)
     base = np.asarray(site_xyz, dtype=float)
@@ -372,88 +390,121 @@ def _void_height_interval_analytic(
     half = 0.5 * float(diversity)
     probe_lo = base_h - half
     probe_hi = base_h + half
-    allowed = _allowed_clearances(symbols, slab_symbols, config, None)
-    mol0 = _mol_positions_at_com_height(
-        rotated_pos, site_xyz=base, place_normal=place_normal, com_h=base_h
+    slab_pos = np.asarray(slab_positions, dtype=float)
+    if len(slab_pos) == 0 or len(rotated_pos) == 0:
+        return float(probe_lo), float(base_h), float(probe_hi)
+
+    base_allowed = (
+        allowed
+        if allowed is not None
+        else _allowed_clearances(symbols, slab_symbols, config, None)
     )
+    max_allowed = float(np.max(base_allowed)) if base_allowed.size > 0 else 0.0
+    pbc_arr = np.asarray(pbc, dtype=bool)
+    cell_arr = np.asarray(cell, dtype=float)
+    has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
+    needs_multi_image = False
+    max_spacing = 0.0
+    if has_pbc:
+        spacings = _reciprocal_plane_spacings(cell_arr)[pbc_arr]
+        min_spacing = float(np.min(spacings)) if spacings.size > 0 else float("inf")
+        max_spacing = float(np.max(spacings)) if spacings.size > 0 else 0.0
+        needs_multi_image = (max_allowed + half) >= 0.5 * min_spacing
 
-    def _pen(h: float) -> float:
-        mol = mol0 + (float(h) - base_h) * n_hat
-        dists = geom._mol_slab_pairwise_distances(mol, slab_positions, cell, pbc)
-        if dists.size == 0:
-            return 0.0
-        return float(np.max(allowed - dists))
-
-    centre_pen = _pen(base_h)
-    if centre_pen <= 0.0:
-        com_nominal = base_h
+    if needs_multi_image:
+        offset_margin = min(max_allowed + half, max_spacing + half)
+        offsets = _periodic_image_offsets(cell_arr, pbc_arr, offset_margin)
+        ext_pos = np.vstack([slab_pos + off for off in offsets])
+        work_frame = _contact_frame(
+            rotated_pos,
+            site_xyz=base,
+            place_normal=place_normal,
+            slab_positions=ext_pos,
+            cell=np.eye(3, dtype=float),
+            pbc=[False, False, False],
+        )
+        work_allowed = np.tile(base_allowed, (1, len(offsets)))
     else:
-        # Nearest cleared height to the centre via bisection on each side.
-        # Non-monotonic windows fall back to the least-penetrating of the
-        # probed edge / mid samples (no fixed 21-point grid).
-        def _nearest_cleared(edge: float) -> float | None:
-            if _pen(edge) > 0.0:
-                return None
-            lo_b, hi_b = (edge, base_h) if edge < base_h else (base_h, edge)
-            # lo_b cleared (or is edge), hi_b may penetrate; find cleared bound nearest centre.
-            for _ in range(_HEIGHT_INTERVAL_BISECT_STEPS):
-                mid = 0.5 * (lo_b + hi_b)
-                if edge < base_h:
-                    # search in [edge, centre]: want highest cleared
-                    if _pen(mid) <= 0.0:
-                        lo_b = mid
-                    else:
-                        hi_b = mid
-                else:
-                    # search in [centre, edge]: want lowest cleared
-                    if _pen(mid) <= 0.0:
-                        hi_b = mid
-                    else:
-                        lo_b = mid
-            return float(lo_b if edge < base_h else hi_b)
+        work_frame = (
+            frame
+            if frame is not None
+            else _contact_frame(
+                rotated_pos,
+                site_xyz=base,
+                place_normal=place_normal,
+                slab_positions=slab_pos,
+                cell=cell_arr,
+                pbc=pbc,
+            )
+        )
+        work_allowed = base_allowed
 
-        candidates = [
-            h
-            for h in (_nearest_cleared(probe_lo), _nearest_cleared(probe_hi))
-            if h is not None
-        ]
-        if candidates:
-            com_nominal = float(min(candidates, key=lambda h: abs(h - base_h)))
+    if work_frame.empty:
+        return float(probe_lo), float(base_h), float(probe_hi)
+
+    lat = work_frame.lateral
+    mic_n = work_frame.mic_n
+    active = lat < work_allowed
+    if not np.any(active):
+        return float(probe_lo), float(base_h), float(probe_hi)
+
+    act_allow = work_allowed[active]
+    act_lat = lat[active]
+    act_n = mic_n[active]
+    vert = np.sqrt(np.maximum(0.0, act_allow * act_allow - act_lat * act_lat))
+    starts = -act_n - vert
+    ends = -act_n + vert
+    keep_iv = ends > starts
+    raw_intervals = sorted(
+        zip(starts[keep_iv].tolist(), ends[keep_iv].tolist(), strict=True)
+    )
+    merged: list[tuple[float, float]] = []
+    for a, b in raw_intervals:
+        if merged and a < merged[-1][1]:
+            if b > merged[-1][1]:
+                merged[-1] = (merged[-1][0], b)
         else:
-            mid = 0.5 * (probe_lo + probe_hi)
-            samples = (probe_lo, mid, probe_hi, base_h)
-            pens = [_pen(h) for h in samples]
-            best = min(pens)
-            picks = [
-                h
-                for h, p in zip(samples, pens, strict=True)
-                if abs(p - best) <= _DISTANCE_ZERO_EPS
-            ]
-            h_pick = float(min(picks, key=lambda h: abs(h - base_h)))
-            return h_pick, h_pick, h_pick
+            merged.append((a, b))
 
-    def _bisect_edge(toward_lo: bool) -> float:
-        lo_b, hi_b = (probe_lo, com_nominal) if toward_lo else (com_nominal, probe_hi)
-        if _pen(lo_b if toward_lo else hi_b) <= 0.0:
-            return float(lo_b if toward_lo else hi_b)
-        # Find the farthest cleared edge from nominal by binary search.
-        for _ in range(_HEIGHT_INTERVAL_BISECT_STEPS):
-            mid = 0.5 * (lo_b + hi_b)
-            if _pen(mid) <= 0.0:
-                if toward_lo:
-                    hi_b = mid
-                else:
-                    lo_b = mid
-            else:
-                if toward_lo:
-                    lo_b = mid
-                else:
-                    hi_b = mid
-        return float(hi_b if toward_lo else lo_b)
+    overlapping = [(a, b) for a, b in merged if b > -half and a < half]
+    if not overlapping:
+        return float(probe_lo), float(base_h), float(probe_hi)
 
-    com_lo = _bisect_edge(True)
-    com_hi = _bisect_edge(False)
-    return float(com_lo), float(com_nominal), float(com_hi)
+    cleared: list[tuple[float, float]] = []
+    if overlapping[0][0] >= -half:
+        cleared.append((-half, overlapping[0][0]))
+    for idx in range(len(overlapping) - 1):
+        cleared.append((overlapping[idx][1], overlapping[idx + 1][0]))
+    if overlapping[-1][1] <= half:
+        cleared.append((overlapping[-1][1], half))
+
+    if cleared:
+        for lo_d, hi_d in cleared:
+            if lo_d <= 0.0 <= hi_d:
+                return float(base_h + lo_d), float(base_h), float(base_h + hi_d)
+        lo_best, hi_best = min(
+            cleared,
+            key=lambda iv: abs(iv[1]) if iv[1] < 0.0 else abs(iv[0]),
+        )
+        nom_d = hi_best if hi_best < 0.0 else lo_best
+        return float(base_h + lo_best), float(base_h + nom_d), float(base_h + hi_best)
+
+    # Every shift in [-half, +half] penetrates: pick least-penetrating sample.
+    samples = (-half, 0.0, half)
+    lat_sq = lat * lat
+    best_pen = float("inf")
+    picks: list[float] = []
+    for d_shift in samples:
+        d_mat = np.sqrt(lat_sq + (mic_n + d_shift) ** 2)
+        pen = float(np.max(work_allowed - d_mat))
+        if pen < best_pen - _DISTANCE_ZERO_EPS:
+            best_pen = pen
+            picks = [d_shift]
+        elif abs(pen - best_pen) <= _DISTANCE_ZERO_EPS:
+            picks.append(d_shift)
+    d_pick = float(min(picks, key=abs))
+    h_pick = float(base_h + d_pick)
+    return h_pick, h_pick, h_pick
 
 
 def _contact_shell_indices(
@@ -563,11 +614,23 @@ def _feasible_height_interval(
         cell=cell,
         pbc=pbc,
     )
+    cov_allowed: np.ndarray | None = None
     if frame.empty:
         contact_h = frame.base_h
         vdw_h = contact_h
         raw_contact = contact_h
         raw_vdw = contact_h
+    elif is_void:
+        cov_allowed = _allowed_clearances(symbols, shell_syms, config, None)
+        vdw_allowed = _allowed_clearances(
+            symbols, shell_syms, config, _vdw_pair_clearance
+        )
+        raw_contact = _com_height_from_frame(
+            frame, cov_allowed, apply_anchor_floor=False
+        )
+        raw_vdw = _com_height_from_frame(frame, vdw_allowed, apply_anchor_floor=False)
+        contact_h = raw_contact
+        vdw_h = raw_vdw
     else:
         cov_allowed = _allowed_clearances(symbols, shell_syms, config, None)
         vdw_allowed = _allowed_clearances(
@@ -575,10 +638,8 @@ def _feasible_height_interval(
         )
         contact_h = _com_height_from_frame(frame, cov_allowed, apply_anchor_floor=True)
         vdw_h = _com_height_from_frame(frame, vdw_allowed, apply_anchor_floor=True)
-        raw_contact = _com_height_from_frame(
-            frame, cov_allowed, apply_anchor_floor=False
-        )
-        raw_vdw = _com_height_from_frame(frame, vdw_allowed, apply_anchor_floor=False)
+        raw_contact = contact_h
+        raw_vdw = vdw_h
     landing = max(float(vdw_h), float(contact_h) + _WALL_SHELL_MIN_GAP_ANGSTROM)
     actual_at_nominal: float | None = None
 
@@ -598,6 +659,8 @@ def _feasible_height_interval(
             config=config,
             diversity=2.0
             * _void_half_width_for_wall_step(raw_landing - float(raw_contact)),
+            frame=frame,
+            allowed=cov_allowed,
         )
     else:
         com_nominal = float(contact_h)

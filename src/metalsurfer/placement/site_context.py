@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+import struct
 from dataclasses import dataclass
 
 import numpy as np
@@ -56,6 +57,9 @@ class SiteContext:
 # (e.g. miller/facet sweeps) without thrashing.
 _SITE_CONTEXT_CACHE_MAX_ENTRIES = 64
 _SITE_CONTEXT_CACHE: BoundedFifoCache[SiteContext] = BoundedFifoCache(
+    _SITE_CONTEXT_CACHE_MAX_ENTRIES
+)
+_LIGAND_CONTEXT_CACHE: BoundedFifoCache[SiteContext] = BoundedFifoCache(
     _SITE_CONTEXT_CACHE_MAX_ENTRIES
 )
 
@@ -113,13 +117,12 @@ def _site_context_cache_key(
         config, symmetry_broken=symmetry_broken
     )
     base = _unique_sites_cache_key(slab, config, material_type=material_type)
-    return hashlib.sha256(
-        (
-            base
-            + f"|sym={int(effective_broken)}"
-            + f"|symtol={float(config.symmetry_tolerance)!r}"
-        ).encode()
-    ).hexdigest()
+    sym_bytes = struct.pack(
+        "<?d",
+        bool(effective_broken),
+        float(config.symmetry_tolerance) + 0.0,
+    )
+    return hashlib.sha256(base.encode("ascii") + sym_bytes).hexdigest()
 
 
 def _store_site_context_cache(cache_key: str, ctx: SiteContext) -> SiteContext:
@@ -307,11 +310,16 @@ def attach_ligand_sites(
     if ctx.ligand_geometry_key == lig_key and has_existing_ligand:
         return ctx
     base_ctx = _strip_ligand_sites(ctx, n_sub) if has_existing_ligand else ctx
+    cache_key = (id(base_ctx), lig_key)
+    cached_lig = _LIGAND_CONTEXT_CACHE.get(cache_key)
+    if cached_lig is not None:
+        return cached_lig
+
     extra = ligand_local_sites(slab, full_slab, material_type=material_type)
     if not extra:
         if not has_existing_ligand:
             return base_ctx
-        return SiteContext(
+        out_empty = SiteContext(
             sites=list(base_ctx.sites),
             use_sites=base_ctx.use_sites,
             source=base_ctx.source,
@@ -320,6 +328,7 @@ def attach_ligand_sites(
             plugin_vertices=base_ctx.plugin_vertices,
             ligand_geometry_key=lig_key,
         )
+        return _LIGAND_CONTEXT_CACHE.store(cache_key, out_empty)
     cell = np.asarray(full_slab.get_cell(), dtype=float)
     pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
     clustered = list(
@@ -327,15 +336,16 @@ def attach_ligand_sites(
         if base_ctx.clustered_sites is not None
         else base_ctx.sites
     )
-    # One extra list for both catalogs: dedupe against the sampling and the full
-    # clustered base so ``sites`` and ``clustered_sites`` gain the same ligand sites.
-    extra = drop_sites_near_catalog(
-        extra, list(base_ctx.sites) + clustered, cell=cell, pbc=pbc
-    )
+    # Deduplicate catalog anchors before distance checks against extra ligand sites.
+    seen_ids = {id(s) for s in base_ctx.sites}
+    existing_catalog = list(base_ctx.sites) + [
+        s for s in clustered if id(s) not in seen_ids
+    ]
+    extra = drop_sites_near_catalog(extra, existing_catalog, cell=cell, pbc=pbc)
     if not extra:
         if not has_existing_ligand:
             return base_ctx
-        return SiteContext(
+        out_dropped = SiteContext(
             sites=list(base_ctx.sites),
             use_sites=base_ctx.use_sites,
             source=base_ctx.source,
@@ -344,7 +354,8 @@ def attach_ligand_sites(
             plugin_vertices=base_ctx.plugin_vertices,
             ligand_geometry_key=lig_key,
         )
-    return SiteContext(
+        return _LIGAND_CONTEXT_CACHE.store(cache_key, out_dropped)
+    out_attached = SiteContext(
         sites=list(base_ctx.sites) + extra,
         use_sites=True,
         source=base_ctx.source if base_ctx.use_sites else "ligand_local",
@@ -353,6 +364,7 @@ def attach_ligand_sites(
         plugin_vertices=base_ctx.plugin_vertices,
         ligand_geometry_key=lig_key,
     )
+    return _LIGAND_CONTEXT_CACHE.store(cache_key, out_attached)
 
 
 def site_context_for_sampling(

@@ -1,4 +1,4 @@
-"""Unified site enumeration, clustering, symmetry reduction, and z-base helpers."""
+"""Unified site enumeration, clustering, and symmetry reduction."""
 
 import logging
 from collections.abc import Callable
@@ -16,13 +16,10 @@ from ..config import SITE_CLASSIFICATION_OPTIONS
 from ..exceptions import GeometryValidationError
 from ..symmetry import SymmetryAnalyzer
 from ._constants import (
-    _ADSORBATE_COVALENT_RADIUS_FALLBACK,
     _DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD,
     _DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
     _DEFAULT_SYMMETRY_TOLERANCE,
-    _PARALLEL_Z_MIN_HI_MARGIN,
     _SLAB_Z_ABS_TOLERANCE_DEFAULT_ANGSTROM,
-    _SURFACE_COVALENT_RADIUS_FALLBACK,
     _VORONOI_AUTO_WIDEN_MAX_SCALE,
     _VORONOI_AUTO_WIDEN_PROBE_SCALE,
 )
@@ -294,17 +291,26 @@ def _get_unified_sites_with_plugin_vertices(
     if not plugin.widens_distance_window:
         return sites, plugin_vertices
 
-    positions = atoms.get_positions()
-    symbols = list(atoms.get_chemical_symbols())
-    cell = np.asarray(atoms.get_cell(), dtype=float)
-    pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
-    if np.any(pbc) and cell_has_volume(cell):
-        positions = _wrap_cartesian(positions, cell, pbc)
-    derived_probe, derived_max = _derive_voronoi_distance_window(
-        positions, symbols, pbc, cell
-    )
-    eff_probe = float(probe_radius) if probe_radius is not None else derived_probe
-    eff_max = float(max_site_distance) if max_site_distance is not None else derived_max
+    if (
+        scratch.resolved_probe_radius is not None
+        and scratch.resolved_max_distance is not None
+    ):
+        eff_probe = float(scratch.resolved_probe_radius)
+        eff_max = float(scratch.resolved_max_distance)
+    else:
+        positions = atoms.get_positions()
+        symbols = list(atoms.get_chemical_symbols())
+        cell = np.asarray(atoms.get_cell(), dtype=float)
+        pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
+        if np.any(pbc) and cell_has_volume(cell):
+            positions = _wrap_cartesian(positions, cell, pbc)
+        derived_probe, derived_max = _derive_voronoi_distance_window(
+            positions, symbols, pbc, cell
+        )
+        eff_probe = float(probe_radius) if probe_radius is not None else derived_probe
+        eff_max = (
+            float(max_site_distance) if max_site_distance is not None else derived_max
+        )
     wide_probe = float(eff_probe * _VORONOI_AUTO_WIDEN_PROBE_SCALE)
     wide_max = float(max(eff_max * _VORONOI_AUTO_WIDEN_MAX_SCALE, wide_probe))
     logger.info(
@@ -317,7 +323,10 @@ def _get_unified_sites_with_plugin_vertices(
         eff_max,
     )
     reuse = (
-        scratch if scratch.planar_skip_voronoi and scratch.exp_tri is not None else None
+        scratch
+        if (scratch.planar_skip_voronoi and scratch.exp_tri is not None)
+        or scratch.np_hull is not None
+        else None
     )
     return _enumerate_unified_sites(
         atoms,
@@ -412,6 +421,9 @@ def _enumerate_unified_sites(
         max_site_distance = (
             derived_max if max_site_distance is None else max_site_distance
         )
+    if _widen_scratch is not None:
+        _widen_scratch.resolved_probe_radius = float(probe_radius)
+        _widen_scratch.resolved_max_distance = float(max_site_distance)
 
     ctx = SiteGenerationContext(
         positions=positions,
@@ -438,6 +450,7 @@ def _enumerate_unified_sites(
         _widen_scratch.exp_xy = batch.reuse.exp_xy
         _widen_scratch.exp_origin = batch.reuse.exp_origin
         _widen_scratch.exp_tri = batch.reuse.exp_tri
+        _widen_scratch.np_hull = batch.reuse.np_hull
 
     plugin_vertices = np.asarray(batch.vertices, dtype=float).reshape(-1, 3).copy()
 
@@ -450,6 +463,7 @@ def _enumerate_unified_sites(
     normals = batch.normals
     clearances = batch.clearances
     local_tree = batch.accessibility_tree
+    local_tree_margin = batch.accessibility_tree_margin
     if local_tree is None:
         local_tree = periodic_accessibility_tree(
             positions,
@@ -457,6 +471,7 @@ def _enumerate_unified_sites(
             pbc_for_sites,
             float(max_site_distance),
         )
+        local_tree_margin = float(max_site_distance) + 0.1
 
     if len(vertices) == 0:
         logger.warning(
@@ -510,6 +525,7 @@ def _enumerate_unified_sites(
         clearances=clearances,
         probe_radius=float(probe_radius) if probe_radius is not None else None,
         side_policy=validated_side_policy,
+        local_tree_margin=local_tree_margin,
     )
     if cell_has_volume(cell):
         # Deterministic fractional-xyz order for stable site_index / raw catalog.
@@ -628,6 +644,24 @@ def _env_fingerprint(site: Site) -> tuple:
     return tuple(site.env_fingerprint)
 
 
+def _fps_compatible(fp_a: tuple, fp_b: tuple) -> bool:
+    """Match support chemistry and side; tolerate ±1 distance-bin boundary drift."""
+    if fp_a == fp_b:
+        return True
+    if len(fp_a) != 3 or len(fp_b) != 3:
+        return False
+    if fp_a[0] != fp_b[0] or fp_a[2] != fp_b[2]:
+        return False
+    bins_a, bins_b = fp_a[1], fp_b[1]
+    if not isinstance(bins_a, tuple) or not isinstance(bins_b, tuple):
+        return False
+    if len(bins_a) != len(bins_b):
+        return False
+    return all(
+        abs(int(ba) - int(bb)) <= 1 for ba, bb in zip(bins_a, bins_b, strict=True)
+    )
+
+
 def _cluster_with_metric(
     n: int,
     coords: np.ndarray,
@@ -635,21 +669,17 @@ def _cluster_with_metric(
     *,
     image_offsets: list[np.ndarray] | None,
     kdtree_radius: float,
-    pair_filter: Callable[[int, int], bool] | None = None,
+    pair_filter: Callable[[list[tuple[int, int]]], list[tuple[int, int]]] | None = None,
 ) -> list[int]:
     """KDTree query_pairs + union-find; one representative index per cluster."""
     candidates = _pbc_merge_pair_set(coords, kdtree_radius, image_offsets=image_offsets)
+    fp_matched = [
+        key for key in candidates if _fps_compatible(fps[key[0]], fps[key[1]])
+    ]
+    if pair_filter is not None and fp_matched:
+        fp_matched = pair_filter(fp_matched)
 
-    merge_set: set[tuple[int, int]] = set()
-    for key in candidates:
-        a, b = key
-        if fps[a] != fps[b]:
-            continue
-        if pair_filter is not None and not pair_filter(a, b):
-            continue
-        merge_set.add(key)
-
-    components = _union_find_cluster(n, list(merge_set))
+    components = _union_find_cluster(n, fp_matched)
     return sorted(min(comp) for comp in components)
 
 
@@ -730,16 +760,28 @@ def _cluster_equivalent_sites(
     r_search = float(np.hypot(tolerance, z_tol))
     image_offsets = _periodic_image_offsets(cell, pbc, r_search)
     n_hat = _slab_normal(cell)
-    inv_cell = np.linalg.inv(cell)
 
-    def _slab_pair_filter(a: int, b: int) -> bool:
-        delta_cart = _minimum_image_cartesian_delta(
-            coords[b] - coords[a], cell, pbc, inv_cell=inv_cell
+    def _slab_batch_pair_filter(
+        pairs: list[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        z_kept = [
+            (a, b)
+            for a, b in pairs
+            if abs(float(heights[a]) - float(heights[b])) < z_tol
+        ]
+        if not z_kept:
+            return []
+        idx_a = np.fromiter((a for a, _ in z_kept), dtype=int, count=len(z_kept))
+        idx_b = np.fromiter((b for _, b in z_kept), dtype=int, count=len(z_kept))
+        deltas = _minimum_image_cartesian_delta(
+            coords[idx_b] - coords[idx_a], cell, pbc
         )
-        delta_plane = delta_cart - float(np.dot(delta_cart, n_hat)) * n_hat
-        dxy = float(np.linalg.norm(delta_plane))
-        dz = abs(float(heights[a]) - float(heights[b]))
-        return dxy < tolerance and dz < z_tol
+        proj = deltas - (deltas @ n_hat)[:, None] * n_hat
+        dxy_sq = np.einsum("ij,ij->i", proj, proj)
+        tol_sq = float(tolerance) * float(tolerance)
+        return [
+            pair for pair, d2 in zip(z_kept, dxy_sq, strict=True) if float(d2) < tol_sq
+        ]
 
     reps = _cluster_with_metric(
         n,
@@ -747,7 +789,7 @@ def _cluster_equivalent_sites(
         fps,
         image_offsets=image_offsets,
         kdtree_radius=r_search,
-        pair_filter=_slab_pair_filter,
+        pair_filter=_slab_batch_pair_filter,
     )
     result = [sorted_sites[i] for i in reps]
 
@@ -896,68 +938,3 @@ def get_symmetry_aware_sites(
         site_list,
         planar=planar_for_symmetry,
     )
-
-
-def _get_site_surface_radii(
-    slab: Atoms,
-    site: Site | None = None,
-    *,
-    top_indices: np.ndarray | list[int] | tuple[int, ...] | None = None,
-) -> float:
-    """Mean covalent radius of framework atoms nearest to the placement site."""
-    positions = slab.get_positions()
-    symbols = slab.get_chemical_symbols()
-    cell = np.asarray(slab.get_cell(), dtype=float)
-
-    indices: tuple[int, ...] | None = None
-    if site is not None and site.slab_indices:
-        indices = tuple(int(i) for i in site.slab_indices)
-
-    if indices is None:
-        if top_indices is not None:
-            indices = tuple(int(i) for i in top_indices)
-        else:
-            top_depth = _derive_top_layer_tolerance(symbols)
-            top_mask = top_layer_mask_by_normal(positions, cell, float(top_depth))
-            indices = tuple(int(i) for i in np.nonzero(top_mask)[0])
-
-    site_symbols = [symbols[int(i)] for i in indices]
-    return _mean_covalent_radius(
-        site_symbols, fallback=_SURFACE_COVALENT_RADIUS_FALLBACK
-    )
-
-
-def _compute_site_z_base(
-    config,
-    slab: Atoms,
-    site: Site | None,
-    mol_symbols: list[str],
-    r_surface: float | None = None,
-) -> tuple[float, float]:
-    """Compute z-offset range for placement above *site*.
-
-    When ``placement_z_scale_by_covalent_radius`` is True (default), each bound
-    is ``placement_z_range[i] * (r_mol + r_surface)``. Otherwise the config
-    tuple is returned as literal Å offsets.
-
-    *r_surface* may be supplied to avoid recomputing the surface radius (e.g.
-    when the caller already fetched it once per pose via
-    :func:`_get_site_surface_radii`).
-    """
-    z_lo, z_hi = config.placement_z_range
-
-    if not config.placement_z_scale_by_covalent_radius:
-        return z_lo, z_hi
-
-    if r_surface is None:
-        r_surface = _get_site_surface_radii(slab, site)
-    r_mol = _mean_covalent_radius(
-        mol_symbols, fallback=_ADSORBATE_COVALENT_RADIUS_FALLBACK
-    )
-    r_sum = r_mol + r_surface
-
-    z_lo = float(z_lo) * r_sum
-    z_hi = float(z_hi) * r_sum
-    if z_hi < z_lo + _PARALLEL_Z_MIN_HI_MARGIN:
-        z_hi = z_lo + _PARALLEL_Z_MIN_HI_MARGIN
-    return z_lo, z_hi

@@ -24,8 +24,12 @@ from .._messages import (
     warn_skip_desorption_check,
 )
 from .._numeric_defaults import (
+    CELL_C_PERP_TOL_ANG,
+    DEFAULT_BO_AUTO_POOL_CAP,
+    DEFAULT_BO_POOL_EVAL_OVERSAMPLE,
     K_B_EV_PER_K,
     MIN_CALCULATOR_CELL_C_ANG,
+    MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
     STANDARD_PRESSURE_BAR,
     STANDARD_TEMPERATURE_K,
 )
@@ -33,7 +37,11 @@ from .._utils import require_unique_molecule_names
 from ..config import AdsorptionConfig, resolved_bo_eval_budget
 from ..conformers import create_conformers_from_smiles
 from ..exceptions import OptimizationError
-from ..filters import _adsorbate_surface_min_distance, filter_results
+from ..filters import (
+    _adsorbate_surface_min_distance,
+    count_adsorbate_connected_components,
+    filter_results,
+)
 from ..io_results import _read_csv_or_none, _write_debug_site_overlays
 from ..models import (
     BOStepMemory,
@@ -59,7 +67,6 @@ from ..placement.generators import (
 )
 from ..placement.pose.context import _PoseBatchCache
 from ..placement.site_context import SiteContext, site_context_for_sampling
-from ..placement.site_enumeration import _compute_site_z_base
 from ..reporting import (
     ConformerFailure,
     FailureSummary,
@@ -81,6 +88,9 @@ from ..surface_prep.freeze import (
 )
 
 logger = logging.getLogger(__name__)
+
+# |x| bound keeping math.exp(x) finite in float64 (overflow near 709.78).
+_EXP_ARG_CLAMP: float = 700.0
 
 
 def _dump_debug_sites_if_enabled(
@@ -191,11 +201,21 @@ def resolve_saturation_activities(
     shifts = _broadcast_omega_shifts(molecule_names, omega_shifts)
     if not any(shifts.values()):
         return resolved
+    for name, shift in shifts.items():
+        if not math.isfinite(shift):
+            raise ValueError(
+                f"saturation_omega_shift for {name!r} must be finite, got {shift!r}"
+            )
     kT = K_B_EV_PER_K * float(
         STANDARD_TEMPERATURE_K if temperature is None else temperature
     )
+    if kT <= 0.0 or not math.isfinite(kT):
+        raise ValueError(
+            f"saturation temperature must be finite and > 0, got {temperature!r}"
+        )
     return {
-        name: activity * math.exp(shifts[name] / kT)
+        name: activity
+        * math.exp(max(-_EXP_ARG_CLAMP, min(_EXP_ARG_CLAMP, shifts[name] / kT)))
         for name, activity in resolved.items()
     }
 
@@ -310,14 +330,21 @@ def _prepare_atoms_for_calculator(
     *,
     label: str,
 ) -> None:
-    """Normalize PBC for UMA and enforce minimum c-vector size."""
+    """Normalize PBC for UMA and enforce minimum perpendicular c-vector height."""
     atoms.set_pbc(calculator_pbc_for_atoms(atoms))
     pbc = np.array(atoms.get_pbc(), dtype=bool)
     if bool(pbc.all()):
-        c_len = float(np.linalg.norm(np.asarray(atoms.get_cell())[2]))
-        if c_len < MIN_CALCULATOR_CELL_C_ANG:
+        cell = np.asarray(atoms.get_cell(), dtype=float)
+        ab_cross = np.cross(cell[0], cell[1])
+        ab_area = float(np.linalg.norm(ab_cross))
+        c_perp = (
+            abs(float(np.dot(cell[2], ab_cross))) / ab_area
+            if ab_area > 1e-12
+            else float(np.linalg.norm(cell[2]))
+        )
+        if c_perp + CELL_C_PERP_TOL_ANG < MIN_CALCULATOR_CELL_C_ANG:
             raise OptimizationError(
-                f"{label}: periodic z-cell too small ({c_len:.3f} A). "
+                f"{label}: periodic z-cell too small ({c_perp:.3f} A). "
                 f"Increase vacuum to at least {MIN_CALCULATOR_CELL_C_ANG:.1f} A "
                 "to avoid self-interaction between periodic images."
             )
@@ -329,9 +356,20 @@ def _compute_slab_energy(
     *,
     label: str,
 ) -> float:
-    """Compute slab reference energy with consistent calculator prep."""
+    """Compute slab reference energy, reusing precomputed relaxation energy when valid."""
     slab_copy = slab_atoms.copy()
     _prepare_atoms_for_calculator(slab_copy, label=label)
+    prev_calc = slab_atoms.calc
+    if (
+        isinstance(prev_calc, TorchSimCalculator)
+        and "energy" in prev_calc.results
+        and (
+            calculator is None
+            or getattr(prev_calc, "_model", None) is getattr(calculator, "_model", None)
+        )
+        and not prev_calc.check_state(slab_copy)
+    ):
+        return float(prev_calc.results["energy"])
     slab_copy.calc = calculator
     return float(slab_copy.get_potential_energy())
 
@@ -680,14 +718,32 @@ def _finalize_screen_results(
     config: AdsorptionConfig,
     material_type: str,
     surface_prefix_atoms: int | None = None,
+    expected_adsorbate_units: int | None = None,
+    permanent_slab_len: int | None = None,
 ) -> tuple[list[ScreeningResult], float, FilterFailure | None, list[ScreeningResult]]:
     """Filter results and set filter-stage failure summary.
 
     Returns ``(filtered_results, t_filtering, filter_failure_or_None, duplicates)``.
     """
     n_before_filter = len(results)
+    candidates = results
+    if expected_adsorbate_units is not None and not config.skip_topology_check:
+        base_len = (
+            len(slab_atoms) if permanent_slab_len is None else int(permanent_slab_len)
+        )
+        candidates = [
+            entry
+            for entry in results
+            if count_adsorbate_connected_components(
+                entry.atoms,
+                base_len,
+                config.connectivity_multiplier,
+                material_type=material_type,
+            )
+            == expected_adsorbate_units
+        ]
     filtered, duplicates, t_filtering = _filter_and_label_duplicates(
-        results,
+        candidates,
         slab_atoms=slab_atoms,
         reference_smiles=reference_smiles,
         config=config,
@@ -736,8 +792,6 @@ def _prepare_bo_pool_stage(
     slab_for_sites: Atoms,
     config: AdsorptionConfig,
     smiles: str,
-    molecule_name: str,
-    surface_type: str,
     site_context: SiteContext | None,
     conformer_energies: list[float] | None,
     pool_prep_fn,
@@ -766,11 +820,16 @@ def _prepare_bo_pool_stage(
         grid_info=grid_info,
         material_type=slab.material_type,
     )
-    pool_size = (
-        config.bo.candidate_pool_size
-        if config.bo.candidate_pool_size is not None
-        else max_enumerated_specs
-    )
+    if config.bo.candidate_pool_size is not None:
+        pool_size = config.bo.candidate_pool_size
+    else:
+        auto_cap = DEFAULT_BO_AUTO_POOL_CAP
+        if config.bo.initial_random is not None and config.bo.batch_size is not None:
+            auto_cap = max(
+                auto_cap,
+                DEFAULT_BO_POOL_EVAL_OVERSAMPLE * resolved_bo_eval_budget(config),
+            )
+        pool_size = min(max_enumerated_specs, auto_cap)
     if pool_size <= 0:
         return BOPoolStage(
             pool=None,
@@ -785,8 +844,6 @@ def _prepare_bo_pool_stage(
         slab_for_sites=slab_for_sites,
         config=config,
         smiles=smiles,
-        molecule_name=molecule_name,
-        surface_type=surface_type,
         pool_size=pool_size,
         site_context=site_context,
         conformer_energies=conformer_energies,
@@ -903,15 +960,15 @@ def build_representative_relaxation_atoms(
         slab_for_sites,
         config,
         smiles,
-        1,
+        8,
         site_context=site_context,
         full_slab=slab_atoms,
         conformer_energies=conformer_energies,
         material_type=material_type,
     )
-    if specs:
+    for spec in specs:
         result, _ = generate_placement_from_spec_with_reason(
-            specs[0],
+            spec,
             conformers,
             slab_atoms,
             config,
@@ -928,13 +985,11 @@ def build_representative_relaxation_atoms(
     positions = largest.get_positions().copy()
     z_min = float(np.min(positions[:, 2]))
     slab_z_max = float(np.max(slab_atoms.get_positions()[:, 2]))
-    z_lo, _ = _compute_site_z_base(
-        config,
-        slab_atoms,
-        None,
-        largest.get_chemical_symbols(),
+    z_offset = (
+        slab_z_max
+        + max(float(config.min_initial_distance), MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM)
+        - z_min
     )
-    z_offset = slab_z_max + z_lo - z_min
     positions[:, 2] += z_offset
     ads = largest.copy()
     ads.set_positions(positions)

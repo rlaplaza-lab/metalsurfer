@@ -57,6 +57,7 @@ class SiteCandidateBatch:
     atom_indices: list[tuple[int, ...]]
     slab_top_atom_indices: np.ndarray | None = None
     accessibility_tree: KDTree | None = None
+    accessibility_tree_margin: float | None = None
     topology_primary_delaunay: Delaunay | None = None
     topology_expanded_xy: np.ndarray | None = None
     topology_expanded_origin: list[int] | None = None

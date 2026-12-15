@@ -14,9 +14,7 @@ from metalsurfer._csv_coerce import (
     float_or_none,
     int_or_none,
     is_missing,
-    parse_bool,
     parse_bool_strict,
-    parse_float_pair_strict,
     parse_float_strict,
     parse_fragment_positions,
     parse_int_strict,
@@ -68,6 +66,9 @@ def test_is_missing():
     assert is_missing(None) is True
     assert is_missing("nan") is True
     assert is_missing("NaN") is True
+    assert is_missing("-NaN") is True
+    assert is_missing("<NA>") is True
+    assert is_missing("#N/A") is True
     assert is_missing("NULL") is True
     assert is_missing("N/A") is True
     assert is_missing("None") is True
@@ -102,47 +103,6 @@ def test_float_or_none_and_parse_float_strict():
         float_or_none(float("inf"))
     with pytest.raises(ValueError, match="must be finite"):
         parse_float_strict("inf")
-
-
-def test_parse_bool_covers_all_branches():
-    assert parse_bool(None) is False
-    assert parse_bool(None, default=True) is True
-    assert parse_bool(True) is True
-    assert parse_bool(False) is False
-    assert parse_bool(1) is True
-    assert parse_bool(0) is False
-    assert parse_bool(2) is True
-    assert parse_bool("TRUE") is True
-    assert parse_bool("yes") is True
-    assert parse_bool("t") is True
-    assert parse_bool("1") is True
-    assert parse_bool("false") is False
-    assert parse_bool("no") is False
-    assert parse_bool("n") is False
-    assert parse_bool("f") is False
-    assert parse_bool("junk") is False
-    assert parse_bool("junk", default=True) is True
-
-
-def test_parse_float_pair_strict_covers_all_branches():
-    assert parse_float_pair_strict((1.0, 2.0)) == (1.0, 2.0)
-    assert parse_float_pair_strict([1.0, 2.0]) == (1.0, 2.0)
-    assert parse_float_pair_strict("1.0, 2.0") == (1.0, 2.0)
-    assert parse_float_pair_strict("[3.0, 4.0]") == (3.0, 4.0)
-    for bad in (
-        "garbage",
-        "1.0",
-        "1.0, foo",
-        "1.0, , 2.0",
-        ("1.0", "bar"),
-        [(1.0, 2.0)],
-        (True, 2.0),
-        (float("inf"), 2.0),
-    ):
-        with pytest.raises(ValueError, match="malformed float pair"):
-            parse_float_pair_strict(bad)
-    with pytest.raises(ValueError, match="missing float pair"):
-        parse_float_pair_strict(None)
 
 
 def test_parse_bool_strict_rejects_junk():

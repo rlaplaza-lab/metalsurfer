@@ -23,11 +23,14 @@ from ...config import (
 from ...models import PlacementDescriptor, PlacementSpec
 from ...placement import generators as placement_generators
 from ...placement.site_context import SiteContext
-from ..features import FEATURE_ABS_COLUMNS, FEATURE_NAMES, extract_features
+from ..features import FEATURE_ABS_COLUMNS, FEATURE_NAMES, extract_descriptor_features
 from ..regression import _PoseMetricScaler
-from ..schema import PlacementRecord
 from .surrogate import _median_nn_lengthscale, predict_with_uncertainty
 from .types import AcquisitionType, InitialSamplingType
+
+# Below this z, EI uses the asymptotic Mills-ratio expansion instead of
+# imp*Phi(z) + sigma*phi(z), which cancels catastrophically in float64.
+_EI_MILLS_TAIL_Z: float = -20.0
 
 logger = logging.getLogger(__name__)
 
@@ -48,9 +51,13 @@ def _as_scaled_matrix(
     n_pool = matrix.shape[0]
     if scaled_features is not None:
         scaled = np.asarray(scaled_features, dtype=float)
-        if scaled.ndim != 2 or scaled.shape[0] != n_pool:
+        if (
+            scaled.ndim != 2
+            or scaled.shape[0] != n_pool
+            or (n_pool > 0 and scaled.shape[1] == 0)
+        ):
             raise ValueError(
-                f"scaled_features rows ({scaled.shape[0]}) must match pool ({n_pool})"
+                f"scaled_features shape {scaled.shape} incompatible with pool size {n_pool}"
             )
         return matrix, scaled
     if n_pool == 0:
@@ -143,10 +150,10 @@ def ei_scores(
     if not np.any(finite):
         return -mu
     z = _finite_sigma_z(imp, sigma)
-    # Use asymptotic Mills-ratio expansion where z < -8 to avoid cancellation
-    # between imp * cdf(z) and sigma * pdf(z) before float64 underflow.
+    # Use asymptotic Mills-ratio expansion where z < _EI_MILLS_TAIL_Z to avoid
+    # cancellation between imp * cdf(z) and sigma * pdf(z) before underflow.
     linear_ei = np.empty_like(mu)
-    deep_tail = finite & (z < -8.0)
+    deep_tail = finite & (z < _EI_MILLS_TAIL_Z)
     regular = finite & ~deep_tail
     if np.any(regular):
         zr = z[regular]
@@ -256,7 +263,13 @@ def _farthest_point_indices(
     min_dists = np.where(np.isfinite(min_dists), min_dists, -1.0)
     for _ in range(n_pick - 1):
         min_dists[chosen] = -1.0
-        nxt = int(np.argmax(min_dists))
+        if float(np.max(min_dists)) < 0.0:
+            avail = [idx for idx in range(n_pool) if idx not in set(chosen)]
+            if not avail:
+                break
+            nxt = int(avail[int(rng.randint(len(avail)))])
+        else:
+            nxt = int(np.argmax(min_dists))
         chosen.append(nxt)
         d_new = np.linalg.norm(scaled - scaled[nxt], axis=1)
         d_new = np.where(np.isfinite(d_new), d_new, -1.0)
@@ -295,19 +308,13 @@ def _stratified_conformer_indices(
         min_dists = np.where(np.isfinite(min_dists), min_dists, -1.0)
         for _ in range(min(n_pick, len(features)) - len(chosen)):
             min_dists[chosen] = -1.0
-            max_d = float(np.max(min_dists))
-            if max_d < 0.0:
+            if float(np.max(min_dists)) < 0.0:
                 avail = [idx for idx in range(len(features)) if idx not in set(chosen)]
                 if not avail:
                     break
                 nxt = int(avail[int(rng.randint(len(avail)))])
             else:
-                ties = np.flatnonzero(min_dists >= max_d - 1e-12)
-                nxt = (
-                    int(ties[0])
-                    if len(ties) == 1
-                    else int(ties[int(rng.randint(len(ties)))])
-                )
+                nxt = int(np.argmax(min_dists))
             chosen.append(nxt)
             d_new = np.linalg.norm(scaled - scaled[nxt], axis=1)
             d_new = np.where(np.isfinite(d_new), d_new, -1.0)
@@ -483,29 +490,29 @@ def select_candidates_batch_diverse(
     strength = max(strength, 1e-3)
 
     chosen: list[int] = []
-    remaining: list[int] = sorted(available)
+    avail_mask = np.zeros(n, dtype=bool)
+    avail_mask[available] = True
     nan_sentinel = -np.inf if higher_is_better else np.inf
     working = np.where(np.isnan(s), nan_sentinel, s).copy()
+    inv_ls_sq = 0.5 / (lengthscale * lengthscale)
     for _ in range(min(batch_size, len(available))):
-        if not remaining:
+        rem = np.flatnonzero(avail_mask)
+        if rem.size == 0:
             break
-        rem = np.asarray(remaining, dtype=int)
         vals = np.where(np.isnan(working[rem]), nan_sentinel, working[rem])
-        pick_local = int(np.argmax(vals) if higher_is_better else np.argmin(vals))
-        pick = int(rem[pick_local])
+        pick = int(rem[int(np.argmax(vals) if higher_is_better else np.argmin(vals))])
         chosen.append(pick)
-        remaining.pop(pick_local)
-        if not remaining:
+        avail_mask[pick] = False
+        rem = np.flatnonzero(avail_mask)
+        if rem.size == 0:
             break
-        rem = np.asarray(remaining, dtype=int)
-        dists = cdist(scaled[pick : pick + 1], scaled[rem])[0]
-        near = np.where(
-            np.isfinite(dists), np.exp(-0.5 * np.square(dists / lengthscale)), 0.0
-        )
+        diff = scaled[rem] - scaled[pick]
+        dist_sq = np.einsum("ij,ij->i", diff, diff)
+        near = np.where(np.isfinite(dist_sq), np.exp(-dist_sq * inv_ls_sq), 0.0)
         if higher_is_better:
-            working[rem] = working[rem] - strength * near
+            working[rem] -= strength * near
         else:
-            working[rem] = working[rem] + strength * near
+            working[rem] += strength * near
     return chosen
 
 
@@ -517,8 +524,6 @@ def build_spec_features_geometry_aware(
     *,
     material_type: str,
     smiles: str | None = None,
-    molecule: str = "",
-    surface_id: str = "",
     site_context: SiteContext | None = None,
     slab_for_sites: Atoms | None = None,
     materialization_cache: dict[int, tuple[Atoms, PlacementDescriptor]] | None = None,
@@ -548,10 +553,6 @@ def build_spec_features_geometry_aware(
         ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
     smiles
         Optional SMILES string for the molecule.
-    molecule
-        Molecule name.
-    surface_id
-        Surface identifier.
     site_context
         Optional site context for placement.
     slab_for_sites
@@ -594,15 +595,7 @@ def build_spec_features_geometry_aware(
                 adsorbate.copy(),
                 descriptor,
             )
-        record = PlacementRecord.from_descriptor(
-            descriptor,
-            molecule=molecule,
-            smiles=smiles or "",
-            surface_id=surface_id,
-            config=config,
-            material_type=material_type,
-        )
-        rows.append(extract_features(record))
+        rows.append(extract_descriptor_features(descriptor))
         valid_indices.append(i)
 
     n_skip = len(specs) - len(rows)
@@ -626,6 +619,7 @@ def score_and_select(
     scaled_features: np.ndarray | None = None,
     n_jobs: int | None = None,
     sigma_scale: np.ndarray | None = None,
+    xi: float = ACQUISITION_XI_DEFAULT,
 ) -> list[int]:
     """Score candidates with the given acquisition and select the top batch.
 
@@ -663,6 +657,8 @@ def score_and_select(
         Optional per-candidate multiplier on predictive ``sigma`` (e.g.
         occupancy inflation near committed adsorbates). Must match the number
         of candidate rows and be finite and non-negative when set.
+    xi
+        Exploration jitter forwarded to :func:`ei_scores` and :func:`pi_scores`.
     """
     n_pool = len(candidate_features)
     sigma_scale_arr: np.ndarray | None = None
@@ -706,9 +702,9 @@ def score_and_select(
         if f_best is None:
             raise ValueError("f_best is required for EI and PI acquisition")
         scores = (
-            ei_scores(mu, sigma, f_best=f_best)
+            ei_scores(mu, sigma, f_best=f_best, xi=xi)
             if acquisition == "ei"
-            else pi_scores(mu, sigma, f_best=f_best)
+            else pi_scores(mu, sigma, f_best=f_best, xi=xi)
         )
         higher_is_better = True
     else:

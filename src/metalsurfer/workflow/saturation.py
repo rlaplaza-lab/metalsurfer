@@ -14,7 +14,7 @@ from .._logging import log_context, log_prefix_context
 from .._messages import could_not_generate_conformers
 from ..config import AdsorptionConfig
 from ..conformers import create_conformers_from_smiles
-from ..filters import adsorbate_connected_components
+from ..filters import count_adsorbate_connected_components
 from ..models import (
     BOStepMemory,
     BOTransferInfo,
@@ -27,6 +27,7 @@ from ..models import (
     merge_bo_step_memories,
     windowed_bo_step_memories,
 )
+from ..optimization import TorchSimCalculator
 from ..placement._material import symmetry_mode_for_material
 from ..placement.generators import (
     distribute_placement_budget,
@@ -285,6 +286,8 @@ def _step_ranking_snapshot(
 def _slab_after_saturation_step(atoms: Atoms, material_type: str) -> Substrate:
     """Build the next-step slab from a relaxed placement, restoring prep-time PBC."""
     slab_atoms = atoms.copy()
+    if isinstance(atoms.calc, TorchSimCalculator):
+        slab_atoms.calc = atoms.calc
     apply_material_pbc(slab_atoms, material_type)
     return Substrate(slab_atoms, material_type=material_type)
 
@@ -658,17 +661,17 @@ def _saturation_adsorbate_topology_ok(
     if config.skip_topology_check:
         return True, ""
 
-    components = adsorbate_connected_components(
+    n_components = count_adsorbate_connected_components(
         atoms,
         base_slab_len,
         config.connectivity_multiplier,
         material_type=material_type,
     )
-    if len(components) != len(reference_unit_smiles):
+    if n_components != len(reference_unit_smiles):
         return (
             False,
             f"expected {len(reference_unit_smiles)} adsorbate units, "
-            f"found {len(components)} connected fragments",
+            f"found {n_components} connected fragments",
         )
 
     return True, ""
@@ -841,6 +844,13 @@ def _screen_saturation_molecule(
         kwargs["bo_step_memory_in"] = (
             _bo_transfer_memory_in(config, bo_state) if bo_state is not None else None
         )
+    if (
+        process_fn in (process_molecule, process_molecule_bayesian)
+        and config.saturation_discard_topology_rearrangements
+        and not config.skip_topology_check
+    ):
+        kwargs["expected_adsorbate_units"] = len(reference_unit_smiles)
+        kwargs["permanent_slab_len"] = permanent_slab_len
 
     outcome = process_fn(
         smiles,
@@ -1023,9 +1033,9 @@ def _run_saturation_steps(
         # and this also fixes the max-steps path so the final slab holds exactly
         # ``n_molecules_at_saturation`` adsorbates. Sequential steps commit at
         # most one placement; n-tuplet steps may commit several here.
-        for placement in outcome.committed:
+        if outcome.committed:
             current_slab = _slab_after_saturation_step(
-                placement.atoms, current_slab.material_type
+                outcome.committed[-1].atoms, current_slab.material_type
             )
         n_on_slab += len(outcome.committed)
 
@@ -1097,6 +1107,13 @@ def _run_single_molecule_saturation(
         slab_for_sites = _build_surface_reference_slab(
             slab.atoms, site_base, material_type=slab.material_type
         )
+        step_site_context = site_context_for_sampling(
+            slab_for_sites,
+            config,
+            material_type=slab.material_type,
+            symmetry_broken=symmetry_broken,
+            full_slab=slab.atoms,
+        )
         config = _resolve_step_workload_config(
             config,
             bo_enabled=bo_enabled,
@@ -1108,6 +1125,7 @@ def _run_single_molecule_saturation(
             base_slab_for_frozen=freeze_ref,
             symmetry_broken=symmetry_broken,
             material_type=slab.material_type,
+            site_context=step_site_context,
         )
         n_tuplet = config.saturation_molecules_per_step > 1
         transfer_info: BOTransferInfo | None = None
@@ -1139,6 +1157,7 @@ def _run_single_molecule_saturation(
                     conformers=cached_conformers,
                     conformer_energies=cached_conformer_energies,
                     skip_workload_autotune=True,
+                    site_context=step_site_context,
                     debug_sites_step=step,
                     topology_check=topology_check,
                     activity_by_molecule=activity_by_molecule,
@@ -1161,7 +1180,7 @@ def _run_single_molecule_saturation(
                     symmetry_broken=symmetry_broken,
                     conformers=cached_conformers,
                     conformer_energies=cached_conformer_energies,
-                    site_context=None,
+                    site_context=step_site_context,
                     topology_check=topology_check,
                     log_prefix=f"Saturation for {molecule} | step {step} | ",
                     site_base=site_base,
@@ -1207,6 +1226,7 @@ def _run_single_molecule_saturation(
                 conformers=cached_conformers,
                 conformer_energies=cached_conformer_energies,
                 skip_workload_autotune=True,
+                site_context=step_site_context,
                 debug_sites_step=step,
             )
             if bo_enabled:

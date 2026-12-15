@@ -53,23 +53,26 @@ def _expand_top_layer_ab_images(
     """
     ranges_a = (-1, 0, 1) if bool(pbc[0]) else (0,)
     ranges_b = (-1, 0, 1) if bool(pbc[1]) else (0,)
-    exp_xy: list[np.ndarray] = []
-    origin_local: list[int] = []
-    exp_3d: list[np.ndarray] | None = [] if top_positions_3d is not None else None
-    # Hoist the slab-plane basis once: every (ia, ib) image shares the same
-    # ortho_basis, so projecting each offset via the repeated pinv is wasted.
+    top_xy_arr = np.asarray(top_xy, dtype=float).reshape(-1, 2)
+    n_top = len(top_xy_arr)
+    if n_top == 0:
+        empty_3d = (
+            np.empty((0, 3), dtype=float) if top_positions_3d is not None else None
+        )
+        return np.empty((0, 2), dtype=float), [], empty_3d
     _, ortho_basis = _slab_plane_projectors(cell)
-    for ia in ranges_a:
-        for ib in ranges_b:
-            offset = ia * cell[0] + ib * cell[1]
-            off_2d = offset @ ortho_basis.T
-            for li in range(len(top_xy)):
-                exp_xy.append(top_xy[li] + off_2d)
-                origin_local.append(int(li))
-                if exp_3d is not None and top_positions_3d is not None:
-                    exp_3d.append(top_positions_3d[li] + offset)
-    exp3d_arr = np.asarray(exp_3d, dtype=float) if exp_3d is not None else None
-    return np.asarray(exp_xy, dtype=float), origin_local, exp3d_arr
+    offsets_3d = np.array(
+        [ia * cell[0] + ib * cell[1] for ia in ranges_a for ib in ranges_b],
+        dtype=float,
+    )
+    offsets_2d = offsets_3d @ ortho_basis.T
+    exp_xy_arr = (top_xy_arr[None, :, :] + offsets_2d[:, None, :]).reshape(-1, 2)
+    origin_local = list(range(n_top)) * len(offsets_3d)
+    exp3d_arr: np.ndarray | None = None
+    if top_positions_3d is not None:
+        pos3 = np.asarray(top_positions_3d, dtype=float).reshape(-1, 3)
+        exp3d_arr = (pos3[None, :, :] + offsets_3d[:, None, :]).reshape(-1, 3)
+    return exp_xy_arr, origin_local, exp3d_arr
 
 
 def _iter_unique_simplex_sites(
@@ -286,7 +289,7 @@ def _voronoi_primary_supports(
     return out
 
 
-def _voronoi_sites(
+def _voronoi_sites_with_tree(
     positions: np.ndarray,
     cell: np.ndarray,
     pbc: np.ndarray,
@@ -296,16 +299,18 @@ def _voronoi_sites(
     *,
     symbols: list[str],
     n_jobs: int = DEFAULT_N_JOBS,
-) -> tuple[np.ndarray, np.ndarray, list[tuple[int, ...]]]:
-    """Voronoi vertices accessible for adsorption, optionally enriched.
-
-    Returns ``(vertices, nn_dists, atom_indices)``. Wall-near vertices carry
-    primary-cell support atoms for fingerprints; pore centres keep empty
-    supports so distance-ratio typing can still label them ``pore``.
-    """
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    list[tuple[int, ...]],
+    KDTree | None,
+    float,
+]:
+    """Like :func:`_voronoi_sites`, also returning ``(periodic_tree, margin)``."""
     positions = np.asarray(positions, dtype=float)
     if len(positions) == 0:
-        return _empty_voronoi_result()
+        v, d, a = _empty_voronoi_result()
+        return v, d, a, None, 0.0
 
     cell = np.asarray(cell, dtype=float)
     pbc = np.asarray(pbc, dtype=bool)
@@ -330,29 +335,31 @@ def _voronoi_sites(
         positions, cell, pbc, margin=extension_margin, offsets=image_offsets
     )
     if len(extended) < 4:
-        return _empty_voronoi_result()
+        v, d, a = _empty_voronoi_result()
+        return v, d, a, None, 0.0
 
     try:
         vor = Voronoi(extended)
     except (ValueError, RuntimeError) as exc:
         logger.debug("Voronoi computation failed (%s); returning no vertices", exc)
-        return _empty_voronoi_result()
+        v, d, a = _empty_voronoi_result()
+        return v, d, a, None, 0.0
 
+    tree = KDTree(extended)
     raw_vertices = np.asarray(vor.vertices, dtype=float)
     if len(raw_vertices) == 0:
-        return _empty_voronoi_result()
+        v, d, a = _empty_voronoi_result()
+        return v, d, a, tree, extension_margin
     finite_mask = np.all(np.isfinite(raw_vertices), axis=1)
     if not np.any(finite_mask):
-        return _empty_voronoi_result()
+        v, d, a = _empty_voronoi_result()
+        return v, d, a, tree, extension_margin
     finite_raw_indices = np.nonzero(finite_mask)[0]
     finite_vertices = raw_vertices[finite_mask]
 
     inv_cell = np.linalg.inv(cell) if np.any(pbc) else None
     wrapped_vertices = _wrap_cartesian(finite_vertices, cell, pbc, inv_cell=inv_cell)
 
-    # Accessibility and returned nn distances must use wrapped (in-cell) sites:
-    # raw vertices just outside the cell can have different framework distances.
-    tree = KDTree(extended)
     nn_dists_raw, _ = tree.query(
         np.asarray(wrapped_vertices, dtype=np.float64).reshape(-1, 3), k=1
     )
@@ -364,10 +371,9 @@ def _voronoi_sites(
     raw_accessible_indices = finite_raw_indices[accessible]
 
     if len(wrapped_vertices) == 0:
-        return _empty_voronoi_result()
+        v, d, a = _empty_voronoi_result()
+        return v, d, a, tree, extension_margin
 
-    # Keep wrapped vertices; PBC dedup merges images. Do not filter on unwrapped
-    # fractional coords (values just outside [0, 1) still wrap to valid sites).
     dedup_offsets = (
         _periodic_image_offsets(cell, pbc, _VORONOI_DEDUP_TOLERANCE)
         if np.any(pbc)
@@ -384,7 +390,8 @@ def _voronoi_sites(
     nn_dists = nn_dists[keep]
 
     if len(vertices) == 0:
-        return _empty_voronoi_result()
+        v, d, a = _empty_voronoi_result()
+        return v, d, a, tree, extension_margin
 
     n_origin = len(positions)
     if enrich and len(vertices) >= 2:
@@ -394,7 +401,6 @@ def _voronoi_sites(
                 raw_accessible_indices, acc_to_kept, strict=True
             )
         }
-
         vertices, nn_dists = _enrich_along_ridges(
             vertices,
             nn_dists,
@@ -417,6 +423,31 @@ def _voronoi_sites(
         tree,
         n_origin=n_origin,
         pore_threshold=derive_pore_threshold(list(symbols)),
+    )
+    return vertices, nn_dists, atom_indices, tree, extension_margin
+
+
+def _voronoi_sites(
+    positions: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    probe_radius: float | None = None,
+    max_distance: float | None = None,
+    enrich: bool = True,
+    *,
+    symbols: list[str],
+    n_jobs: int = DEFAULT_N_JOBS,
+) -> tuple[np.ndarray, np.ndarray, list[tuple[int, ...]]]:
+    """Voronoi vertices accessible for adsorption, optionally enriched."""
+    vertices, nn_dists, atom_indices, _tree, _margin = _voronoi_sites_with_tree(
+        positions,
+        cell,
+        pbc,
+        probe_radius=probe_radius,
+        max_distance=max_distance,
+        enrich=enrich,
+        symbols=symbols,
+        n_jobs=n_jobs,
     )
     return vertices, nn_dists, atom_indices
 

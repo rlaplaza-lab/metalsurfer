@@ -60,6 +60,8 @@ def process_molecule(
     skip_workload_autotune: bool = False,
     site_context: SiteContext | None = None,
     debug_sites_step: int | None = None,
+    expected_adsorbate_units: int | None = None,
+    permanent_slab_len: int | None = None,
 ) -> MoleculeScreenOutcome:
     """Run the full placement-optimise-validate pipeline for one molecule.
 
@@ -293,6 +295,8 @@ def process_molecule(
             config=config,
             material_type=slab.material_type,
             surface_prefix_atoms=surface_prefix_atoms,
+            expected_adsorbate_units=expected_adsorbate_units,
+            permanent_slab_len=permanent_slab_len,
         )
 
         t_mol_total = time.perf_counter() - t_mol_start

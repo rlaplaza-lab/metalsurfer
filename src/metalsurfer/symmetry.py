@@ -19,7 +19,6 @@ from threadpoolctl import threadpool_limits
 
 from ._geom_pbc import (
     _mic_corrections_for_pbc,
-    cart_to_frac,
     frac_to_cart,
     minimum_image_cartesian_delta,
     project_out_normal,
@@ -104,6 +103,7 @@ class SymmetryAnalyzer:
             raise ValueError(f"mode must be 'periodic' or 'cluster', got {mode!r}")
 
         self._lattice: np.ndarray
+        self._inv_lattice: np.ndarray
         self._fractional: np.ndarray
         self._cluster_com: np.ndarray | None = None
         self._cluster_half: np.ndarray | None = None
@@ -121,20 +121,90 @@ class SymmetryAnalyzer:
                     "Periodic symmetry requires a valid 3x3 cell with non-zero volume"
                 )
             self._lattice = self.cell.copy()
-            inv = np.linalg.inv(self._lattice)
-            self._fractional = self.positions @ inv
+            self._inv_lattice = np.linalg.inv(self._lattice)
+            self._fractional = self.positions @ self._inv_lattice
             return
 
-        # Cluster: orthorhombic box, atoms centered
+        # Cluster: isotropic cubic box so cubic/icosahedral rotations are preserved.
         com = self.positions.mean(axis=0)
         rel = self.positions - com
         margin = max(8.0 * self.symprec, 5.0)
-        half = np.max(np.abs(rel), axis=0) + margin
+        radii = np.linalg.norm(rel, axis=1)
+        half_scalar = float(np.max(radii)) + margin
+        half = np.full(3, half_scalar, dtype=float)
         self._cluster_com = com
         self._cluster_half = half
         self._lattice = np.diag(2.0 * half)
-        cart_in_box = rel + half
-        self._fractional = cart_in_box / (2.0 * half)
+        self._inv_lattice = np.linalg.inv(self._lattice)
+        self._fractional = (rel @ self._inv_lattice) + 0.5
+        if len(self.positions) >= 4:
+            self._maybe_align_rotated_cluster_box(rel, radii, half_scalar)
+
+    def _maybe_align_rotated_cluster_box(
+        self, rel: np.ndarray, radii: np.ndarray, half_scalar: float
+    ) -> None:
+        """Align the cubic cluster box with intrinsic axes when an arbitrary rotation hid symmetry."""
+        try:
+            ds_base = spglib.get_symmetry_dataset(
+                (self._lattice, self._fractional, self.numbers),  # type: ignore[arg-type]
+                **self._spglib_kwargs(),
+            )
+        except spglib.SpglibError:
+            return
+        if ds_base is None or len(ds_base.rotations) > 1:
+            self._dataset = ds_base
+            return
+
+        candidates: list[np.ndarray] = []
+        r2 = np.einsum("ij,ij->i", rel, rel)
+        inertia = float(np.sum(r2)) * np.eye(3) - rel.T @ rel
+        evals, evecs = np.linalg.eigh(inertia)
+        if float(evals[-1] - evals[0]) > self.symprec:
+            q_in = evecs.copy()
+            if float(np.linalg.det(q_in)) < 0.0:
+                q_in[:, 2] *= -1.0
+            candidates.append(q_in)
+
+        r_max = float(np.max(radii))
+        if r_max > self.symprec:
+            outer = rel[radii >= r_max - self.symprec]
+            pool = list(outer)
+            if 2 <= len(outer) <= 24:
+                p0 = outer[0]
+                pool.extend(p0 + other for other in outer[1:])
+            dirs = [
+                v / float(np.linalg.norm(v))
+                for v in pool
+                if float(np.linalg.norm(v)) > self.symprec
+            ]
+            if len(dirs) >= 2:
+                u1 = dirs[0]
+                orth = min(dirs[1:], key=lambda d: abs(float(np.dot(d, u1))))
+                v2 = orth - float(np.dot(orth, u1)) * u1
+                n2 = float(np.linalg.norm(v2))
+                if n2 > 1e-3:
+                    u2 = v2 / n2
+                    u3 = np.cross(u1, u2)
+                    candidates.append(np.column_stack([u1, u2, u3]))
+
+        best_ops = 1
+        for q_mat in candidates:
+            lat_q = (2.0 * half_scalar) * q_mat.T
+            inv_q = np.linalg.inv(lat_q)
+            frac_q = (rel @ inv_q) + 0.5
+            try:
+                ds_q = spglib.get_symmetry_dataset(
+                    (lat_q, frac_q, self.numbers),  # type: ignore[arg-type]
+                    **self._spglib_kwargs(),
+                )
+            except spglib.SpglibError:
+                continue
+            if ds_q is not None and len(ds_q.rotations) > best_ops:
+                best_ops = len(ds_q.rotations)
+                self._lattice = lat_q
+                self._inv_lattice = inv_q
+                self._fractional = frac_q
+                self._dataset = ds_q
 
     def _spglib_kwargs(self) -> dict[str, Any]:
         kw: dict[str, Any] = {"symprec": self.symprec}
@@ -204,13 +274,9 @@ class SymmetryAnalyzer:
         absolute Cartesian space.
         """
         arr = np.asarray(cart, dtype=float)
-        if (
-            self._mode == "cluster"
-            and self._cluster_com is not None
-            and self._cluster_half is not None
-        ):
-            arr = arr - self._cluster_com + self._cluster_half
-        return cart_to_frac(arr, self._lattice)
+        if self._mode == "cluster" and self._cluster_com is not None:
+            return ((arr - self._cluster_com) @ self._inv_lattice) + 0.5
+        return arr @ self._inv_lattice
 
     def _wrap_frac(self, frac: np.ndarray) -> np.ndarray:
         """Wrap fractional coordinates after a symmetry operation.
@@ -524,30 +590,38 @@ class SymmetryAnalyzer:
             cart_query = project_out_normal(cart_query_full, n_hat)
 
         hits = tree.query_ball_point(cart_query, r=tol)
+        cand_i: list[int] = []
+        cand_j: list[int] = []
         if kdtree_ctx.periodic:
-            pairs: list[tuple[int, int]] = []
             for i, js in enumerate(hits):
+                if not js:
+                    continue
                 seen: set[int] = set()
                 for h in js:
                     j = int(h) % n
                     if j == i or j in seen:
                         continue
                     seen.add(j)
-                    sep = self._mic_cart_sep(transformed[i], frac_pts[j])
-                    if bool(self._within_match_tolerance(sep, planar)):
-                        pairs.append((i, j))
-            return pairs
+                    cand_i.append(i)
+                    cand_j.append(j)
+        else:
+            for i, js in enumerate(hits):
+                for j in js:
+                    j_int = int(j)
+                    if j_int != i:
+                        cand_i.append(i)
+                        cand_j.append(j_int)
 
-        pairs = []
-        for i, js in enumerate(hits):
-            for j in js:
-                j_int = int(j)
-                if j_int == i:
-                    continue
-                sep = cart_query_full[i] - cart_ref_full[j_int]
-                if bool(self._within_match_tolerance(sep, planar)):
-                    pairs.append((i, j_int))
-        return pairs
+        if not cand_i:
+            return []
+        idx_i = np.asarray(cand_i, dtype=int)
+        idx_j = np.asarray(cand_j, dtype=int)
+        if kdtree_ctx.periodic:
+            sep = self._mic_cart_sep(transformed[idx_i], frac_pts[idx_j])
+        else:
+            sep = cart_query_full[idx_i] - cart_ref_full[idx_j]
+        keep = np.asarray(self._within_match_tolerance(sep, planar), dtype=bool)
+        return [(cand_i[k], cand_j[k]) for k in np.nonzero(keep)[0].tolist()]
 
     def _symop_match_pairs_dense(
         self,

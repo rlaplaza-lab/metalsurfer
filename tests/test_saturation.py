@@ -779,14 +779,16 @@ def test_run_saturation_screening_h2_ni111_real_gpu(workdir):
         slab_relaxation_mode="none",
         skip_topology_check=True,
         skip_desorption_check=False,
-        stage1_steps=16,
-        stage2_steps=80,
+        relaxation_steps=96,
         saturation_max_steps=8,
     )
+    # FairChem Slab.from_bulk_get_specific_millers expands mp-23 (111) to a
+    # 96-atom 4x4x6 cell (~8.68 A perp spacing); (2, 2, 1) -> 384 atoms (~17.4 A)
+    # satisfies min_pbc_image_separation + adsorbate diameter without 864-atom bloat.
     slab = prepare_substrate(
         bulk_id="mp-23",
         miller_indices=(1, 1, 1),
-        supercell=(3, 3, 1),
+        supercell=(2, 2, 1),
         config=config,
         results_dir="results_test_saturation",
         material_type="slab",
@@ -1821,13 +1823,12 @@ def test_run_saturation_screening_multi_mol_bo_real_gpu(workdir):
         # Short stages leave residual forces ~0.07–0.6 eV/Å on this smoke;
         # open the force gate so BO can still record a competitive step.
         max_force_convergence=0.7,
-        stage1_steps=20,
-        stage2_steps=60,
+        relaxation_steps=80,
     )
     slab = prepare_substrate(
         bulk_id="mp-23",
         miller_indices=(1, 1, 1),
-        supercell=(3, 3, 1),
+        supercell=(2, 2, 1),
         config=config,
         results_dir="results_test_multi_mol_bo_gpu",
         material_type="slab",

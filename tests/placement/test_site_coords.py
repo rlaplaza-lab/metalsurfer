@@ -7,6 +7,7 @@ from scipy.spatial import KDTree
 from metalsurfer.placement.site_classify import _build_site_records
 from metalsurfer.placement.site_coords import (
     _deduplicate_points,
+    mic_nn_distances,
     mic_support_positions,
     project_anchor_to_support_plane,
     project_supported_anchor,
@@ -139,3 +140,25 @@ def test_wall_near_and_classify_keep_mic_anchor_on_porous_wall():
     assert abs(float(xyz[0])) == pytest.approx(0.0, abs=1e-6)
     assert abs(float(xyz[0]) - 9.5) > 1.0
     assert str(sites[0].site_type) == "bridge"
+
+
+def test_mic_nn_distances_matches_find_mic_across_small_and_large_n():
+    """mic_nn_distances handles n=1 periodic, direct MIC (n<=128), and KDTree (n>128)."""
+    from ase.geometry import find_mic
+
+    pbc = np.array([True, True, False], dtype=bool)
+    cell_1x1 = np.array([[2.77, 0.0, 0.0], [1.385, 2.39889, 0.0], [0.0, 0.0, 20.0]])
+    nn_1 = mic_nn_distances(np.array([[0.0, 0.0, 5.0]]), cell_1x1, pbc)
+    assert nn_1 == pytest.approx([2.77], abs=1e-5)
+
+    rng = np.random.default_rng(7)
+    cell_large = np.diag([6.0, 18.0, 25.0])
+    pts_large = rng.uniform([0.0, 0.0, 4.0], [6.0, 18.0, 8.0], size=(140, 3))
+    got_large = mic_nn_distances(pts_large, cell_large, pbc)
+    expected_large = []
+    for i in range(len(pts_large)):
+        _, d = find_mic(pts_large - pts_large[i], cell_large, pbc=pbc)
+        d = np.asarray(d, dtype=float)
+        d[i] = np.inf
+        expected_large.append(float(np.min(d)))
+    np.testing.assert_allclose(got_large, expected_large, rtol=0.0, atol=1e-9)

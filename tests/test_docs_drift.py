@@ -161,6 +161,10 @@ _STALE_CONFIG_KEYS = (
     "saturation_autobatcher_reuse",
     "saturation_autobatcher_reuse_growth_atoms",
     "saturation_autobatcher_reuse_growth_fraction",
+    "placement_z_range",
+    "placement_z_scale_by_covalent_radius",
+    "stage1_steps",
+    "stage2_steps",
 )
 # scripts/benchmark_bo.py writes a report column literally named
 # "total_budget" for its evaluation-count budget — a different concept from
