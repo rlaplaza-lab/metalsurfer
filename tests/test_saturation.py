@@ -20,7 +20,6 @@ from metalsurfer._numeric_defaults import (
 )
 from metalsurfer.config import AdsorptionConfig, BOConfig, BOTransferConfig
 from metalsurfer.io_results import (
-    _saturation_molecule_label,
     save_multi_mol_saturation_results,
     save_saturation_results,
     setup_directories,
@@ -33,6 +32,7 @@ from metalsurfer.models import (
     SaturationRunResult,
     SaturationStepResult,
     _saturation_step_eads_xyz_name,
+    saturation_molecule_label,
 )
 from metalsurfer.placement import (
     distribute_placement_budget,
@@ -329,26 +329,21 @@ def test_load_molecules_skip_saturation_file_unknown_schema_fails_open(workdir):
     assert status == "ok"
 
 
-def test_load_molecules_skip_unreadable_summary_reprocesses_all(workdir, caplog):
+def test_load_molecules_skip_unreadable_summary_raises(workdir):
     csv_path = workdir / "smiles.csv"
     csv_path.write_text("O,water\nCCO,ethanol\n")
     results_dir = workdir / "results_manual"
     results_dir.mkdir(exist_ok=True)
-    # Empty file triggers EmptyDataError (unlike null-byte text, which pandas can parse).
-    (results_dir / "saturation_summary.csv").write_text("")
+    # Invalid UTF-8 triggers UnicodeDecodeError -> OSError("Existing results CSV is unreadable ...").
+    (results_dir / "saturation_summary.csv").write_bytes(b"\xff\xfe\x00\x00")
 
-    with caplog.at_level(logging.WARNING):
-        molecules, smiles, status = load_molecules(
+    with pytest.raises(OSError, match="unreadable"):
+        load_molecules(
             str(csv_path),
             skip_existing=True,
             skip_saturation_file=True,
             surface_type="manual",
         )
-
-    assert molecules == ["water", "ethanol"]
-    assert smiles == ["O", "CCO"]
-    assert status == "ok"
-    assert "Skip list ignored for unreadable summary" in caplog.text
 
 
 def test_load_molecules_empty_input_with_skip_returns_empty_file(workdir):
@@ -436,7 +431,7 @@ def test_load_molecules_without_skip_flags_ignores_summary(workdir):
 
 
 @pytest.mark.parametrize("break_summary", ["truncated", "directory"])
-def test_load_molecules_broken_saturation_summary_warns(workdir, caplog, break_summary):
+def test_load_molecules_broken_saturation_summary_raises(workdir, break_summary):
     csv_path = workdir / "smiles.csv"
     csv_path.write_text("O,water\n")
     results_dir = workdir / "results_manual"
@@ -447,20 +442,13 @@ def test_load_molecules_broken_saturation_summary_warns(workdir, caplog, break_s
     else:
         summary.mkdir()
 
-    with caplog.at_level(logging.WARNING):
-        molecules, smiles, status = load_molecules(
+    with pytest.raises(OSError, match="unreadable"):
+        load_molecules(
             str(csv_path),
             skip_existing=False,
             skip_saturation_file=True,
             surface_type="manual",
         )
-
-    assert molecules == ["water"]
-    assert smiles == ["O"]
-    assert status == "ok"
-    assert any(
-        "Could not read existing" in record.getMessage() for record in caplog.records
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -791,14 +779,16 @@ def test_run_saturation_screening_h2_ni111_real_gpu(workdir):
         slab_relaxation_mode="none",
         skip_topology_check=True,
         skip_desorption_check=False,
-        stage1_steps=16,
-        stage2_steps=80,
+        relaxation_steps=96,
         saturation_max_steps=8,
     )
+    # FairChem Slab.from_bulk_get_specific_millers expands mp-23 (111) to a
+    # 96-atom 4x4x6 cell (~8.68 A perp spacing); (2, 2, 1) -> 384 atoms (~17.4 A)
+    # satisfies min_pbc_image_separation + adsorbate diameter without 864-atom bloat.
     slab = prepare_substrate(
         bulk_id="mp-23",
         miller_indices=(1, 1, 1),
-        supercell=(3, 3, 1),
+        supercell=(2, 2, 1),
         config=config,
         results_dir="results_test_saturation",
         material_type="slab",
@@ -1223,7 +1213,7 @@ def test_joint_bo_failure_summary_is_recorded(monkeypatch):
         bo_enabled=True,
     )
     assert out == []
-    assert summaries["water"] is failure
+    assert summaries["water"] == failure
 
 
 def test_resolve_saturation_activities_none_and_mismatch():
@@ -1833,13 +1823,12 @@ def test_run_saturation_screening_multi_mol_bo_real_gpu(workdir):
         # Short stages leave residual forces ~0.07–0.6 eV/Å on this smoke;
         # open the force gate so BO can still record a competitive step.
         max_force_convergence=0.7,
-        stage1_steps=20,
-        stage2_steps=60,
+        relaxation_steps=80,
     )
     slab = prepare_substrate(
         bulk_id="mp-23",
         miller_indices=(1, 1, 1),
-        supercell=(3, 3, 1),
+        supercell=(2, 2, 1),
         config=config,
         results_dir="results_test_multi_mol_bo_gpu",
         material_type="slab",
@@ -1956,7 +1945,7 @@ def test_save_multi_mol_saturation_results_writes_csv(workdir):
     output_dir = workdir / "results_multi_mol_io_test"
     summary_path = output_dir / "saturation_summary.csv"
     details_path = output_dir / "saturation_details.csv"
-    mol_label = _saturation_molecule_label(["water", "CO2"])
+    mol_label = saturation_molecule_label(["water", "CO2"])
     assert_paths_exist(
         output_dir,
         [
@@ -2031,7 +2020,7 @@ def test_save_multi_mol_saturation_results_writes_csv(workdir):
     summary_after = pd.read_csv(summary_path)
     labels = set(summary_after["molecules"].astype(str))
     assert mol_label in labels
-    assert _saturation_molecule_label(["ethanol", "methanol"]) in labels
+    assert saturation_molecule_label(["ethanol", "methanol"]) in labels
     assert len(summary_after) == 2
 
 
@@ -2095,7 +2084,7 @@ def test_save_saturation_results_persists_mixed_sequence(workdir):
         if col in summary.columns:
             labels.update(summary[col].dropna().astype(str))
     assert "water" in labels
-    assert _saturation_molecule_label(["ethanol", "methanol"]) in labels
+    assert saturation_molecule_label(["ethanol", "methanol"]) in labels
 
 
 # ---------------------------------------------------------------------------
@@ -2131,7 +2120,7 @@ def _slab_with_two_waters(*, separated: bool) -> tuple[Atoms, Atoms, Atoms]:
 
 def test_saturation_topology_guard_validates_separated_waters():
     slab, _first, combined = _slab_with_two_waters(separated=True)
-    config = AdsorptionConfig(connectivity_multiplier=1.3)
+    config = AdsorptionConfig(connectivity_multiplier=1.3, saturation_max_steps=2)
     ok, reason = _saturation_adsorbate_topology_ok(
         combined,
         base_slab_len=len(slab),
@@ -2147,7 +2136,7 @@ def test_saturation_topology_guard_is_connectivity_only():
     # Remove one H from the second adsorbate unit: still two fragments, but
     # per-fragment SMILES checks would reject this against ["O", "O"].
     mismatched_units = separated[:-1]
-    config = AdsorptionConfig(connectivity_multiplier=1.3)
+    config = AdsorptionConfig(connectivity_multiplier=1.3, saturation_max_steps=2)
     ok, reason = _saturation_adsorbate_topology_ok(
         mismatched_units,
         base_slab_len=len(slab),
@@ -2161,7 +2150,7 @@ def test_saturation_topology_guard_is_connectivity_only():
 
 def test_saturation_topology_guard_rejects_coupled_waters():
     slab, _first, combined = _slab_with_two_waters(separated=False)
-    config = AdsorptionConfig(connectivity_multiplier=1.3)
+    config = AdsorptionConfig(connectivity_multiplier=1.3, saturation_max_steps=2)
     ok, reason = _saturation_adsorbate_topology_ok(
         combined,
         base_slab_len=len(slab),
@@ -2176,7 +2165,7 @@ def test_saturation_topology_guard_rejects_coupled_waters():
 def test_filter_saturation_topology_results_keeps_lower_energy_intact():
     slab, slab_plus_one, separated = _slab_with_two_waters(separated=True)
     _, _, coupled = _slab_with_two_waters(separated=False)
-    config = AdsorptionConfig(connectivity_multiplier=1.3)
+    config = AdsorptionConfig(connectivity_multiplier=1.3, saturation_max_steps=2)
     bad = make_screening_result(
         molecule="water",
         placement_id=0,
@@ -2248,7 +2237,7 @@ def test_saturation_step2_selects_intact_not_rearranged(monkeypatch):
     bare, slab_plus_one, _ = _slab_with_two_waters(separated=True)
     _, _, coupled = _slab_with_two_waters(separated=False)
     _, _, separated = _slab_with_two_waters(separated=True)
-    config = AdsorptionConfig(connectivity_multiplier=1.3)
+    config = AdsorptionConfig(connectivity_multiplier=1.3, saturation_max_steps=2)
 
     call_count = [0]
 
@@ -2325,6 +2314,7 @@ def test_multi_mol_saturation_topology_guard_step2(monkeypatch):
         multi_molecule_saturation=True,
         connectivity_multiplier=1.3,
         num_placements=100,
+        saturation_max_steps=2,
     )
 
     step_idx = [0]
@@ -2450,7 +2440,7 @@ def test_saturation_topology_guard_all_filtered_stops(monkeypatch, caplog):
     slab = Substrate(make_slab(), material_type="slab")
     bare, slab_plus_one, _ = _slab_with_two_waters(separated=True)
     _, _, coupled = _slab_with_two_waters(separated=False)
-    config = AdsorptionConfig(connectivity_multiplier=1.3)
+    config = AdsorptionConfig(connectivity_multiplier=1.3, saturation_max_steps=2)
 
     call_count = [0]
 
@@ -2717,8 +2707,7 @@ def test_run_saturation_screening_n_tuplet_rejects_clashing_second_winner(
         skip_existing=False,
     )
 
-    assert out[0].steps == []
-    assert out[0].n_molecules_at_saturation == 0
+    assert out == []
 
 
 def test_run_saturation_screening_n_tuplet_single_molecule_path(monkeypatch, workdir):
@@ -2961,12 +2950,8 @@ def test_run_saturation_screening_n_tuplet_composite_failure_stops_run(
         skip_existing=False,
     )
 
-    # Composite failure ends the run like "no valid placements": nothing is
-    # recorded, and the returned multi-mol run carries zero steps.
-    assert len(out) == 1
-    assert out[0].steps == []
-    assert out[0].n_molecules_at_saturation == 0
-    assert len(out[0].final_slab_atoms) == len(slab)
+    # Step-1 composite failure returns no run so skip_existing=True can retry.
+    assert out == []
 
 
 def test_reference_smiles_units_multi_molecule_pending_additions():
@@ -3245,3 +3230,350 @@ def test_n_at_saturation_from_steps_matches_legacy_formula():
 
 def test_n_at_saturation_from_steps_empty():
     assert _n_at_saturation_from_steps([]) == 0
+
+
+def test_resolve_saturation_activities_validates_bounds_and_overflow():
+    for bad in (0.0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="finite and > 0"):
+            resolve_saturation_activities(["A"], (bad,))
+    with pytest.raises(ValueError, match="overflows float64"):
+        resolve_saturation_activities(
+            ["A"], (1.0,), omega_shifts=100.0, temperature=300.0
+        )
+    with pytest.raises(ValueError, match="underflows"):
+        resolve_saturation_activities(
+            ["A"], (1e-200,), omega_shifts=-20.0, temperature=300.0
+        )
+    # Combined log(a) + shift/kT stays finite even if exp(shift/kT) alone would overflow.
+    ok = resolve_saturation_activities(
+        ["A"], (1e-200,), omega_shifts=20.0, temperature=300.0
+    )
+    assert np.isfinite(ok["A"]) and ok["A"] > 0.0
+
+
+def test_saturation_partial_resume_resolves_activities_against_full_list(
+    workdir, monkeypatch
+):
+    """skip_existing=True resume must align saturation_activities with the pre-skip list."""
+    surface_type = "partial_resume_act"
+    results_dir = workdir / f"results_{surface_type}"
+    results_dir.mkdir(parents=True)
+    pd.DataFrame({"molecule": ["water"], "n_molecules_at_saturation": [1]}).to_csv(
+        results_dir / "saturation_summary.csv", index=False
+    )
+
+    slab = Substrate(make_slab(), material_type="slab")
+    ref = DummyReferenceEnergies(REF_WATER_CO2)
+    monkeypatch.setattr(
+        "metalsurfer.workflow.saturation._bootstrap_screening_run",
+        lambda s, *_a, **_k: _make_bootstrap_mock(ref=ref, slab=s),
+    )
+    monkeypatch.setattr(
+        "metalsurfer.workflow.saturation._compute_slab_energy",
+        lambda *_a, **_k: -10.0,
+    )
+    monkeypatch.setattr(
+        "metalsurfer.workflow.saturation.create_conformers_from_smiles",
+        lambda *_a, **_k: ([make_water()], [0.0]),
+    )
+    monkeypatch.setattr(
+        "metalsurfer.workflow.saturation.process_molecule",
+        _make_schedule_process({"CO2": [-0.05]}),
+    )
+
+    # CO2 has tiny activity 1e-10 → Ω > 0 → commits 0, proving CO2 got index 1's activity.
+    out = run_saturation_screening(
+        slab,
+        molecules=[("O", "water"), ("O=C=O", "CO2")],
+        config=_mock_saturation_config(
+            saturation_activities=(1.0, 1e-10),
+            saturation_max_steps=1,
+        ),
+        surface_type=surface_type,
+        skip_existing=True,
+    )
+    assert len(out) == 1
+    assert out[0].molecule == "CO2"
+    assert out[0].n_molecules_at_saturation == 0
+
+
+def test_multi_mol_bo_distributes_bo_budget_and_skips_missing_reference(monkeypatch):
+    """Multi-mol BO splits initial_random/batch_size by complexity and drops missing refs."""
+    from metalsurfer.models import ReferenceEnergies
+    from metalsurfer.reporting import ReferenceFailure
+
+    slab = Substrate(make_slab(), material_type="slab")
+    ref = ReferenceEnergies(
+        slab_energy=-100.0, molecule_energies={"water": -14.0, "CO2": -22.0}
+    )
+    seen_bo: dict[str, tuple[int | None, int | None]] = {}
+
+    def _fake_bo(_smi, mol, current_slab, *_a, config, **_kw):
+        seen_bo[mol] = (config.bo.initial_random, config.bo.batch_size)
+        return MoleculeScreenOutcome(
+            results=[
+                make_screening_result(
+                    molecule=mol,
+                    placement_id=0,
+                    energy_adsorption=0.5,
+                    atoms=current_slab.atoms.copy(),
+                    slab_size=len(current_slab.atoms),
+                    distance=2.5,
+                    placement_descriptor=make_placement_descriptor(placement_id=0),
+                )
+            ],
+            bo_memory=BOStepMemory(observed_X_rows=[{"x": 0.0}], observed_y=[0.5]),
+            transfer_info=BOTransferInfo(),
+        )
+
+    _patch_saturation_mocks(
+        monkeypatch,
+        molecules=["water", "CO2", "missing"],
+        smiles_list=["O", "O=C=O", "N"],
+        ref=ref,
+        process_molecule_bayesian=_fake_bo,
+        budget_fn=distribute_placement_budget,
+    )
+    monkeypatch.setattr(
+        "metalsurfer.workflow.saturation.create_conformers_from_smiles",
+        lambda smi, **_k: (
+            [make_water()] * (3 if smi == "O=C=O" else 1),
+            [0.0] * (3 if smi == "O=C=O" else 1),
+        ),
+    )
+
+    failures: dict = {}
+    out = run_saturation_screening(
+        slab,
+        molecules="unused.csv",
+        config=_mock_saturation_config(
+            multi_molecule_saturation=True,
+            saturation_max_steps=1,
+            bo=BOConfig(
+                initial_random=8,
+                batch_size=4,
+                total_batches=1,
+                transfer=BOTransferConfig(enabled=False),
+            ),
+        ),
+        surface_type="multi_bo_budget",
+        skip_existing=False,
+        failure_summary_out=failures,
+        bo_enabled=True,
+    )
+    assert len(out) == 1
+    assert "missing" not in seen_bo
+    assert isinstance(failures["missing"], ReferenceFailure)
+    # CO2 has 3x conformers vs water (1) → larger BO share, summing to total.
+    assert seen_bo["CO2"][0] > seen_bo["water"][0]
+    assert seen_bo["CO2"][0] + seen_bo["water"][0] == 8
+    assert seen_bo["CO2"][1] + seen_bo["water"][1] == 4
+
+
+def test_single_mol_saturation_debug_write_sites(workdir, monkeypatch):
+    """Single-mol saturation writes site debug overlays when debug_write_sites=True."""
+    slab = Substrate(make_slab(), material_type="slab")
+    _patch_saturation_mocks(
+        monkeypatch,
+        molecule="water",
+        smiles="O",
+        ref=DummyReferenceEnergies(constant_energy=REF_CONSTANT),
+        process_molecule=_make_schedule_process({"water": [0.5]}),
+    )
+    run_saturation_screening(
+        slab,
+        molecules="unused.csv",
+        config=_mock_saturation_config(
+            debug_write_sites=True,
+            saturation_max_steps=1,
+        ),
+        surface_type="single_debug_sites",
+        skip_existing=False,
+    )
+    xyz_dir = workdir / "results_single_debug_sites" / "xyz_structures"
+    assert (xyz_dir / "sites_final_step001.xyz").exists()
+    assert (xyz_dir / "sites_plugin_step001.xyz").exists()
+
+
+def test_resolve_step_workload_config_only_divides_autotuned_tuplet_fields(monkeypatch):
+    from metalsurfer.workflow import saturation as sat_mod
+
+    slab = make_slab()
+    monkeypatch.setattr(
+        sat_mod,
+        "resolve_saturation_step_workload_config",
+        lambda cfg, **_k: replace(
+            cfg,
+            num_placements=cfg.num_placements if cfg.num_placements is not None else 12,
+            bo=replace(
+                cfg.bo,
+                initial_random=(
+                    cfg.bo.initial_random if cfg.bo.initial_random is not None else 10
+                ),
+                batch_size=cfg.bo.batch_size if cfg.bo.batch_size is not None else 8,
+            ),
+        ),
+    )
+    # Explicit num_placements=10 and initial_random=6 stay intact; only None batch_size divides.
+    cfg = AdsorptionConfig(
+        num_placements=10,
+        saturation_molecules_per_step=2,
+        bo=BOConfig(initial_random=6, batch_size=None),
+    )
+    resolved = sat_mod._resolve_step_workload_config(
+        cfg,
+        bo_enabled=True,
+        ts_model=None,
+        conformers=[make_water()],
+        slab_atoms=slab,
+        slab_for_sites=slab,
+        smiles="O",
+        base_slab_for_frozen=slab,
+        symmetry_broken=False,
+        material_type="slab",
+    )
+    assert resolved.num_placements == 10
+    assert resolved.bo.initial_random == 6
+    assert resolved.bo.batch_size == 4
+
+
+def test_commit_bo_memory_state_modes_and_disabled():
+    from metalsurfer.workflow.saturation import _BoMemoryState, _commit_bo_memory_state
+
+    mem1 = BOStepMemory(observed_X_rows=[{"x": 1.0}], observed_y=[-1.0])
+    mem2 = BOStepMemory(observed_X_rows=[{"x": 2.0}], observed_y=[-2.0])
+
+    # Transfer disabled: no-op.
+    state_off = _BoMemoryState()
+    cfg_off = AdsorptionConfig(bo=BOConfig(transfer=BOTransferConfig(enabled=False)))
+    _commit_bo_memory_state(state_off, mem1, config=cfg_off)
+    assert state_off.prior_step_memories == []
+    assert state_off.prior_cumulative_memory is None
+
+    # cumulative_refit: merges cumulative memory, does NOT append to prior_step_memories.
+    state_cum = _BoMemoryState()
+    cfg_cum = AdsorptionConfig(
+        bo=BOConfig(transfer=BOTransferConfig(enabled=True, mode="cumulative_refit"))
+    )
+    _commit_bo_memory_state(state_cum, mem1, config=cfg_cum)
+    assert state_cum.prior_step_memories == []
+    assert state_cum.prior_cumulative_memory is not None
+    assert state_cum.prior_cumulative_memory.observed_y == [-1.0]
+
+    # weighted: retains None placeholder so step_ages advances across skipped steps.
+    state_w = _BoMemoryState()
+    cfg_w = AdsorptionConfig(
+        bo=BOConfig(
+            transfer=BOTransferConfig(
+                enabled=True, mode="weighted", prior_step_window=3
+            )
+        )
+    )
+    _commit_bo_memory_state(state_w, mem1, config=cfg_w)
+    _commit_bo_memory_state(state_w, None, config=cfg_w)
+    _commit_bo_memory_state(state_w, mem2, config=cfg_w)
+    assert state_w.prior_step_memories == [mem1, None, mem2]
+
+
+def test_multi_mol_bo_budget_respects_funded_cap_and_initializes_all_molecule_counts(
+    monkeypatch,
+):
+    """Omitted molecules must not inflate BO init/batch totals; molecule_counts covers all."""
+    from metalsurfer.models import ReferenceEnergies
+
+    slab = Substrate(make_slab(), material_type="slab")
+    ref = ReferenceEnergies(
+        slab_energy=-100.0,
+        molecule_energies={"A": -10.0, "B": -10.0, "C": -10.0},
+    )
+    seen_bo: dict[str, tuple[int | None, int | None]] = {}
+
+    def _fake_bo(_smi, mol, current_slab, *_a, config, **_kw):
+        seen_bo[mol] = (config.bo.initial_random, config.bo.batch_size)
+        return MoleculeScreenOutcome(
+            results=[
+                make_screening_result(
+                    molecule=mol,
+                    placement_id=0,
+                    energy_adsorption=0.5,
+                    atoms=current_slab.atoms.copy(),
+                    slab_size=len(current_slab.atoms),
+                    distance=2.5,
+                    placement_descriptor=make_placement_descriptor(placement_id=0),
+                )
+            ],
+            bo_memory=BOStepMemory(observed_X_rows=[{"x": 0.0}], observed_y=[0.5]),
+            transfer_info=BOTransferInfo(),
+        )
+
+    _patch_saturation_mocks(
+        monkeypatch,
+        molecules=["A", "B", "C", "missing"],
+        smiles_list=["O", "O=C=O", "C", "N"],
+        ref=ref,
+        process_molecule_bayesian=_fake_bo,
+        budget_fn=distribute_placement_budget,
+    )
+    out = run_saturation_screening(
+        slab,
+        molecules="unused.csv",
+        config=AdsorptionConfig(
+            multi_molecule_saturation=True,
+            num_placements=2,
+            saturation_max_steps=1,
+            saturation_discard_topology_rearrangements=False,
+            bo=BOConfig(
+                initial_random=6,
+                batch_size=4,
+                total_batches=1,
+                transfer=BOTransferConfig(enabled=False),
+            ),
+        ),
+        surface_type="multi_bo_cap",
+        skip_existing=False,
+        bo_enabled=True,
+    )
+    assert len(out) == 1
+    assert len(seen_bo) == 2
+    assert sum(v[0] for v in seen_bo.values() if v[0] is not None) == 6
+    assert sum(v[1] for v in seen_bo.values() if v[1] is not None) == 4
+    assert set(out[0].molecule_counts) == {"A", "B", "C", "missing"}
+
+
+def test_saturation_clears_earlier_failure_summary_on_later_success(monkeypatch):
+    """A molecule failing on step 1 then succeeding on step 2 clears its failure entry."""
+    slab = Substrate(make_slab(), material_type="slab")
+    ref = DummyReferenceEnergies(REF_A_B)
+    calls = {"A": 0, "B": 0}
+
+    def _fake_process(_smi, mol, current_slab, *_a, **_kw):
+        calls[mol] += 1
+        if mol == "A" and calls["A"] == 1:
+            return MoleculeScreenOutcome(
+                results=[],
+                failure_summary=ConformerFailure(reason="transient step-1 fail"),
+            )
+        e_ads = -1.0 if calls[mol] == 1 else 0.5
+        return _result_for_step(mol, current_slab, e_ads)
+
+    _patch_saturation_mocks(
+        monkeypatch,
+        molecules=["A", "B"],
+        smiles_list=["O", "O=C=O"],
+        ref=ref,
+        process_molecule=_fake_process,
+    )
+    failures: dict = {}
+    out = run_saturation_screening(
+        slab,
+        molecules="unused.csv",
+        config=_mock_saturation_config(
+            multi_molecule_saturation=True,
+            saturation_max_steps=2,
+        ),
+        surface_type="clear_failure_later",
+        skip_existing=False,
+        failure_summary_out=failures,
+    )
+    assert len(out) == 1
+    assert "A" not in failures

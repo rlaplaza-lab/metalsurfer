@@ -15,10 +15,9 @@ substrate ASE PBC mask exactly (metalsurfer does not rewrite mismatched
 flags or infer the type from vacuum gaps):
 
 ``slab`` → ``pbc=[True, True, False]``
-   Flat crystal surface (2D). For ``adaptive_grid`` / ``rolling_probe``,
-   ``side_policy`` (default ``positive``) picks the vacuum face;
-   ``negative`` / ``all`` / ``external`` (no face filter) are the other
-   options. Topology / Voronoi ignore the knob.
+   Flat or stepped crystal surface (2D). ``side_policy`` (default
+   ``positive``) picks the vacuum-richer face; ``negative`` / ``all`` /
+   ``external`` (no face filter on ``rolling_probe``) are the other options.
 
 ``nanoparticle`` → ``pbc=[False, False, False]``
    Finite cluster. Exterior sites only; ``side_policy`` is ignored.
@@ -81,13 +80,65 @@ Settings people mix up
 Where molecules sit
 -------------------
 
-Leave ``site_generator="auto"``: topology sites on slabs and nanoparticles,
-Voronoi sites in porous frameworks.
+Leave ``site_generator="auto"``: exact rolling-probe wall contacts on slabs and
+nanoparticles, and rolling-probe wall contacts composed with 3D Voronoi
+free-volume pore centres in porous frameworks (toggle pore centres with
+``site_include_voids``).
 
-Set ``site_generator="adaptive_grid"`` or ``"rolling_probe"`` only when you
-want near-atom sampling on stepped surfaces or MOF **pore walls**. Keep
-``auto`` (Voronoi) for MOF **pore centres**. Plugin knobs and demo defaults:
+Tune probe accessibility with ``site_probe_radius`` (default ``1.0`` Å),
+co-tangency shell merging with ``site_contact_tolerance`` (default ``0.12`` Å),
+and porous void clearance with ``site_void_min_clearance`` (default ``None``,
+auto-adapted to adsorbate size with a ``1.5`` Å standalone baseline).
+Explicit ``"rolling_probe"`` (walls only), ``"voronoi"`` (porous voids only),
+or ``"topology"`` (fast flat slab / hull mesh) are also available. Details:
 :doc:`architecture`.
+
+Tuning site enumeration and placement by substrate
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The defaults work out of the box across most substrates (flat/stepped/oxide
+slabs, 2D sheets, nanoparticles/nanotubes, and micro-/mesoporous frameworks)
+and adsorbates (monoatomics, heteronuclear linears like CO/NO/HCN with both
+poles sampled automatically, multi-binder/bidentates, and dissociative
+H₂/O₂/halogens). When you need to tune for a specific chemistry:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 74
+
+   * - Substrate / adsorbate
+     - Recommended knobs
+   * - Flat, stepped, or oxide slab
+     - Defaults (``site_generator="auto"``, ``side_policy="positive"``). Lower
+       ``site_probe_radius`` (e.g. ``0.7–0.8`` Å) to resolve tighter crevices
+       or sub-terrace pockets; raise ``site_contact_tolerance`` slightly to
+       merge distorted 4-fold hollows.
+   * - 2D monolayer (graphene, MoS₂)
+     - Use ``material_type="slab"`` with ``side_policy="all"`` to sample both
+       faces symmetrically (or ``"positive"`` for one face).
+   * - Nanoparticle, cluster, or nanotube
+     - Use ``material_type="nanoparticle"`` (``pbc=[False, False, False]``).
+       Exterior sites, dents, and open nanotube interiors are discovered
+       automatically by ``rolling_probe``.
+   * - Microporous zeolite / MOF
+     - Leave ``site_void_min_clearance=None`` so small guests (H₂, CO, CO₂)
+       auto-unlock tight ``1.0–1.4`` Å pores while bulky guests skip narrow
+       pockets. Set an explicit float to override verbatim, or
+       ``site_include_voids=False`` for pore walls only. For large mesopores
+       (diameter > 8 Å), raise ``binding_distance_threshold`` so central void
+       sites remain within interaction range.
+   * - Bulky, bidentate, or tagged adsorbate
+     - Multi-binder molecules cycle all heteroatom binders automatically; CO /
+       NO / HCN sample both poles automatically. Add SMILES atom-map tags
+       (``[C:1]#O``, ``[O:1]``) to restrict binder-down sampling to specific
+       atoms. Set ``flat_aromatic_parallel_fraction`` to an explicit float
+       (e.g. ``0.8``) to override adaptive parallel weighting directly.
+   * - Crowded / saturated surface
+     - Leave ``placement_x_range=None`` / ``placement_y_range=None`` so clash
+       descent auto-scales lateral travel to the molecule footprint; pass an
+       explicit ``(lo, hi)`` (e.g. ``(-0.2, 0.2)`` or ``(0.0, 0.0)``) to cap
+       or pin lateral motion verbatim. Adjust ``min_adsorbate_separation`` and
+       ``occupancy_footprint_scale`` to tune packing density.
 
 How a starting pose is accepted
 -------------------------------
@@ -110,18 +161,26 @@ Knobs worth changing:
   poses that begin farther from the surface than that.
 - **Van der Waals clashes.** ``reject_vdw_overlaps=True`` adds a second
   reject on tabulated van der Waals radii. ``vdw_overlap_scale`` (default
-  1.0) multiplies those radii; values above 1 leave a larger gap.
+  1.0) multiplies those radii; values above 1 leave a larger gap. Note that
+  combining ``reject_vdw_overlaps=True`` with ``strict_initial_placement=True``
+  requires raising ``max_closest_approach`` above typical metal–adsorbate vdW
+  sums (~3.3 Å) or lowering ``vdw_overlap_scale``.
 - **How the molecule touches.** ``strict_initial_placement=True`` requires
   the closest pair within ``max_closest_approach`` (3.0 Å) and at least
   ``min_contact_atoms`` atoms with
   ``d <= contact_covalent_scale * (r_i + r_j)`` (default scale 1.35).
   ``require_multiple_contact=True`` asks for two or more of those contacts
   at similar distances, which suits flat or chelating adsorbates.
-- **Drawn pose, unchanged.** ``placement_distance_recovery=False`` keeps or
-  drops the pose exactly as sampled.
+- **Lateral recovery bounds.** ``placement_x_range=None`` and
+  ``placement_y_range=None`` (default) auto-scale clash-descent bounds to the
+  adsorbate footprint; explicit ``(lo, hi)`` tuples act as hard caps.
+  ``placement_distance_recovery=False`` keeps or drops the pose exactly as
+  sampled.
 - **Which atoms face the surface.** Leave
-  ``adaptive_parallel_fraction=True`` so flat aromatics mix parallel poses
-  with binder-down poses. A SMILES atom-map tag (``[O:1]``) restricts the
+  ``flat_aromatic_parallel_fraction=None`` (default) so
+  ``adaptive_parallel_fraction=True`` chooses parallel vs binder-down ratios
+  from molecule chemistry; set an explicit float in ``[0, 1]`` to override
+  adaptive mode directly. A SMILES atom-map tag (``[O:1]``) restricts the
   binder-down atoms to the tagged set.
 
 Field details: :doc:`../api/config`.

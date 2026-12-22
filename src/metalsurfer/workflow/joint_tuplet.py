@@ -12,51 +12,70 @@ from __future__ import annotations
 
 import logging
 import math
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 import numpy as np
 from ase import Atoms
 
 from .._logging import log_context
-from .._messages import missing_reference_energy
-from ..config import AdsorptionConfig, require_resolved_bo_batch_fields
-from ..ml.features import extract_features
-from ..ml.schema import PlacementRecord
+from ..config import AdsorptionConfig
+from ..ml.features import extract_descriptor_features
 from ..models import (
     BOStepMemory,
     BOTransferInfo,
     PlacementDescriptor,
     ReferenceEnergies,
     ScreeningResult,
+    saturation_molecule_label,
 )
+from ..placement._material import material_aware_pbc
 from ..placement.generators import log_site_sample
 from ..placement.site_context import SiteContext, site_context_for_sampling
-from ..reporting import BOPlacementFailure, FailureSummary, PlacementFailure
+from ..reporting import (
+    BOValidationFailure,
+    FailureSummary,
+    PlacementFailure,
+    ValidationFailure,
+)
 from ..surface_prep import Substrate
 from .bayesian import (
+    _bo_failure_penalty,
     _BOAcquisitionState,
     _pack_bo_outputs,
+    _prepare_bo_pool_stage,
+    _prepare_bo_screening_context,
     _TransferRoundState,
-    bo_exploration_rng,
-    prepare_bo_pool,
     run_bo_acquisition_loop,
 )
 from .composite import (
+    _build_site_neighbor_table,
+    _ContactMotif,
+    _FragCache,
+    _fragment_of,
+    _FrameCache,
     _grow_packed_group,
+    _MotifHistory,
+    _neighbor_table_for_poses,
     _pose_site,
     _site_positions,
+    _SiteNeighborTable,
+    _SpeciesPairKey,
     assemble_joint_config_groups,
     assemble_quota_joint_configs,
     evaluate_composite_batch,
 )
 from .placement_fill import fill_materialized_placements, materialize_specs
 from .shared import (
+    PlacementFailureEvent,
     ScreeningPrepareRequest,
     _build_surface_reference_slab,
-    _prepare_bo_pool_stage,
+    _combine_slab_adsorbate,
+    _missing_molecule_reference,
     _prepare_molecule_screening,
+    _summarize_failure_events,
     adsorption_ranking_energy,
     joint_config_ranking_energy,
     require_num_placements,
@@ -89,6 +108,32 @@ class JointTupletScreenOutcome:
     bo_memory: BOStepMemory | None = None
     transfer_info: BOTransferInfo | None = None
     slots_by_molecule: dict[str, int] | None = None
+    per_molecule_failures: dict[str, FailureSummary] = field(default_factory=dict)
+
+
+@dataclass
+class _JointBOPackingState:
+    """Mutable cross-batch packing state for joint BO anchor expansion."""
+
+    count_phase: int = 0
+    seen_motifs: _MotifHistory = field(default_factory=dict)
+    frag_cache: _FragCache = field(default_factory=dict)
+    frame_cache: _FrameCache = field(default_factory=dict)
+
+
+def _slots_by_molecule(
+    compositions: Sequence[Mapping[str, int]],
+    budgets: Sequence[int],
+    active_molecules: Sequence[str],
+) -> dict[str, int]:
+    """Total pose slots allocated per species across funded compositions."""
+    slots: dict[str, int] = {mol: 0 for mol in active_molecules}
+    for quotas, n_share in zip(compositions, budgets, strict=True):
+        if n_share <= 0:
+            continue
+        for mol, count in quotas.items():
+            slots[mol] += int(count) * int(n_share)
+    return slots
 
 
 def joint_winning_molecule_label(group: Sequence[ScreeningResult]) -> str:
@@ -202,7 +247,20 @@ def commit_best_joint_config(
             pressure=pressure,
         )
 
-    best_group = list(sorted(valid_configs, key=_rank)[0])
+    def _group_key(
+        group: Sequence[ScreeningResult],
+    ) -> tuple[float, int, tuple[str, ...]]:
+        return (
+            _rank(group),
+            min((r.placement_id for r in group), default=0),
+            tuple(r.molecule for r in group),
+        )
+
+    best_key, raw_best = min(
+        ((_group_key(g), g) for g in valid_configs),
+        key=lambda item: item[0],
+    )
+    best_group = list(raw_best)
     pool_best = min(
         best_group,
         key=lambda r: (
@@ -216,7 +274,7 @@ def commit_best_joint_config(
             r.molecule,
         ),
     )
-    if _rank(best_group) >= 0:
+    if best_key[0] >= 0:
         return pool_best, [], best_group
     return pool_best, best_group, best_group
 
@@ -260,11 +318,13 @@ def _materialize_pose_pool(
     E_slab: float,
     E_mol: float,
     pool_size: int,
+    site_base: Atoms | None = None,
 ) -> list[ScreeningResult]:
+    site_ref = site_base if site_base is not None else base_slab
     fill = fill_materialized_placements(
         conformers=conformers,
         slab_for_sites=_build_surface_reference_slab(
-            slab.atoms, base_slab, material_type=slab.material_type
+            slab.atoms, site_ref, material_type=slab.material_type
         ),
         config=replace(config, num_placements=pool_size),
         smiles=smiles,
@@ -297,6 +357,20 @@ def _flatten_configs(
     return [row for group in configs for row in group]
 
 
+def _composite_failure_stage(reason: str) -> str:
+    """Map a stage-prefixed composite failure string to a BO penalty stage."""
+    if reason == "optimizer_none":
+        return "optimization"
+    return "energy_cap" if reason.startswith("energy_cap:") else "validation"
+
+
+def _summarize_composite_failures(failures: Sequence[str], *, label: str) -> None:
+    _summarize_failure_events(
+        [PlacementFailureEvent(0, _composite_failure_stage(f), f) for f in failures],
+        label=label,
+    )
+
+
 def _relax_groups(
     groups: Sequence[Sequence[ScreeningResult]],
     *,
@@ -309,7 +383,23 @@ def _relax_groups(
     topology_check: TopologyCheck | None,
     log_prefix: str,
     slots_by_molecule: dict[str, int] | None = None,
+    site_base: Atoms | None = None,
+    surface_type: str = "manual",
+    molecule_name: str | None = None,
+    per_molecule_failures: Mapping[str, FailureSummary] | None = None,
 ) -> JointTupletScreenOutcome:
+    mol_failures = dict(per_molecule_failures) if per_molecule_failures else {}
+    if not groups:
+        return JointTupletScreenOutcome(
+            valid_configs=[],
+            flat_results=[],
+            failure_summary=PlacementFailure(
+                n_placements_attempted=require_num_placements(config),
+                n_initial_placements=0,
+            ),
+            slots_by_molecule=slots_by_molecule,
+            per_molecule_failures=mol_failures,
+        )
     batch = evaluate_composite_batch(
         groups,
         slab_atoms=slab_atoms,
@@ -320,11 +410,28 @@ def _relax_groups(
         E_slab=E_slab,
         topology_check=topology_check,
         log_prefix=log_prefix,
+        site_base=site_base,
+        surface_type=surface_type,
+        molecule_name=molecule_name,
     )
+    _summarize_composite_failures(
+        batch.failures, label=f"{molecule_name or 'joint'} composite relaxation"
+    )
+    failure_summary: FailureSummary | None = None
+    if not batch.valid:
+        n_opt_failed = sum(1 for f in batch.failures if f == "optimizer_none")
+        failure_summary = ValidationFailure(
+            n_initial_placements=len(groups),
+            n_optimized=len(groups) - n_opt_failed,
+            n_optimization_failed=n_opt_failed,
+            validation_failures=dict(Counter(batch.failures)),
+        )
     return JointTupletScreenOutcome(
         valid_configs=batch.valid,
         flat_results=_flatten_configs(batch.valid),
+        failure_summary=failure_summary,
         slots_by_molecule=slots_by_molecule,
+        per_molecule_failures=mol_failures,
     )
 
 
@@ -345,10 +452,16 @@ def screen_joint_tuplet_homogeneous(
     site_context: SiteContext | None,
     topology_check: TopologyCheck | None = None,
     log_prefix: str = "",
+    site_base: Atoms | None = None,
+    surface_type: str = "manual",
 ) -> JointTupletScreenOutcome:
     """CPU placement + batched joint relaxation for one adsorbate species."""
     if ref_step.get_molecule_energy(molecule_name) is None:
-        raise ValueError(missing_reference_energy(molecule_name))
+        return JointTupletScreenOutcome(
+            valid_configs=[],
+            flat_results=[],
+            failure_summary=_missing_molecule_reference(molecule_name, config),
+        )
 
     return screen_joint_tuplet_multi(
         active_molecules=[molecule_name],
@@ -367,6 +480,8 @@ def screen_joint_tuplet_homogeneous(
         log_prefix=log_prefix,
         empty_pool_failure=True,
         assemble="exact",
+        site_base=site_base,
+        surface_type=surface_type,
     )
 
 
@@ -386,8 +501,10 @@ def screen_joint_tuplet_multi(
     symmetry_broken: bool = False,
     topology_check: TopologyCheck | None = None,
     log_prefix: str = "",
-    empty_pool_failure: bool = False,
+    empty_pool_failure: bool = True,
     assemble: Literal["quota", "exact"] = "quota",
+    site_base: Atoms | None = None,
+    surface_type: str = "manual",
 ) -> JointTupletScreenOutcome:
     """Joint screening over every species composition of size *n*.
 
@@ -400,9 +517,13 @@ def screen_joint_tuplet_multi(
 
     ``assemble="exact"`` uses :func:`assemble_joint_config_groups` (homogeneous
     path). Mixed campaigns keep the default ``"quota"`` assembler.
+
+    *base_slab* is the freeze / permanent-substrate reference. Optional
+    *site_base* sets the site/occupancy prefix; defaults to *base_slab*.
     """
+    site_ref = site_base if site_base is not None else base_slab
     slab_for_sites = _build_surface_reference_slab(
-        current_slab.atoms, base_slab, material_type=current_slab.material_type
+        current_slab.atoms, site_ref, material_type=current_slab.material_type
     )
     site_context = site_context_for_sampling(
         slab_for_sites,
@@ -419,18 +540,16 @@ def screen_joint_tuplet_multi(
     if not compositions:
         return JointTupletScreenOutcome(valid_configs=[], flat_results=[])
 
+    funding_order = _composition_funding_order(compositions, active_molecules)
     per_comp_budgets = _composition_budgets(
         compositions, active_molecules, int(n_configs)
     )
     oversample = float(config.placement_retry_oversample_max)
-    slots_by_mol: dict[str, int] = {mol: 0 for mol in active_molecules}
-    for quotas, n_share in zip(compositions, per_comp_budgets, strict=True):
-        if n_share <= 0:
-            continue
-        for mol, count in quotas.items():
-            slots_by_mol[mol] += int(count) * int(n_share)
+    slots_by_mol = _slots_by_molecule(compositions, per_comp_budgets, active_molecules)
 
     pools: dict[str, list[ScreeningResult]] = {}
+    missing_ref_failure: FailureSummary | None = None
+    per_molecule_failures: dict[str, FailureSummary] = {}
     for mol in active_molecules:
         slots = slots_by_mol[mol]
         if slots <= 0:
@@ -438,6 +557,9 @@ def screen_joint_tuplet_multi(
             continue
         E_mol = ref_step.get_molecule_energy(mol)
         if E_mol is None:
+            ref_fail = _missing_molecule_reference(mol, config)
+            missing_ref_failure = ref_fail
+            per_molecule_failures[mol] = ref_fail
             pools[mol] = []
             continue
         confs, conf_energies = conformer_cache[mol]
@@ -455,64 +577,129 @@ def screen_joint_tuplet_multi(
             E_slab=E_slab,
             E_mol=E_mol,
             pool_size=pool_size,
+            site_base=site_ref,
         )
+        if not pools[mol]:
+            per_molecule_failures[mol] = PlacementFailure(
+                n_placements_attempted=pool_size,
+                n_initial_placements=0,
+            )
 
     if empty_pool_failure and all(not pools.get(mol) for mol in active_molecules):
         return JointTupletScreenOutcome(
             valid_configs=[],
             flat_results=[],
-            failure_summary=PlacementFailure(
-                n_placements_attempted=n_configs,
-                n_initial_placements=0,
+            failure_summary=(
+                missing_ref_failure
+                if missing_ref_failure is not None
+                else PlacementFailure(
+                    n_placements_attempted=n_configs,
+                    n_initial_placements=0,
+                )
             ),
             slots_by_molecule=dict(slots_by_mol),
+            per_molecule_failures=per_molecule_failures,
         )
 
+    def _is_viable(quotas: Mapping[str, int]) -> bool:
+        return all(
+            len(pools.get(mol, ())) >= int(count)
+            for mol, count in quotas.items()
+            if int(count) > 0
+        )
+
+    unspent = sum(
+        per_comp_budgets[i]
+        for i in range(len(compositions))
+        if not _is_viable(compositions[i])
+    )
+    if unspent > 0:
+        viable_order = [i for i in funding_order if _is_viable(compositions[i])]
+        for i in range(len(compositions)):
+            if not _is_viable(compositions[i]):
+                per_comp_budgets[i] = 0
+        if viable_order:
+            for comp_i, add in zip(
+                viable_order,
+                _equal_split_budget(unspent, len(viable_order)),
+                strict=True,
+            ):
+                per_comp_budgets[comp_i] += add
+        slots_by_mol = _slots_by_molecule(
+            compositions, per_comp_budgets, active_molecules
+        )
+
+    all_pooled = [pose for pool in pools.values() for pose in pool]
+    site_ids = [int(pose.placement_descriptor.site_index) for pose in all_pooled]
+    positions, types = _catalog_site_geometry(site_context, site_ids)
+    neighbor_table = (
+        _neighbor_table_for_poses(
+            all_pooled,
+            current_slab.atoms,
+            current_slab.material_type,
+            positions,
+            types,
+        )
+        if all_pooled
+        else None
+    )
     if assemble == "exact":
         if len(active_molecules) != 1:
             raise ValueError(
                 'assemble="exact" requires exactly one active molecule, '
                 f"got {list(active_molecules)!r}"
             )
-        mol = active_molecules[0]
-        site_ids = [int(pose.placement_descriptor.site_index) for pose in pools[mol]]
-        positions, types = _catalog_site_geometry(site_context, site_ids)
         groups = assemble_joint_config_groups(
-            pools[mol],
+            pools[active_molecules[0]],
             n_per_config=n,
             n_configs=n_configs,
             slab_atoms=current_slab.atoms,
             config=config,
             material_type=current_slab.material_type,
-            n_substrate=len(base_slab),
+            n_substrate=len(site_ref),
             site_positions=positions,
             site_types=types,
+            neighbor_table=neighbor_table,
+            site_context=site_context,
         )
     else:
         groups = []
-        site_ids = [
-            int(pose.placement_descriptor.site_index)
-            for pool in pools.values()
-            for pose in pool
-        ]
-        positions, types = _catalog_site_geometry(site_context, site_ids)
-        for quotas, n_share in zip(compositions, per_comp_budgets, strict=True):
+        working_pools: dict[str, list[ScreeningResult]] = {
+            mol: list(pool) for mol, pool in pools.items()
+        }
+        for comp_i in funding_order:
+            quotas = compositions[comp_i]
+            n_share = per_comp_budgets[comp_i]
             if n_share <= 0:
                 continue
             active_quotas = {mol: int(c) for mol, c in quotas.items() if int(c) > 0}
-            groups.extend(
-                assemble_quota_joint_configs(
-                    pools,
-                    quotas=active_quotas,
-                    n_configs=n_share,
-                    slab_atoms=current_slab.atoms,
-                    config=config,
-                    material_type=current_slab.material_type,
-                    n_substrate=len(base_slab),
-                    site_positions=positions,
-                    site_types=types,
-                )
+            comp_groups = assemble_quota_joint_configs(
+                working_pools,
+                quotas=active_quotas,
+                n_configs=n_share,
+                slab_atoms=current_slab.atoms,
+                config=config,
+                material_type=current_slab.material_type,
+                n_substrate=len(site_ref),
+                site_positions=positions,
+                site_types=types,
+                neighbor_table=neighbor_table,
+                site_context=site_context,
             )
+            if comp_groups:
+                used_by_mol: dict[str, set[int]] = {mol: set() for mol in active_quotas}
+                for group in comp_groups:
+                    for row in group:
+                        if row.molecule in used_by_mol:
+                            used_by_mol[row.molecule].add(int(row.placement_id))
+                for mol, used_ids in used_by_mol.items():
+                    if used_ids:
+                        working_pools[mol] = [
+                            pose
+                            for pose in working_pools[mol]
+                            if int(pose.placement_id) not in used_ids
+                        ]
+            groups.extend(comp_groups)
     return _relax_groups(
         groups,
         slab_atoms=current_slab.atoms,
@@ -524,6 +711,10 @@ def screen_joint_tuplet_multi(
         topology_check=topology_check,
         log_prefix=log_prefix,
         slots_by_molecule=dict(slots_by_mol),
+        site_base=site_ref,
+        surface_type=surface_type,
+        molecule_name=saturation_molecule_label(active_molecules),
+        per_molecule_failures=per_molecule_failures,
     )
 
 
@@ -552,6 +743,30 @@ def _catalog_site_geometry(
     return positions, types
 
 
+def _resolve_catalog_neighbor_table(
+    site_context: SiteContext | None,
+    site_ids: Sequence[int | None],
+    slab: Substrate,
+) -> tuple[
+    dict[int, np.ndarray] | None,
+    dict[int, str] | None,
+    _SiteNeighborTable | None,
+]:
+    """Resolve full catalog geometry and precompute its neighbor table once."""
+    catalog, catalog_types = _catalog_site_geometry(site_context, site_ids)
+    catalog_table = (
+        _build_site_neighbor_table(
+            catalog,
+            np.asarray(slab.atoms.get_cell(), dtype=float),
+            material_aware_pbc(slab.material_type),
+            catalog_types,
+        )
+        if catalog is not None
+        else None
+    )
+    return catalog, catalog_types, catalog_table
+
+
 def _assemble_bo_joint_groups_from_specs(
     anchor_indices: Sequence[int],
     *,
@@ -572,48 +787,69 @@ def _assemble_bo_joint_groups_from_specs(
     n_substrate: int,
     blocked: set[int] | None = None,
     capacity: int | None = None,
+    catalog: dict[int, np.ndarray] | None = None,
+    catalog_types: dict[int, str] | None = None,
+    catalog_table: _SiteNeighborTable | None = None,
+    stubs: dict[int, ScreeningResult | None] | None = None,
+    packing_state: _JointBOPackingState | None = None,
 ) -> tuple[list[list[ScreeningResult]], list[set[int]]]:
     """Build one joint group per anchor.
 
     Partner choice matches :func:`assemble_joint_config_groups`. A hard clash
-    is not a candidate. Incomplete packs release their companions. *blocked*
-    pool indices are never chosen.
+    is not a candidate. Incomplete packs release their companions, and pending
+    anchors are preferred to keep their own slots rather than being stolen by
+    earlier anchors. *blocked* pool indices are never chosen.
     """
     slab_size = len(slab.atoms)
     groups: list[list[ScreeningResult]] = []
     pool_index_sets: list[set[int]] = []
     committed: set[int] = set(blocked or ())
-    count_phase = 0
-    catalog, catalog_types = _catalog_site_geometry(
-        site_context,
-        [
-            all_specs[valid_spec_indices[pos]].site_index
-            for pos in range(len(valid_spec_indices))
-        ],
-    )
-    stubs: dict[int, ScreeningResult | None] = {}
+    p_state = packing_state if packing_state is not None else _JointBOPackingState()
+    count_phase = int(p_state.count_phase)
+    if catalog is None and catalog_table is None and site_context is not None:
+        catalog, catalog_types, catalog_table = _resolve_catalog_neighbor_table(
+            site_context,
+            [
+                all_specs[valid_spec_indices[p]].site_index
+                for p in range(len(valid_spec_indices))
+            ],
+            slab,
+        )
+    stub_cache: dict[int, ScreeningResult | None] = stubs if stubs is not None else {}
 
     def _stub_from_pool(pool_pos: int) -> ScreeningResult | None:
-        fill = materialize_specs(
-            specs=[all_specs[valid_spec_indices[pool_pos]]],
-            n_target=1,
-            conformers=conformers,
-            slab_atoms=slab.atoms,
-            calculator=calculator,
-            config=config,
-            smiles=smiles,
-            site_context=site_context,
-            material_type=slab.material_type,
-            slab_for_sites=slab_for_sites,
-            materialization_cache=materialization_cache,
-            capacity=capacity,
-        )
-        if not fill.combined:
-            return None
+        spec = all_specs[valid_spec_indices[pool_pos]]
+        cached = materialization_cache.get(int(spec.placement_index))
+        if cached is not None:
+            adsorbate, descriptor = cached
+            combined = _combine_slab_adsorbate(slab.atoms, adsorbate, calculator)
+            pid = descriptor.placement_index
+        else:
+            fill = materialize_specs(
+                specs=[spec],
+                n_target=1,
+                conformers=conformers,
+                slab_atoms=slab.atoms,
+                calculator=calculator,
+                config=config,
+                smiles=smiles,
+                site_context=site_context,
+                material_type=slab.material_type,
+                slab_for_sites=slab_for_sites,
+                materialization_cache=materialization_cache,
+                capacity=capacity,
+            )
+            if not fill.combined:
+                return None
+            combined, pid, descriptor = (
+                fill.combined[0],
+                fill.placement_ids[0],
+                fill.descriptors[0],
+            )
         return _unrelaxed_pose_stub(
-            combined=fill.combined[0],
-            placement_id=fill.placement_ids[0],
-            descriptor=fill.descriptors[0],
+            combined=combined,
+            placement_id=pid,
+            descriptor=descriptor,
             molecule_name=molecule_name,
             E_slab=E_slab,
             E_mol=E_mol,
@@ -623,71 +859,104 @@ def _assemble_bo_joint_groups_from_specs(
     def _site_at(pos: int) -> int | None:
         if catalog is not None:
             return all_specs[valid_spec_indices[pos]].site_index
-        stub = stubs.get(pos)
+        stub = stub_cache.get(pos)
         if stub is None:
             return None
         return _pose_site(stub)
 
     def _pose_at(pos: int) -> ScreeningResult | None:
-        if pos not in stubs:
-            stubs[pos] = _stub_from_pool(pos)
-        return stubs[pos]
+        if pos not in stub_cache:
+            stub_cache[pos] = _stub_from_pool(pos)
+        return stub_cache[pos]
 
     n_pool = len(valid_spec_indices)
     if catalog is None:
         for pos in range(n_pool):
-            stubs[pos] = _stub_from_pool(pos)
+            if pos not in stub_cache:
+                stub_cache[pos] = _stub_from_pool(pos)
 
+    frag_cache = p_state.frag_cache
+    frame_cache = p_state.frame_cache
+    seen_motifs = p_state.seen_motifs
+
+    def _peek_ads(pos: int) -> tuple[Atoms, PlacementDescriptor] | None:
+        spec = all_specs[valid_spec_indices[pos]]
+        cached = materialization_cache.get(int(spec.placement_index))
+        if cached is not None:
+            return cached
+        stub = stub_cache.get(pos)
+        if stub is not None:
+            return _fragment_of(stub, frag_cache), stub.placement_descriptor
+        return None
+
+    pending_anchors: set[int] = set(anchor_indices)
     for anchor_pos in anchor_indices:
+        pending_anchors.discard(anchor_pos)
         if anchor_pos in committed:
             continue
-        if anchor_pos not in stubs:
-            stubs[anchor_pos] = _stub_from_pool(anchor_pos)
-        anchor = stubs[anchor_pos]
+        anchor = _pose_at(anchor_pos)
         if anchor is None:
             continue
         group: list[ScreeningResult] = [anchor]
         tentative: set[int] = {anchor_pos}
-        candidates = [
-            p for p in range(n_pool) if p not in committed and p not in tentative
+        non_anchor_cands = [
+            p
+            for p in range(n_pool)
+            if p not in committed and p not in tentative and p not in pending_anchors
         ]
-        if catalog is None:
-            positions = _site_positions(
-                [
-                    stub
-                    for pos in (anchor_pos, *candidates)
-                    if (stub := stubs[pos]) is not None
-                ]
+        fallback_cands = [
+            p
+            for p in range(n_pool)
+            if p not in committed and p not in tentative and p in pending_anchors
+        ]
+        next_phase = count_phase
+        pending_motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] = []
+        for cand_slice in (non_anchor_cands, fallback_cands):
+            if len(group) >= n_per_config or not cand_slice:
+                break
+            positions = (
+                catalog
+                if catalog is not None
+                else _site_positions(
+                    [
+                        stub
+                        for pos in (*tentative, *cand_slice)
+                        if (stub := _pose_at(pos)) is not None
+                    ]
+                )
             )
-        else:
-            positions = catalog
-
-        def _positions_at(
-            _current: Sequence[ScreeningResult],
-            _chosen: Sequence[int],
-            sites: Mapping[int, np.ndarray] = positions,
-        ) -> Mapping[int, np.ndarray]:
-            return sites
-
-        group, chosen, count_phase = _grow_packed_group(
-            group,
-            candidates,
-            pose_at=_pose_at,
-            site_at=_site_at,
-            positions_at=_positions_at,
-            slab_atoms=slab.atoms,
-            config=config,
-            material_type=slab.material_type,
-            n_substrate=n_substrate,
-            count_phase=count_phase,
-            n_target=n_per_config,
-            site_types=catalog_types,
-        )
-        tentative.update(chosen)
+            group, chosen, next_phase = _grow_packed_group(
+                group,
+                cand_slice,
+                pose_at=_pose_at,
+                site_at=_site_at,
+                slab_atoms=slab.atoms,
+                config=config,
+                material_type=slab.material_type,
+                n_substrate=n_substrate,
+                count_phase=count_phase,
+                n_target=n_per_config,
+                positions=positions,
+                site_types=catalog_types,
+                neighbor_table=catalog_table,
+                site_context=site_context,
+                frag_cache=frag_cache,
+                peek_adsorbate=_peek_ads,
+                mol_at=lambda _pos: molecule_name,
+                frame_cache=frame_cache,
+                seen_motifs=seen_motifs,
+                commit_motifs=False,
+                out_motifs=pending_motifs,
+            )
+            tentative.update(chosen)
         if len(group) == n_per_config:
+            for pair_key, motif in pending_motifs:
+                seen_motifs.setdefault(pair_key, []).append(motif)
+            count_phase = next_phase
             groups.append(group)
             pool_index_sets.append(set(tentative))
             committed.update(tentative)
+    p_state.count_phase = count_phase
     return groups, pool_index_sets
 
 
@@ -702,6 +971,7 @@ def process_joint_tuplet_bayesian(
     config: AdsorptionConfig,
     surface_type: str = "manual",
     base_slab_for_frozen: Atoms | None = None,
+    base_slab_for_sites: Atoms | None = None,
     slab_energy_override: float | None = None,
     symmetry_broken: bool = False,
     bo_step_memory_in: BOStepMemory | None = None,
@@ -726,7 +996,7 @@ def process_joint_tuplet_bayesian(
         temperature = config.saturation_temperature
         pressure = config.saturation_pressure
 
-        ctx, early_failure, _ = _prepare_molecule_screening(
+        ctx, stage, _, early_failure = _prepare_bo_screening_context(
             ScreeningPrepareRequest(
                 smiles=smiles,
                 molecule_name=molecule_name,
@@ -736,6 +1006,7 @@ def process_joint_tuplet_bayesian(
                 ts_model=ts_model,
                 config=config,
                 base_slab_for_frozen=base_slab_for_frozen,
+                base_slab_for_sites=base_slab_for_sites,
                 slab_energy_override=slab_energy_override,
                 symmetry_broken=symmetry_broken,
                 bo_enabled=True,
@@ -745,9 +1016,12 @@ def process_joint_tuplet_bayesian(
                 site_context=site_context,
                 surface_type=surface_type,
                 debug_sites_step=debug_sites_step,
-            )
+            ),
+            bo_context_label="joint BO",
+            prepare_fn=_prepare_molecule_screening,
+            pool_stage_fn=_prepare_bo_pool_stage,
         )
-        if ctx is None:
+        if ctx is None or stage is None or stage.pool is None:
             assert early_failure is not None
             return JointTupletScreenOutcome(
                 [],
@@ -756,66 +1030,42 @@ def process_joint_tuplet_bayesian(
                 transfer_info=BOTransferInfo(),
             )
 
-        slab = ctx.slab
-        slab_for_sites = ctx.slab_for_sites
-        effective_base_slab_for_frozen = ctx.effective_base_slab_for_frozen
-        conformers = ctx.conformers
-        conformer_energies = ctx.conformer_energies
-        site_context = ctx.site_context
-        config = ctx.config
-        E_slab = ctx.E_slab
-        E_mol = ctx.E_mol
-
-        require_resolved_bo_batch_fields(config, context="joint BO")
-
-        stage = _prepare_bo_pool_stage(
-            conformers=conformers,
-            slab=slab,
-            slab_for_sites=slab_for_sites,
-            config=config,
-            smiles=smiles,
-            molecule_name=molecule_name,
-            surface_type=surface_type,
-            site_context=site_context,
-            conformer_energies=conformer_energies,
-            pool_prep_fn=prepare_bo_pool,
-        )
-        if stage.pool is None:
-            return JointTupletScreenOutcome(
-                [],
-                [],
-                failure_summary=BOPlacementFailure(
-                    n_candidate_specs=stage.n_candidate_specs,
-                    n_valid_pool=0,
-                ),
-                transfer_info=BOTransferInfo(),
-            )
-        max_enumerated_specs = stage.max_enumerated_specs
-        grid_info = stage.grid_info
         pool = stage.pool
-        all_specs = pool.all_specs
-        candidate_features = pool.candidate_features
-        valid_spec_indices = pool.valid_spec_indices
-        scaled_candidate_features = pool.scaled_candidate_features
-        materialization_cache = pool.materialization_cache
-        sigma_scale = pool.sigma_scale
+        config = ctx.config
+        slab = ctx.slab
         logger.info(
             "Joint BO: %d/%d candidate specs",
-            len(all_specs),
-            max_enumerated_specs,
+            len(pool.all_specs),
+            stage.max_enumerated_specs,
         )
-        if grid_info is not None:
-            log_site_sample(grid_info, len(all_specs), specs=all_specs)
+        if stage.grid_info is not None:
+            log_site_sample(stage.grid_info, len(pool.all_specs), specs=pool.all_specs)
 
         valid_configs: list[list[ScreeningResult]] = []
-        rng = bo_exploration_rng(config.seed, len(slab.atoms), molecule=molecule_name)
+        all_batch_failures: list[str] = []
         transfer_state = _TransferRoundState()
         acq_state = _BOAcquisitionState()
-        base_slab = (
-            effective_base_slab_for_frozen
-            if effective_base_slab_for_frozen is not None
+        freeze_ref = (
+            ctx.effective_base_slab_for_frozen
+            if ctx.effective_base_slab_for_frozen is not None
             else slab.atoms
         )
+        site_ref = (
+            base_slab_for_sites if base_slab_for_sites is not None else freeze_ref
+        )
+        activity = require_saturation_activity(molecule_name, activity_by_molecule)
+
+        # Hoist catalog neighbor table and materialized stubs across BO batches.
+        catalog, catalog_types, catalog_table = _resolve_catalog_neighbor_table(
+            ctx.site_context,
+            [
+                pool.all_specs[pool.valid_spec_indices[pos]].site_index
+                for pos in range(len(pool.valid_spec_indices))
+            ],
+            slab,
+        )
+        stubs_cache: dict[int, ScreeningResult | None] = {}
+        packing_state = _JointBOPackingState()
 
         def _record_group(group: Sequence[ScreeningResult]) -> None:
             label = joint_config_ranking_energy(
@@ -825,18 +1075,10 @@ def process_joint_tuplet_bayesian(
                 pressure=pressure,
             ) / len(group)
             for row in group:
-                features = extract_features(
-                    PlacementRecord.from_descriptor(
-                        row.placement_descriptor,
-                        molecule=molecule_name,
-                        smiles=smiles,
-                        surface_id=surface_type,
-                        config=config,
-                        material_type=slab.material_type,
-                    )
-                )
+                features = extract_descriptor_features(row.placement_descriptor)
                 acq_state.observed_X_rows.append(features)
                 acq_state.observed_y.append(label)
+                acq_state.observed_is_penalty.append(False)
                 if label < acq_state.best_energy:
                     acq_state.best_energy = label
                     acq_state.best_X_row = dict(features)
@@ -848,63 +1090,107 @@ def process_joint_tuplet_bayesian(
                 return
             groups, pool_sets = _assemble_bo_joint_groups_from_specs(
                 fresh,
-                all_specs=all_specs,
-                valid_spec_indices=valid_spec_indices,
-                materialization_cache=materialization_cache,
-                conformers=conformers,
+                all_specs=pool.all_specs,
+                valid_spec_indices=pool.valid_spec_indices,
+                materialization_cache=pool.materialization_cache,
+                conformers=ctx.conformers,
                 slab=slab,
                 calculator=calculator,
                 config=config,
                 smiles=smiles,
                 molecule_name=molecule_name,
-                site_context=site_context,
-                slab_for_sites=slab_for_sites,
-                E_slab=E_slab,
-                E_mol=E_mol,
+                site_context=ctx.site_context,
+                slab_for_sites=ctx.slab_for_sites,
+                E_slab=ctx.E_slab,
+                E_mol=ctx.E_mol,
                 n_per_config=n,
-                n_substrate=len(base_slab),
+                n_substrate=len(site_ref),
                 blocked=acq_state.evaluated,
-                capacity=max_enumerated_specs,
+                capacity=stage.max_enumerated_specs,
+                catalog=catalog,
+                catalog_types=catalog_types,
+                catalog_table=catalog_table,
+                stubs=stubs_cache,
+                packing_state=packing_state,
             )
             acq_state.evaluated.update(fresh)
             for pool_set in pool_sets:
                 acq_state.evaluated.update(pool_set)
-            acq_state.total_evaluated += len(fresh)
+            acq_state.total_evaluated += len(groups)
             if not groups:
                 return
-            for group in evaluate_composite_batch(
+            batch = evaluate_composite_batch(
                 groups,
                 slab_atoms=slab.atoms,
-                base_slab=base_slab,
+                base_slab=freeze_ref,
                 ts_model=ts_model,
                 config=config,
                 material_type=slab.material_type,
-                E_slab=E_slab,
+                E_slab=ctx.E_slab,
                 topology_check=topology_check,
                 log_prefix="Joint BO | ",
-            ).valid:
+                site_base=site_ref,
+                surface_type=surface_type,
+                molecule_name=molecule_name,
+            )
+            all_batch_failures.extend(batch.failures)
+            for group in batch.valid:
                 valid_configs.append(group)
                 _record_group(group)
+            if config.bo.include_failure_negatives:
+                for failed_group, reason in batch.failed_groups:
+                    raw_penalty = _bo_failure_penalty(
+                        config, _composite_failure_stage(reason), reason
+                    )
+                    penalty = adsorption_ranking_energy(
+                        raw_penalty, activity, temperature, pressure
+                    )
+                    for row in failed_group:
+                        acq_state.observed_X_rows.append(
+                            extract_descriptor_features(row.placement_descriptor)
+                        )
+                        acq_state.observed_y.append(penalty)
+                        acq_state.observed_is_penalty.append(True)
+                    acq_state.n_independent_trials += 1
 
         run_bo_acquisition_loop(
             config=config,
-            candidate_features=candidate_features,
-            scaled_candidate_features=scaled_candidate_features,
-            n_pool=len(valid_spec_indices),
+            candidate_features=pool.candidate_features,
+            scaled_candidate_features=pool.scaled_candidate_features,
+            n_pool=len(pool.valid_spec_indices),
             molecule_name=molecule_name,
             slab_atoms=slab.atoms,
             bo_step_memory_in=bo_step_memory_in,
             transfer_state=transfer_state,
             state=acq_state,
             evaluate_batch=_eval_anchor_batch,
-            sigma_scale=sigma_scale,
-            rng=rng,
+            sigma_scale=pool.sigma_scale,
         )
 
-        bo_memory, transfer_info = _pack_bo_outputs(acq_state, transfer_state)
+        _summarize_composite_failures(
+            all_batch_failures, label=f"{molecule_name} joint BO evaluation"
+        )
+        failure_summary: FailureSummary | None = (
+            BOValidationFailure(
+                n_candidate_specs=len(pool.all_specs),
+                n_valid_pool=len(pool.valid_spec_indices),
+                n_evaluated=acq_state.total_evaluated,
+                n_valid_results=0,
+            )
+            if not valid_configs
+            else None
+        )
+        bo_memory, transfer_info = _pack_bo_outputs(
+            acq_state,
+            transfer_state,
+            label_kind="omega_per_mol",
+            molecule=molecule_name,
+            smiles=smiles,
+        )
         return JointTupletScreenOutcome(
             valid_configs=valid_configs,
             flat_results=_flatten_configs(valid_configs),
+            failure_summary=failure_summary,
             bo_memory=bo_memory,
             transfer_info=transfer_info,
         )

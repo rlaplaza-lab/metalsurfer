@@ -3,11 +3,13 @@
 import dataclasses
 import threading
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from ase import Atoms
 
 from ...models import PlacementPose
+from .. import geometry as geom
 from ..site_types import Site
 
 
@@ -26,9 +28,7 @@ class _PlacementContext:
     site: Site | None
     mat_type: str
     surface_ref: float
-    is_local_ref: bool
     source: str
-    canonical_pos: np.ndarray
     use_sites: bool
     rotated_pos: np.ndarray
     normal: np.ndarray
@@ -60,6 +60,24 @@ def pose_cache_positions(
     return np.asarray(slab.get_positions(), dtype=float)
 
 
+def canonical_frame_for_conformer(
+    adsorbate: Atoms,
+    conformer_index: int,
+    pose_cache: "_PoseBatchCache | None",
+) -> tuple[np.ndarray, str]:
+    """Return ``(canonical_pos, shape)`` from *pose_cache* or compute once."""
+    if pose_cache is not None:
+        cached = pose_cache.frames.get(int(conformer_index))
+        if cached is not None:
+            return cached
+    canonical = geom.compute_canonical_molecular_frame(
+        adsorbate.get_positions(),
+        symbols=adsorbate.get_chemical_symbols(),
+    )
+    shape, _, _ = geom._classify_molecule_shape(canonical)
+    return canonical, shape
+
+
 @dataclass
 class _PoseBatchCache:
     """Per-batch invariants shared across placements on the same substrate."""
@@ -68,10 +86,14 @@ class _PoseBatchCache:
     n_hat: np.ndarray | None = None
     positions: np.ndarray | None = None
     frames: dict[int, tuple[np.ndarray, str]] = dataclasses.field(default_factory=dict)
-    height_intervals: dict[tuple, "_HeightInterval"] = dataclasses.field(
+    inplane_radii: dict[tuple[int, float], float] = dataclasses.field(
         default_factory=dict
     )
-    height_lock: threading.Lock = dataclasses.field(
+    height_intervals: dict[tuple, "_HeightInterval | None"] = dataclasses.field(
+        default_factory=dict
+    )
+    dissociative_pairs: dict[str, list[Any]] = dataclasses.field(default_factory=dict)
+    lock: threading.Lock = dataclasses.field(
         default_factory=threading.Lock, repr=False, compare=False
     )
 
@@ -83,4 +105,4 @@ class _HeightInterval:
     com_lo: float
     com_nominal: float
     com_hi: float
-    contact_atoms_ok: bool
+    contact_fail_reason: str | None = None

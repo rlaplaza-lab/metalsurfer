@@ -22,10 +22,9 @@ from .models import (
     MultiMolSaturationRunResult,
     SaturationCampaignResult,
     SaturationRunResult,
-    ScreeningResult,
 )
 from .reporting import FailureSummary
-from .result_paths import ADSORPTION_ENERGIES_DETAILED_CSV, results_dir_for
+from .result_paths import ADSORPTION_ENERGIES_DETAILED_CSV, SATURATION_SUMMARY_CSV
 from .surface_prep import Substrate, prepare_substrate
 from .workflow import (
     process_molecule,
@@ -35,29 +34,10 @@ from .workflow import (
 from .workflow.shared import (
     _bootstrap_screening_run,
     _normalize_molecules_input,
-    warn_empty_molecule_worklist,
+    empty_worklist_early_exit,
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _summarize_molecule(
-    molecule_name: str,
-    results: list[ScreeningResult],
-) -> MoleculeCampaignSummary:
-    if not results:
-        return MoleculeCampaignSummary(
-            molecule=molecule_name,
-            n_valid_placements=0,
-            best_adsorption_energy=None,
-        )
-    best = min(results, key=lambda r: r.energy_adsorption)
-    return MoleculeCampaignSummary(
-        molecule=molecule_name,
-        n_valid_placements=len(results),
-        best_adsorption_energy=best.energy_adsorption,
-    )
-
 
 CampaignState = dict[str, Any]
 
@@ -106,9 +86,10 @@ def _write_campaign_run_settings(
     if n_configurations is not None:
         run_info["n_configurations"] = n_configurations
     if smiles_file is not None:
-        assert (
-            total_configs is not None and t_ref_s is not None and t_total_s is not None
-        )
+        if total_configs is None or t_ref_s is None or t_total_s is None:
+            raise ValueError(
+                "total_configs, t_ref_s, and t_total_s are required when smiles_file is set"
+            )
         run_info.update(
             _timing_extra_fields(
                 smiles_file=smiles_file,
@@ -121,16 +102,84 @@ def _write_campaign_run_settings(
     write_run_settings(surface_type, config, mode=mode, **run_info)
 
 
+def _needs_output_directories(
+    config: AdsorptionConfig, *, save_results: bool, write_settings: bool
+) -> bool:
+    return bool(
+        save_results
+        or write_settings
+        or config.debug_write_sites
+        or config.debug_write_initial_placements
+    )
+
+
 def _run_campaign_lifecycle(
     *,
     surface_type: str,
     config: AdsorptionConfig,
+    save_results: bool = True,
+    write_settings: bool = True,
     run: Callable[[], CampaignState],
     build_result: Callable[[CampaignState], Any],
 ) -> Any:
     """Drive setup, execution, and result construction for a campaign."""
-    setup_directories([surface_type], write_vasp_inputs=config.write_vasp_inputs)
+    if _needs_output_directories(
+        config, save_results=save_results, write_settings=write_settings
+    ):
+        setup_directories(
+            [surface_type],
+            write_vasp_inputs=bool(save_results and config.write_vasp_inputs),
+        )
     return build_result(run())
+
+
+def _empty_campaign_result(
+    *,
+    is_saturation: bool,
+    mode: Literal["bo", "non_bo"],
+    surface_type: str,
+) -> BindingCampaignResult | SaturationCampaignResult:
+    if is_saturation:
+        return SaturationCampaignResult(mode=mode, surface_type=surface_type, runs=[])
+    return BindingCampaignResult(
+        mode=mode,
+        surface_type=surface_type,
+        run_results=[],
+        molecule_summaries=[],
+        total_configurations=0,
+        n_molecules=0,
+        t_ref_s=0.0,
+        t_total_s=0.0,
+    )
+
+
+def _preflight_empty_worklist(
+    molecules: list[tuple[str, str]] | str,
+    *,
+    is_saturation: bool,
+    surface_type: str,
+    multi_molecule_saturation: bool,
+    skip_existing: bool = True,
+) -> bool:
+    """Return True (after logging) when the worklist has no molecules left to run."""
+    remaining, load_status, _ = _normalize_molecules_input(
+        molecules,
+        skip_existing=skip_existing,
+        surface_type=surface_type,
+        skip_saturation_file=(is_saturation and skip_existing),
+        multi_molecule_saturation=multi_molecule_saturation,
+        warn_skipped=False,
+    )
+    return empty_worklist_early_exit(
+        remaining,
+        load_status,
+        surface_type=surface_type,
+        listed_csv_name=(
+            SATURATION_SUMMARY_CSV
+            if is_saturation
+            else ADSORPTION_ENERGIES_DETAILED_CSV
+        ),
+    )
 
 
 def _run_binding_campaign(
@@ -153,21 +202,17 @@ def _run_binding_campaign(
         skip_existing=skip_existing,
         surface_type=surface_type,
     )
-    if not molecule_pairs:
-        listed_csv = (
-            results_dir_for(surface_type) / ADSORPTION_ENERGIES_DETAILED_CSV
-        ).as_posix()
-        warn_empty_molecule_worklist(load_status, listed_csv=listed_csv)
-        return BindingCampaignResult(
-            mode=mode,
-            surface_type=surface_type,
-            run_results=[],
-            molecule_summaries=[],
-            total_configurations=0,
-            n_molecules=0,
-            t_ref_s=0.0,
-            t_total_s=0.0,
-            failure_summaries={},
+    if empty_worklist_early_exit(
+        molecule_pairs,
+        load_status,
+        surface_type=surface_type,
+        listed_csv_name=ADSORPTION_ENERGIES_DETAILED_CSV,
+    ):
+        return cast(
+            BindingCampaignResult,
+            _empty_campaign_result(
+                is_saturation=False, mode=mode, surface_type=surface_type
+            ),
         )
 
     if process_kwargs is None:
@@ -179,8 +224,9 @@ def _run_binding_campaign(
         slab = bootstrap.slab
         run_results = []
         summaries = []
-        failure_summaries: dict[str, FailureSummary] = {}
+        failure_summary: dict[str, FailureSummary] = {}
         for smiles, molecule_name in molecule_pairs:
+            call_kwargs = {"reference_smiles": smiles, **process_kwargs}
             outcome = process_fn(
                 smiles,
                 molecule_name,
@@ -190,13 +236,14 @@ def _run_binding_campaign(
                 ts_model=bootstrap.ts_model,
                 config=config,
                 surface_type=surface_type,
-                reference_smiles=smiles,
-                **process_kwargs,
+                **call_kwargs,
             )
             results = outcome.results
             if outcome.failure_summary:
-                failure_summaries[molecule_name] = outcome.failure_summary
-            summaries.append(_summarize_molecule(molecule_name, results))
+                failure_summary[molecule_name] = outcome.failure_summary
+            summaries.append(
+                MoleculeCampaignSummary.from_results(molecule_name, results)
+            )
             if not results:
                 continue
             if save_results:
@@ -214,7 +261,7 @@ def _run_binding_campaign(
             "slab": slab,
             "run_results": run_results,
             "summaries": summaries,
-            "failure_summaries": failure_summaries,
+            "failure_summary": failure_summary,
             "n_molecules": len(molecule_pairs),
             "t_ref_s": bootstrap.t_ref_s,
         }
@@ -242,7 +289,7 @@ def _run_binding_campaign(
                 config,
                 campaign="multi_molecule_binding",
                 mode=mode,
-                molecule_names=[rr.molecule for rr in run_results],
+                molecule_names=[name for _, name in molecule_pairs],
                 n_configurations=total_configurations,
                 smiles_file=molecules_source,
                 total_configs=run_stats["total_configs"],
@@ -260,12 +307,14 @@ def _run_binding_campaign(
             n_molecules=state["n_molecules"],
             t_ref_s=state["t_ref_s"],
             t_total_s=t_total_s,
-            failure_summaries=state["failure_summaries"],
+            failure_summary=state["failure_summary"],
         )
 
     return _run_campaign_lifecycle(
         surface_type=surface_type,
         config=config,
+        save_results=save_results,
+        write_settings=write_settings,
         run=_run,
         build_result=_build_result,
     )
@@ -421,7 +470,24 @@ def _run_saturation_campaign(
     write_settings: bool,
     skip_existing: bool,
     run_metadata_out: dict[str, Any] | None,
+    process_kwargs: dict[str, Any] | None = None,
 ) -> SaturationCampaignResult:
+    if (skip_existing or (isinstance(molecules, list) and len(molecules) == 0)) and (
+        _preflight_empty_worklist(
+            molecules,
+            is_saturation=True,
+            surface_type=surface_type,
+            multi_molecule_saturation=config.multi_molecule_saturation,
+            skip_existing=skip_existing,
+        )
+    ):
+        return cast(
+            SaturationCampaignResult,
+            _empty_campaign_result(
+                is_saturation=True, mode=mode, surface_type=surface_type
+            ),
+        )
+
     run_metadata: dict[str, Any] = (
         run_metadata_out if run_metadata_out is not None else {}
     )
@@ -437,6 +503,7 @@ def _run_saturation_campaign(
             failure_summary_out=failure_summary,
             run_metadata_out=run_metadata,
             bo_enabled=(mode == "bo"),
+            process_kwargs=process_kwargs,
         )
         runs = cast(
             list[SaturationRunResult | MultiMolSaturationRunResult],
@@ -452,6 +519,7 @@ def _run_saturation_campaign(
                 surface_type=surface_type,
                 config=config,
                 material_type=substrate.material_type,
+                write_settings=False,
             )
             _save_benchmark_dataset_if_requested(
                 runs,
@@ -460,15 +528,21 @@ def _run_saturation_campaign(
                 material_type=substrate.material_type,
             )
         if write_settings:
-            molecule_names = [
-                name
-                for run in runs
-                for name in (
-                    run.molecules
-                    if isinstance(run, MultiMolSaturationRunResult)
-                    else [run.molecule]
-                )
-            ]
+            screened_names = run_metadata.get("molecules")
+            if isinstance(screened_names, list) and all(
+                isinstance(n, str) for n in screened_names
+            ):
+                molecule_names = list(screened_names)
+            else:
+                molecule_names = [
+                    name
+                    for run in runs
+                    for name in (
+                        run.molecules
+                        if isinstance(run, MultiMolSaturationRunResult)
+                        else [run.molecule]
+                    )
+                ]
             _write_campaign_run_settings(
                 surface_type,
                 config,
@@ -490,6 +564,8 @@ def _run_saturation_campaign(
     return _run_campaign_lifecycle(
         surface_type=surface_type,
         config=config,
+        save_results=save_results,
+        write_settings=write_settings,
         run=_run,
         build_result=_build_result,
     )
@@ -505,6 +581,7 @@ def run_saturation(
     write_settings: bool = True,
     skip_existing: bool = True,
     run_metadata_out: dict[str, Any] | None = None,
+    process_kwargs: dict[str, Any] | None = None,
 ) -> SaturationCampaignResult:
     """Sequential saturation (non-BO) until ranking energy Ω ≥ 0 or no valid placements.
 
@@ -532,6 +609,10 @@ def run_saturation(
         Skip molecules already listed in ``SATURATION_SUMMARY_CSV``.
     run_metadata_out:
         Optional dict populated with timing and count metadata.
+    process_kwargs:
+        Optional saturation overrides forwarded to
+        :func:`~metalsurfer.workflow.run_saturation_screening`. Recognized keys:
+        ``base_slab_for_sites_n``, ``base_slab_for_sites``, ``base_slab_for_frozen``.
 
     Notes
     -----
@@ -549,6 +630,7 @@ def run_saturation(
         write_settings=write_settings,
         skip_existing=skip_existing,
         run_metadata_out=run_metadata_out,
+        process_kwargs=process_kwargs,
     )
 
 
@@ -562,11 +644,13 @@ def run_saturation_bo(
     write_settings: bool = True,
     skip_existing: bool = True,
     run_metadata_out: dict[str, Any] | None = None,
+    process_kwargs: dict[str, Any] | None = None,
 ) -> SaturationCampaignResult:
     """Run saturation with BO-guided placement selection.
 
-    Reservoir Ω ranking applies on the shared commit/stop path; surrogate
-    labels remain electronic ``E_ads``.
+    Reservoir Ω ranking applies on the shared commit/stop path; single-site
+    surrogate labels remain electronic ``E_ads`` (or ``Ω / n`` in joint
+    n-tuplet mode with ``saturation_molecules_per_step > 1``).
 
     Parameters
     ----------
@@ -586,6 +670,8 @@ def run_saturation_bo(
         Skip molecules already listed in ``SATURATION_SUMMARY_CSV``.
     run_metadata_out
         Optional dict populated with timing and count metadata.
+    process_kwargs
+        Optional saturation overrides (see :func:`run_saturation`).
     """
     return _run_saturation_campaign(
         substrate=substrate,
@@ -597,6 +683,7 @@ def run_saturation_bo(
         write_settings=write_settings,
         skip_existing=skip_existing,
         run_metadata_out=run_metadata_out,
+        process_kwargs=process_kwargs,
     )
 
 
@@ -619,6 +706,22 @@ def run_campaign(document: CampaignDocument, *, skip_existing: bool = True) -> A
     skip_existing:
         Skip molecules already present in prior result CSVs (default: True).
     """
+    is_sat = document.campaign in ("saturation", "saturation_bo")
+    if (
+        skip_existing
+        or (isinstance(document.molecules, list) and len(document.molecules) == 0)
+    ) and _preflight_empty_worklist(
+        document.molecules,
+        is_saturation=is_sat,
+        surface_type=document.surface_type,
+        multi_molecule_saturation=document.config.multi_molecule_saturation,
+        skip_existing=skip_existing,
+    ):
+        return _empty_campaign_result(
+            is_saturation=is_sat,
+            mode="bo" if document.campaign.endswith("_bo") else "non_bo",
+            surface_type=document.surface_type,
+        )
     substrate = prepare_substrate(
         **document.substrate,
         config=document.config,

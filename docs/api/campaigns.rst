@@ -18,8 +18,12 @@ validation, see :func:`~metalsurfer.surface_prep.accept_substrate_for_api` on
 the surface-prep API page.
 
 The Python ``run_*`` functions accept ``write_settings=True`` (default) to write
-``run_metadata.json``; set ``write_settings=False`` to suppress it. ``run_campaign``
-does not expose this flag (YAML runs always write ``run_metadata.json``).
+``run_metadata.json``; set ``write_settings=False`` to suppress it. When both
+``save_results=False`` and ``write_settings=False`` (and debug structure flags
+are off), no results directories are created on disk. ``surface_type`` and
+molecule names must be safe single-segment path labels (non-empty, without path
+separators or ``.`` / ``..``). ``run_campaign`` does not expose ``write_settings``
+(YAML runs always write ``run_metadata.json``).
 
 BO vs non-BO is chosen by **which function you call** (or the YAML
 ``campaign`` field below)—not by a flag on

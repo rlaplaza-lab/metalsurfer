@@ -36,8 +36,7 @@ def test_run_adsorption_water_on_cu111(workdir):
         slab_relaxation_mode="none",
         **GPU_AUTOBATCH,
     )
-    assert config.stage1_steps == 50
-    assert config.stage2_steps == 150
+    assert config.relaxation_steps == 200
     assert config.skip_topology_check is False
     assert config.skip_desorption_check is False
     assert config.max_force_convergence == 0.05

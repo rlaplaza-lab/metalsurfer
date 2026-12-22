@@ -7,14 +7,18 @@ v0.10.0 renamed APIs that must not reappear in user-facing text.
 
 from __future__ import annotations
 
+import ast
+import inspect
 import re
+import textwrap
 import tomllib
 from pathlib import Path
 
 import pytest
 
 import metalsurfer
-from metalsurfer import campaign_schema
+from metalsurfer import campaign_schema, surface_prep
+from metalsurfer._numeric_defaults import DEFAULT_BO_ACQUISITION
 
 _ROOT = Path(__file__).resolve().parents[1]
 _API_DIR = _ROOT / "docs" / "api"
@@ -116,13 +120,16 @@ def test_yaml_campaign_root_keys_match_schema():
 
 @pytest.mark.docs
 def test_package_version_matches_pyproject():
-    """pyproject.toml version and metalsurfer.__version__ must stay in sync."""
+    """pyproject.toml version metadata and metalsurfer.__version__ must stay in sync."""
     data = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
-    pyproject_version = data["project"]["version"]
-    assert metalsurfer.__version__ == pyproject_version, (
-        f"__version__={metalsurfer.__version__!r} != "
-        f"pyproject.toml version={pyproject_version!r}"
-    )
+    project = data["project"]
+    if "version" in project:
+        assert metalsurfer.__version__ == project["version"]
+        return
+    assert "version" in project.get("dynamic", [])
+    attr = data["tool"]["setuptools"]["dynamic"]["version"]["attr"]
+    assert attr == "metalsurfer._version.__version__"
+    assert isinstance(metalsurfer.__version__, str) and metalsurfer.__version__
 
 
 @pytest.mark.docs
@@ -151,11 +158,30 @@ def test_docs_do_not_revive_slabcontainer_or_config_material_type():
 # v0.10.0 renamed-API guards
 # ---------------------------------------------------------------------------
 
-_RUNNER_NAMES = ("adsorption", "adsorption_bo", "saturation", "saturation_bo")
 _RUNNER_CALL = re.compile(
     r"run_(?:adsorption_bo|adsorption|saturation_bo|saturation)\s*\("
 )
-_STALE_CONFIG_KEYS = ("total_budget", "contact_distance_threshold")
+_STALE_CONFIG_KEYS = (
+    "total_budget",
+    "contact_distance_threshold",
+    "optimize_isolated_sequentially",
+    "saturation_autobatcher_reuse",
+    "saturation_autobatcher_reuse_growth_atoms",
+    "saturation_autobatcher_reuse_growth_fraction",
+    "placement_z_range",
+    "placement_z_scale_by_covalent_radius",
+    "stage1_steps",
+    "stage2_steps",
+    "voronoi_probe_radius",
+    "voronoi_max_site_distance",
+    "voronoi_site_enrichment",
+    "voronoi_auto_widen",
+    "site_classification_method",
+    "planar_z_variance_threshold",
+    "adaptive_grid_spacing",
+    "adaptive_grid_refine_levels",
+    "adaptive_grid_nms_framework_scale",
+)
 # scripts/benchmark_bo.py writes a report column literally named
 # "total_budget" for its evaluation-count budget — a different concept from
 # the removed ``bo.total_budget`` config key, so it is carved out.
@@ -169,6 +195,8 @@ def _drift_scan_paths() -> list[Path]:
     paths.extend((_ROOT / "examples").glob("*.py"))
     paths.extend((_ROOT / "examples").glob("*.yaml"))
     paths.extend((_ROOT / "scripts").rglob("*.py"))
+    for suffix in ("*.yaml", "*.yml"):
+        paths.extend((_ROOT / "scripts").rglob(suffix))
     return [p for p in paths if "__pycache__" not in p.parts]
 
 
@@ -207,3 +235,100 @@ def test_docs_do_not_revive_v010_renamed_apis():
             if runner_slab.search(span):
                 stale.append(f"{rel}: run_* called with slab=")
     assert not stale, "Revived 0.10.0 renamed APIs:\n" + "\n".join(sorted(set(stale)))
+
+
+# ---------------------------------------------------------------------------
+# current-API guards for acquisition defaults and guide snippets
+# ---------------------------------------------------------------------------
+
+_STALE_BO_ACQUISITION = re.compile(r"(?i)\bPI acquisition\b|\bdefault\s+(?:``)?PI\b")
+
+
+@pytest.mark.docs
+def test_docs_do_not_describe_pi_as_default_acquisition():
+    """Guide prose must follow the configured default BO acquisition."""
+    if DEFAULT_BO_ACQUISITION == "pi":
+        return
+    stale: list[str] = []
+    for path in _drift_scan_paths():
+        rel = path.relative_to(_ROOT).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if _STALE_BO_ACQUISITION.search(line):
+                stale.append(f"{rel}:{lineno}: {line.strip()}")
+    assert not stale, "Docs describe PI as the default acquisition:\n" + "\n".join(
+        stale
+    )
+
+
+_CODE_BLOCK = re.compile(
+    r"^\.\. code-block:: python[^\n]*\n((?:[ \t]*\n|[ ]{3,}[^\n]*\n)*)",
+    re.MULTILINE,
+)
+
+
+def _public_required_kwonly_args() -> dict[str, tuple[str, ...]]:
+    required: dict[str, tuple[str, ...]] = {}
+    for mod in (metalsurfer, surface_prep):
+        for name in mod.__all__:
+            obj = getattr(mod, name)
+            if not callable(obj):
+                continue
+            try:
+                sig = inspect.signature(obj)
+            except (TypeError, ValueError):
+                continue
+            kw_only = tuple(
+                param.name
+                for param in sig.parameters.values()
+                if param.kind is inspect.Parameter.KEYWORD_ONLY
+                and param.default is inspect.Parameter.empty
+            )
+            if kw_only:
+                required[name] = kw_only
+    return required
+
+
+_REQUIRED_HELPER_KWARGS = _public_required_kwonly_args()
+
+
+def _guide_code_blocks() -> list[tuple[str, int, ast.Module]]:
+    blocks: list[tuple[str, int, ast.Module]] = []
+    for path in sorted((_ROOT / "docs").rglob("*.rst")):
+        if "_build" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        rel = path.relative_to(_ROOT).as_posix()
+        for match in _CODE_BLOCK.finditer(text):
+            lineno = text.count("\n", 0, match.start()) + 2
+            source = textwrap.dedent(match.group(1))
+            try:
+                tree = ast.parse(source)
+            except SyntaxError as exc:
+                raise AssertionError(
+                    f"Invalid Python syntax in {rel}:{lineno}: {exc}"
+                ) from exc
+            blocks.append((rel, lineno, tree))
+    return blocks
+
+
+@pytest.mark.docs
+def test_guide_code_blocks_pass_required_helper_kwargs():
+    """Guide snippets must pass required keyword-only prep helper arguments."""
+    stale: list[str] = []
+    for rel, start, tree in _guide_code_blocks():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            required = _REQUIRED_HELPER_KWARGS.get(node.func.id)
+            if not required:
+                continue
+            passed = {kw.arg for kw in node.keywords}
+            if None in passed or any(isinstance(arg, ast.Starred) for arg in node.args):
+                continue
+            missing = [name for name in required if name not in passed]
+            if missing:
+                stale.append(
+                    f"{rel}:{start + node.lineno - 1}: {node.func.id}() "
+                    f"missing {', '.join(missing)}"
+                )
+    assert not stale, "Stale helper calls in docs code blocks:\n" + "\n".join(stale)

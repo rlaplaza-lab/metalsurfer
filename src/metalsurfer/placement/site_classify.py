@@ -1,463 +1,35 @@
-"""Local surface normals and site record construction."""
+"""Single-path exact site record construction from plugin candidates.
+
+Every registered plugin emits pre-anchored wall candidates (with exact
+geometric ``atom_indices`` and validated outward ``normals``) or free-volume
+void candidates (empty ``atom_indices``). Classification is therefore exact:
+
+- 0 supports → ``pore`` (``kind = "void"``)
+- 1 support  → ``atop`` (``kind = "wall"``)
+- 2 supports → ``bridge`` (``kind = "wall"``)
+- ≥3 supports → ``hollow`` (``kind = "wall"``, ``hollow_order = len(support)``)
+"""
+
+from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import NamedTuple
 
 import numpy as np
 from scipy.spatial import KDTree
 
 from .._utils import cell_has_volume
 from ._constants import (
-    _DELAUNAY_BRIDGE_THRESHOLD_FRACTION,
-    _DISTANCE_ZERO_EPS,
-    _KD_RADIUS_SEARCH_PADDING,
-    _NORMAL_K_NEIGHBOURS,
-    _OUTWARD_NORMAL_STEP_FLOOR_ANGSTROM,
-    _OUTWARD_NORMAL_STEP_PROBE_SCALE,
-    _PORE_THRESHOLD_MIN_ANGSTROM,
-    _SITE_CLASSIFICATION_NEIGHBOURS,
     _SITE_ENV_FP_DIST_BIN,
-    _SUPPORT_LOCALITY_COVALENT_SCALE,
-    _SUPPORT_LOCALITY_NN_SCALE,
-    _SURFACE_COVALENT_RADIUS_FALLBACK,
     _SURFACE_NORMAL_FALLBACK_NORM_EPS,
 )
-from .geometry import _get_covalent_radius, tangent_basis_from_normal
+from .geometry import tangent_basis_from_normal, unit_normal
 from .site_coords import (
-    _build_periodic_images,
-    _project_to_slab_plane,
     _slab_normal,
-    _slab_outward_normal,
-    median_nn_or_fallback,
     mic_support_positions,
     project_supported_anchor,
+    wrap_if_periodic,
 )
 from .site_types import Site, site_kind_from_type_and_supports
-from .site_voronoi import (
-    _classify_voronoi_site_from_neighbors,
-)
-
-
-class _DelaunayClassifyInputs(NamedTuple):
-    """Prebuilt Delaunay classification inputs. All fields are required.
-
-    ``class_index`` is a single atop/bridge/hollow candidate index. On periodic
-    slabs it is built from the ±1 a/b expanded top layer, so cross-boundary
-    bridges and hollows are represented directly and no separate PBC "upgrade"
-    pass is needed.
-    """
-
-    top_positions_2d: np.ndarray
-    top_atom_indices: np.ndarray
-    class_index: tuple[np.ndarray, list[str], list[tuple[int, ...]]]
-
-
-def _compute_local_normals_batch(
-    vertices: np.ndarray,
-    positions: np.ndarray,
-    support_indices: np.ndarray,
-) -> np.ndarray:
-    """Outward unit normals for each vertex from batched neighbour centroids."""
-    n = len(vertices)
-    if n == 0:
-        return np.empty((0, 3), dtype=float)
-    idx = np.asarray(support_indices, dtype=int)
-    if idx.ndim == 1:
-        idx = idx.reshape(-1, 1)
-    centroids = np.mean(positions[idx], axis=1)
-    vecs = np.asarray(vertices, dtype=float) - centroids
-    norms = np.linalg.norm(vecs, axis=1)
-    fallback = np.array([0.0, 0.0, 1.0], dtype=float)
-    small = norms < _SURFACE_NORMAL_FALLBACK_NORM_EPS
-    out = np.empty_like(vecs)
-    out[small] = fallback
-    out[~small] = vecs[~small] / norms[~small, np.newaxis]
-    return out
-
-
-def _slab_site_normals(
-    n_verts: int,
-    cell: np.ndarray,
-    positions: np.ndarray,
-) -> np.ndarray:
-    """Exact surface normals for slab sites.
-
-    Every slab site shares the vacuum-outward ``a×b`` normal — the same
-    ``n_hat`` :func:`_generate_slab_topology_sites` offsets along. A k-nearest
-    centroid estimate is *not* used: with only 3-4 neighbours it tilts by tens
-    of degrees on bridge/hollow sites and near cell boundaries.
-    """
-    if n_verts == 0:
-        return np.empty((0, 3), dtype=float)
-    return np.tile(_slab_outward_normal(positions, cell).reshape(1, 3), (n_verts, 1))
-
-
-def _periodic_local_normals(
-    vertices: np.ndarray,
-    positions: np.ndarray,
-    local_tree: KDTree,
-    *,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    k: int,
-    images: np.ndarray | None = None,
-    image_idx: np.ndarray | None = None,
-) -> np.ndarray:
-    """Local normals from a k-nearest centroid taken over periodic images.
-
-    The centroid is computed on *image* coordinates rather than wrapped primary
-    positions, so 3D-periodic frameworks stop tilting at cell faces.
-
-    *images* / *image_idx* may be supplied from a shared build (so the normals
-    path reuses the same periodic-image KDTree as the classifier). When omitted,
-    they are built here via :func:`_build_periodic_images`. Production callers
-    (``_build_classification_context``) always supply both when PBC is active.
-    """
-    if len(vertices) == 0:
-        return np.empty((0, 3), dtype=float)
-    if images is None or image_idx is None:
-        d_knn, _ = local_tree.query(vertices, k=k)
-        d_arr = np.asarray(d_knn, dtype=float)
-        if d_arr.ndim == 1:
-            d_arr = d_arr.reshape(-1, 1)
-        # The non-periodic k-th neighbour distance upper-bounds the periodic one,
-        # so it is a safe image margin.
-        margin = float(np.max(d_arr[:, -1])) if d_arr.size else 0.0
-        images = _build_periodic_images(positions, cell, pbc, margin=margin)
-        image_tree = KDTree(images)
-        _, idx = image_tree.query(vertices, k=min(k, len(images)))
-        idx_arr = np.asarray(idx, dtype=int)
-    else:
-        idx_arr = np.asarray(image_idx, dtype=int)
-    if idx_arr.ndim == 1:
-        idx_arr = idx_arr.reshape(-1, 1)
-    # A shared build may have queried a larger k; slice to the requested k.
-    if idx_arr.shape[1] > k:
-        idx_arr = idx_arr[:, :k]
-    return _compute_local_normals_batch(vertices, images, idx_arr)
-
-
-def _site_normals_for_material(
-    vertices: np.ndarray,
-    positions: np.ndarray,
-    local_tree: KDTree,
-    *,
-    material_type: str,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    k: int,
-    images: np.ndarray | None = None,
-    image_idx: np.ndarray | None = None,
-) -> np.ndarray:
-    """Per-material-type surface normal dispatch."""
-    n_verts = len(vertices)
-    if n_verts == 0:
-        return np.empty((0, 3), dtype=float)
-    if material_type == "slab":
-        return _slab_site_normals(n_verts, cell, positions)
-    if material_type == "porous" and bool(np.any(pbc)) and cell_has_volume(cell):
-        return _periodic_local_normals(
-            vertices,
-            positions,
-            local_tree,
-            cell=cell,
-            pbc=pbc,
-            k=k,
-            images=images,
-            image_idx=image_idx,
-        )
-    # Nanoparticles (and degenerate/non-periodic frameworks): the plain
-    # non-periodic k-nearest centroid is the correct outward estimate.
-    _, norm_idx = local_tree.query(vertices, k=k)
-    norm_idx_arr = np.asarray(norm_idx, dtype=int)
-    if norm_idx_arr.ndim == 1:
-        norm_idx_arr = norm_idx_arr.reshape(-1, 1)
-    return _compute_local_normals_batch(vertices, positions, norm_idx_arr)
-
-
-@dataclass(frozen=True)
-class _ClassificationContext:
-    vertex_2d: np.ndarray
-    normals: np.ndarray
-    pbc: np.ndarray
-    cell: np.ndarray
-    class_dists: np.ndarray | None  # Voronoi path
-    class_idx: np.ndarray | None  # Voronoi path
-    delaunay: _DelaunayClassifyInputs | None
-    char_len: float | None
-    cand_tree: KDTree | None
-
-
-def _knn_under_pbc(
-    query: np.ndarray,
-    positions: np.ndarray,
-    *,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    k: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """``(dists, origin_idx)`` shaped ``(n_query, k_used)``, MIC when *pbc* is on."""
-    pts = np.asarray(positions, dtype=float)
-    qry = np.asarray(query, dtype=float).reshape(-1, 3)
-    n_query = len(qry)
-    k_use = min(int(k), len(pts))
-    pbc_arr = np.asarray(pbc, dtype=bool)
-    search = pts
-    if np.any(pbc_arr) and cell_has_volume(cell):
-        d0, _ = KDTree(pts).query(qry, k=k_use)
-        d0_arr = np.asarray(d0, dtype=float)
-        if d0_arr.ndim == 1:
-            d0_arr = d0_arr.reshape(n_query, -1)
-        margin = float(np.max(d0_arr[:, -1])) + _KD_RADIUS_SEARCH_PADDING
-        search = _build_periodic_images(pts, cell, pbc_arr, margin=margin)
-    dists, idx = KDTree(search).query(qry, k=k_use)
-    dist_arr = np.asarray(dists, dtype=float)
-    idx_arr = np.asarray(idx, dtype=int)
-    if dist_arr.ndim == 1:
-        dist_arr = dist_arr.reshape(n_query, -1)
-        idx_arr = idx_arr.reshape(n_query, -1)
-    if len(search) != len(pts):
-        idx_arr = idx_arr % len(pts)
-    return dist_arr, idx_arr
-
-
-def _build_classification_context(
-    vertices: np.ndarray,
-    positions: np.ndarray,
-    local_tree: KDTree,
-    *,
-    material_type: str,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    delaunay: _DelaunayClassifyInputs | None,
-    skip_neighbor_index: bool = False,
-) -> _ClassificationContext:
-    pbc_arr = np.asarray(pbc, dtype=bool)
-    if skip_neighbor_index:
-        return _ClassificationContext(
-            vertex_2d=np.empty((0, 2)),
-            normals=np.empty((0, 3)),
-            pbc=pbc_arr,
-            cell=np.asarray(cell, dtype=float),
-            class_dists=None,
-            class_idx=None,
-            delaunay=None,
-            char_len=None,
-            cand_tree=None,
-        )
-
-    n_verts = len(vertices)
-    vertex_2d = _project_to_slab_plane(vertices, cell) if n_verts else np.empty((0, 2))
-
-    k_class = min(_SITE_CLASSIFICATION_NEIGHBOURS, len(positions))
-    k_norm = min(_NORMAL_K_NEIGHBOURS, len(positions))
-    k_max = max(k_norm, k_class)
-
-    use_periodic = n_verts > 0 and bool(np.any(pbc_arr)) and cell_has_volume(cell)
-    # Slab+Delaunay ignores images for normals/classification; skip the build.
-    need_periodic_images = use_periodic and not (
-        material_type == "slab" and delaunay is not None
-    )
-
-    # One periodic image KDTree for normals and the Voronoi classifier
-    # (k_class <= k_max so nearest-k over the shared set stays correct).
-    # Margin comes from the primary-cell tree: local_tree may already hold
-    # periodic images, so its k-th hit can be a duplicate of the same atom.
-    images = None
-    image_tree = None
-    idx_img = None
-    dists_img = None
-    if need_periodic_images:
-        primary_tree = KDTree(positions)
-        d0, _ = primary_tree.query(vertices, k=k_max)
-        d0_arr = np.asarray(d0, dtype=float)
-        if d0_arr.ndim == 1:
-            d0_arr = d0_arr.reshape(-1, 1)
-        margin = float(np.max(d0_arr[:, -1])) + _KD_RADIUS_SEARCH_PADDING
-        images = _build_periodic_images(positions, cell, pbc_arr, margin=margin)
-        image_tree = KDTree(images)
-        # Shared query for normals + classifier:
-        # so the classifier's slice is a prefix of these results.
-        d_img, idx_raw = image_tree.query(vertices, k=min(k_max, len(images)))
-        idx_img = np.asarray(idx_raw, dtype=int)
-        dists_img = np.asarray(d_img, dtype=float)
-        if idx_img.ndim == 1:
-            idx_img = idx_img.reshape(-1, 1)
-            dists_img = dists_img.reshape(-1, 1)
-
-    normals = _site_normals_for_material(
-        vertices,
-        positions,
-        local_tree,
-        material_type=material_type,
-        cell=cell,
-        pbc=pbc_arr,
-        k=k_norm,
-        images=images,
-        image_idx=idx_img,
-    )
-
-    if n_verts > 0 and delaunay is None:
-        # MIC neighbours when PBC is on (porous / slab distance_ratio).
-        if use_periodic and idx_img is not None and dists_img is not None:
-            k_slice = min(k_class, idx_img.shape[1])
-            class_dists = dists_img[:, :k_slice]
-            class_idx = idx_img[:, :k_slice] % len(positions)
-        else:
-            dists_raw, idx_raw = local_tree.query(vertices, k=k_class)
-            class_dists = np.asarray(dists_raw, dtype=float)
-            class_idx = np.asarray(idx_raw, dtype=int)
-            n_tree = len(np.asarray(local_tree.data))
-            if n_tree != len(positions):
-                class_idx = class_idx % len(positions)
-        if class_dists.ndim == 1:
-            class_dists = class_dists.reshape(-1, 1)
-            class_idx = class_idx.reshape(-1, 1)
-    else:
-        class_dists = None
-        class_idx = None
-
-    char_len: float | None = None
-    cand_tree: KDTree | None = None
-    if n_verts > 0 and delaunay is not None:
-        top_positions_2d = delaunay.top_positions_2d
-        if len(top_positions_2d) >= 2:
-            _top_tree = KDTree(top_positions_2d)
-            _nn_d, _ = _top_tree.query(top_positions_2d, k=2)
-            char_len = float(np.mean(np.asarray(_nn_d, dtype=float)[:, 1]))
-        cand_xy, _cand_types, _cand_indices = delaunay.class_index
-        cand_tree = KDTree(cand_xy) if len(cand_xy) > 0 else None
-
-    return _ClassificationContext(
-        vertex_2d=vertex_2d,
-        normals=normals,
-        pbc=pbc_arr,
-        cell=np.asarray(cell, dtype=float),
-        class_dists=class_dists,
-        class_idx=class_idx,
-        delaunay=delaunay,
-        char_len=char_len,
-        cand_tree=cand_tree,
-    )
-
-
-def _classify_delaunay_vertices_batch(
-    ctx: _ClassificationContext,
-    vertices: np.ndarray,
-    positions: np.ndarray,
-    *,
-    pore_threshold: float,
-) -> list[tuple[str, tuple[int, ...]]]:
-    """Classify all vertices with one ``(M, 2)`` cand_tree query."""
-    delaunay = ctx.delaunay
-    if delaunay is None:
-        raise ValueError("ctx.delaunay must be set for Delaunay classification")
-    n = len(vertices)
-    if n == 0:
-        return []
-    cand_xy, cand_types, cand_indices = delaunay.class_index
-    cand_tree = ctx.cand_tree
-    if cand_tree is None or len(cand_xy) == 0:
-        # Empty Delaunay candidate index: classify by neighbor distance ratios
-        # instead of inventing hollow labels with a shared dummy slab_indices.
-        k = min(_SITE_CLASSIFICATION_NEIGHBOURS, len(positions))
-        class_dists, class_idx = _knn_under_pbc(
-            vertices,
-            positions,
-            cell=ctx.cell,
-            pbc=ctx.pbc,
-            k=k,
-        )
-        return [
-            _classify_voronoi_site_from_neighbors(
-                class_dists[i],
-                class_idx[i],
-                pore_threshold=pore_threshold,
-            )
-            for i in range(n)
-        ]
-
-    char_len = (
-        float(ctx.char_len)
-        if ctx.char_len is not None
-        else _SURFACE_COVALENT_RADIUS_FALLBACK
-    )
-    bridge_cut = _DELAUNAY_BRIDGE_THRESHOLD_FRACTION * char_len
-
-    dists, idxs = cand_tree.query(np.asarray(ctx.vertex_2d, dtype=float), k=1)
-    dists = np.asarray(dists, dtype=float).ravel()
-    idxs = np.asarray(idxs, dtype=int).ravel()
-
-    site_types: list[str] = []
-    site_indices: list[tuple[int, ...]] = []
-    fallback_i: list[int] = []
-    for i in range(n):
-        nearest = int(idxs[i])
-        best_type = cand_types[nearest]
-        best_dist = float(dists[i])
-        best_indices = cand_indices[nearest]
-        site_types.append(best_type)
-        site_indices.append(best_indices)
-        if best_type == "bridge" and best_dist > bridge_cut:
-            fallback_i.append(i)
-
-    if fallback_i:
-        # Overgrown bridges become hollows on the MIC-nearest top-layer atoms.
-        top_idx = np.asarray(delaunay.top_atom_indices, dtype=int)
-        pool = positions[top_idx] if len(top_idx) else positions
-        origin = top_idx if len(top_idx) else np.arange(len(positions))
-        _, local3 = _knn_under_pbc(
-            vertices[fallback_i],
-            pool,
-            cell=ctx.cell,
-            pbc=ctx.pbc,
-            k=min(3, len(pool)),
-        )
-        idx3 = origin[local3]
-        for row, vi in enumerate(fallback_i):
-            site_types[vi] = "hollow"
-            site_indices[vi] = tuple(int(j) for j in idx3[row])
-
-    return list(zip(site_types, site_indices, strict=True))
-
-
-_TOPOLOGY_SOURCE_TO_TYPE = {
-    "topology_atop": "atop",
-    "topology_bridge": "bridge",
-    "topology_hollow": "hollow",
-    "atop_injected": "atop",
-}
-# Only these sources may derive site_type from support-atom count.
-_SUPPORT_COUNT_TYPED_SOURCES = frozenset({"adaptive_grid", "rolling_probe"})
-
-
-def _candidates_fully_pretyped(
-    n_vertices: int,
-    source_hints: list[str] | None,
-    atom_indices: list[tuple[int, ...]] | None,
-    normals: np.ndarray | None,
-) -> bool:
-    """Return whether every vertex already has a typed hint, support, and normal."""
-    if (
-        n_vertices <= 0
-        or source_hints is None
-        or atom_indices is None
-        or normals is None
-    ):
-        return False
-    if len(source_hints) != n_vertices or len(atom_indices) != n_vertices:
-        return False
-    normal_arr = np.asarray(normals, dtype=float)
-    if normal_arr.shape != (n_vertices, 3):
-        return False
-    for hint, atoms in zip(source_hints, atom_indices, strict=True):
-        if not atoms:
-            return False
-        if hint in _TOPOLOGY_SOURCE_TO_TYPE or hint in _SUPPORT_COUNT_TYPED_SOURCES:
-            continue
-        return False
-    return True
 
 
 def site_env_fingerprint(
@@ -468,23 +40,20 @@ def site_env_fingerprint(
     side_label: int = 0,
     dist_bin: float = _SITE_ENV_FP_DIST_BIN,
 ) -> tuple[tuple[str, ...], tuple[int, ...], int]:
-    """Shared environment fingerprint: chemistry, distance bins, side.
-
-    ``site_type`` is intentionally excluded — identity is the local support
-    environment, not the classified label.
-    """
+    """Shared environment fingerprint: support chemistry, distance bins, side."""
     numbers = tuple(
         sorted(
             str(symbols[int(i)]) for i in support_indices if 0 <= int(i) < len(symbols)
         )
     )
-    if support_distances is None:
-        dist_bins: tuple[int, ...] = ()
-    else:
-        dist_bins = tuple(
+    dist_bins: tuple[int, ...] = (
+        ()
+        if support_distances is None
+        else tuple(
             int(round(float(d) / float(dist_bin)))
             for d in sorted(float(x) for x in support_distances)
         )
+    )
     return (numbers, dist_bins, int(side_label))
 
 
@@ -499,394 +68,187 @@ def _side_label_from_normal(
     return 0
 
 
-def _support_mic_distances(
-    vertex: np.ndarray,
-    positions: np.ndarray,
-    support: Sequence[int],
-    cell: np.ndarray,
-    pbc: np.ndarray,
-) -> tuple[float, ...]:
-    """Centre-to-centre MIC distances from *vertex* to each support atom."""
-    if not support:
-        return ()
-    vert = np.asarray(vertex, dtype=float)
-    supp = mic_support_positions(vert, positions, support, cell=cell, pbc=pbc)
-    return tuple(float(np.linalg.norm(pt - vert)) for pt in supp)
-
-
-def _normal_from_support(
-    vertex: np.ndarray,
-    positions: np.ndarray,
-    support: Sequence[int],
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    fallback: np.ndarray,
-) -> np.ndarray:
-    """Return the unit normal from vertex minus MIC-aware support centroid."""
-    if not support:
-        return np.asarray(fallback, dtype=float)
-    vert = np.asarray(vertex, dtype=float)
-    pts = mic_support_positions(vert, positions, support, cell=cell, pbc=pbc)
-    if len(pts) == 0:
-        return np.asarray(fallback, dtype=float)
-    centroid = np.mean(pts, axis=0)
-    lift = vert - centroid
-    nrm = float(np.linalg.norm(lift))
-    if nrm < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
-        return np.asarray(fallback, dtype=float)
-    return lift / nrm
-
-
 def _site_type_from_support_count(n_support: int) -> str:
-    if n_support <= 1:
+    if n_support <= 0:
+        return "pore"
+    if n_support == 1:
         return "atop"
     if n_support == 2:
         return "bridge"
     return "hollow"
 
 
-def _support_locality_cutoff(
-    symbols: Sequence[str],
-    support: Sequence[int],
-    *,
-    median_nn: float | None = None,
-) -> float:
-    """Max MIC distance from a wall anchor to its nearest support atom."""
-    radii = []
-    for idx in support:
-        i = int(idx)
-        if 0 <= i < len(symbols):
-            r = _get_covalent_radius(str(symbols[i]))
-            radii.append(
-                float(r) if r and r > 0.0 else float(_SURFACE_COVALENT_RADIUS_FALLBACK)
-            )
-    r_max = max(radii) if radii else float(_SURFACE_COVALENT_RADIUS_FALLBACK)
-    by_nn = (
-        float(_SUPPORT_LOCALITY_NN_SCALE) * float(median_nn)
-        if median_nn is not None and float(median_nn) > 0.0
-        else 0.0
-    )
-    return max(
-        float(_SUPPORT_LOCALITY_COVALENT_SCALE) * r_max,
-        by_nn,
-        float(_PORE_THRESHOLD_MIN_ANGSTROM),
-    )
-
-
-def _snap_motif_anchor(
+def _canonical_wall_anchor_and_dists(
     xyz: np.ndarray,
+    normal: np.ndarray,
     site_type: str,
     support_idx: np.ndarray,
     positions: np.ndarray,
     cell: np.ndarray,
     pbc: np.ndarray,
-) -> np.ndarray:
-    """Atop → atom; bridge → MIC bond midpoint (no max-plane skew)."""
-    if site_type == "atop" and support_idx.size == 1:
-        return mic_support_positions(xyz, positions, support_idx, cell=cell, pbc=pbc)[0]
-    if site_type == "bridge" and support_idx.size == 2:
-        supp = mic_support_positions(xyz, positions, support_idx, cell=cell, pbc=pbc)
-        if len(supp) == 2:
-            return 0.5 * (supp[0] + supp[1])
-    return xyz
-
-
-def _outward_normals_batch(
-    xyz: np.ndarray,
-    normals: np.ndarray,
-    framework_tree: KDTree,
     *,
-    probe_radius: float | None,
-    centroid: np.ndarray,
-    material_type: str,
-) -> np.ndarray:
-    """Return outward unit normals. Non-finite rows are buried or degenerate."""
-    bases = np.asarray(xyz, dtype=float).reshape(-1, 3)
-    n = len(bases)
-    out = np.full((n, 3), np.nan, dtype=float)
-    if n == 0:
-        return out
-    raw = np.asarray(normals, dtype=float).reshape(n, 3)
-    nrm = np.linalg.norm(raw, axis=1)
-    valid = nrm > _SURFACE_NORMAL_FALLBACK_NORM_EPS
-    if not np.any(valid):
-        return out
-    n_hat = np.zeros_like(raw)
-    n_hat[valid] = raw[valid] / nrm[valid, None]
-    step = _OUTWARD_NORMAL_STEP_FLOOR_ANGSTROM
-    if probe_radius is not None and float(probe_radius) > 0.0:
-        step = max(
-            _OUTWARD_NORMAL_STEP_PROBE_SCALE * float(probe_radius),
-            _OUTWARD_NORMAL_STEP_FLOOR_ANGSTROM,
+    inv_cell: np.ndarray | None,
+) -> tuple[np.ndarray, tuple[float, ...]]:
+    """Anchor wall site on atom / MIC midpoint / MIC support plane and return support dists."""
+    supp = mic_support_positions(
+        xyz, positions, support_idx, cell=cell, pbc=pbc, inv_cell=inv_cell
+    )
+    if len(supp) == 0:
+        return xyz, ()
+    if site_type == "atop" and len(supp) == 1:
+        return supp[0], (0.0,)
+    if (
+        site_type == "bridge"
+        and len(supp) == 2
+        and int(support_idx[0]) != int(support_idx[1])
+    ):
+        anchor = 0.5 * (supp[0] + supp[1])
+    else:
+        anchor = project_supported_anchor(
+            xyz,
+            normal,
+            positions,
+            support_idx,
+            cell=cell,
+            pbc=pbc,
+            inv_cell=inv_cell,
         )
-    idx = np.flatnonzero(valid)
-    hats = n_hat[idx]
-    samples = np.empty((len(idx) * 3, 3), dtype=float)
-    samples[0::3] = bases[idx]
-    samples[1::3] = bases[idx] + step * hats
-    samples[2::3] = bases[idx] - step * hats
-    neighbor_dists, _ = framework_tree.query(samples, k=1)
-    dists = np.asarray(neighbor_dists, dtype=float).reshape(-1, 3)
-    c0 = dists[:, 0]
-    c_fwd = dists[:, 1]
-    c_back = dists[:, 2]
-    eps = _DISTANCE_ZERO_EPS
-    fwd = (c_fwd > c_back + eps) & (c_fwd > c0 + eps)
-    back = (~fwd) & (c_back > c_fwd + eps) & (c_back > c0 + eps)
-    wall = ~(fwd | back) & ((c_fwd > c0 + eps) | (c_back > c0 + eps))
-    chosen = np.full((len(idx), 3), np.nan, dtype=float)
-    chosen[fwd] = hats[fwd]
-    chosen[back] = -hats[back]
-    if np.any(wall):
-        if material_type == "porous":
-            # COM often lies in a void; keep the plugin / support normal.
-            chosen[wall] = hats[wall]
-        else:
-            # ±step clear equally: orient away from the framework centroid.
-            away = bases[idx[wall]] - np.asarray(centroid, dtype=float).reshape(3)
-            away_nrm = np.linalg.norm(away, axis=1)
-            dots = np.zeros(away_nrm.shape, dtype=float)
-            nonzero = away_nrm > eps
-            if np.any(nonzero):
-                dots[nonzero] = np.einsum(
-                    "ij,ij->i",
-                    hats[wall][nonzero],
-                    away[nonzero] / away_nrm[nonzero, None],
-                )
-            keep = (away_nrm <= eps) | (dots >= 0.0)
-            wall_hat = hats[wall].copy()
-            wall_hat[~keep] *= -1.0
-            chosen[wall] = wall_hat
-    out[idx] = chosen
-    return out
+        if float(np.linalg.norm(anchor - xyz)) > 1e-6:
+            supp = mic_support_positions(
+                anchor, positions, support_idx, cell=cell, pbc=pbc, inv_cell=inv_cell
+            )
+    diff = supp - anchor
+    dists = tuple(
+        float(d)
+        for d in np.sqrt(
+            diff[:, 0] * diff[:, 0] + diff[:, 1] * diff[:, 1] + diff[:, 2] * diff[:, 2]
+        )
+    )
+    return anchor, dists
 
 
-def _classify_vertices(
-    ctx: _ClassificationContext,
+def build_site_records(
     vertices: np.ndarray,
     positions: np.ndarray,
     symbols: list[str],
-    local_tree: KDTree,
+    accessibility_tree: KDTree,
     material_type: str,
-    pore_threshold: float,
-    source_hints: list[str] | None,
-    atom_indices: list[tuple[int, ...]] | None = None,
     *,
     cell: np.ndarray,
-    normals: np.ndarray | None = None,
+    pbc: np.ndarray,
+    source_hints: Sequence[str],
+    atom_indices: Sequence[tuple[int, ...]],
+    normals: np.ndarray,
     clearances: np.ndarray | None = None,
-    probe_radius: float | None = None,
+    support_positions: Sequence[np.ndarray] | None = None,
 ) -> list[Site]:
-    n = len(vertices)
-    hints = list(source_hints) if source_hints is not None else ["voronoi"] * n
-    has_plugin_atoms = atom_indices is not None
-    provided_atoms = list(atom_indices) if has_plugin_atoms else [() for _ in range(n)]
-    pbc = np.asarray(ctx.pbc, dtype=bool)
-    # Framework atom spacing — not plugin vertex clearances / Voronoi nn_dists.
-    median_nn = float(
-        median_nn_or_fallback(
-            np.empty(0, dtype=float),
-            reference_positions=positions,
-            cell=cell,
-            pbc=pbc,
-        )
-    )
+    """Build immutable :class:`Site` records from plugin candidate arrays.
 
-    classifications: list[tuple[str, tuple[int, ...]] | None] = [None] * n
-    for i, hint in enumerate(hints):
-        if hint in _TOPOLOGY_SOURCE_TO_TYPE:
-            # Defer to Delaunay when supports are empty (Voronoi enrich on slabs).
-            if (
-                ctx.delaunay is not None
-                and hint != "atop_injected"
-                and not provided_atoms[i]
-            ):
-                continue
-            site_type = _TOPOLOGY_SOURCE_TO_TYPE[hint]
-            atoms_i = tuple(int(j) for j in provided_atoms[i])
-            if not atoms_i:
-                n_keep = {"atop": 1, "bridge": 2, "hollow": 3}[site_type]
-                n_keep = min(n_keep, len(positions))
-                if n_keep and ctx.class_idx is not None:
-                    atoms_i = tuple(
-                        int(j) for j in np.asarray(ctx.class_idx[i]).ravel()[:n_keep]
-                    )
-                elif n_keep:
-                    _, idx = _knn_under_pbc(
-                        vertices[i].reshape(1, 3),
-                        positions,
-                        cell=cell,
-                        pbc=pbc,
-                        k=n_keep,
-                    )
-                    atoms_i = tuple(int(j) for j in np.asarray(idx).ravel()[:n_keep])
-            classifications[i] = (site_type, atoms_i)
-            continue
-        if hint in _SUPPORT_COUNT_TYPED_SOURCES and provided_atoms[i]:
-            atoms_i = tuple(int(j) for j in provided_atoms[i])
-            classifications[i] = (
-                _site_type_from_support_count(len(atoms_i)),
-                atoms_i,
-            )
+    Every candidate's ``site_type`` is determined strictly by the number of
+    coordinating framework atoms in ``atom_indices`` (0 → ``pore``,
+    1 → ``atop``, 2 → ``bridge``, ≥3 → ``hollow``). When *support_positions*
+    are supplied (exact shifted support coordinates in the anchor frame),
+    pre-anchored vertices and support distances are preserved directly without
+    lossy MIC re-projection (essential for 1×1 and skewed periodic cells).
+    """
+    verts = np.asarray(vertices, dtype=float).reshape(-1, 3)
+    n = len(verts)
+    if n == 0:
+        return []
 
-    need = [i for i, c in enumerate(classifications) if c is None]
-    fw_nn_by_i: dict[int, float] = {}
-    if need:
-        # Full-framework MIC (plugin nn may be top-layer-only on slabs).
-        need_idx = np.asarray(need, dtype=int)
-        fw = np.asarray(
-            local_tree.query(np.asarray(vertices, dtype=float)[need_idx], k=1)[0],
-            dtype=float,
-        ).ravel()
-        still_need: list[int] = []
-        for local_i, i in enumerate(need):
-            fw_nn_by_i[i] = float(fw[local_i])
-            if not provided_atoms[i] and fw_nn_by_i[i] > float(pore_threshold):
-                classifications[i] = ("pore", ())
-            else:
-                still_need.append(i)
-        need = still_need
-    if need:
-        if ctx.delaunay is not None:
-            delaunay_all = _classify_delaunay_vertices_batch(
-                ctx, vertices, positions, pore_threshold=pore_threshold
-            )
-            for i in need:
-                classifications[i] = delaunay_all[i]
-        else:
-            if ctx.class_dists is None or ctx.class_idx is None:
-                raise ValueError(
-                    "ctx.class_dists and ctx.class_idx must be set for Voronoi classification"
-                )
-            for i in need:
-                site_type, neigh = _classify_voronoi_site_from_neighbors(
-                    ctx.class_dists[i],
-                    ctx.class_idx[i],
-                    pore_threshold=pore_threshold,
-                )
-                if (
-                    site_type == "pore"
-                    and not provided_atoms[i]
-                    and fw_nn_by_i[i] <= float(pore_threshold)
-                ):
-                    site_type, neigh = _classify_voronoi_site_from_neighbors(
-                        ctx.class_dists[i],
-                        ctx.class_idx[i],
-                        pore_threshold=float("inf"),
-                    )
-                classifications[i] = (site_type, neigh)
+    pos = np.asarray(positions, dtype=float)
+    n_pos = len(pos)
+    cell_arr = np.asarray(cell, dtype=float)
+    pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
+    norms = np.asarray(normals, dtype=float).reshape(n, 3)
+    periodic = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
+    inv_cell = np.linalg.inv(cell_arr) if periodic else None
 
-    prepared_xyz: list[np.ndarray] = []
-    prepared_normals: list[np.ndarray] = []
-    prepared_meta: list[tuple[int, str, tuple[int, ...], np.ndarray | None]] = []
-    n_pos = len(positions)
-    for i, classified in enumerate(classifications):
-        assert classified is not None
-        site_type, nearest_idx = classified
+    rows: list[
+        tuple[int, np.ndarray, np.ndarray, str, tuple[int, ...], tuple[float, ...]]
+    ] = []
+    for i in range(n):
+        raw_supp = tuple(int(j) for j in atom_indices[i] if 0 <= int(j) < n_pos)
+        site_type = _site_type_from_support_count(len(raw_supp))
         if site_type == "pore":
-            support: tuple[int, ...] = ()
-        else:
-            support = tuple(int(j) for j in (nearest_idx or provided_atoms[i]))
-
-        if normals is not None:
-            normal = np.asarray(normals[i], dtype=float)
-        elif material_type == "slab":
-            normal = np.asarray(ctx.normals[i], dtype=float)
-        elif support:
-            normal = _normal_from_support(
-                vertices[i],
-                positions,
-                support,
-                cell,
-                pbc,
-                fallback=ctx.normals[i],
+            normal = unit_normal(
+                norms[i],
+                fallback=np.array([0.0, 0.0, 1.0], dtype=float),
+                eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS,
             )
+            xyz = verts[i]
+            dists: tuple[float, ...] = ()
         else:
-            normal = np.asarray(ctx.normals[i], dtype=float)
-
-        xyz = np.asarray(vertices[i], dtype=float).copy()
-        support_idx: np.ndarray | None = None
-        if site_type != "pore" and support:
-            idx = np.asarray(support, dtype=int)
-            support_idx = idx[(idx >= 0) & (idx < n_pos)]
-            if support_idx.size > 0:
-                xyz = project_supported_anchor(
-                    xyz, normal, positions, support_idx, cell=cell, pbc=pbc
-                )
+            normal = unit_normal(
+                norms[i], fallback=None, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS
+            )
+            if float(np.linalg.norm(normal)) <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+                continue
+            if (
+                support_positions is not None
+                and len(support_positions[i]) == len(raw_supp)
+                and len(raw_supp) > 0
+            ):
+                xyz = verts[i]
+                if site_type == "atop":
+                    dists = (0.0,)
+                else:
+                    supp_arr_pos = np.asarray(support_positions[i], dtype=float)
+                    diff = supp_arr_pos - xyz
+                    dists = tuple(
+                        float(d)
+                        for d in np.sqrt(
+                            diff[:, 0] ** 2 + diff[:, 1] ** 2 + diff[:, 2] ** 2
+                        )
+                    )
             else:
-                support_idx = None
+                supp_arr = np.asarray(raw_supp, dtype=int)
+                xyz, dists = _canonical_wall_anchor_and_dists(
+                    verts[i],
+                    normal,
+                    site_type,
+                    supp_arr,
+                    pos,
+                    cell_arr,
+                    pbc_arr,
+                    inv_cell=inv_cell,
+                )
+        rows.append((i, xyz, normal, site_type, raw_supp, dists))
 
-        prepared_xyz.append(xyz)
-        prepared_normals.append(np.asarray(normal, dtype=float).reshape(3))
-        prepared_meta.append((i, site_type, support, support_idx))
+    if not rows:
+        return []
+
+    raw_final_xyz = np.asarray([item[1] for item in rows], dtype=np.float64).reshape(
+        -1, 3
+    )
+    final_xyz = (
+        wrap_if_periodic(raw_final_xyz, cell_arr, pbc_arr, inv_cell=inv_cell)
+        if inv_cell is not None
+        else raw_final_xyz
+    )
+    nn_all = np.asarray(
+        accessibility_tree.query(final_xyz, k=1)[0], dtype=float
+    ).ravel()
 
     sites: list[Site] = []
-    if not prepared_xyz:
-        return sites
-    centroid = np.mean(np.asarray(positions, dtype=float), axis=0)
-    outward = _outward_normals_batch(
-        np.stack(prepared_xyz),
-        np.stack(prepared_normals),
-        local_tree,
-        probe_radius=probe_radius,
-        centroid=centroid,
-        material_type=material_type,
-    )
-    for row, (i, site_type, support, support_idx) in enumerate(prepared_meta):
-        xyz = prepared_xyz[row]
-        if support:
-            site_type = _site_type_from_support_count(len(support))
-        if site_type == "pore" or support_idx is None or support_idx.size == 0:
-            normal = np.asarray(prepared_normals[row], dtype=float).reshape(3)
-            nrm = float(np.linalg.norm(normal))
-            if nrm <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
-                continue
-            normal = normal / nrm
-        else:
-            normal = outward[row]
-            if not np.all(np.isfinite(normal)):
-                continue
-            xyz = project_supported_anchor(
-                xyz, normal, positions, support_idx, cell=cell, pbc=pbc
-            )
-            xyz = _snap_motif_anchor(xyz, site_type, support_idx, positions, cell, pbc)
-
-        dists = _support_mic_distances(xyz, positions, support, cell, pbc)
-        if support and dists:
-            if float(np.min(dists)) > _support_locality_cutoff(
-                symbols, support, median_nn=median_nn
-            ):
-                continue
-            on_atom = max(0.35, 0.25 * median_nn if median_nn > 0.0 else 0.35)
-            if site_type in ("bridge", "hollow") and float(np.min(dists)) < on_atom:
-                nearest = int(np.asarray(support, dtype=int)[int(np.argmin(dists))])
-                site_type = "atop"
-                support = (nearest,)
-                support_idx = np.asarray(support, dtype=int)
-                xyz = _snap_motif_anchor(
-                    xyz, site_type, support_idx, positions, cell, pbc
-                )
-                dists = _support_mic_distances(xyz, positions, support, cell, pbc)
-
-        nn_distance = float(
-            np.asarray(
-                local_tree.query(xyz.reshape(1, 3), k=1)[0], dtype=float
-            ).ravel()[0]
+    for row_idx, ((i, _xyz, normal, site_type, support, dists), nn_val) in enumerate(
+        zip(rows, nn_all, strict=True)
+    ):
+        nn_distance = float(nn_val)
+        side = _side_label_from_normal(
+            normal, material_type=material_type, cell=cell_arr
         )
-        if site_type == "pore" and nn_distance <= float(pore_threshold):
-            continue
-        side = _side_label_from_normal(normal, material_type=material_type, cell=cell)
-        env_fingerprint = site_env_fingerprint(support, symbols, dists, side_label=side)
+        env_fp = site_env_fingerprint(support, symbols, dists, side_label=side)
         clearance = nn_distance if clearances is None else float(clearances[i])
         sites.append(
             Site(
-                xyz=xyz,
+                xyz=final_xyz[row_idx],
                 normal=normal.copy(),
                 site_type=site_type,
                 slab_indices=support,
                 material_type=material_type,
-                site_source=hints[i],
-                env_fingerprint=env_fingerprint,
+                site_source=str(source_hints[i]),
+                env_fingerprint=env_fp,
                 nn_distance=nn_distance,
                 hollow_order=(
                     len(support) if site_type == "hollow" and support else None
@@ -897,53 +259,3 @@ def _classify_vertices(
             )
         )
     return sites
-
-
-def _build_site_records(
-    vertices: np.ndarray,
-    positions: np.ndarray,
-    symbols: list[str],
-    local_tree: KDTree,
-    material_type: str,
-    pore_threshold: float,
-    *,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    source_hints: list[str] | None = None,
-    delaunay: _DelaunayClassifyInputs | None = None,
-    atom_indices: list[tuple[int, ...]] | None = None,
-    normals: np.ndarray | None = None,
-    clearances: np.ndarray | None = None,
-    probe_radius: float | None = None,
-) -> list[Site]:
-    pretyped = _candidates_fully_pretyped(
-        len(vertices),
-        source_hints,
-        atom_indices,
-        normals,
-    )
-    ctx = _build_classification_context(
-        vertices,
-        positions,
-        local_tree,
-        material_type=material_type,
-        cell=cell,
-        pbc=pbc,
-        delaunay=delaunay,
-        skip_neighbor_index=pretyped,
-    )
-    return _classify_vertices(
-        ctx,
-        vertices,
-        positions,
-        symbols,
-        local_tree,
-        material_type,
-        pore_threshold,
-        source_hints,
-        atom_indices=atom_indices,
-        cell=cell,
-        normals=normals,
-        clearances=clearances,
-        probe_radius=probe_radius,
-    )

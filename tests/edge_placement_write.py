@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import tempfile
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -43,8 +45,8 @@ def _bare_payload(
     *,
     slab: Atoms,
     poses: list[ScreeningResult],
-    info,
-) -> dict[str, object]:
+    info: Any,
+) -> dict[str, Any]:
     counts = info.occupied_neighbor_counts or {}
     return {
         "schema_version": SCHEMA_VERSION,
@@ -65,92 +67,63 @@ def _bare_payload(
 
 def write_all() -> None:
     """Materialize the edge pools once and store them under ``tests/data``."""
-    pme3 = edge_adsorption_config(num_conformers=1, num_placements=_COVERAGE_PLACEMENTS)
-    cluster = prepare_substrate(
-        slab=au4_tetrahedron(),
-        config=pme3,
-        results_dir=tempfile.mkdtemp(prefix="metalsurfer-snapshots-"),
-        material_type="nanoparticle",
-    )
-    packed = create_conformers_from_smiles(_PME3_SMILES, config=pme3)
-    assert packed is not None
-    conformers, _energies = packed
-    pme3_sites = resolve_site_context_for_sampling(
-        cluster.atoms,
-        pme3,
-        symmetry_broken=False,
-        material_type="nanoparticle",
-    )
-    for n_desired, name in ((100, "pme3_au4_100"), (8, "pme3_au4_8")):
-        poses = materialize_pose_pool(
-            smiles=_PME3_SMILES,
-            conformers=conformers,
-            slab=cluster.atoms,
-            config=pme3,
-            site_context=pme3_sites,
-            n_desired=n_desired,
+    with tempfile.TemporaryDirectory(prefix="metalsurfer-snapshots-") as tmp_root:
+        tmp_base = Path(tmp_root)
+        pme3 = edge_adsorption_config(
+            num_conformers=1, num_placements=_COVERAGE_PLACEMENTS
         )
-        info = _spec_grid_info(
-            conformers,
-            cluster.atoms,
-            pme3,
-            _PME3_SMILES,
-            pme3_sites,
+        cluster = prepare_substrate(
+            slab=au4_tetrahedron(),
+            config=pme3,
+            results_dir=str(tmp_base / "au4"),
             material_type="nanoparticle",
         )
-        _write(name, _bare_payload(slab=cluster.atoms, poses=poses, info=info))
+        packed = create_conformers_from_smiles(_PME3_SMILES, config=pme3)
+        assert packed is not None
+        conformers, _energies = packed
+        pme3_sites = resolve_site_context_for_sampling(
+            cluster.atoms,
+            pme3,
+            symmetry_broken=False,
+            material_type="nanoparticle",
+        )
+        for n_desired, name in ((100, "pme3_au4_100"), (8, "pme3_au4_8")):
+            poses = materialize_pose_pool(
+                smiles=_PME3_SMILES,
+                conformers=conformers,
+                slab=cluster.atoms,
+                config=pme3,
+                site_context=pme3_sites,
+                n_desired=n_desired,
+            )
+            info = _spec_grid_info(
+                conformers,
+                cluster.atoms,
+                pme3,
+                _PME3_SMILES,
+                pme3_sites,
+                material_type="nanoparticle",
+            )
+            _write(name, _bare_payload(slab=cluster.atoms, poses=poses, info=info))
 
-    slab_config = edge_adsorption_config(
-        num_conformers=4, num_placements=_COVERAGE_PLACEMENTS
-    )
-    pyridone_slab, pyridone_conformers = cu111_for(
-        _PYRIDONE_SMILES,
-        slab_config,
-        tempfile.mkdtemp(prefix="metalsurfer-snapshots-"),
-    )
-    pyridone_sites = resolve_site_context_for_sampling(
-        pyridone_slab, slab_config, symmetry_broken=False, material_type="slab"
-    )
-    poses = materialize_pose_pool(
-        smiles=_PYRIDONE_SMILES,
-        conformers=pyridone_conformers,
-        slab=pyridone_slab,
-        config=slab_config,
-        site_context=pyridone_sites,
-        n_desired=16,
-    )
-    info = _spec_grid_info(
-        pyridone_conformers,
-        pyridone_slab,
-        slab_config,
-        _PYRIDONE_SMILES,
-        pyridone_sites,
-        material_type="slab",
-    )
-    _write(
-        "pyridone_pool_16",
-        _bare_payload(slab=pyridone_slab, poses=poses, info=info),
-    )
-
-    seed = materialize_pose_pool(
-        smiles=_PYRIDONE_SMILES,
-        conformers=pyridone_conformers,
-        slab=pyridone_slab,
-        config=slab_config,
-        site_context=pyridone_sites,
-        n_desired=1,
-    )
-    covered = seed[0].atoms
-    anchor = covered[len(pyridone_slab) :]
-    for n_desired, name in ((100, "pyridone_step2_100"), (16, "pyridone_step2_16")):
+        slab_config = edge_adsorption_config(
+            num_conformers=4, num_placements=_COVERAGE_PLACEMENTS
+        )
+        pyridone_slab, pyridone_conformers = cu111_for(
+            _PYRIDONE_SMILES,
+            slab_config,
+            str(tmp_base / "pyridone"),
+        )
+        pyridone_sites = resolve_site_context_for_sampling(
+            pyridone_slab, slab_config, symmetry_broken=False, material_type="slab"
+        )
         poses = materialize_pose_pool(
             smiles=_PYRIDONE_SMILES,
             conformers=pyridone_conformers,
             slab=pyridone_slab,
             config=slab_config,
             site_context=pyridone_sites,
-            full_slab=covered,
-            n_desired=n_desired,
+            n_desired=16,
         )
         info = _spec_grid_info(
             pyridone_conformers,
@@ -158,76 +131,109 @@ def write_all() -> None:
             slab_config,
             _PYRIDONE_SMILES,
             pyridone_sites,
-            full_slab=covered,
             material_type="slab",
         )
-        payload = _bare_payload(slab=pyridone_slab, poses=poses, info=info)
-        payload["anchor"] = _frame_record(anchor)
-        _write(name, payload)
+        _write(
+            "pyridone_pool_16",
+            _bare_payload(slab=pyridone_slab, poses=poses, info=info),
+        )
 
-    _write_pyridone_joint_pools(pyridone_slab, pyridone_conformers)
+        seed = materialize_pose_pool(
+            smiles=_PYRIDONE_SMILES,
+            conformers=pyridone_conformers,
+            slab=pyridone_slab,
+            config=slab_config,
+            site_context=pyridone_sites,
+            n_desired=1,
+        )
+        covered = seed[0].atoms
+        anchor = covered[len(pyridone_slab) :]
+        for n_desired, name in ((100, "pyridone_step2_100"), (16, "pyridone_step2_16")):
+            poses = materialize_pose_pool(
+                smiles=_PYRIDONE_SMILES,
+                conformers=pyridone_conformers,
+                slab=pyridone_slab,
+                config=slab_config,
+                site_context=pyridone_sites,
+                full_slab=covered,
+                n_desired=n_desired,
+            )
+            info = _spec_grid_info(
+                pyridone_conformers,
+                pyridone_slab,
+                slab_config,
+                _PYRIDONE_SMILES,
+                pyridone_sites,
+                full_slab=covered,
+                material_type="slab",
+            )
+            payload = _bare_payload(slab=pyridone_slab, poses=poses, info=info)
+            payload["anchor"] = _frame_record(anchor)
+            _write(name, payload)
 
-    oleic_slab, oleic_conformers = cu111_for(
-        _OLEIC_SMILES,
-        slab_config,
-        tempfile.mkdtemp(prefix="metalsurfer-snapshots-"),
-    )
-    oleic_sites = resolve_site_context_for_sampling(
-        oleic_slab, slab_config, symmetry_broken=False, material_type="slab"
-    )
-    oleic_poses = materialize_pose_pool(
-        smiles=_OLEIC_SMILES,
-        conformers=oleic_conformers,
-        slab=oleic_slab,
-        config=slab_config,
-        site_context=oleic_sites,
-        n_desired=100,
-    )
-    oleic_info = _spec_grid_info(
-        oleic_conformers,
-        oleic_slab,
-        slab_config,
-        _OLEIC_SMILES,
-        oleic_sites,
-        material_type="slab",
-    )
-    _write(
-        "oleic_100",
-        _bare_payload(slab=oleic_slab, poses=oleic_poses, info=oleic_info),
-    )
-    oleic_seed = materialize_pose_pool(
-        smiles=_OLEIC_SMILES,
-        conformers=oleic_conformers,
-        slab=oleic_slab,
-        config=slab_config,
-        site_context=oleic_sites,
-        n_desired=1,
-    )
-    oleic_covered = oleic_seed[0].atoms
-    oleic_anchor = oleic_covered[len(oleic_slab) :]
-    oleic_step2 = materialize_pose_pool(
-        smiles=_OLEIC_SMILES,
-        conformers=oleic_conformers,
-        slab=oleic_slab,
-        config=slab_config,
-        site_context=oleic_sites,
-        full_slab=oleic_covered,
-        n_desired=16,
-    )
-    oleic_step2_info = _spec_grid_info(
-        oleic_conformers,
-        oleic_slab,
-        slab_config,
-        _OLEIC_SMILES,
-        oleic_sites,
-        full_slab=oleic_covered,
-        material_type="slab",
-    )
-    step2_payload = _bare_payload(
-        slab=oleic_slab, poses=oleic_step2, info=oleic_step2_info
-    )
-    step2_payload["anchor"] = _frame_record(oleic_anchor)
-    _write("oleic_step2_16", step2_payload)
+        _write_pyridone_joint_pools(pyridone_slab, pyridone_conformers)
+
+        oleic_slab, oleic_conformers = cu111_for(
+            _OLEIC_SMILES,
+            slab_config,
+            str(tmp_base / "oleic"),
+        )
+        oleic_sites = resolve_site_context_for_sampling(
+            oleic_slab, slab_config, symmetry_broken=False, material_type="slab"
+        )
+        oleic_poses = materialize_pose_pool(
+            smiles=_OLEIC_SMILES,
+            conformers=oleic_conformers,
+            slab=oleic_slab,
+            config=slab_config,
+            site_context=oleic_sites,
+            n_desired=100,
+        )
+        oleic_info = _spec_grid_info(
+            oleic_conformers,
+            oleic_slab,
+            slab_config,
+            _OLEIC_SMILES,
+            oleic_sites,
+            material_type="slab",
+        )
+        _write(
+            "oleic_100",
+            _bare_payload(slab=oleic_slab, poses=oleic_poses, info=oleic_info),
+        )
+        oleic_seed = materialize_pose_pool(
+            smiles=_OLEIC_SMILES,
+            conformers=oleic_conformers,
+            slab=oleic_slab,
+            config=slab_config,
+            site_context=oleic_sites,
+            n_desired=1,
+        )
+        oleic_covered = oleic_seed[0].atoms
+        oleic_anchor = oleic_covered[len(oleic_slab) :]
+        oleic_step2 = materialize_pose_pool(
+            smiles=_OLEIC_SMILES,
+            conformers=oleic_conformers,
+            slab=oleic_slab,
+            config=slab_config,
+            site_context=oleic_sites,
+            full_slab=oleic_covered,
+            n_desired=16,
+        )
+        oleic_step2_info = _spec_grid_info(
+            oleic_conformers,
+            oleic_slab,
+            slab_config,
+            _OLEIC_SMILES,
+            oleic_sites,
+            full_slab=oleic_covered,
+            material_type="slab",
+        )
+        step2_payload = _bare_payload(
+            slab=oleic_slab, poses=oleic_step2, info=oleic_step2_info
+        )
+        step2_payload["anchor"] = _frame_record(oleic_anchor)
+        _write("oleic_step2_16", step2_payload)
 
 
 def _write_pyridone_joint_pools(slab: Atoms, conformers: list[Atoms]) -> None:
@@ -272,9 +278,10 @@ def write_pyridone_joint_pools() -> None:
     config = edge_adsorption_config(
         num_conformers=4, num_placements=_COVERAGE_PLACEMENTS
     )
-    slab, conformers = cu111_for(
-        _PYRIDONE_SMILES,
-        config,
-        tempfile.mkdtemp(prefix="metalsurfer-snapshots-"),
-    )
-    _write_pyridone_joint_pools(slab, conformers)
+    with tempfile.TemporaryDirectory(prefix="metalsurfer-snapshots-") as tmp_dir:
+        slab, conformers = cu111_for(
+            _PYRIDONE_SMILES,
+            config,
+            tmp_dir,
+        )
+        _write_pyridone_joint_pools(slab, conformers)

@@ -21,10 +21,18 @@ def _patch_prepare_substrate(
     captured: dict = {}
     fake_calc = object()
 
-    def _fake_setup(model_name, device, task_name="oc25", *, dispersion="none"):
+    def _fake_setup(
+        model_name,
+        device,
+        task_name="oc25",
+        *,
+        dispersion="none",
+        compute_stress=False,
+    ):
         captured["setup"] = (model_name, device)
         captured["setup_task_name"] = task_name
         captured["setup_dispersion"] = dispersion
+        captured["setup_compute_stress"] = compute_stress
         return fake_calc, None
 
     monkeypatch.setattr(
@@ -113,6 +121,7 @@ def test_prepare_substrate_passes_slab_relaxation_options(monkeypatch):
     )
 
     assert captured["setup"] == ("uma-s-1p1", "cpu")
+    assert captured["setup_compute_stress"] is True
     assert captured["create_kwargs"]["calculator"] is fake_calc
     assert captured["create_kwargs"]["relaxation_mode"] == "full"
     assert captured["create_kwargs"]["relaxation_optimizer"] == "bfgs"
@@ -137,6 +146,8 @@ def test_prepare_substrate_passes_adatom_relaxation_options(monkeypatch):
         relaxation_optimizer=None,
         relaxation_fmax=None,
         relaxation_steps=None,
+        top_layer_tolerance=None,
+        **_kwargs,
     ):
         captured["kwargs"] = {
             "calculator": calculator,
@@ -144,6 +155,7 @@ def test_prepare_substrate_passes_adatom_relaxation_options(monkeypatch):
             "relaxation_optimizer": relaxation_optimizer,
             "relaxation_fmax": relaxation_fmax,
             "relaxation_steps": relaxation_steps,
+            "top_layer_tolerance": top_layer_tolerance,
         }
         return slab
 
@@ -199,6 +211,7 @@ def test_prepare_substrate_forwards_relax_kwargs_for_loaded_slab(monkeypatch):
     )
 
     assert shared["setup"] == ("uma-s-1p1", "cpu")
+    assert shared["setup_compute_stress"] is False
     assert captured["relax_kwargs"]["calculator"] is fake_calc
     assert captured["relax_kwargs"]["relaxation_mode"] == "ionic_only"
     assert captured["relax_kwargs"]["relaxation_optimizer"] == "bfgs"
@@ -222,8 +235,11 @@ def test_prepare_substrate_passes_enforce_top_layer_fraction(monkeypatch):
         top_layer_tolerance=None,
         config=None,
         results_dir="results",
+        **kwargs,
     ):
         captured["enforce_top_layer_fraction"] = enforce_top_layer_fraction
+        captured["relax"] = relax
+        captured["extra_kwargs"] = kwargs
         return slab
 
     _patch_prepare_substrate(monkeypatch, alloy=_fake_alloy)
@@ -515,3 +531,294 @@ def test_prepare_substrate_preserves_calc_when_relaxation_none(monkeypatch):
 
     assert setup_called["value"] is False
     assert result.atoms.calc is calc
+
+
+def test_surface_prep_import_is_lazy_without_torch():
+    """Importing metalsurfer.surface_prep.prep must not eagerly import torch."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import metalsurfer.surface_prep as surface_prep
+
+    assert "prepare_substrate" in surface_prep.__dir__()
+    assert callable(surface_prep.__getattr__("prepare_substrate"))
+
+    script = (
+        "import sys\n"
+        "import metalsurfer.surface_prep.prep\n"
+        "assert 'torch' not in sys.modules, 'torch eagerly imported by prep.py'\n"
+        "assert 'metalsurfer.optimization' not in sys.modules\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=str(Path(__file__).resolve().parent.parent),
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_prepare_substrate_forwards_none_relaxation_into_substitute_alloy(monkeypatch):
+    captured: dict = {}
+
+    def _fake_alloy(
+        slab,
+        host_symbol,
+        guest_symbol,
+        guest_fraction,
+        *,
+        relax=True,
+        relaxation_mode=None,
+        **kwargs,
+    ):
+        _ = (host_symbol, guest_symbol, guest_fraction, kwargs)
+        captured["relax"] = relax
+        captured["relaxation_mode"] = relaxation_mode
+        return slab
+
+    _patch_prepare_substrate(monkeypatch, alloy=_fake_alloy)
+    prepare_substrate(
+        slab=Substrate(make_slab(symbol="Ru"), material_type="slab"),
+        alloy_host="Ru",
+        alloy_guest="Cu",
+        alloy_fraction=0.25,
+        slab_relaxation_mode="none",
+        material_type="slab",
+        config=AdsorptionConfig(device="cpu"),
+    )
+    assert captured["relax"] is False
+    assert captured["relaxation_mode"] == "none"
+
+
+def test_prepare_substrate_slab_file_validation_and_at_sign(tmp_path):
+    import ase.io
+
+    missing = tmp_path / "does_not_exist.xyz"
+    with pytest.raises(FileNotFoundError, match="slab_file"):
+        prepare_substrate(
+            slab_file=str(missing),
+            material_type="slab",
+            slab_relaxation_mode="none",
+            config=AdsorptionConfig(device="cpu"),
+        )
+
+    # Filename containing '@' must not be split as ASE '@index' syntax.
+    at_file = tmp_path / "ru_slab@2x2.xyz"
+    ase.io.write(str(at_file), make_slab())
+    loaded = prepare_substrate(
+        slab_file=str(at_file),
+        material_type="slab",
+        slab_relaxation_mode="none",
+        config=AdsorptionConfig(device="cpu"),
+    )
+    assert len(loaded.atoms) == len(make_slab())
+
+    # Multi-frame trajectory must be rejected without reading all frames.
+    multi_file = tmp_path / "traj.xyz"
+    ase.io.write(str(multi_file), [make_slab(), make_slab(), make_slab()])
+    with pytest.raises(ValueError, match="single structure"):
+        prepare_substrate(
+            slab_file=str(multi_file),
+            material_type="slab",
+            slab_relaxation_mode="none",
+            config=AdsorptionConfig(device="cpu"),
+        )
+
+
+def test_prepare_substrate_nanoparticle_respects_align_false():
+    from .conftest import make_nanoparticle
+
+    np_atoms = make_nanoparticle()
+    z_min_before = float(np_atoms.get_positions()[:, 2].min())
+    assert z_min_before < -0.5
+
+    preserved = prepare_substrate(
+        slab=np_atoms,
+        material_type="nanoparticle",
+        align=False,
+        slab_relaxation_mode="none",
+        config=AdsorptionConfig(device="cpu"),
+    )
+    assert float(preserved.atoms.get_positions()[:, 2].min()) == pytest.approx(
+        z_min_before
+    )
+
+
+def test_resize_substrate_for_molecule_preserves_calc_constraints_and_finalizes_atoms():
+    from ase import Atoms
+    from ase.constraints import FixAtoms
+
+    from metalsurfer.surface_prep import (
+        finalize_substrate,
+        frozen_indices_from_constraints,
+        resize_substrate_for_molecule,
+    )
+
+    from .conftest import make_water
+
+    # 1) Bare Atoms even when was_resized=False must be finalized and keep calc.
+    bare = make_slab()
+    bare.set_pbc([True, True, True])
+    sentinel_calc = object()
+    bare.calc = sentinel_calc
+    not_resized = resize_substrate_for_molecule(
+        bare,
+        [make_water()],
+        AdsorptionConfig(),
+        material_type="slab",
+    )
+    assert not_resized.finalized is True
+    assert list(not_resized.atoms.get_pbc()) == [True, True, False]
+    assert not_resized.atoms.calc is sentinel_calc
+
+    # 2) Resized substrate prepared with relax_top_layer=True keeps tiled free top layer + calc.
+    small = Atoms(
+        "Ru8",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [0.0, 1.5, 0.0],
+            [1.5, 1.5, 0.0],
+            [0.0, 0.0, 2.2],
+            [1.5, 0.0, 2.2],
+            [0.0, 1.5, 2.2],
+            [1.5, 1.5, 2.2],
+        ],
+        cell=[3.0, 3.0, 20.0],
+        pbc=[True, True, False],
+    )
+    small_sub = finalize_substrate(
+        small,
+        AdsorptionConfig(),
+        material_type="slab",
+        relax_top_layer=True,
+    )
+    small_sub.atoms.calc = sentinel_calc
+    assert len(frozen_indices_from_constraints(small_sub.atoms)) == 4
+    mol = Atoms("C2", positions=[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
+    resized = resize_substrate_for_molecule(small_sub, [mol], AdsorptionConfig())
+    assert resized.finalized is True
+    assert resized.atoms.calc is sentinel_calc
+    assert len(resized.atoms) > len(small)
+    frozen_after = frozen_indices_from_constraints(resized.atoms)
+    # Half of the atoms (bottom layer of every tile) stay frozen; top layer stays free.
+    assert len(frozen_after) == len(resized.atoms) // 2
+    assert any(isinstance(c, FixAtoms) for c in resized.atoms.constraints)
+
+
+def test_prepare_substrate_slab_normalizes_before_relax_and_validates_mod_params(
+    monkeypatch,
+):
+    """slab= input normalizes PBC/vacuum before relax; alloy/adatom args are validated."""
+    low_vac = make_slab()
+    low_vac.set_pbc([True, True, True])
+    cell = low_vac.get_cell().array.copy()
+    cell[2, 2] = 8.0
+    low_vac.set_cell(cell)
+
+    seen_before_relax: dict = {}
+
+    def _capture_relax(slab_sub, calculator, config=None, **kwargs):
+        seen_before_relax["pbc"] = list(slab_sub.atoms.get_pbc())
+        seen_before_relax["c_len"] = float(slab_sub.atoms.cell.lengths()[2])
+        return slab_sub
+
+    _patch_prepare_substrate(monkeypatch, relax=_capture_relax)
+    prepare_substrate(
+        slab=low_vac,
+        material_type="slab",
+        slab_relaxation_mode="ionic_only",
+        config=AdsorptionConfig(device="cpu"),
+    )
+    assert seen_before_relax["pbc"] == [True, True, False]
+    assert seen_before_relax["c_len"] >= 18.0
+
+    cfg = AdsorptionConfig(device="cpu", slab_relaxation_mode="none")
+    base = make_slab()
+    for bad_frac in (-0.1, 1.5, float("nan"), True):
+        with pytest.raises(ValueError, match="alloy_fraction"):
+            prepare_substrate(
+                slab=base,
+                alloy_guest="Cu",
+                alloy_fraction=bad_frac,  # type: ignore[arg-type]
+                material_type="slab",
+                config=cfg,
+            )
+        with pytest.raises(ValueError, match="adatom_coverage"):
+            prepare_substrate(
+                slab=base,
+                adatom_symbol="Cu",
+                adatom_coverage=bad_frac,  # type: ignore[arg-type]
+                material_type="slab",
+                config=cfg,
+            )
+    with pytest.raises(ValueError, match="alloy_guest"):
+        prepare_substrate(
+            slab=base, alloy_fraction=0.2, material_type="slab", config=cfg
+        )
+    with pytest.raises(ValueError, match="adatom_symbol"):
+        prepare_substrate(
+            slab=base, adatom_coverage=0.2, material_type="slab", config=cfg
+        )
+
+
+def test_compute_frozen_indices_rejects_bare_string_freeze_symbols():
+    from metalsurfer.surface_prep import compute_frozen_indices
+
+    slab = make_slab(symbol="Ru")
+    for bad in ("Ru", "", b"Ru"):
+        with pytest.raises(
+            ValueError,
+            match="freeze_symbols must be a sequence of element symbols, not a bare string",
+        ):
+            compute_frozen_indices(
+                slab,
+                freeze_symbols=bad,  # type: ignore[arg-type]
+                material_type="slab",
+            )
+
+
+def test_prepare_substrate_bulk_id_clears_fairchem_partial_constraints_while_slab_preserves_caller(
+    monkeypatch,
+):
+    from ase.constraints import FixAtoms
+
+    from metalsurfer.surface_prep import frozen_indices_from_constraints
+
+    def _fake_create_with_partial_fix(**_kwargs):
+        atoms = make_slab(symbol="Ru", n_layers=3)
+        atoms.set_constraint(FixAtoms(indices=[0, 1, 2]))
+        return Substrate(atoms, material_type="slab")
+
+    _patch_prepare_substrate(monkeypatch, create=_fake_create_with_partial_fix)
+    cfg = AdsorptionConfig(device="cpu", slab_relaxation_mode="none")
+
+    from_bulk = prepare_substrate(
+        bulk_id="mp-33",
+        material_type="slab",
+        config=cfg,
+    )
+    assert frozen_indices_from_constraints(from_bulk.atoms) == list(
+        range(len(from_bulk.atoms))
+    )
+
+    caller_slab = make_slab(symbol="Ru", n_layers=3)
+    caller_slab.set_constraint(FixAtoms(indices=[0, 1, 2]))
+    from_slab = prepare_substrate(
+        slab=caller_slab,
+        material_type="slab",
+        config=cfg,
+    )
+    assert frozen_indices_from_constraints(from_slab.atoms) == [0, 1, 2]
+
+
+def test_anchor_atoms_bottom_rejects_empty_atoms():
+    from ase import Atoms
+
+    from metalsurfer.exceptions import GeometryValidationError
+    from metalsurfer.surface_prep.prep import _anchor_atoms_bottom
+
+    with pytest.raises(GeometryValidationError, match="Substrate has no atoms"):
+        _anchor_atoms_bottom(Atoms())

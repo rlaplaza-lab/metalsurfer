@@ -481,3 +481,296 @@ class TestEvaluateCompositeBatch:
         assert batch.valid == []
         assert batch.failures
         assert batch.failures[0].startswith("desorbed")
+
+    def test_nan_energy_rejected(self, monkeypatch):
+        """NaN E_ads/mol must not bypass max_adsorption_energy."""
+        slab = make_slab()
+        winners = [
+            _winner(slab, pid=0, e_ads=-1.0, x_shift=3.5),
+            _winner(slab, pid=1, e_ads=-0.8, x_shift=7.0),
+        ]
+        _identity_relaxation(monkeypatch, energy=-230.0)
+        batch = evaluate_composite_batch(
+            [winners],
+            slab_atoms=slab,
+            base_slab=slab.copy(),
+            ts_model=None,
+            config=AdsorptionConfig(),
+            E_slab=float("nan"),
+            material_type="slab",
+        )
+        assert batch.valid == []
+        assert batch.failures
+        assert "non-finite" in batch.failures[0]
+
+    def test_debug_write_initial_placements_writes_composite(
+        self, monkeypatch, workdir
+    ):
+        """evaluate_composite_batch dumps full composite geometries when enabled."""
+        from ase.io import read as ase_read
+
+        slab, winners, batch = _evaluate_two_clear_winners(
+            monkeypatch,
+            energy=-230.0,
+            surface_type="debug_comp",
+            molecule_name="water",
+            config_overrides={"debug_write_initial_placements": True},
+        )
+        assert len(batch.valid) == 1
+        xyz_path = (
+            workdir
+            / "results_debug_comp"
+            / "xyz_structures"
+            / "water_all"
+            / "initial_000.xyz"
+        )
+        assert xyz_path.exists()
+        dumped = ase_read(str(xyz_path))
+        assert len(dumped) == len(slab) + 2 * len(make_water())
+
+
+def test_assemblers_try_all_seeds_past_halfway_misses(monkeypatch):
+    """Regression: misses counter must not stop assembly after half the queue fails."""
+    from metalsurfer.workflow import composite as composite_mod
+    from metalsurfer.workflow.composite import (
+        assemble_joint_config_groups,
+        assemble_quota_joint_configs,
+    )
+
+    slab = make_slab(nx=8)
+    config = AdsorptionConfig(placement_clash_descent=False)
+    # 6 poses: only seeds 4 and 5 can pair with each other (4 leading misses > half of 6).
+    poses_a = [
+        _winner(slab, pid=i, x_shift=2.0 + i * 2.5, molecule="A") for i in range(6)
+    ]
+    poses_b = [
+        _winner(slab, pid=10 + i, x_shift=2.0 + i * 2.5, molecule="B") for i in range(3)
+    ]
+    real_accept = composite_mod._accept_packed_pose
+
+    def _accept(group, index, **kwargs):
+        seed_pid = group[0].placement_id if group else None
+        if seed_pid in {0, 1, 2, 3}:
+            return None
+        return real_accept(group, index, **kwargs)
+
+    monkeypatch.setattr(composite_mod, "_accept_packed_pose", _accept)
+
+    exact = assemble_joint_config_groups(
+        poses_a,
+        n_per_config=2,
+        n_configs=1,
+        slab_atoms=slab,
+        config=config,
+        material_type="slab",
+        n_substrate=len(slab),
+    )
+    assert len(exact) == 1
+    assert {r.placement_id for r in exact[0]} == {4, 5}
+
+    quota = assemble_quota_joint_configs(
+        {"A": poses_a, "B": poses_b},
+        quotas={"A": 1, "B": 1},
+        n_configs=1,
+        slab_atoms=slab,
+        config=config,
+        material_type="slab",
+        n_substrate=len(slab),
+    )
+    assert len(quota) == 1
+    assert quota[0][0].placement_id == 4
+    # Failed picks must restore B in original order, so B's first pose (pid=10) wins.
+    assert quota[0][1].placement_id == 10
+
+
+def test_apply_suffix_to_result_uses_site_normal_and_updates_slab_xy_frac():
+    from dataclasses import replace
+
+    from metalsurfer.placement.site_coords import _wrapped_slab_fractional
+
+    slab = make_slab()
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    winner = _winner(slab, pid=0, e_ads=-1.0, x_shift=3.0, y_shift=4.0, z_offset=3.0)
+    desc = make_placement_descriptor(
+        placement_id=0,
+        surface_ref_z_abs=0.0,
+        site_xy_frac_a=0.0,
+        site_xy_frac_b=0.0,
+    )
+    winner = replace(winner, placement_descriptor=desc)
+    suffix = np.asarray(winner.atoms.get_positions()[winner.slab_size :], dtype=float)
+    shifted = suffix + np.array([2.5, 1.5, 0.0])
+
+    # On slabs: wrapped fractional (a, b) updates after XY shift.
+    updated_slab = _apply_suffix_to_result(
+        winner, shifted, slab_atoms=slab, material_type="slab"
+    )
+    expected_frac = _wrapped_slab_fractional(np.mean(shifted, axis=0), cell)[:2]
+    assert updated_slab.placement_descriptor.site_xy_frac_a == pytest.approx(
+        float(expected_frac[0])
+    )
+    assert updated_slab.placement_descriptor.site_xy_frac_b == pytest.approx(
+        float(expected_frac[1])
+    )
+
+    # On nanoparticles: uses local outward site_normal for z_offset and keeps xy_frac.
+    side_normal = np.array([1.0, 0.0, 0.0])
+    updated_np = _apply_suffix_to_result(
+        winner,
+        shifted,
+        slab_atoms=slab,
+        site_normal=side_normal,
+        material_type="nanoparticle",
+    )
+    assert updated_np.placement_descriptor.z_offset == pytest.approx(
+        float(np.dot(np.mean(shifted, axis=0), side_normal))
+    )
+    assert updated_np.placement_descriptor.site_xy_frac_a == pytest.approx(0.0)
+
+
+def test_composite_skip_desorption_check_emits_warning(monkeypatch, caplog):
+    import logging
+
+    from metalsurfer._logging import reset_warned_once
+
+    reset_warned_once()
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.workflow.shared"):
+        _, _, batch = _evaluate_two_clear_winners(
+            monkeypatch,
+            energy=-230.0,
+            config_overrides={"skip_desorption_check": True},
+        )
+    assert len(batch.valid) == 1
+    assert any("skip_desorption_check" in r.getMessage() for r in caplog.records)
+
+
+def test_lateral_packing_helpers_none_quat_pbc_com_isotropic_species_and_rollback(
+    monkeypatch,
+):
+    """Unit tests for lateral-contact frame, species-keyed motifs, and quota rollback."""
+    from metalsurfer.workflow import composite as comp
+
+    cell = np.diag([10.0, 10.0, 15.0])
+    pbc = np.array([True, True, False], dtype=bool)
+    desc_none = make_placement_descriptor(
+        placement_id=0, quat_w=None, quat_x=None, quat_y=None, quat_z=None
+    )
+    # 1) None quaternions do not crash and mark frame isotropic.
+    frag_split = Atoms(
+        "CO", positions=[[0.2, 5.0, 5.0], [9.1, 5.0, 5.0]], cell=cell, pbc=pbc
+    )
+    f_cache: comp._FrameCache = {}
+    fr_none = comp._pose_lateral_frame(
+        frag_split, desc_none, f_cache, cell=cell, pbc=pbc
+    )
+    assert fr_none.isotropic is True
+    # 2) PBC-split CO (0.2 and 9.1 across 10 A cell -> 1.1 A bond) has radius ~0.55 A, not ~4.5 A.
+    assert fr_none.radius == pytest.approx(0.55, abs=1e-6)
+
+    # 3) Ephemeral Atoms slices cannot alias cache entries.
+    desc_rot = make_placement_descriptor(
+        placement_id=1, quat_w=1.0, quat_x=0.0, quat_y=0.0, quat_z=0.0
+    )
+    fr_a = comp._pose_lateral_frame(
+        Atoms("CO", positions=[[1.0, 1.0, 5.0], [2.1, 1.0, 5.0]]),
+        desc_rot,
+        f_cache,
+        cell=cell,
+        pbc=pbc,
+    )
+    fr_b = comp._pose_lateral_frame(
+        Atoms("CO", positions=[[7.0, 7.0, 5.0], [8.1, 7.0, 5.0]]),
+        desc_rot,
+        f_cache,
+        cell=cell,
+        pbc=pbc,
+    )
+    assert not np.allclose(fr_a.com, fr_b.com)
+
+    # 4) Single-atom adsorbates emit zero spurious orientation novelty.
+    o1 = Atoms("O", positions=[[2.0, 5.0, 5.0]], cell=cell, pbc=pbc)
+    o2 = Atoms("O", positions=[[4.4, 5.0, 5.0]], cell=cell, pbc=pbc)
+    n_lat, nov, _, motifs = comp._lateral_contact_geometry(
+        o2,
+        comp._pose_lateral_frame(o2, desc_rot, f_cache, cell=cell, pbc=pbc),
+        [o1],
+        [comp._pose_lateral_frame(o1, desc_rot, f_cache, cell=cell, pbc=pbc)],
+        cand_mol="O",
+        group_mols=["O"],
+        cell=cell,
+        pbc=pbc,
+        material_type="slab",
+        inner=1.3,
+        outer=2.6,
+        seen_motifs={},
+    )
+    assert n_lat == 1 and nov == 0.0 and motifs == []
+
+    # 5) Heterogeneous species pairs do not swap body frames (symmetric=False).
+    u = np.array([1.0, 0.0, 0.0])
+    v = np.array([0.0, 1.0, 0.0])
+    assert comp._motif_dist_sq((u, v), (v, u), symmetric=True) == pytest.approx(0.0)
+    assert comp._motif_dist_sq((u, v), (v, u), symmetric=False) == pytest.approx(4.0)
+
+    # 6) Failed multi-species pack in assemble_quota_joint_configs does not mutate seen_motifs.
+    slab = make_slab(nx=4, ny=4)
+    seen_snapshots: list[int] = []
+    orig_grow = comp._grow_packed_group
+
+    def _spy_grow(*args, **kwargs):
+        seen_snapshots.append(
+            sum(len(v) for v in (kwargs.get("seen_motifs") or {}).values())
+        )
+        return orig_grow(*args, **kwargs)
+
+    monkeypatch.setattr(comp, "_grow_packed_group", _spy_grow)
+    co_a = make_screening_result(
+        molecule="A",
+        placement_id=0,
+        energy_adsorption=-1.0,
+        atoms=place_molecule_on_slab(
+            slab,
+            Atoms("CO", positions=[[0, 0, 0], [0, 0, 1.13]]),
+            x_shift=2.0,
+            y_shift=2.0,
+        ),
+        slab_size=len(slab),
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=0, site_index=0),
+    )
+    co_b = make_screening_result(
+        molecule="B",
+        placement_id=1,
+        energy_adsorption=-1.0,
+        atoms=place_molecule_on_slab(
+            slab,
+            Atoms("CO", positions=[[0, 0, 0], [0, 0, 1.13]]),
+            x_shift=4.6,
+            y_shift=2.0,
+        ),
+        slab_size=len(slab),
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=1, site_index=1),
+    )
+    # 3-member quota (A=1, B=1, C=1) fails on C (same occupied site 0) after A+B succeeded.
+    co_c_blocked = make_screening_result(
+        molecule="C",
+        placement_id=2,
+        energy_adsorption=-1.0,
+        atoms=co_a.atoms.copy(),
+        slab_size=len(slab),
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=2, site_index=0),
+    )
+    groups = comp.assemble_quota_joint_configs(
+        {"A": [co_a], "B": [co_b], "C": [co_c_blocked]},
+        quotas={"A": 1, "B": 1, "C": 1},
+        n_configs=1,
+        slab_atoms=slab,
+        config=AdsorptionConfig(),
+        material_type="slab",
+        n_substrate=len(slab),
+        site_positions={0: np.array([2.0, 2.0, 5.0]), 1: np.array([4.6, 2.0, 5.0])},
+    )
+    assert groups == []
+    assert all(count == 0 for count in seen_snapshots)

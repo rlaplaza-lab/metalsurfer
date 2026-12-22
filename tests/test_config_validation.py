@@ -2,6 +2,7 @@
 
 import inspect
 import warnings
+from typing import Any, cast
 
 import pytest
 
@@ -85,9 +86,15 @@ def test_default_config():
     assert config.placement_clash_descent is True
     assert config.occupancy_use_footprint is True
     assert config.occupancy_footprint_scale == 0.85
-    assert config.voronoi_auto_widen is True
-    assert config.placement_x_range == (-0.5, 0.5)
-    assert config.placement_y_range == (-0.5, 0.5)
+    assert config.site_probe_radius == numeric_defaults.DEFAULT_SITE_PROBE_RADIUS
+    assert (
+        config.site_contact_tolerance == numeric_defaults.DEFAULT_SITE_CONTACT_TOLERANCE
+    )
+    assert config.site_include_voids is True
+    assert config.site_void_min_clearance is None
+    assert config.placement_x_range is None
+    assert config.placement_y_range is None
+    assert config.flat_aromatic_parallel_fraction is None
     assert config.placement_retry_oversample_max == 2.0
     assert config.placement_retry_enabled is True
     assert config.placement_fill_clamp_to_capacity is True
@@ -109,10 +116,6 @@ def test_default_config():
     assert (
         config.site_equivalence_tolerance
         == numeric_defaults.DEFAULT_SITE_EQUIVALENCE_TOLERANCE
-    )
-    assert (
-        config.planar_z_variance_threshold
-        == numeric_defaults.DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD
     )
     assert config.saturation_temperature == numeric_defaults.STANDARD_TEMPERATURE_K
     assert config.saturation_pressure == numeric_defaults.STANDARD_PRESSURE_BAR
@@ -137,9 +140,9 @@ def test_placement_materialize_workers_rejects_zero():
 
 def test_placement_materialize_workers_rejects_non_int():
     with pytest.raises(ValueError, match="placement_materialize_workers"):
-        AdsorptionConfig(placement_materialize_workers=-2.0)  # type: ignore[arg-type]
+        AdsorptionConfig(placement_materialize_workers=-2.0)
     with pytest.raises(ValueError, match="placement_materialize_workers"):
-        AdsorptionConfig(placement_materialize_workers=True)  # type: ignore[arg-type]
+        AdsorptionConfig(placement_materialize_workers=True)
 
 
 def test_n_jobs_validation_and_inheritance():
@@ -148,20 +151,22 @@ def test_n_jobs_validation_and_inheritance():
     with pytest.raises(ValueError, match=r"\bn_jobs\b"):
         AdsorptionConfig(n_jobs=0)
     with pytest.raises(ValueError, match=r"\bn_jobs\b"):
-        AdsorptionConfig(n_jobs=-1.5)  # type: ignore[arg-type]
+        AdsorptionConfig(n_jobs=None)
     with pytest.raises(ValueError, match=r"\bn_jobs\b"):
-        AdsorptionConfig(n_jobs=True)  # type: ignore[arg-type]
+        AdsorptionConfig(n_jobs=-1.5)
     with pytest.raises(ValueError, match=r"\bn_jobs\b"):
-        AdsorptionConfig(n_jobs=4.0)  # type: ignore[arg-type]
+        AdsorptionConfig(n_jobs=True)
+    with pytest.raises(ValueError, match=r"\bn_jobs\b"):
+        AdsorptionConfig(n_jobs=4.0)
 
 
 def test_seed_rejects_non_int():
     with pytest.raises(ValueError, match="seed"):
-        AdsorptionConfig(seed=42.0)  # type: ignore[arg-type]
+        AdsorptionConfig(seed=42.0)
     with pytest.raises(ValueError, match="seed"):
-        AdsorptionConfig(seed=True)  # type: ignore[arg-type]
+        AdsorptionConfig(seed=True)
     with pytest.raises(ValueError, match="seed"):
-        AdsorptionConfig(seed="42")  # type: ignore[arg-type]
+        AdsorptionConfig(seed="42")
 
 
 def test_numeric_defaults_single_source_of_truth():
@@ -173,7 +178,6 @@ def test_numeric_defaults_single_source_of_truth():
     assert ctx.contact_covalent_scale == cfg.contact_covalent_scale
     assert ctx.symmetry_tolerance == cfg.symmetry_tolerance
     assert ctx.site_equivalence_tolerance == cfg.site_equivalence_tolerance
-    assert ctx.planar_z_variance_threshold == cfg.planar_z_variance_threshold
 
     analyzer = SymmetryAnalyzer(make_slab())
     assert analyzer.symmetry_tolerance == numeric_defaults.DEFAULT_SYMMETRY_TOLERANCE
@@ -209,29 +213,19 @@ def test_numeric_defaults_single_source_of_truth():
     transfer = BOTransferConfig()
     transfer_params = inspect.signature(build_transfer_surrogate).parameters
     assert (
-        cfg.adaptive_grid_spacing,
-        cfg.adaptive_grid_refine_levels,
-        cfg.adaptive_grid_nms_framework_scale,
-        placement_constants._ADAPTIVE_GRID_DEFAULT_SPACING,
-        placement_constants._ADAPTIVE_GRID_DEFAULT_REFINE_LEVELS,
-        placement_constants._ADAPTIVE_GRID_NMS_FRAMEWORK_SCALE,
+        cfg.site_probe_radius,
+        cfg.site_contact_tolerance,
+        cfg.site_void_min_clearance,
         cfg.autobatcher_max_memory_padding,
-        cfg.saturation_autobatcher_reuse_growth_atoms,
-        cfg.saturation_autobatcher_reuse_growth_fraction,
         transfer.weight_cap,
         transfer.trust_patience,
         transfer_params["weight_cap"].default,
         transfer_params["trust_patience"].default,
     ) == (
-        numeric_defaults.ADAPTIVE_GRID_DEFAULT_SPACING,
-        numeric_defaults.ADAPTIVE_GRID_DEFAULT_REFINE_LEVELS,
-        numeric_defaults.ADAPTIVE_GRID_NMS_FRAMEWORK_SCALE,
-        numeric_defaults.ADAPTIVE_GRID_DEFAULT_SPACING,
-        numeric_defaults.ADAPTIVE_GRID_DEFAULT_REFINE_LEVELS,
-        numeric_defaults.ADAPTIVE_GRID_NMS_FRAMEWORK_SCALE,
+        numeric_defaults.DEFAULT_SITE_PROBE_RADIUS,
+        numeric_defaults.DEFAULT_SITE_CONTACT_TOLERANCE,
+        None,
         numeric_defaults.AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT,
-        numeric_defaults.SATURATION_AUTOBATCHER_REUSE_GROWTH_ATOMS,
-        numeric_defaults.SATURATION_AUTOBATCHER_REUSE_GROWTH_FRACTION,
         numeric_defaults.BO_TRANSFER_WEIGHT_CAP_DEFAULT,
         numeric_defaults.BO_TRANSFER_TRUST_PATIENCE_DEFAULT,
         numeric_defaults.BO_TRANSFER_WEIGHT_CAP_DEFAULT,
@@ -261,20 +255,18 @@ def test_valid_custom_config():
         num_conformers=5,
         num_placements=50,
         fmax=0.01,
-        placement_z_range=(1.5, 4.0),
+        relaxation_steps=250,
     )
     assert config.num_conformers == 5
-    assert config.placement_z_range == (1.5, 4.0)
+    assert config.relaxation_steps == 250
 
 
 @pytest.mark.parametrize(
     "field, default, override",
     [
-        ("optimize_isolated_sequentially", False, True),
         ("adaptive_parallel_fraction", True, False),
-        ("placement_z_scale_by_covalent_radius", True, False),
         ("export_placement_provenance", False, True),
-        ("voronoi_site_enrichment", True, False),
+        ("site_include_voids", True, False),
         ("debug_write_sites", False, True),
     ],
 )
@@ -283,36 +275,66 @@ def test_bool_config_default_and_override(field, default, override):
     assert getattr(AdsorptionConfig(**{field: override}), field) is override
 
 
-def test_site_classification_method_auto_default_and_invalid():
-    assert AdsorptionConfig().site_classification_method == "auto"
-    c = AdsorptionConfig(site_classification_method="auto")
-    assert c.site_classification_method == "auto"
-    with pytest.raises(ValueError, match="site_classification_method"):
-        AdsorptionConfig(site_classification_method="invalid")
-
-
 def test_site_generator_auto_default_and_invalid():
     assert AdsorptionConfig().site_generator == "auto"
     cfg = AdsorptionConfig(site_generator="topology")
     assert cfg.site_generator == "topology"
+    cfg_rp = AdsorptionConfig(site_generator="rolling_probe")
+    assert cfg_rp.site_generator == "rolling_probe"
     with pytest.raises(ValueError, match="site_generator"):
         AdsorptionConfig(site_generator="invalid")
-    cfg_ag = AdsorptionConfig(site_generator="adaptive_grid")
-    assert cfg_ag.site_generator == "adaptive_grid"
+    with pytest.raises(ValueError, match="site_generator"):
+        AdsorptionConfig(site_generator="adaptive_grid")
     with pytest.raises(ValueError, match="incompatible"):
         validate_site_generator_for_material("topology", "porous")
+    with pytest.raises(ValueError, match="incompatible"):
+        validate_site_generator_for_material("voronoi", "slab")
     with pytest.raises(ValueError, match="incompatible"):
         validate_site_generator_for_material("voronoi", "nanoparticle")
 
 
+@pytest.mark.parametrize(
+    "removed_key",
+    [
+        "voronoi_probe_radius",
+        "voronoi_max_site_distance",
+        "voronoi_site_enrichment",
+        "voronoi_auto_widen",
+        "site_classification_method",
+        "planar_z_variance_threshold",
+        "adaptive_grid_spacing",
+        "adaptive_grid_refine_levels",
+        "adaptive_grid_nms_framework_scale",
+    ],
+)
+def test_removed_v013_site_config_keys_report_migration_error(removed_key):
+    from metalsurfer.campaign_schema import parse_campaign_dict
+
+    payload = {
+        "campaign": "adsorption",
+        "surface_type": "test",
+        "substrate": {"slab": make_slab(), "material_type": "slab"},
+        "molecules": [{"smiles": "O", "name": "water"}],
+        "config": {removed_key: 1.0},
+    }
+    with pytest.raises(ValueError, match="removed in 0.12.0"):
+        parse_campaign_dict(payload)
+
+
+def test_site_contact_tolerance_allows_zero_and_rejects_negative():
+    assert AdsorptionConfig(site_contact_tolerance=0.0).site_contact_tolerance == 0.0
+    with pytest.raises(ValueError, match="site_contact_tolerance.*non-negative"):
+        AdsorptionConfig(site_contact_tolerance=-0.1)
+
+
 def test_adsorption_config_rejects_material_type_kwarg():
     with pytest.raises(TypeError):
-        AdsorptionConfig(material_type="slab")  # type: ignore[call-arg]
+        AdsorptionConfig(material_type="slab")
 
 
 def test_substrate_material_type_required():
     with pytest.raises(TypeError):
-        Substrate(make_slab())  # type: ignore[call-arg]
+        Substrate(make_slab())
 
 
 @pytest.mark.parametrize("material_type", ["invalid", "bulk", "molecule"])
@@ -395,9 +417,6 @@ def test_autobatcher_config_defaults():
     assert config.autobatcher_max_memory_padding == 0.5
     assert config.autobatcher_max_memory_scaler is None
     assert config.autobatcher_max_atoms_to_try is None
-    assert config.saturation_autobatcher_reuse is True
-    assert config.saturation_autobatcher_reuse_growth_atoms == 32
-    assert config.saturation_autobatcher_reuse_growth_fraction == 0.1
 
 
 def test_autobatcher_config_custom():
@@ -405,16 +424,10 @@ def test_autobatcher_config_custom():
         autobatcher_max_memory_padding=0.7,
         autobatcher_max_memory_scaler=500.0,
         autobatcher_max_atoms_to_try=50_000,
-        saturation_autobatcher_reuse=False,
-        saturation_autobatcher_reuse_growth_atoms=16,
-        saturation_autobatcher_reuse_growth_fraction=0.25,
     )
     assert config.autobatcher_max_memory_padding == 0.7
     assert config.autobatcher_max_memory_scaler == 500.0
     assert config.autobatcher_max_atoms_to_try == 50_000
-    assert config.saturation_autobatcher_reuse is False
-    assert config.saturation_autobatcher_reuse_growth_atoms == 16
-    assert config.saturation_autobatcher_reuse_growth_fraction == 0.25
 
 
 def test_autobatcher_config_custom_none_probe_cap():
@@ -435,37 +448,11 @@ def test_autobatcher_max_memory_padding_inclusive_edges_accepted(padding):
     assert config.autobatcher_max_memory_padding == padding
 
 
-@pytest.mark.parametrize("fraction", [-0.01, 1.1])
-def test_autobatcher_saturation_growth_fraction_out_of_range_rejected(fraction):
-    with pytest.raises(
-        ValueError, match="saturation_autobatcher_reuse_growth_fraction"
-    ):
-        AdsorptionConfig(saturation_autobatcher_reuse_growth_fraction=fraction)
-
-
-@pytest.mark.parametrize("fraction", [0.0, 1.0])
-def test_autobatcher_saturation_growth_fraction_inclusive_edges_accepted(fraction):
-    config = AdsorptionConfig(saturation_autobatcher_reuse_growth_fraction=fraction)
-    assert config.saturation_autobatcher_reuse_growth_fraction == fraction
-
-
 @pytest.mark.parametrize(
     ("kwargs", "error_match"),
     [
         ({"autobatcher_max_memory_scaler": -1.0}, "autobatcher_max_memory_scaler"),
         ({"autobatcher_max_atoms_to_try": 0}, "autobatcher_max_atoms_to_try.*positive"),
-        (
-            {"saturation_autobatcher_reuse_growth_atoms": 0},
-            "saturation_autobatcher_reuse_growth_atoms.*positive",
-        ),
-        (
-            {"saturation_autobatcher_reuse_growth_fraction": -0.01},
-            "saturation_autobatcher_reuse_growth_fraction",
-        ),
-        (
-            {"saturation_autobatcher_reuse_growth_fraction": 1.1},
-            "saturation_autobatcher_reuse_growth_fraction",
-        ),
     ],
 )
 def test_autobatcher_invalid_rejected(kwargs, error_match):
@@ -483,8 +470,7 @@ def test_autobatcher_invalid_rejected(kwargs, error_match):
     [
         "num_conformers",
         "num_placements",
-        "stage1_steps",
-        "stage2_steps",
+        "relaxation_steps",
         "reference_optimization_steps",
         "vasp_nsw",
         "vasp_encut",
@@ -502,8 +488,7 @@ def test_zero_positive_int_rejected(field):
     [
         "num_conformers",
         "num_placements",
-        "stage1_steps",
-        "stage2_steps",
+        "relaxation_steps",
         "min_contact_atoms",
         "saturation_molecules_per_step",
     ],
@@ -524,7 +509,8 @@ def test_negative_int_rejected(field):
         "fmax",
         "min_initial_distance",
         "top_layer_tolerance",
-        "planar_z_variance_threshold",
+        "site_probe_radius",
+        "site_void_min_clearance",
         "min_interatomic_distance",
         "max_force_convergence",
         "binding_distance_threshold",
@@ -536,7 +522,6 @@ def test_negative_int_rejected(field):
         "max_closest_approach",
         "symmetry_tolerance",
         "site_equivalence_tolerance",
-        "voronoi_probe_radius",
     ],
 )
 def test_zero_positive_float_rejected(field):
@@ -550,11 +535,11 @@ def test_zero_positive_float_rejected(field):
         "fmax",
         "min_initial_distance",
         "top_layer_tolerance",
-        "planar_z_variance_threshold",
+        "site_probe_radius",
+        "site_void_min_clearance",
         "max_closest_approach",
         "symmetry_tolerance",
         "site_equivalence_tolerance",
-        "voronoi_probe_radius",
         "saturation_temperature",
         "saturation_pressure",
         "boltzmann_temperature",
@@ -576,9 +561,9 @@ def test_saturation_activities_coerce_list_and_reject_invalid():
     with pytest.raises(ValueError, match="positive"):
         AdsorptionConfig(saturation_activities=(1.0, -0.5))
     with pytest.raises(ValueError, match="positive number"):
-        AdsorptionConfig(saturation_activities=(1.0, True))  # type: ignore[arg-type]
+        AdsorptionConfig(saturation_activities=(1.0, True))
     with pytest.raises(ValueError, match="sequence"):
-        AdsorptionConfig(saturation_activities="1.0")  # type: ignore[arg-type]
+        AdsorptionConfig(saturation_activities="1.0")
 
 
 def test_saturation_omega_shift_coerce_scalar_sequence_and_reject_invalid():
@@ -595,18 +580,18 @@ def test_saturation_omega_shift_coerce_scalar_sequence_and_reject_invalid():
     with pytest.raises(ValueError, match="finite"):
         AdsorptionConfig(saturation_omega_shift=(0.1, float("inf")))
     with pytest.raises(ValueError, match="finite number"):
-        AdsorptionConfig(saturation_omega_shift=True)  # type: ignore[arg-type]
+        AdsorptionConfig(saturation_omega_shift=True)
     with pytest.raises(ValueError, match="finite number"):
-        AdsorptionConfig(saturation_omega_shift=(0.1, True))  # type: ignore[arg-type]
+        AdsorptionConfig(saturation_omega_shift=(0.1, True))
     with pytest.raises(ValueError, match="finite number"):
-        AdsorptionConfig(saturation_omega_shift="0.1")  # type: ignore[arg-type]
+        AdsorptionConfig(saturation_omega_shift="0.1")
 
 
 def test_saturation_temperature_pressure_reject_bool():
     with pytest.raises(ValueError, match="saturation_temperature"):
-        AdsorptionConfig(saturation_temperature=True)  # type: ignore[arg-type]
+        AdsorptionConfig(saturation_temperature=True)
     with pytest.raises(ValueError, match="saturation_pressure"):
-        AdsorptionConfig(saturation_pressure=True)  # type: ignore[arg-type]
+        AdsorptionConfig(saturation_pressure=True)
 
 
 # ---------------------------------------------------------------------------
@@ -659,8 +644,6 @@ def test_nonfinite_dedup_threshold_rejected(field, bad):
     [
         ({"placement_x_range": (1.0,)}, "placement_x_range.*2-tuple.*length"),
         ({"placement_x_range": (1.0, 2.0, 3.0)}, "placement_x_range.*2-tuple.*length"),
-        ({"placement_z_range": (5.0, 2.0)}, "placement_z_range.*lower bound"),
-        ({"placement_z_range": (2.0, 2.0)}, "placement_z_range.*lower bound"),
         ({"placement_x_range": (4.0, -4.0)}, "placement_x_range.*lower bound"),
         ({"placement_y_range": (1.0, -1.0)}, "placement_y_range.*lower bound"),
         ({"placement_y_range": (1.0,)}, "placement_y_range.*2-tuple.*length"),
@@ -707,11 +690,11 @@ def test_occupancy_footprint_scale_bounds_accepted():
 
 @pytest.mark.parametrize(
     "multiplier",
-    [-0.5, 0.0, None, [1.3]],
+    [-0.5, 0.0, None, [1.3], True],
 )
 def test_invalid_connectivity_multiplier_rejected(multiplier):
-    if multiplier is None or isinstance(multiplier, list):
-        match = "positive number"
+    if multiplier is None or isinstance(multiplier, (list, bool)):
+        match = "must be a number"
     else:
         match = "positive"
     with pytest.raises(ValueError, match=f"connectivity_multiplier.*{match}"):
@@ -789,7 +772,7 @@ def test_empty_task_name_rejected():
 
 def test_non_string_task_name_rejected():
     with pytest.raises(ValueError, match="task_name.*non-empty"):
-        AdsorptionConfig(task_name=None)  # type: ignore[arg-type]
+        AdsorptionConfig(task_name=None)
 
 
 @pytest.mark.parametrize(
@@ -868,7 +851,7 @@ def test_dispersion_d3_rejected_without_a_preset(model_name, task_name, match):
 
 def test_dispersion_rejects_unknown_choice():
     with pytest.raises(ValueError, match="dispersion"):
-        AdsorptionConfig(dispersion="d4")  # type: ignore[arg-type]
+        AdsorptionConfig(dispersion="d4")
 
 
 # ---------------------------------------------------------------------------
@@ -918,9 +901,9 @@ def test_flat_aromatic_parallel_fraction_out_of_range_rejected(fraction):
         AdsorptionConfig(flat_aromatic_parallel_fraction=fraction)
 
 
-def test_voronoi_site_enrichment_requires_bool():
-    with pytest.raises(ValueError, match="voronoi_site_enrichment"):
-        AdsorptionConfig(voronoi_site_enrichment="yes")
+def test_site_include_voids_requires_bool():
+    with pytest.raises(ValueError, match="site_include_voids"):
+        AdsorptionConfig(site_include_voids="yes")
 
 
 def test_min_contact_ratio_valid():
@@ -1009,7 +992,8 @@ def test_bo_defaults():
     assert c.bo.batch_size is None
     assert c.bo.total_batches == 18
     assert c.bo.ucb_kappa == 1.96
-    assert c.bo.acquisition == "pi"
+    assert c.bo.acquisition == "ei"
+    assert c.bo.acquisition_xi == 0.01
     assert c.bo.surrogate == "gradient_boost"
     assert c.bo.candidate_pool_size is None
     assert c.bo.include_failure_negatives is True
@@ -1079,74 +1063,121 @@ def test_bo_eval_helpers_require_resolved_batch_fields(fn):
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "error_match"),
+    ("factory", "error_match"),
     [
-        ({"bo": BOConfig(initial_sampling="latin_hypercube")}, "bo.initial_sampling"),
-        ({"bo": BOConfig(ucb_kappa=-1.0)}, "bo.ucb_kappa"),
-        ({"bo": BOConfig(acquisition="invalid")}, "bo.acquisition"),
-        ({"bo": BOConfig(surrogate="invalid")}, "bo.surrogate"),
-        ({"bo": BOConfig(candidate_pool_size=0)}, "bo.candidate_pool_size"),
-        ({"bo": BOConfig(failure_penalty_default=-1.0)}, "bo.failure_penalty_default"),
-        ({"bo": BOConfig(initial_random=-1)}, "bo.initial_random"),
-        ({"bo": BOConfig(batch_size=0)}, "bo.batch_size.*positive"),
-        ({"bo": BOConfig(total_batches=0)}, "bo.total_batches.*positive"),
         (
-            {"bo": BOConfig(failure_penalty_overrides="notadict")},
+            lambda: BOConfig(initial_sampling=cast(Any, "latin_hypercube")),
+            "bo.initial_sampling",
+        ),
+        (lambda: BOConfig(ucb_kappa=-1.0), "bo.ucb_kappa"),
+        (lambda: BOConfig(acquisition_xi=-0.1), "bo.acquisition_xi"),
+        (lambda: BOConfig(acquisition=cast(Any, "invalid")), "bo.acquisition"),
+        (lambda: BOConfig(surrogate=cast(Any, "invalid")), "bo.surrogate"),
+        (lambda: BOConfig(candidate_pool_size=0), "bo.candidate_pool_size"),
+        (lambda: BOConfig(failure_penalty_default=-1.0), "bo.failure_penalty_default"),
+        (lambda: BOConfig(initial_random=-1), "bo.initial_random"),
+        (lambda: BOConfig(batch_size=0), "bo.batch_size.*positive"),
+        (lambda: BOConfig(total_batches=0), "bo.total_batches.*positive"),
+        (
+            lambda: BOConfig(failure_penalty_overrides=cast(Any, "notadict")),
             "bo.failure_penalty_overrides.*dict",
         ),
         (
-            {"bo": BOConfig(failure_penalty_overrides={1: 0.1})},
+            lambda: BOConfig(failure_penalty_overrides=cast(Any, {1: 0.1})),
             "bo.failure_penalty_overrides",
         ),
         (
-            {"bo": BOConfig(transfer=BOTransferConfig(mode="invalid"))},
+            lambda: BOConfig(transfer=BOTransferConfig(mode=cast(Any, "invalid"))),
             "bo.transfer.mode",
         ),
         (
-            {"bo": BOConfig(transfer=BOTransferConfig(min_step_observations=0))},
+            lambda: BOConfig(transfer=BOTransferConfig(min_step_observations=0)),
             "bo.transfer.min_step_observations",
         ),
         (
-            {"bo": BOConfig(transfer=BOTransferConfig(trust_patience=0))},
+            lambda: BOConfig(transfer=BOTransferConfig(trust_patience=0)),
             "bo.transfer.trust_patience",
         ),
         (
-            {"bo": BOConfig(transfer=BOTransferConfig(prior_step_window=0))},
+            lambda: BOConfig(transfer=BOTransferConfig(prior_step_window=0)),
             "bo.transfer.prior_step_window",
         ),
         (
-            {"bo": BOConfig(transfer=BOTransferConfig(recency_lengthscale=-1.0))},
+            lambda: BOConfig(transfer=BOTransferConfig(recency_lengthscale=-1.0)),
             "bo.transfer.recency_lengthscale",
         ),
         (
-            {"bo": BOConfig(transfer=BOTransferConfig(min_similarity=-0.1))},
+            lambda: BOConfig(transfer=BOTransferConfig(min_similarity=-0.1)),
             "bo.transfer.min_similarity",
         ),
         (
-            {"bo": BOConfig(transfer=BOTransferConfig(mae_tolerance=-1.0))},
+            lambda: BOConfig(transfer=BOTransferConfig(mae_tolerance=-1.0)),
             "bo.transfer.mae_tolerance",
         ),
         (
-            {"bo": BOConfig(transfer=BOTransferConfig(exploration_fraction=1.5))},
+            lambda: BOConfig(transfer=BOTransferConfig(exploration_fraction=1.5)),
             "bo.transfer.exploration_fraction",
         ),
         (
-            {"bo": BOConfig(transfer=BOTransferConfig(weight_cap=1.0))},
+            lambda: BOConfig(transfer=BOTransferConfig(weight_cap=1.0)),
             "bo.transfer.weight_cap",
         ),
         (
-            {"bo": BOConfig(transfer=BOTransferConfig(proximity_lengthscale=0.0))},
+            lambda: BOConfig(transfer=BOTransferConfig(proximity_lengthscale=0.0)),
             "bo.transfer.proximity_lengthscale",
         ),
         (
-            {"bo": BOConfig(transfer=BOTransferConfig(proximity_floor=1.5))},
+            lambda: BOConfig(transfer=BOTransferConfig(proximity_floor=1.5)),
             "bo.transfer.proximity_floor",
         ),
     ],
 )
-def test_bo_invalid_config_rejected(kwargs, error_match):
+def test_bo_invalid_config_rejected(factory, error_match):
     with pytest.raises(ValueError, match=error_match):
-        AdsorptionConfig(**kwargs)
+        AdsorptionConfig(bo=factory())
+
+
+def test_bo_standalone_and_post_mutation_validation():
+    """Standalone BOConfig/BOTransferConfig validate eagerly and AdsorptionConfig re-validates mutations."""
+    with pytest.raises(ValueError, match="bo.transfer.weight_cap"):
+        BOTransferConfig(weight_cap=1.0)
+    with pytest.raises(ValueError, match="bo.ucb_kappa"):
+        BOConfig(ucb_kappa=-0.5)
+    bo = BOConfig()
+    bo.ucb_kappa = -1.0
+    with pytest.raises(ValueError, match="bo.ucb_kappa"):
+        AdsorptionConfig(bo=bo)
+
+
+def test_numpy_real_float_sequences_and_parse_bool_strict():
+    """_coerce_float_sequence accepts numpy reals (not bool_); parse_bool_strict handles numpy/float strings."""
+    import numpy as np
+
+    from metalsurfer._csv_coerce import parse_bool_strict
+
+    cfg = AdsorptionConfig(
+        saturation_activities=[np.float32(0.5), np.int64(2)],
+        saturation_omega_shift=np.float32(-0.25),
+    )
+    assert cfg.saturation_activities == pytest.approx((0.5, 2.0))
+    assert cfg.saturation_omega_shift == pytest.approx(-0.25)
+    with pytest.raises(ValueError, match="saturation_omega_shift"):
+        AdsorptionConfig(saturation_omega_shift=cast(Any, np.bool_(True)))
+    with pytest.raises(ValueError, match="saturation_activities"):
+        AdsorptionConfig(saturation_activities=cast(Any, [np.bool_(True)]))
+
+    assert parse_bool_strict(np.bool_(True)) is True
+    assert parse_bool_strict(np.bool_(False)) is False
+    assert parse_bool_strict(np.int64(1)) is True
+    assert parse_bool_strict(np.int64(0)) is False
+    assert parse_bool_strict(np.float32(1.0)) is True
+    assert parse_bool_strict(np.float64(0.0)) is False
+    assert parse_bool_strict("1.0") is True
+    assert parse_bool_strict("0.0") is False
+    with pytest.raises(ValueError, match="unrecognised boolean"):
+        parse_bool_strict(np.float64(float("inf")))
+    with pytest.raises(ValueError, match="unrecognised boolean"):
+        parse_bool_strict(np.int64(2))
 
 
 def test_bo_candidate_pool_size_and_failure_penalty_accepted():
@@ -1163,12 +1194,13 @@ def test_bo_candidate_pool_size_and_failure_penalty_accepted():
 
 
 def test_bo_renamed_key_rejected_with_hint():
+    payload: dict[str, Any] = {"bo": {"total_budget": 5}}
     with pytest.raises(
         ValueError,
         match=r"bo contains unknown keys: 'total_budget' \(renamed to "
         r"'total_batches' in 0\.10\.0\)",
     ):
-        AdsorptionConfig(**fold_bo_config({"bo": {"total_budget": 5}}))
+        fold_bo_config(payload)
 
 
 def test_bo_transfer_config_validation():
@@ -1198,7 +1230,7 @@ def test_bo_transfer_wrong_type_raises_value_error():
     """Malformed transfer must raise ValueError, not AttributeError on .enabled."""
     with pytest.raises(ValueError, match="bo.transfer must be a BOTransferConfig"):
         AdsorptionConfig(
-            bo=BOConfig(transfer="not_a_config"),  # type: ignore[arg-type]
+            bo=BOConfig(transfer="not_a_config"),
         )
 
 
@@ -1211,7 +1243,7 @@ def test_bo_transfer_requires_weighted_surrogate():
         )
     for sur in ("ridge", "gradient_boost", "random_forest", "extra_trees", "ensemble"):
         c = AdsorptionConfig(
-            bo=BOConfig(surrogate=sur, transfer=BOTransferConfig(enabled=True)),  # type: ignore[arg-type]
+            bo=BOConfig(surrogate=sur, transfer=BOTransferConfig(enabled=True)),
         )
         assert c.bo.surrogate == sur
     gp = AdsorptionConfig(
@@ -1232,7 +1264,7 @@ def test_saturation_max_steps_must_be_positive_when_set():
 
 def test_flat_bo_constructor_kwargs_rejected():
     with pytest.raises(TypeError, match="bo_initial_random"):
-        AdsorptionConfig(bo_initial_random=2)  # type: ignore[call-arg]
+        AdsorptionConfig(bo_initial_random=2)
 
 
 def test_fold_bo_config_extracts_nested_bo():
@@ -1263,3 +1295,56 @@ def test_negative_seed_rejected():
 def test_bool_field_rejects_non_bool_string():
     with pytest.raises(ValueError, match="skip_topology_check must be a bool"):
         AdsorptionConfig(skip_topology_check="yes")
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "fmax",
+        "min_initial_distance",
+        "vdw_overlap_scale",
+        "min_adsorbate_separation",
+        "placement_retry_oversample_max",
+        "vasp_ediffg",
+    ],
+)
+def test_numeric_fields_reject_bool(field):
+    with pytest.raises(ValueError, match=f"{field}.*must be a number"):
+        AdsorptionConfig(**{field: True})
+    with pytest.raises(ValueError, match=f"{field}.*must be a number"):
+        AdsorptionConfig(**{field: False})
+
+
+def test_site_void_min_clearance_and_overlap_scales_validated():
+    with pytest.raises(ValueError, match="site_void_min_clearance.*positive"):
+        AdsorptionConfig(site_void_min_clearance=-1.0)
+    with pytest.raises(ValueError, match="site_void_min_clearance.*positive"):
+        AdsorptionConfig(site_void_min_clearance=float("nan"))
+    with pytest.raises(ValueError, match="vdw_overlap_scale.*positive"):
+        AdsorptionConfig(vdw_overlap_scale=0.0)
+    with pytest.raises(ValueError, match="min_adsorbate_separation.*positive"):
+        AdsorptionConfig(min_adsorbate_separation=-0.5)
+
+
+def test_placement_filter_kpoints_device_and_bo_typo_hints():
+    with pytest.raises(ValueError, match="placement_filter must be callable"):
+        AdsorptionConfig(placement_filter="not_callable")
+    cfg = AdsorptionConfig(vasp_kpoints=[2, 3, 1], placement_x_range=[-1.5, 1.5])
+    assert cfg.vasp_kpoints == (2, 3, 1)
+    assert cfg.placement_x_range == (-1.5, 1.5)
+    with pytest.raises(ValueError, match="vasp_kpoints"):
+        AdsorptionConfig(vasp_kpoints=[2, True, 1])
+    with pytest.raises(ValueError, match="device"):
+        AdsorptionConfig(device="cuda:\u0661")
+    with pytest.raises(ValueError, match="did you mean 'ucb_kappa'"):
+        fold_bo_config({"bo": {"ucb_kapa": 2.0}})
+    with pytest.raises(ValueError, match="bo must be a mapping"):
+        fold_bo_config({"bo": 123})
+
+
+def test_bo_failure_penalty_overrides_rejects_unknown_stage_and_strips_model_task():
+    with pytest.raises(ValueError, match="bo.failure_penalty_overrides"):
+        AdsorptionConfig(bo=BOConfig(failure_penalty_overrides={"optimisation": 99.0}))
+    cfg = AdsorptionConfig(model_name=" uma-s-1p2 ", task_name=" omat ")
+    assert cfg.model_name == "uma-s-1p2"
+    assert cfg.task_name == "omat"

@@ -41,10 +41,11 @@ substrate (:doc:`surface_prep`). See :doc:`../guides/configuration`.
    **Type:** ``float`` · **Default:** ``0.5`` (Å)
 
    Thickness along the surface normal used to (1) identify top-layer atoms for
-   Voronoi / site generation on slabs and (2), when ``relax_top_layer=True`` on
-   prep, define the **simple height band** of substrate atoms left free during
-   adsorption (distinct from the stepped site-discovery mask). Larger values
-   (e.g. ``≈2.1`` Å) free multiple Cu(111) layers on thin multi-layer slabs.
+   the optional ``topology`` slab plugin and (2), when ``relax_top_layer=True``
+   on prep, define the **simple height band** of substrate atoms left free
+   during adsorption (distinct from the stepped site-discovery mask). Larger
+   values (e.g. ``≈2.1`` Å) free multiple Cu(111) layers on thin multi-layer
+   slabs.
 
 ``symmetry_tolerance``
    **Type:** ``float`` · **Default:** ``0.1`` (Å)
@@ -56,14 +57,6 @@ substrate (:doc:`surface_prep`). See :doc:`../guides/configuration`.
    ignored). Dissociative pairs and adatom hollows use the clustered set without
    this pass. When substrate symmetry is broken, sampling falls back to the
    clustered list.
-
-``planar_z_variance_threshold``
-   **Type:** ``float`` · **Default:** ``0.01`` (Å²)
-
-   Maximum *z* variance of top-layer atoms for classifying a slab surface as planar.
-   Above this threshold the topology plugin treats the slab as rough and merges
-   Voronoi enrichment; planar slabs skip Voronoi. Placement height stays in the
-   local site frame either way.
 
 ``min_pbc_image_separation``
    **Type:** ``float`` · **Default:** ``8.0`` (Å)
@@ -87,8 +80,9 @@ substrate (:doc:`surface_prep`). See :doc:`../guides/configuration`.
    Controls ASE/MLIP relaxation during :func:`~metalsurfer.surface_prep.prepare_substrate`.
    ``"ionic_only"`` equilibrates substrate ionic positions before campaigns (default);
    ``"none"`` skips prep relaxation (literature slabs, hand-built clusters);
-   ``"cell_only"`` / ``"full"`` allow cell degrees of freedom but require stress
-   (default UMA ``oc25`` does not). See :doc:`../api/surface_prep`.
+   ``"cell_only"`` / ``"full"`` allow cell degrees of freedom (masking out-of-plane
+   vacuum/shear components on 2D slabs, and rejected on 0D nanoparticles) and
+   require stress (default UMA ``oc25`` does not). See :doc:`../api/surface_prep`.
 
 ``slab_relaxation_optimizer``
    **Type:** ``Literal["lbfgs", "bfgs", "fire"]`` · **Default:** ``"lbfgs"``
@@ -142,102 +136,64 @@ Conformers
 Site detection
 ~~~~~~~~~~~~~~
 
-``voronoi_probe_radius``
-   **Type:** ``float | None`` · **Default:** ``None`` (Å)
+``site_generator``
+   **Type:** ``Literal["auto", "rolling_probe", "voronoi", "topology"]`` · **Default:** ``"auto"``
 
-   Minimum distance from a framework atom to an accepted Voronoi site. When
-   ``None``, derived from covalent radii at runtime. When set, must be finite
-   and positive. Increase to exclude sites too close to pore walls in tight
-   frameworks.
+   Plugin that enumerates raw adsorption-site candidates before exact
+   support-cardinality classification. ``"auto"`` runs ``rolling_probe`` on
+   slabs and nanoparticles, and composes ``rolling_probe`` (pore walls) with
+   ``voronoi`` (free-volume voids, when ``site_include_voids=True``) on porous
+   frameworks. Explicit ``"rolling_probe"`` works on all three material types;
+   ``"voronoi"`` is porous-only (void centres); ``"topology"`` is slab /
+   nanoparticle only (fast crystal / hull mesh). Incompatible pairs raise at
+   validation.
 
-``voronoi_max_site_distance``
-   **Type:** ``float | None`` · **Default:** ``None`` (Å)
+``site_probe_radius``
+   **Type:** ``float`` · **Default:** ``1.0`` (Å)
 
-   Maximum distance from framework atoms for an accessible Voronoi site. When
-   ``None``, derived at runtime. Must exceed ``voronoi_probe_radius`` when both are
-   set.
+   Radius of the rolling probe sphere rolled outside each framework atom's
+   covalent radius (expanded sphere ``R_i = r_i + site_probe_radius``). Smaller
+   values resolve tighter crevices and sub-terrace pockets; larger values filter
+   for more open adsorption sites. Used by ``rolling_probe`` (and ``auto`` on
+   all material types).
 
-``voronoi_site_enrichment``
-    **Type:** ``bool`` · **Default:** ``True``
+``site_contact_tolerance``
+   **Type:** ``float`` · **Default:** ``0.12`` (Å)
 
-    Enable geodesic ridge subdivision to add denser candidate sites on irregular
-    surfaces. Effective for ``material_type="porous"`` and rough/non-planar slabs;
-    a no-op for **planar** slabs and **nanoparticles** (both skip Voronoi and use
-    topology generators instead).
+   Co-tangency shell tolerance (Å) for support-shell completion in
+   ``rolling_probe``. Framework atoms whose expanded sphere lies within
+   ``site_contact_tolerance`` of a clash-free probe contact join its support
+   shell, automatically merging 4-fold (and higher-order) hollows on ``(100)``
+   slabs and cuboctahedral facets without heuristic post-passes.
 
-``voronoi_auto_widen``
+``site_include_voids``
    **Type:** ``bool`` · **Default:** ``True``
 
-   When the first accessibility window finds no sites, retry detection **once**
-   with a wider window (probe × 0.8, max × 1.25) for plugins that opt in
-   (topology and Voronoi). Adaptive grid and rolling probe skip that retry.
-   Set ``False`` for strict A/B comparisons of explicit
-   ``voronoi_probe_radius`` / ``voronoi_max_site_distance`` values.
+   On ``material_type="porous"`` with ``site_generator="auto"``, compose 3D
+   periodic Voronoi free-volume pore centres (``voronoi``) alongside wall-near
+   contacts (``rolling_probe``). Set ``False`` to sample porous **walls only**
+   without free-volume pore centres. Ignored on slabs and nanoparticles.
 
-``site_classification_method``
-   **Type:** ``Literal["auto", "distance_ratio", "delaunay"]`` · **Default:** ``"auto"``
+``site_void_min_clearance``
+   **Type:** ``float | None`` · **Default:** ``None`` (auto; ``1.5`` Å standalone)
 
-   Algorithm for labeling sites as atop, bridge, or hollow.
-   ``"auto"`` uses Delaunay triangulation of the slab top layer (recommended for
-   catalysis-style sampling). Nanoparticles keep hull+NN topology labels;
-   porous materials use distance-ratio on Voronoi vertices.
-   ``"distance_ratio"`` always uses six-neighbour distance ratios (topology
-   labels still win on nanoparticles). ``"delaunay"`` triangulates the slab top
-   layer (slabs only; falls back for other material types).
-
-``site_generator``
-   **Type:** ``Literal["auto", "topology", "voronoi", "adaptive_grid", "rolling_probe"]`` · **Default:** ``"auto"``
-
-   Plugin that enumerates raw adsorption-site candidates before classification.
-   ``"auto"`` picks topology for slabs and nanoparticles, and Voronoi for porous
-   frameworks. Explicit ``"topology"`` is allowed for ``slab`` / ``nanoparticle``;
-   ``"voronoi"`` for ``slab`` / ``porous``; ``"adaptive_grid"`` and
-   ``"rolling_probe"`` for all three materials (never chosen by ``auto``).
-   Incompatible pairs raise at config construction. Explicit ``"voronoi"`` on a
-   slab skips topology (A/B path; planar cells may rely on atop injection).
+   Minimum per-element radius-subtracted free-volume clearance
+   (``min_i (||x - R_i|| - r_i)``) in Å required to emit a 3D Voronoi ``pore``
+   void site on porous frameworks. When ``None`` (default) under
+   ``site_generator="auto"``, placement adapts porous void clearance to the
+   smallest sampled adsorbate's cross-section (auto-widening tight ``~1.0–1.4`` Å
+   pores for tiny adsorbates like ``H``/``H2`` when none exist at ``1.5`` Å,
+   and filtering out narrow pockets for bulky molecules like ``PMe3``/``camphor``).
+   An explicit positive float overrides auto-adaptation verbatim.
 
 ``side_policy``
    **Type:** ``Literal["all", "positive", "negative", "external"]`` · **Default:** ``"positive"``
 
-   Face filter for ``adaptive_grid`` and ``rolling_probe`` on **2D (slab) PBC
-   only** (also keyed in the site cache for those plugins). ``"positive"`` /
-   ``"negative"`` keep one face along the open axis; ``"all"`` keeps both
-   (and, when rolling-probe applies a non-zero alignment threshold, requires
-   that much face alignment). ``"external"`` applies no slab face filter —
-   useful when rolling-probe contact normals are noisy. On nanoparticles and
-   porous frameworks the knob is ignored (NP keeps COM-outward sites; porous
-   keeps every wall). Topology / Voronoi ignore this knob.
-
-``adaptive_grid_spacing``
-   **Type:** ``float`` · **Default:** ``0.70`` (Å)
-
-   Absolute Cartesian shell spacing for ``site_generator="adaptive_grid"``.
-   Near-atom sampling only (not pore centres). Catalog density is bounded by
-   the computed ``merge_radius`` (tracks spacing; floors on framework median
-   nearest-neighbour distance).
-
-``adaptive_grid_refine_levels``
-   **Type:** ``int`` · **Default:** ``0``
-
-   Number of optional refine halvings after the coarse grid
-   (``0`` = coarse grid only). Larger values densify locally around surviving
-   basins without a hard site-count cap.
-
-``adaptive_grid_nms_framework_scale``
-   **Type:** ``float`` · **Default:** ``0.25``
-
-   Floor on the computed ``merge_radius`` as a fraction of framework median
-   nearest-neighbour distance. After support-key collapse and target-clearance
-   snap, that radius only removes near-coincident leftovers.
-
-   Expert map (which knobs apply where): shared accessibility window
-   (``voronoi_probe_radius`` / ``voronoi_max_site_distance``) for **all**
-   plugins; ``voronoi_auto_widen`` for topology / Voronoi only;
-   ``voronoi_site_enrichment`` for Voronoi and rough topology slabs;
-   ``adaptive_grid_*`` for ``adaptive_grid``; ``side_policy`` for
-   ``adaptive_grid`` and ``rolling_probe``; ``n_jobs`` for adaptive_grid
-   shells, rolling_probe contacts, and Voronoi ridge enrich (topology NP is
-   serial). See :doc:`/guides/configuration`.
+   Face filter on **2D (slab) PBC only** (keyed in the site cache).
+   ``"positive"`` keeps the vacuum-richer face along ``a × b``; ``"negative"``
+   keeps the opposite face; ``"all"`` keeps both faces; ``"external"`` disables
+   the face filter on ``rolling_probe``. On nanoparticles and porous frameworks
+   the knob is ignored (NP keeps exterior sites; porous keeps all walls).
 
 ``site_equivalence_tolerance``
    **Type:** ``float`` · **Default:** ``0.05`` (Å)
@@ -263,27 +219,13 @@ Placement generation
    small demos or fixed budgets on CPU.
 
 ``placement_x_range``, ``placement_y_range``
-   **Type:** ``tuple[float, float]`` · **Default:** ``(-0.5, 0.5)`` (Å)
+   **Type:** ``tuple[float, float] | None`` · **Default:** ``None`` (Å)
 
-   Minimum in-plane salvage box for clash descent and (when clash descent is
-   off) discrete XY recovery. Chemistry-scaled bounds expand these ranges to
-   at least one incoming footprint radius. Equal bounds such as ``(0.0, 0.0)``
-   leave lateral travel to the footprint-derived box when clash is on, or
-   disable discrete XY when clash is off.
-
-``placement_z_range``
-   **Type:** ``tuple[float, float]`` · **Default:** ``(0.7, 1.25)``
-
-   Lower and upper bounds for initial adsorbate height. When
-   ``placement_z_scale_by_covalent_radius`` is ``True``, values are scale factors
-   on ``(r_adsorbate + r_surface)``; when ``False``, literal Å offsets above the
-   surface reference.
-
-``placement_z_scale_by_covalent_radius``
-   **Type:** ``bool`` · **Default:** ``True``
-
-   Derive initial *z* offsets from adsorbate and surface covalent radii (all
-   placement paths). Set ``False`` to interpret ``placement_z_range`` as absolute Å.
+   In-plane salvage box for clash descent and (when clash descent is off)
+   discrete XY recovery. When ``None`` (default), clash descent auto-scales
+   bounds to ``±max(0.5 Å, r_footprint)`` and discrete XY uses ``(-0.5, 0.5)``.
+   Any explicit ``(lo, hi)`` tuple is respected verbatim as a hard cap
+   (including ``(0.0, 0.0)`` to disable lateral travel completely).
 
 ``placement_distance_recovery``
    **Type:** ``bool`` · **Default:** ``True``
@@ -311,17 +253,21 @@ Placement generation
    ``placement_distance_recovery`` is ``False`` for the recovery path.
 
 ``flat_aromatic_parallel_fraction``
-   **Type:** ``float`` · **Default:** ``0.5``
+   **Type:** ``float | None`` · **Default:** ``None``
 
    Fraction of flat-aromatic placements oriented parallel (π-stacking) versus
-   electronegative-atom-down when ``adaptive_parallel_fraction`` is ``False``.
-   ``0.5`` explores both equally.
+   electronegative-atom-down. When ``None`` (default), defers to
+   ``adaptive_parallel_fraction`` (molecule-aware estimate when ``True``,
+   ``0.5`` when ``False``). Any explicit float in ``[0, 1]`` overrides
+   adaptive mode directly.
 
 ``adaptive_parallel_fraction``
    **Type:** ``bool`` · **Default:** ``True``
 
-   When ``True`` (default), overrides ``flat_aromatic_parallel_fraction`` with a
-   molecule-aware estimate (high for pure aromatics, low for strong EN-down binders).
+   When ``True`` (default) and ``flat_aromatic_parallel_fraction`` is ``None``,
+   uses a molecule-aware parallel fraction estimate (high for pure aromatics,
+   low for strong EN-down binders). Ignored when
+   ``flat_aromatic_parallel_fraction`` is explicitly set.
 
 ``placement_filter``
    **Type:** ``Callable[[PlacementSpec], bool] | None`` · **Default:** ``None``
@@ -449,7 +395,10 @@ Initial placement validation
    Also reject mol–substrate pairs with
    ``d <= vdw_overlap_scale * (R_i + R_j)`` on tabulated van der Waals
    radii. Adsorbate–adsorbate fusion stays on ``connectivity_multiplier``
-   and covalent radii. Independent of ``strict_initial_placement``.
+   and covalent radii. Independent of ``strict_initial_placement`` — note
+   that enabling both with the default ``max_closest_approach=3.0`` Å can
+   leave no feasible window on metals whose summed vdW radii exceed 3.0 Å
+   unless ``max_closest_approach`` is raised or ``vdw_overlap_scale`` lowered.
 
 ``vdw_overlap_scale``
    **Type:** ``float`` · **Default:** ``1.0``
@@ -536,23 +485,16 @@ Relaxation and MLIP
    reject threshold; set ``max_force_convergence`` as well if you want looser
    acceptance after optimization.
 
-``stage1_steps``, ``stage2_steps``
-   **Type:** ``int`` · **Default:** ``50``, ``150``
+``relaxation_steps``
+   **Type:** ``int`` · **Default:** ``200``
 
-   Two-stage TorchSim relaxation: coarse then fine optimization of adsorbate–slab
-   complexes.
+   Maximum TorchSim optimization steps for adsorbate–slab relaxations.
 
 ``reference_optimization_steps``
    **Type:** ``int`` · **Default:** ``100``
 
    Optimizer steps for isolated gas-phase reference molecule calculations used in
    :math:`E_\mathrm{ads} = E_\mathrm{adslab} - E_\mathrm{slab} - E_\mathrm{molecule}`.
-
-``optimize_isolated_sequentially``
-   **Type:** ``bool`` · **Default:** ``False``
-
-   Optimize isolated reference molecules one at a time instead of batched. Reduces
-   peak GPU memory at the cost of throughput.
 
 ``ts_optimizer``
    **Type:** ``Literal["fire", "lbfgs", "bfgs"]`` · **Default:** ``"fire"``
@@ -586,23 +528,6 @@ Relaxation and MLIP
 
    Cap on system size used during TorchSim memory-estimation probes. When ``None``,
    Metalsurfer computes a conservative per-call cap from the current workload.
-
-``saturation_autobatcher_reuse``
-   **Type:** ``bool`` · **Default:** ``True``
-
-   In saturation campaigns, reuse a prior step's autobatcher estimate when the slab
-   grows only slightly (avoids repeated probing).
-
-``saturation_autobatcher_reuse_growth_atoms``
-   **Type:** ``int`` · **Default:** ``32``
-
-   Maximum atom-count increase for which saturation reuses a prior autobatcher
-   estimate.
-
-``saturation_autobatcher_reuse_growth_fraction``
-   **Type:** ``float`` · **Default:** ``0.1``
-
-   Maximum fractional atom-count increase for autobatcher reuse in saturation.
 
 Post-relaxation validation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -746,38 +671,48 @@ Used by :func:`~metalsurfer.run_adsorption_bo` and
    **Type:** ``float`` · **Default:** ``1.96``
 
    Exploration parameter for **LCB** acquisition only (``bo.acquisition="lcb"``).
-   Must be finite and non-negative. Ignored for ``"ei"`` and for the default
-   ``"pi"``.
+   Must be finite and non-negative. Ignored for ``"ei"`` and ``"pi"``.
 
 ``bo.acquisition``
-   **Type:** ``Literal["lcb", "ei", "pi"]`` · **Default:** ``"pi"``
+   **Type:** ``Literal["lcb", "ei", "pi"]`` · **Default:** ``"ei"``
 
-   Acquisition function: lower confidence bound, expected improvement, or probability
-   of improvement. Default ``"pi"`` is from an offline bipyridine-pool sweep
-   (AURC@50 vs ``"ei"``).
+   Acquisition function: lower confidence bound, expected improvement, or
+   probability of improvement.
+
+``bo.acquisition_xi``
+   **Type:** ``float`` · **Default:** ``0.01`` (eV)
+
+   Exploration jitter :math:`\xi \ge 0` subtracted from the incumbent energy in
+   expected improvement (``"ei"``) and probability of improvement (``"pi"``).
+   Ignored for ``"lcb"``.
 
 ``bo.surrogate``
    **Type:** ``Literal["random_forest", "extra_trees", "gradient_boost", "ridge", "gaussian_process", "ensemble"]`` · **Default:** ``"gradient_boost"``
 
    Surrogate regressor mapping placement geometry features to adsorption energy.
-   ``"gaussian_process"`` does not support sample weights and is incompatible
-   with ``bo.transfer.enabled=True``. Transfer-capable surrogates are
+   Orientations embed unit quaternions via the antipodal-invariant rotation-matrix
+   map :math:`\tfrac{1}{2}\operatorname{vec}(R(q))`. ``"gaussian_process"`` does
+   not support sample weights and is incompatible with
+   ``bo.transfer.enabled=True`` (and is automatically omitted from ``"ensemble"``
+   when sample weights are passed). Transfer-capable surrogates are
    ``random_forest``, ``extra_trees``, ``gradient_boost``, ``ridge``, and
    ``ensemble``.
 
 ``bo.n_estimators``
    **Type:** ``int`` · **Default:** ``100``
 
-   Number of estimators for tree-based surrogates (``random_forest``,
-   ``extra_trees``) and ensemble members; ignored by the other surrogates.
+   Number of estimators (or boosting iterations) for tree-based surrogates
+   (``random_forest``, ``extra_trees``, ``gradient_boost``) and ensemble members;
+   ignored by ``ridge`` and ``gaussian_process``.
 
 ``bo.candidate_pool_size``
    **Type:** ``int | None`` · **Default:** ``None``
 
    Cap on the number of unexecuted placement specs considered during each
-   acquisition step. When ``None``, the enumerated placement capacity is used.
-   If that capacity is ``<= 0``, the BO step fails with an empty-pool outcome
-   instead of inventing a synthetic pool size.
+   acquisition step. When ``None``, the enumerated placement capacity is capped
+   at ``max(2500, 4 * resolved_bo_eval_budget)``. If capacity is ``<= 0``, the
+   BO step fails with an empty-pool outcome instead of inventing a synthetic
+   pool size.
 
 ``bo.include_failure_negatives``
    **Type:** ``bool`` · **Default:** ``True``
@@ -818,10 +753,8 @@ Used by :func:`~metalsurfer.run_adsorption_bo` and
 ``bo.transfer.weight_cap``
    **Type:** ``float`` · **Default:** ``0.35``
 
-   Maximum total weight contributed by transferred prior-step observations.
-   Campaigns pass this value into both weighted transfer and cumulative refit.
-   ``build_cumulative_refit_surrogate`` without this argument uses
-   ``BO_CUMULATIVE_REFIT_WEIGHT_CAP_DEFAULT`` (``0.5``).
+   Maximum total weight contributed by transferred prior-step observations in
+   both weighted transfer and cumulative refit.
 
 ``bo.transfer.similarity_lengthscale``
    **Type:** ``float`` · **Default:** ``4.0``
@@ -864,9 +797,7 @@ Used by :func:`~metalsurfer.run_adsorption_bo` and
 ``bo.transfer.proximity_floor``
    **Type:** ``float`` · **Default:** ``0.0``
 
-   Minimum sample weight for prior rows after proximity decay. Campaigns pass
-   this value (default ``0.0``). ``build_cumulative_refit_surrogate`` without
-   it uses ``BO_CUMULATIVE_REFIT_PROXIMITY_FLOOR_DEFAULT`` (``0.05``).
+   Minimum sample weight for prior rows after proximity decay.
 
 ``bo.transfer.prior_step_window``
    **Type:** ``int | None`` · **Default:** ``2``

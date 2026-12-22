@@ -21,9 +21,25 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ..models import PlacementPose
-from ..placement.geometry import normalize_quaternion, normalize_quaternions
-from .schema import PlacementRecord
+from .._csv_coerce import (
+    is_missing as _is_missing,
+)
+from .._csv_coerce import (
+    parse_bool_strict as _parse_bool_strict,
+)
+from .._csv_coerce import (
+    parse_int_strict as _parse_int_strict,
+)
+from .._utils import require_finite_float as _as_finite_float
+from ..models import PlacementDescriptor, PlacementPose
+from ..placement._constants import _QUATERNION_NORM_EPS
+from ..placement.geometry import normalize_quaternions
+from .schema import (
+    PlacementRecord,
+    _is_spec_placeholder,
+    _require_conformer_index,
+    require_unit_quaternion,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,32 +65,40 @@ _QUAT_FEATURE_NAMES = ("quat_w", "quat_x", "quat_y", "quat_z")
 _REPLAY_Z_FRACTION = 0.5
 
 
-def _as_finite_float(value: float | None, field_name: str) -> float:
-    if value is None:
-        raise ValueError(f"{field_name} must be finite, got {value!r}")
-    parsed = float(value)
-    if not np.isfinite(parsed):
-        raise ValueError(f"{field_name} must be finite, got {value!r}")
-    return parsed
+def extract_descriptor_features(descriptor: PlacementDescriptor) -> dict[str, float]:
+    """Extract the 8-D initial-pose feature block directly from a descriptor.
 
+    Parameters
+    ----------
+    descriptor
+        Materialized placement descriptor with absolute pose geometry.
 
-def _finite_quaternion(
-    w: float | None,
-    x: float | None,
-    y: float | None,
-    z: float | None,
-) -> np.ndarray:
-    """Parse and normalize a quaternion from four components.
-
-    ``None`` or non-finite components raise :class:`ValueError`.
+    Returns
+    -------
+    dict[str, float]
+        Mapping matching :data:`FEATURE_NAMES`.
     """
-    components = [
-        _as_finite_float(w, "quat_w"),
-        _as_finite_float(x, "quat_x"),
-        _as_finite_float(y, "quat_y"),
-        _as_finite_float(z, "quat_z"),
-    ]
-    return normalize_quaternion(np.array(components, dtype=float))
+    if _is_spec_placeholder(descriptor):
+        raise ValueError(
+            "Cannot extract features from an unmaterialized spec_placeholder "
+            "descriptor; materialize pose geometry first"
+        )
+    features: dict[str, float] = {
+        name: _as_finite_float(getattr(descriptor, abs_name), abs_name)
+        for name, abs_name in FEATURE_ABS_COLUMNS.items()
+    }
+    features["conformer_index"] = float(
+        _require_conformer_index(descriptor.conformer_index)
+    )
+    quat = require_unit_quaternion(
+        descriptor.quat_w,
+        descriptor.quat_x,
+        descriptor.quat_y,
+        descriptor.quat_z,
+    )
+    for i, name in enumerate(_QUAT_FEATURE_NAMES):
+        features[name] = float(quat[i])
+    return features
 
 
 def extract_features(record: PlacementRecord) -> dict[str, float]:
@@ -85,23 +109,7 @@ def extract_features(record: PlacementRecord) -> dict[str, float]:
     record
         Placement record to extract features from.
     """
-    descriptor = record.descriptor
-    features: dict[str, float] = {
-        name: _as_finite_float(getattr(descriptor, abs_name), abs_name)
-        for name, abs_name in FEATURE_ABS_COLUMNS.items()
-    }
-    features["conformer_index"] = _as_finite_float(
-        descriptor.conformer_index, "conformer_index"
-    )
-    quat = _finite_quaternion(
-        descriptor.quat_w,
-        descriptor.quat_x,
-        descriptor.quat_y,
-        descriptor.quat_z,
-    )
-    for i, name in enumerate(_QUAT_FEATURE_NAMES):
-        features[name] = float(quat[i])
-    return features
+    return extract_descriptor_features(record.descriptor)
 
 
 def placement_pose_from_features(
@@ -123,19 +131,17 @@ def placement_pose_from_features(
     placement_index
         Placement index stored on the pose.
     """
-    quat = _finite_quaternion(
+    quat = require_unit_quaternion(
         row.get("quat_w"),
         row.get("quat_x"),
         row.get("quat_y"),
         row.get("quat_z"),
     )
     return PlacementPose(
-        conformer_index=int(
-            _as_finite_float(row.get("conformer_index"), "conformer_index")
-        ),
+        conformer_index=_require_conformer_index(row.get("conformer_index")),
         site_index=-1,
         site_type=None,
-        placement_index=int(placement_index),
+        placement_index=_parse_int_strict(placement_index),
         quat_w=float(quat[0]),
         quat_x=float(quat[1]),
         quat_y=float(quat[2]),
@@ -147,15 +153,26 @@ def placement_pose_from_features(
     )
 
 
+def _column_contains_bool(series: pd.Series) -> bool:
+    """Return True if *series* has boolean dtype or contains Python/NumPy bools."""
+    if pd.api.types.is_bool_dtype(series.dtype):
+        return True
+    if series.dtype == object:
+        return any(isinstance(v, (bool, np.bool_)) for v in series)
+    return False
+
+
 def extract_features_from_dataset(
     df: pd.DataFrame,
     target_column: str = "energy_adsorption",
+    exclude_penalty_labels: bool = True,
 ) -> tuple[pd.DataFrame, pd.Series]:
     """Extract feature matrix X and target vector y from a dataset DataFrame.
 
     Every FEATURE_NAMES column must be finite (via ``x_abs``/``y_abs``/``z_abs``
-    plus quaternion + conformer). Missing or non-finite geometry/quaternion
-    values raise; no identity-quaternion fallback is applied.
+    plus quaternion + conformer). Missing, non-finite, or zero-norm
+    geometry/quaternion values raise; no identity-quaternion fallback is
+    applied.
 
     Parameters
     ----------
@@ -164,6 +181,9 @@ def extract_features_from_dataset(
         detailed CSV).
     target_column : str
         Column name for the regression target.
+    exclude_penalty_labels : bool
+        If True (default), exclude rows marked with ``is_penalty_label=True``
+        so regression datasets use clean physical observations only.
 
     Returns
     -------
@@ -176,6 +196,26 @@ def extract_features_from_dataset(
         raise ValueError(f"Target column '{target_column}' not in dataset")
     if len(df) == 0:
         raise ValueError("Dataset is empty; cannot extract training features")
+
+    if exclude_penalty_labels and "is_penalty_label" in df.columns:
+        penalty_col = df["is_penalty_label"]
+        penalty_mask: np.ndarray
+        if pd.api.types.is_bool_dtype(penalty_col.dtype):
+            penalty_mask = penalty_col.to_numpy(dtype=bool, na_value=False)
+        else:
+            penalty_mask = np.array(
+                [
+                    False if _is_missing(val) else _parse_bool_strict(val)
+                    for val in penalty_col
+                ],
+                dtype=bool,
+            )
+        df = df.loc[~penalty_mask]
+        if len(df) == 0:
+            raise ValueError(
+                "Dataset is empty after excluding penalty labels; "
+                "cannot extract training features"
+            )
 
     required_geometry_cols = tuple(FEATURE_ABS_COLUMNS.values()) + ("conformer_index",)
     missing = [col for col in required_geometry_cols if col not in df.columns]
@@ -193,6 +233,14 @@ def extract_features_from_dataset(
         )
 
     strict_cols = list(required_geometry_cols) + list(_QUAT_FEATURE_NAMES)
+    for col in strict_cols:
+        if _column_contains_bool(df[col]):
+            raise ValueError(f"Dataset column '{col}' must not contain boolean values")
+    if _column_contains_bool(df[target_column]):
+        raise ValueError(
+            f"Target column '{target_column}' must not contain boolean values"
+        )
+
     values = (
         df.loc[:, strict_cols]
         .apply(pd.to_numeric, errors="coerce")
@@ -205,17 +253,26 @@ def extract_features_from_dataset(
         )
 
     n_abs = len(FEATURE_ABS_COLUMNS)
-    quat_values = normalize_quaternions(values[:, n_abs + 1 :])
+    conf_vals = values[:, n_abs]
+    if np.any(conf_vals < 0.0) or not np.all(np.floor(conf_vals) == conf_vals):
+        raise ValueError(
+            "Dataset 'conformer_index' must contain non-negative integer values"
+        )
+    raw_quats = values[:, n_abs + 1 :]
+    if np.any(np.linalg.norm(raw_quats, axis=1) < _QUATERNION_NORM_EPS):
+        raise ValueError("Dataset contains zero-norm quaternions; no identity fallback")
+    quat_values = normalize_quaternions(raw_quats)
     X = pd.DataFrame(
         {
             **{name: values[:, i] for i, name in enumerate(FEATURE_ABS_COLUMNS)},
-            "conformer_index": values[:, n_abs],
+            "conformer_index": conf_vals,
             "quat_w": quat_values[:, 0],
             "quat_x": quat_values[:, 1],
             "quat_y": quat_values[:, 2],
             "quat_z": quat_values[:, 3],
         },
         columns=FEATURE_NAMES,
+        index=df.index,
     )
     y = pd.to_numeric(df[target_column], errors="coerce")
     if y.isna().any() or not np.all(np.isfinite(y.to_numpy(dtype=float))):

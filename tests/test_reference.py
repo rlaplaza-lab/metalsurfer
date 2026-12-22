@@ -75,9 +75,9 @@ class TestCalculateReferenceEnergies:
         assert ref.slab_energy == -100.0
         # Best conformer selection, not just presence.
         assert ref.molecule_energies == {"water": -8.0}
-        # clear_autobatcher_cache(clear_capacity=True) called exactly once.
+        # clear_autobatcher_cache(drain_cuda=True) called exactly once.
         assert len(cache_calls) == 1
-        assert cache_calls[0].get("clear_capacity") is True
+        assert cache_calls[0].get("drain_cuda") is True
 
     def test_non_finite_slab_energy_raises(self, monkeypatch):
         slab = Substrate(make_slab(), material_type="slab")
@@ -365,3 +365,53 @@ class TestSingleAtomUmaRefs:
                 ts_model=object(),
                 config=AdsorptionConfig(fail_on_missing_reference=True),
             )
+
+    def test_single_atom_non_uma_calculator_falls_back_to_calculator_energy(
+        self, monkeypatch
+    ):
+        slab = Substrate(make_slab(), material_type="slab")
+        slab_calc = mock_calculator(energy=-100.0, n_atoms=len(slab.atoms))
+        energies_by_len = {len(slab.atoms): -100.0, 1: -1.75}
+
+        def _fake_energy(atoms=None, **_kwargs):
+            return energies_by_len[len(atoms)] if atoms is not None else -1.75
+
+        slab_calc.get_potential_energy.side_effect = _fake_energy
+        _patch_reference_helpers(
+            monkeypatch,
+            conformers=([_make_atoms(1)], [0.0]),
+            opt_results=[],
+        )
+        result = reference.calculate_reference_energies(
+            slab,
+            slab_calc,
+            ["oxygen"],
+            ["[O]"],
+            ts_model=None,
+            config=AdsorptionConfig(fail_on_missing_reference=True),
+        )
+        assert result.molecule_energies["oxygen"] == pytest.approx(-1.75)
+        assert result.conformer_packs["oxygen"][1] == [pytest.approx(-1.75)]
+
+
+def test_batched_opt_length_mismatch_logs_warning(monkeypatch, caplog):
+    slab = Substrate(make_slab(), material_type="slab")
+    calc = mock_calculator(energy=-100.0, n_atoms=len(slab.atoms))
+    confs = [_make_atoms(), _make_atoms()]
+    # Return 1 item for 2 conformers -> length mismatch warning.
+    _patch_reference_helpers(
+        monkeypatch,
+        conformers=(confs, [0.0, 0.0]),
+        opt_results=[(_make_atoms(), -5.0)],
+    )
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.workflow.reference"):
+        ref = reference.calculate_reference_energies(
+            slab,
+            calc,
+            ["water"],
+            ["O"],
+            ts_model=object(),
+            config=AdsorptionConfig(fail_on_conformer_failure=False),
+        )
+    assert "water" not in ref.molecule_energies
+    assert any("mismatched batch" in rec.getMessage() for rec in caplog.records)

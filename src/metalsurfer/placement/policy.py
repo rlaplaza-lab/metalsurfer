@@ -5,7 +5,7 @@ import logging
 import math
 import random
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 from .._logging import warn_once
@@ -15,8 +15,8 @@ from ._constants import (
     _AZIMUTH,
     _AZIMUTH_IN_PLANE,
     _EARLY_CAP_WORKING_SET_MULTIPLIER,
-    _GRID_AXIS_KEY_DECIMALS,
     _GRID_BUILD_CAP,
+    _MAX_MATERIALIZED_SPECS_CAP,
     _PLACEMENT_GRID_COUNT_SEED,
     _POLICY_BRANCH_SEED_STEP,
     _POLICY_PRIOR_TILT_WEIGHT_PER_DEG,
@@ -31,14 +31,23 @@ from ._constants import (
 from .spec_height_policy import (
     _kept_z_count,
     _kept_z_fractions,
+    _round_grid_float,
 )
 
 logger = logging.getLogger(__name__)
+_grid_axis_key = _round_grid_float
 
 
-def _grid_axis_key(value: float) -> float:
-    """Bucket a grid float so inexact values such as 0.1 share one key."""
-    return round(float(value), _GRID_AXIS_KEY_DECIMALS)
+def _is_count_bin(key: str) -> bool:
+    """Return True when *key* is a non-negative integer occupancy count label."""
+    return str(key).isdigit()
+
+
+def _best_conformer_index(conformer_weights: Sequence[float] | None) -> int:
+    """Index of the highest-weight conformer, or 0 when unweighted."""
+    if not conformer_weights:
+        return 0
+    return max(range(len(conformer_weights)), key=lambda i: conformer_weights[i])
 
 
 def _site_rank_map(site_order: Sequence[int] | None) -> dict[int, int]:
@@ -77,9 +86,10 @@ def _working_set_flat_indices(n_total: int, cap: int, rng: random.Random) -> lis
 
 def _working_set_cap(n_desired: int, n_total: int | None = None) -> int:
     """Seeded working-set size, optionally clamped to the legal product."""
+    desired = min(max(0, int(n_desired)), _MAX_MATERIALIZED_SPECS_CAP)
     cap = min(
         _GRID_BUILD_CAP,
-        max(int(n_desired) * _EARLY_CAP_WORKING_SET_MULTIPLIER, int(n_desired)),
+        desired * _EARLY_CAP_WORKING_SET_MULTIPLIER,
     )
     if n_total is None:
         return cap
@@ -88,7 +98,7 @@ def _working_set_cap(n_desired: int, n_total: int | None = None) -> int:
 
 def _bin_sort_key(key: str) -> tuple[int, int | str]:
     """Numeric occupancy counts first, then other bin labels."""
-    if key.lstrip("-").isdigit():
+    if _is_count_bin(key):
         return (0, int(key))
     return (1, key)
 
@@ -122,7 +132,7 @@ def _bins_are_occupancy_counts(pair_bins: Sequence[str], n_pairs: int) -> bool:
     seen: set[str] = set()
     for pair in range(int(n_pairs)):
         seen.add(str(pair_bins[pair]) if pair < len(pair_bins) else "none")
-    return bool(seen) and all(key.lstrip("-").isdigit() for key in seen)
+    return bool(seen) and all(_is_count_bin(key) for key in seen)
 
 
 def _spread_pair_orientation_flats(
@@ -134,7 +144,10 @@ def _spread_pair_orientation_flats(
 ) -> list[int]:
     """One seeded orientation per pair, bins alternating, until *cap* fills."""
     pair_order = _drain_round_robin(_bin_pair_queues(n_pairs, pair_bins, rng))
-    leads_left = {pair: list(range(int(leading_size))) for pair in pair_order}
+    n_lead = int(leading_size)
+    if not pair_order or n_lead <= 0 or cap <= 0:
+        return []
+    leads_left = {pair: list(range(n_lead)) for pair in pair_order}
     for queue in leads_left.values():
         rng.shuffle(queue)
     flats: list[int] = []
@@ -154,20 +167,20 @@ def _spread_pair_orientation_flats(
     return flats
 
 
-def _finite_nonnegative(value: float) -> bool:
-    """Return whether *value* is a real clearance and not an overlap."""
-    return math.isfinite(value) and float(value) >= 0.0
+def _open_nonnegative(value: float) -> bool:
+    """Return whether *value* is a non-overlapping clearance (finite or ``+inf``)."""
+    return (not math.isnan(value)) and float(value) >= 0.0
 
 
-def _bundle_sort_key(item: tuple[float, list[int]]) -> tuple[int, float, int]:
-    """Finite open sites first, then non-finite clearance, then overlaps."""
-    clearance, pairs = item
+def _bundle_sort_key(item: tuple[bool, float, list[int]]) -> tuple[int, float, int]:
+    """Open substrate sites first (``+inf`` clearest), then ligands, then overlaps."""
+    is_ligand, clearance, pairs = item
     pair = int(pairs[0])
-    if _finite_nonnegative(clearance):
+    if not is_ligand and _open_nonnegative(clearance):
         return (0, -float(clearance), pair)
-    if math.isfinite(clearance):
-        return (2, -float(clearance), pair)
-    return (1, 0.0, pair)
+    if is_ligand:
+        return (1, float("inf") if math.isnan(clearance) else -float(clearance), pair)
+    return (2, 0.0 if math.isnan(clearance) else -float(clearance), pair)
 
 
 def _stored_pair_clearance(
@@ -186,21 +199,29 @@ def _occupancy_type_bundles(
     pair_sites: Sequence[int] | None,
     pair_types: Sequence[str] | None,
     pair_clearances: Sequence[float] | None,
-) -> tuple[dict[str, dict[str, list[tuple[float, list[int]]]]], list[str]] | None:
+    pair_is_ligand: Sequence[bool] | None = None,
+) -> tuple[dict[str, dict[str, list[tuple[bool, float, list[int]]]]], list[str]] | None:
     """Group height pairs by occupancy count and site type.
 
-    Returns None when the bins are not occupancy counts. Within a type,
-    finite non-negative clearances come first, clearest first.
+    Returns None when the bins are not occupancy counts. Within a type, open
+    substrate sites come first (clearest first, including ``+inf`` far-side
+    sites), followed by ligand sites and overlaps.
     """
     if not _bins_are_occupancy_counts(pair_bins, n_pairs):
         return None
-    raw: dict[tuple[str, str], list[tuple[float, list[int]]]] = defaultdict(list)
+    raw: dict[tuple[str, str], list[tuple[bool, float, list[int]]]] = defaultdict(list)
     current_site: int | None = None
     current_key: tuple[str, str] | None = None
     current_pairs: list[int] = []
 
     def _store(key: tuple[str, str], pairs: list[int]) -> None:
-        raw[key].append((_stored_pair_clearance(pairs[0], pair_clearances), pairs))
+        first = int(pairs[0])
+        is_lig = bool(
+            pair_is_ligand is not None
+            and first < len(pair_is_ligand)
+            and pair_is_ligand[first]
+        )
+        raw[key].append((is_lig, _stored_pair_clearance(first, pair_clearances), pairs))
 
     for pair in range(int(n_pairs)):
         site = int(pair_sites[pair]) if pair_sites is not None else pair
@@ -224,7 +245,7 @@ def _occupancy_type_bundles(
     if current_pairs and current_key is not None:
         _store(current_key, current_pairs)
 
-    by_count: dict[str, dict[str, list[tuple[float, list[int]]]]] = {}
+    by_count: dict[str, dict[str, list[tuple[bool, float, list[int]]]]] = {}
     counts_order: list[str] = []
     for count, site_type in sorted(
         raw, key=lambda item: (_bin_sort_key(item[0]), item[1])
@@ -236,24 +257,24 @@ def _occupancy_type_bundles(
     return by_count, counts_order
 
 
-def _first_finite_bundle(
-    entries: Sequence[tuple[float, list[int]]],
+def _first_open_substrate_bundle(
+    entries: Sequence[tuple[bool, float, list[int]]],
 ) -> tuple[float, list[int]] | None:
-    """Clearest finite, non-negative bundle, or None when every site is blocked."""
-    for clearance, pairs in entries:
-        if _finite_nonnegative(clearance):
+    """Clearest open non-ligand bundle, or None when every substrate site is blocked."""
+    for is_ligand, clearance, pairs in entries:
+        if not is_ligand and _open_nonnegative(clearance):
             return clearance, pairs
     return None
 
 
 def _count_contact_representatives(
-    by_count: Mapping[str, Mapping[str, Sequence[tuple[float, list[int]]]]],
+    by_count: Mapping[str, Mapping[str, Sequence[tuple[bool, float, list[int]]]]],
     counts_order: Sequence[str],
 ) -> list[tuple[str, float, list[int]]]:
-    """One finite contact bundle per occupancy count.
+    """One open substrate contact bundle per occupancy count.
 
-    The opening type rotates across counts. A non-finite clearance never
-    takes the slot. A count with no open site is skipped.
+    The opening type rotates across counts. Ligand sites do not take a
+    substrate contact slot. A count with no open substrate site is skipped.
     """
     winners: list[tuple[str, float, list[int]]] = []
     for index, count in enumerate(counts_order):
@@ -261,10 +282,10 @@ def _count_contact_representatives(
         if not types:
             continue
         rotated = types[index % len(types)]
-        chosen = _first_finite_bundle(by_count[count][rotated])
+        chosen = _first_open_substrate_bundle(by_count[count][rotated])
         if chosen is None:
             for site_type in types:
-                chosen = _first_finite_bundle(by_count[count][site_type])
+                chosen = _first_open_substrate_bundle(by_count[count][site_type])
                 if chosen is not None:
                     break
         if chosen is None:
@@ -275,17 +296,17 @@ def _count_contact_representatives(
 
 
 def _other_type_contact_columns(
-    by_count: Mapping[str, Mapping[str, Sequence[tuple[float, list[int]]]]],
+    by_count: Mapping[str, Mapping[str, Sequence[tuple[bool, float, list[int]]]]],
     winners: Sequence[tuple[str, float, list[int]]],
     reserved_pairs: set[int],
 ) -> list[deque[int]]:
-    """Clearest finite contact of each remaining site type, one column per count."""
+    """Clearest open substrate contact of each remaining site type, one column per count."""
     columns: list[deque[int]] = []
     for count, _clearance, pairs in winners:
         winner_pair = int(pairs[0])
         column: deque[int] = deque()
         for site_type in sorted(by_count[count]):
-            found = _first_finite_bundle(by_count[count][site_type])
+            found = _first_open_substrate_bundle(by_count[count][site_type])
             if found is None:
                 continue
             pair = int(found[1][0])
@@ -305,15 +326,16 @@ def _working_set_pair_round_robin(
     pair_sites: Sequence[int] | None = None,
     pair_types: Sequence[str] | None = None,
     pair_clearances: Sequence[float] | None = None,
+    pair_is_ligand: Sequence[bool] | None = None,
 ) -> list[int]:
     """Capped flats. One contact per occupancy count, then the other site types.
 
     A bare site-type catalog keeps one seeded orientation per pair. Under
     coverage the first wave is one upright contact per count, rotating site
     type so a short draw is not all atops. Clearance ties of that winner come
-    next, then the clearest finite contact of each other site type. Extra
-    heights, tilts, and azimuths follow those contacts. Non-finite clearance
-    does not take a contact slot while a real site is open.
+    next, then the clearest open substrate contact of each other site type.
+    Extra heights, tilts, and azimuths follow those contacts. Ligand sites do
+    not take a substrate contact slot while a real substrate site is open.
     """
     n_last = int(n_pairs)
     n_lead = int(leading_size)
@@ -328,6 +350,7 @@ def _working_set_pair_round_robin(
         pair_sites,
         pair_types,
         pair_clearances,
+        pair_is_ligand,
     )
     if grouped is None:
         return _spread_pair_orientation_flats(n_lead, n_last, pair_bins, cap, rng)
@@ -367,8 +390,9 @@ def _working_set_pair_round_robin(
         for site_type in sorted(by_count[count]):
             ties = deque(
                 entry_pairs
-                for entry_clear, entry_pairs in by_count[count][site_type]
-                if entry_pairs[0] != winner_pair
+                for entry_is_lig, entry_clear, entry_pairs in by_count[count][site_type]
+                if not entry_is_lig
+                and entry_pairs[0] != winner_pair
                 and _clearances_tie(entry_clear, clearance)
             )
             if ties:
@@ -398,36 +422,28 @@ def _working_set_pair_round_robin(
         for pair in pairs[1:]:
             if not _emit(pair, 0):
                 return flats
-    lead = 1
-    while lead < n_lead and len(flats) < cap:
-        for _count, _clearance, pairs in winners:
-            if not _emit(pairs[0], lead):
-                return flats
-        lead += 1
 
-    pending: list[deque[tuple[int, int]]] = []
-    for count in counts_order:
-        for site_type in sorted(by_count[count]):
-            for _clearance, pairs in by_count[count][site_type]:
-                left = deque(
-                    (int(pair), int(orient))
-                    for orient in range(n_lead)
-                    for pair in pairs
-                    if (int(pair), int(orient)) not in emitted
-                )
-                if left:
-                    pending.append(left)
-    while len(flats) < cap and pending:
-        progressed = False
-        for waiting in pending:
-            if not waiting:
-                continue
-            pair, orient = waiting.popleft()
-            progressed = True
-            if not _emit(pair, orient):
-                return flats
-        if not progressed:
-            break
+    def _bundle_unemitted(pairs: Sequence[int]) -> Iterator[tuple[int, int]]:
+        for orient in range(n_lead):
+            for pair in pairs:
+                item = (int(pair), int(orient))
+                if item not in emitted:
+                    yield item
+
+    streams: deque[Iterator[tuple[int, int]]] = deque(
+        _bundle_unemitted(pairs)
+        for count in counts_order
+        for site_type in sorted(by_count[count])
+        for _is_lig, _clearance, pairs in by_count[count][site_type]
+    )
+    while len(flats) < cap and streams:
+        stream = streams.popleft()
+        nxt = next(stream, None)
+        if nxt is None:
+            continue
+        if not _emit(nxt[0], nxt[1]):
+            return flats
+        streams.append(stream)
     return flats
 
 
@@ -442,12 +458,14 @@ def _ensure_bin_pair_flats(
     pair_sites: Sequence[int] | None = None,
     pair_types: Sequence[str] | None = None,
     pair_clearances: Sequence[float] | None = None,
+    pair_is_ligand: Sequence[bool] | None = None,
+    forced_offset: int = 0,
 ) -> list[int]:
     """Prepend contact flats so every count and site type survives the cap.
 
     Bare catalogs keep one zero-lead flat per bin. Under coverage each
-    occupancy count reserves its rotated contact, then one finite contact per
-    other site type. Non-finite clearance is not reserved. Contacts stay
+    occupancy count reserves its rotated substrate contact, then one open
+    contact per other site type. Ligand sites are not reserved. Contacts stay
     ahead of the random fill and are truncated to *cap*.
     """
     if cap <= 0 or n_pairs <= 0:
@@ -458,6 +476,7 @@ def _ensure_bin_pair_flats(
         pair_sites,
         pair_types,
         pair_clearances,
+        pair_is_ligand,
     )
     if grouped is None:
         forced_pairs = [
@@ -474,8 +493,55 @@ def _ensure_bin_pair_flats(
                 _other_type_contact_columns(by_count, winners, set(forced_pairs))
             )
         )
-    forced = [int(pair) * int(pair_axis_stride) for pair in forced_pairs]
+    forced = [
+        int(pair) * int(pair_axis_stride) + int(forced_offset) for pair in forced_pairs
+    ]
     return list(dict.fromkeys([*forced, *[int(flat) for flat in flats]]))[:cap]
+
+
+def _weighted_or_round_robin_flats(
+    *,
+    leading_size: int,
+    n_pairs: int,
+    n_conformers: int,
+    conformer_fastest: bool,
+    cap: int,
+    rng: random.Random,
+    pair_bins: Sequence[str],
+    pair_sites: Sequence[int],
+    pair_types: Sequence[str],
+    pair_clearances: Sequence[float] | None,
+    pair_is_ligand: Sequence[bool] | None,
+    best_conformer_index: int = 0,
+) -> list[int]:
+    """Build working-set flats for conformer-weighted or unweighted branches."""
+    if conformer_fastest:
+        n_total = int(leading_size) * int(n_pairs)
+        flats = _working_set_flat_indices(n_total, cap, rng)
+        return _ensure_bin_pair_flats(
+            flats,
+            pair_bins=pair_bins,
+            n_pairs=n_pairs,
+            pair_axis_stride=n_conformers,
+            cap=cap,
+            rng=rng,
+            pair_sites=pair_sites,
+            pair_types=pair_types,
+            pair_clearances=pair_clearances,
+            pair_is_ligand=pair_is_ligand,
+            forced_offset=best_conformer_index,
+        )
+    return _working_set_pair_round_robin(
+        leading_size,
+        n_pairs,
+        pair_bins,
+        cap,
+        rng,
+        pair_sites=pair_sites,
+        pair_types=pair_types,
+        pair_clearances=pair_clearances,
+        pair_is_ligand=pair_is_ligand,
+    )
 
 
 def _drain_round_robin[T](queues: Sequence[deque[T]]) -> list[T]:
@@ -631,8 +697,9 @@ def _flat_aromatic_branch_capacities(
     omit fractions below the contact shell). The parallel in-plane collapse
     matches :func:`_parallel_aip_values`.
     """
-    n_aips = _parallel_tilt_aip_counts()
-    parallel = n_conformers * 2 * len(_AZIMUTH) * int(z_total) * sum(n_aips)
+    parallel = _flat_aromatic_parallel_total(
+        n_conformers=n_conformers, n_site_z=z_total
+    )
     en_down = (
         n_conformers
         * max(n_binders, 1)
@@ -651,6 +718,8 @@ def max_batch_placement_specs(
     flat_aromatic: bool,
     dissociative: bool = False,
     n_hollow_pairs: int = 0,
+    shape: str = "round",
+    asymmetric_linear: bool = False,
     site_type_for_index: Callable[[int], str | None] | None = None,
     site_is_void_for_index: Callable[[int], bool] | None = None,
 ) -> int:
@@ -674,6 +743,10 @@ def max_batch_placement_specs(
         Whether dissociative placement is enabled.
     n_hollow_pairs
         Number of hollow site pairs for dissociative placement.
+    shape
+        Molecular shape (``"atomic"``, ``"linear"``, ``"flat"``, ``"round"``).
+    asymmetric_linear
+        Whether a linear molecule has distinct ends (e.g. CO, NO, HCN).
     site_type_for_index
         When set, wall sites count only the contact shell and above. Omitted,
         the count is the full grid (an upper bound).
@@ -697,8 +770,13 @@ def max_batch_placement_specs(
         )
         return min(parallel, _GRID_BUILD_CAP) + min(en_down, _GRID_BUILD_CAP)
 
+    if shape == "atomic":
+        return min(n_conformers * z_total, _GRID_BUILD_CAP)
+
+    n_ff = 2 if (shape == "linear" and asymmetric_linear) else 1
+    n_bind = max(n_binders, 1) if shape != "linear" else 1
     return min(
-        n_conformers * len(_TILT_FULL) * len(_AZIMUTH) * z_total,
+        n_conformers * n_bind * n_ff * len(_TILT_FULL) * len(_AZIMUTH) * z_total,
         _GRID_BUILD_CAP,
     )
 
@@ -740,14 +818,26 @@ def _boltzmann_weights(
         return None
 
     finite = [(i, float(e)) for i, e in enumerate(energies) if math.isfinite(e)]
-    if len(finite) < 2:
+    if len(energies) < 2 or not finite:
         return None
+    has_non_finite = len(finite) < len(energies)
+    if len(finite) == 1:
+        if not has_non_finite:
+            return None
+        weights = [0.0] * len(energies)
+        weights[finite[0][0]] = 1.0
+        return weights
 
     finite_values = [e for _i, e in finite]
     e_min = min(finite_values)
     if max(finite_values) - e_min <= 0.0:
-        # Degenerate (all equal, e.g. unscored conformers): uniform is exact.
-        return None
+        if not has_non_finite:
+            # Degenerate (all equal, e.g. unscored conformers): uniform is exact.
+            return None
+        weights = [0.0] * len(energies)
+        for i, _e in finite:
+            weights[i] = 1.0
+        return weights
 
     kt = K_B_EV_PER_K * temperature
     weights = [0.0] * len(energies)
@@ -930,12 +1020,15 @@ def _phased_axis_order(
     phase: int,
     *,
     type_phase: int = 0,
+    ligand_sites: frozenset[int] = frozenset(),
 ) -> list[PlacementSpec]:
     """Round-robin *rows* by key fields, opening each field on index *phase*.
 
     *type_phase* rotates only the outermost key. Occupancy counts use it so
-    successive counts open on different site types. Nested site and azimuth
-    keys stay on *phase*.
+    successive counts open on different site types. When *ligand_sites* is
+    non-empty, site types with at least one substrate site are rotated ahead of
+    ligand-only site types so opening contacts stay on open substrate sites.
+    Nested site and azimuth keys stay on *phase*.
     """
     if not rows[0][2]:
         ordered = sorted(rows, key=lambda row: row[1])
@@ -945,14 +1038,39 @@ def _phased_axis_order(
     for spec, rank, key in rows:
         groups[key[0]].append((spec, rank, key[1:]))
     if len(groups) < 2:
-        return _phased_axis_order(next(iter(groups.values())), phase)
+        return _phased_axis_order(
+            next(iter(groups.values())),
+            phase,
+            ligand_sites=ligand_sites,
+        )
 
     keys = sorted(groups)
-    n_keys = len(keys)
-    start = (phase + int(type_phase)) % n_keys
-    step = _coprime_stride(n_keys)
-    order = [keys[(start + offset * step) % n_keys] for offset in range(n_keys)]
-    queues = [deque(_phased_axis_order(groups[key], phase)) for key in order]
+    if ligand_sites:
+        sub_keys = [
+            k
+            for k in keys
+            if any(int(spec.site_index) not in ligand_sites for spec, _, _ in groups[k])
+        ]
+        lig_keys = [k for k in keys if k not in set(sub_keys)]
+
+        def _rotate(part: list[_AxisKey]) -> list[_AxisKey]:
+            n_part = len(part)
+            if n_part < 2:
+                return part
+            start_p = (phase + int(type_phase)) % n_part
+            step_p = _coprime_stride(n_part)
+            return [part[(start_p + off * step_p) % n_part] for off in range(n_part)]
+
+        order = _rotate(sub_keys) + _rotate(lig_keys)
+    else:
+        n_keys = len(keys)
+        start = (phase + int(type_phase)) % n_keys
+        step = _coprime_stride(n_keys)
+        order = [keys[(start + offset * step) % n_keys] for offset in range(n_keys)]
+    queues = [
+        deque(_phased_axis_order(groups[key], phase, ligand_sites=ligand_sites))
+        for key in order
+    ]
     return _drain_round_robin(queues)
 
 
@@ -963,6 +1081,7 @@ def _diverse_shell_order(
     cycle_conformer: bool,
     site_rank: Mapping[int, int],
     type_phase: int = 0,
+    ligand_sites: frozenset[int] = frozenset(),
 ) -> list[PlacementSpec]:
     """Milder tilts first; inside a tilt, phased pose-axis round-robin."""
     bands: dict[float, list[tuple[PlacementSpec, float]]] = defaultdict(list)
@@ -982,7 +1101,14 @@ def _diverse_shell_order(
             )
             for spec, rank in bands[tilt_key]
         ]
-        ordered.extend(_phased_axis_order(rows, phase, type_phase=type_phase))
+        ordered.extend(
+            _phased_axis_order(
+                rows,
+                phase,
+                type_phase=type_phase,
+                ligand_sites=ligand_sites,
+            )
+        )
     return ordered
 
 
@@ -991,27 +1117,31 @@ def _round_robin_height_order(
     ranks: list[int],
     *,
     z_fraction_target: float,
-    site_index_weight: float,
+    round_robin_sites: bool,
     site_rank: Mapping[int, int],
-    diversify_axes: bool = False,
     cycle_conformer: bool = True,
     type_phase: int = 0,
+    ligand_sites: frozenset[int] = frozenset(),
 ) -> list[PlacementSpec]:
     """Order *bucket* so successive draws cycle ``z_fraction`` shells.
 
-    Within one shell, milder tilts still come first. When *site_index_weight*
-    is set, each shell also round-robins sites in span order before the next
-    shell. When *diversify_axes* is set, each shell round-robins site, then
-    azimuth, then conformer from a phased diagonal instead of the tilt-only
-    prior.
+    Within one shell, milder tilts come first. When *round_robin_sites* is
+    True (porous void draws), shells open from *z_fraction_target* outward and
+    round-robin sites in span order; otherwise each shell uses a phased
+    pose-axis round-robin across site, azimuth, and conformer.
     """
     by_z: dict[float, list[tuple[PlacementSpec, float]]] = defaultdict(list)
     for spec, rank in zip(bucket, ranks, strict=True):
         by_z[_grid_axis_key(spec.z_fraction)].append((spec, float(rank)))
+    z_keys = (
+        sorted(by_z, key=lambda z: (abs(z - float(z_fraction_target)), z))
+        if round_robin_sites
+        else sorted(by_z)
+    )
     columns: list[deque[PlacementSpec]] = []
-    for phase, z_key in enumerate(sorted(by_z)):
+    for phase, z_key in enumerate(z_keys):
         items = by_z[z_key]
-        if site_index_weight > 0.0:
+        if round_robin_sites:
             by_site: dict[int, list[tuple[PlacementSpec, float]]] = defaultdict(list)
             for spec_i, rank_f in items:
                 by_site[int(spec_i.site_index)].append((spec_i, rank_f))
@@ -1029,7 +1159,7 @@ def _round_robin_height_order(
                 )
                 site_queues.append(deque(spec_i for spec_i, _ in ordered))
             columns.append(deque(_drain_round_robin(site_queues)))
-        elif diversify_axes:
+        else:
             columns.append(
                 deque(
                     _diverse_shell_order(
@@ -1038,19 +1168,10 @@ def _round_robin_height_order(
                         cycle_conformer=cycle_conformer,
                         site_rank=site_rank,
                         type_phase=type_phase,
+                        ligand_sites=ligand_sites,
                     )
                 )
             )
-        else:
-            ordered = sorted(
-                items,
-                key=lambda item: _spec_prior_key(
-                    item[0],
-                    item[1],
-                    z_fraction_target=z_fraction_target,
-                ),
-            )
-            columns.append(deque(spec for spec, _ in ordered))
     return _drain_round_robin(columns)
 
 
@@ -1071,10 +1192,12 @@ def _stratified_sample(
     *,
     preferred_site_types: tuple[str, ...] = (),
     z_fraction_target: float = _POLICY_PRIOR_Z_FRACTION_TARGET,
-    site_index_weight: float = 0.0,
+    round_robin_sites: bool = False,
     conformer_weights: list[float] | None = None,
     site_order: Sequence[int] | None = None,
     site_bin_for_index: Callable[[int], str] | None = None,
+    ligand_sites: frozenset[int] = frozenset(),
+    void_sites: frozenset[int] | None = None,
 ) -> list[PlacementSpec]:
     """Sample up to *n_desired* specs stratified by site bin (seeded, deterministic).
 
@@ -1086,7 +1209,7 @@ def _stratified_sample(
     first inside one shell, with a seeded tie-break so draws remain
     deterministic. When *preferred_site_types* is set (pores), those buckets
     are drawn first each round-robin pass. Occupancy counts are not preferred.
-    When *site_index_weight* > 0, each shell
+    When *round_robin_sites* is True, each shell
     round-robins *site_order* (numeric id if omitted). Otherwise each shell
     round-robins site, azimuth, and conformer from a phased diagonal. When
     *conformer_weights* is set, each bucket is additionally interleaved across
@@ -1115,7 +1238,9 @@ def _stratified_sample(
         weights = None
 
     preferred = [k for k in preferred_site_types if k in buckets]
-    keys = preferred + [k for k in sorted(buckets) if k not in preferred]
+    keys = preferred + [
+        k for k in sorted(buckets, key=_bin_sort_key) if k not in preferred
+    ]
     site_rank = _site_rank_map(site_order)
     rng = random.Random(seed)
     for bucket_index, key in enumerate(keys):
@@ -1124,16 +1249,26 @@ def _stratified_sample(
         rng.shuffle(ranks)
         # Numeric bins are occupancy counts. Rotate the opening site type so
         # a draw of one pose per count is not the same binding mode nine times.
-        type_phase = bucket_index if str(key).lstrip("-").isdigit() else 0
+        type_phase = bucket_index if _is_count_bin(str(key)) else 0
+        # Porous void round-robin applies only to void buckets; wall buckets
+        # keep the phased multi-site height order so successive heights span
+        # distinct wall sites rather than repeating site 0.
+        bucket_round_robin = round_robin_sites and (
+            void_sites is None
+            or (
+                bool(bucket)
+                and all(int(spec.site_index) in void_sites for spec in bucket)
+            )
+        )
         best_first = _round_robin_height_order(
             bucket,
             ranks,
             z_fraction_target=z_fraction_target,
-            site_index_weight=site_index_weight,
+            round_robin_sites=bucket_round_robin,
             site_rank=site_rank,
-            diversify_axes=site_index_weight <= 0.0,
             cycle_conformer=weights is None,
             type_phase=type_phase,
+            ligand_sites=ligand_sites,
         )
 
         if weights is not None:
@@ -1142,6 +1277,30 @@ def _stratified_sample(
         buckets[key] = list(reversed(best_first))
 
     selected: list[PlacementSpec] = []
+    if not round_robin_sites and not any(_is_count_bin(str(k)) for k in keys):
+        # On a bare surface catalog, visit every symmetry-unique site at least
+        # once before revisiting an already-sampled site (e.g. cover both fcc
+        # and hcp hollows on 4-site fcc(111)/hcp(0001) slabs when n_desired>=4).
+        all_sites = {
+            int(spec.site_index) for bucket in buckets.values() for spec in bucket
+        }
+        seen_sites: set[int] = set()
+        while len(selected) < n_desired and len(seen_sites) < len(all_sites):
+            progressed = False
+            for key in keys:
+                if len(selected) >= n_desired or len(seen_sites) >= len(all_sites):
+                    break
+                bucket = buckets[key]
+                for idx in range(len(bucket) - 1, -1, -1):
+                    site_idx = int(bucket[idx].site_index)
+                    if site_idx not in seen_sites:
+                        selected.append(bucket.pop(idx))
+                        seen_sites.add(site_idx)
+                        progressed = True
+                        break
+            if not progressed:
+                break
+
     while len(selected) < n_desired:
         progressed = False
         for key in keys:
@@ -1175,16 +1334,18 @@ def build_batch_placement_specs(
     filter_spec: Callable[[PlacementSpec], bool] | None = None,
     dissociative: bool = False,
     n_hollow_pairs: int = 0,
+    asymmetric_linear: bool = False,
     seed: int = _PLACEMENT_GRID_COUNT_SEED,
     preferred_site_types: tuple[str, ...] = (),
     z_fraction_target: float = _POLICY_PRIOR_Z_FRACTION_TARGET,
-    site_index_weight: float = 0.0,
+    round_robin_sites: bool = False,
     conformer_energies: list[float] | None = None,
     conformer_weighting: str = "uniform",
     boltzmann_temperature: float = DEFAULT_BOLTZMANN_TEMPERATURE_K,
     site_is_void_for_index: Callable[[int], bool] | None = None,
     site_bin_for_index: Callable[[int], str] | None = None,
     site_clearance_for_index: Callable[[int], float] | None = None,
+    site_is_ligand_for_index: Callable[[int], bool] | None = None,
 ) -> list[PlacementSpec]:
     """BO candidate ``PlacementSpec`` list: full Cartesian grid (capped), then stratified subsample to *n_desired* (*seed*).
 
@@ -1199,6 +1360,9 @@ def build_batch_placement_specs(
     energies cannot support weighting. The dissociative branch pins
     ``conformer_index=0``, so it is never weighted.
     """
+    n_desired = min(max(0, int(n_desired)), _MAX_MATERIALIZED_SPECS_CAP)
+    if n_desired <= 0:
+        return []
     normalized_sites = site_indices if site_indices else [-1]
     conformer_weights = (
         None
@@ -1242,32 +1406,38 @@ def build_batch_placement_specs(
                 out.append(spec)
         return out
 
+    ligand_site_set = (
+        frozenset(
+            int(site)
+            for site in normalized_sites
+            if site_is_ligand_for_index(int(site))
+        )
+        if site_is_ligand_for_index is not None
+        else frozenset()
+    )
+
+    void_site_set = frozenset(
+        int(site) for site in normalized_sites if _is_void_site(int(site))
+    )
+
     def _subsample(
         specs: list[PlacementSpec],
         n: int,
         sub_seed: int,
         site_order: list[int],
     ) -> list[PlacementSpec]:
-        # Under coverage a non-finite clearance is a ligand site. A bare
-        # catalog is entirely non-finite, and then every site stays.
-        if not dissociative and site_clearance_for_index is not None:
-            finite = [
-                spec
-                for spec in specs
-                if math.isfinite(float(site_clearance_for_index(int(spec.site_index))))
-            ]
-            if finite:
-                specs = finite
         return _stratified_sample(
             specs,
             n,
             sub_seed,
             preferred_site_types=preferred_site_types,
             z_fraction_target=z_fraction_target,
-            site_index_weight=site_index_weight,
+            round_robin_sites=round_robin_sites,
             conformer_weights=conformer_weights,
             site_order=site_order,
             site_bin_for_index=site_bin_for_index,
+            ligand_sites=ligand_site_set,
+            void_sites=void_site_set,
         )
 
     if dissociative:
@@ -1311,29 +1481,83 @@ def build_batch_placement_specs(
             return str(site_type) if site_type is not None else "none"
 
         pair_sites = [site for site, _z in site_z_pairs]
-        pair_types = [
-            str(site_type_for_index(int(site)) or "none") for site in pair_sites
-        ]
-        pair_bins = [_pair_bin(site) for site in pair_sites]
-        pair_clearances = (
-            None
-            if site_clearance_for_index is None
-            else [float(site_clearance_for_index(int(site))) for site in pair_sites]
-        )
+        pair_meta: dict[str, Any] = {
+            "pair_bins": [_pair_bin(site) for site in pair_sites],
+            "pair_sites": pair_sites,
+            "pair_types": [
+                str(site_type_for_index(int(site)) or "none") for site in pair_sites
+            ],
+            "pair_clearances": (
+                None
+                if site_clearance_for_index is None
+                else [float(site_clearance_for_index(int(site))) for site in pair_sites]
+            ),
+            "pair_is_ligand": (
+                None
+                if site_is_ligand_for_index is None
+                else [bool(site_is_ligand_for_index(int(site))) for site in pair_sites]
+            ),
+        }
+        conformer_fastest = conformer_weights is not None
+        best_ci = _best_conformer_index(conformer_weights)
+
+        def _stream_flats(
+            initial: Sequence[int], n_total: int, rng_extra: random.Random
+        ) -> Iterator[int]:
+            seen_flats: set[int] = set()
+            for flat in initial:
+                val = int(flat)
+                if val not in seen_flats:
+                    seen_flats.add(val)
+                    yield val
+            if filter_spec is None or len(seen_flats) >= n_total:
+                return
+            if n_total <= _GRID_BUILD_CAP:
+                remaining = [idx for idx in range(n_total) if idx not in seen_flats]
+                rng_extra.shuffle(remaining)
+                yield from remaining
+                return
+            budget = min(_GRID_BUILD_CAP, n_total - len(seen_flats))
+            for _ in range(budget * 2):
+                if len(seen_flats) >= n_total or budget <= 0:
+                    break
+                cand = rng_extra.randrange(n_total)
+                if cand not in seen_flats:
+                    seen_flats.add(cand)
+                    budget -= 1
+                    yield cand
+
+        if site_clearance_for_index is not None or site_is_ligand_for_index is not None:
+
+            def _site_priority_key(item: tuple[int, int]) -> tuple[int, float, int]:
+                pos_i, site = item
+                is_lig = (
+                    bool(site_is_ligand_for_index(int(site)))
+                    if site_is_ligand_for_index is not None
+                    else False
+                )
+                clr = (
+                    float(site_clearance_for_index(int(site)))
+                    if site_clearance_for_index is not None
+                    else 0.0
+                )
+                return _bundle_sort_key((is_lig, clr, [pos_i]))
+
+            subsample_site_order = [
+                site for _, site in sorted(enumerate(site_list), key=_site_priority_key)
+            ]
+        else:
+            subsample_site_order = site_list
 
         if flat_aromatic:
             n_par = _parallel_quota(n_desired, parallel_fraction)
             n_en = n_desired - n_par
 
             n_pairs = len(site_z_pairs)
-            conformer_fastest = conformer_weights is not None
             n_par_total = _flat_aromatic_parallel_total(
                 n_conformers=n_conformers, n_site_z=n_pairs
             )
             n_bind = max(n_binders, 1)
-            n_en_total = (
-                n_conformers * n_bind * len(_TILT_FULL) * len(_AZIMUTH) * n_pairs
-            )
             shared_cap = _working_set_cap(n_desired)
             par_rng = random.Random(seed)
             par_flats = _working_set_flat_indices(n_par_total, shared_cap, par_rng)
@@ -1345,49 +1569,30 @@ def build_batch_placement_specs(
             )
             par_flats = _ensure_bin_pair_flats(
                 par_flats,
-                pair_bins=pair_bins,
                 n_pairs=n_pairs,
                 pair_axis_stride=par_pair_stride,
                 cap=shared_cap,
                 rng=par_rng,
-                pair_sites=pair_sites,
-                pair_types=pair_types,
-                pair_clearances=pair_clearances,
+                forced_offset=best_ci * int(n_aips[0]) if conformer_fastest else 0,
+                **pair_meta,
             )
             en_seed = seed + _POLICY_BRANCH_SEED_STEP
-            en_leading = (
-                n_bind * len(_TILT_FULL) * len(_AZIMUTH) * n_conformers
-                if conformer_fastest
-                else n_conformers * n_bind * len(_TILT_FULL) * len(_AZIMUTH)
-            )
+            en_leading = n_conformers * n_bind * len(_TILT_FULL) * len(_AZIMUTH)
+            n_en_total = en_leading * n_pairs
             en_rng = random.Random(en_seed)
-            if conformer_fastest:
-                en_flats = _working_set_flat_indices(n_en_total, shared_cap, en_rng)
-                en_flats = _ensure_bin_pair_flats(
-                    en_flats,
-                    pair_bins=pair_bins,
-                    n_pairs=n_pairs,
-                    pair_axis_stride=n_conformers,
-                    cap=shared_cap,
-                    rng=en_rng,
-                    pair_sites=pair_sites,
-                    pair_types=pair_types,
-                    pair_clearances=pair_clearances,
-                )
-            else:
-                en_flats = _working_set_pair_round_robin(
-                    en_leading,
-                    n_pairs,
-                    pair_bins,
-                    shared_cap,
-                    en_rng,
-                    pair_sites=pair_sites,
-                    pair_types=pair_types,
-                    pair_clearances=pair_clearances,
-                )
+            en_flats = _weighted_or_round_robin_flats(
+                leading_size=en_leading,
+                n_pairs=n_pairs,
+                n_conformers=n_conformers,
+                conformer_fastest=conformer_fastest,
+                cap=shared_cap,
+                rng=en_rng,
+                best_conformer_index=best_ci,
+                **pair_meta,
+            )
 
             def _par_items():
-                for flat in par_flats:
+                for flat in _stream_flats(par_flats, n_par_total, par_rng):
                     ci, ff, tl, azv, zfv, aip, si = _unravel_parallel_flat(
                         flat,
                         n_conformers=n_conformers,
@@ -1426,7 +1631,7 @@ def build_batch_placement_specs(
             )
 
             def _en_items():
-                for flat in en_flats:
+                for flat in _stream_flats(en_flats, n_en_total, en_rng):
                     coords = _unravel_product_index(flat, en_shape)
                     if conformer_fastest:
                         ei, tl_i, az_i, pair_i, ci = coords
@@ -1457,12 +1662,12 @@ def build_batch_placement_specs(
                 n_en_take += min(deficit, len(en_pool) - n_en_take)
 
             par_specs = (
-                _subsample(par_pool, n_par_take, seed, site_list)
+                _subsample(par_pool, n_par_take, seed, subsample_site_order)
                 if n_par_take > 0
                 else []
             )
             en_specs = (
-                _subsample(en_pool, n_en_take, en_seed, site_list)
+                _subsample(en_pool, n_en_take, en_seed, subsample_site_order)
                 if n_en_take > 0
                 else []
             )
@@ -1470,38 +1675,57 @@ def build_batch_placement_specs(
         else:
             orient = "vertical" if shape == "linear" else "round"
             n_pairs = len(site_z_pairs)
-            n_tilt = len(_TILT_FULL)
-            n_az = len(_AZIMUTH)
-            n_total = n_conformers * n_tilt * n_az * n_pairs
+            tilts = (0.0,) if shape == "atomic" else _TILT_FULL
+            azimuths = (0.0,) if shape == "atomic" else _AZIMUTH
+            face_flips = (
+                (False, True) if (shape == "linear" and asymmetric_linear) else (False,)
+            )
+            n_bind = 1 if shape in ("atomic", "linear") else max(n_binders, 1)
+            n_ff = len(face_flips)
+            n_tilt = len(tilts)
+            n_az = len(azimuths)
+            n_leading = n_conformers * n_bind * n_ff * n_tilt * n_az
+            n_total = n_leading * n_pairs
             working_cap = _working_set_cap(n_desired, n_total)
-            flat_indices = _working_set_pair_round_robin(
-                n_conformers * n_tilt * n_az,
-                n_pairs,
-                pair_bins,
-                working_cap,
-                random.Random(seed),
-                pair_sites=pair_sites,
-                pair_types=pair_types,
-                pair_clearances=pair_clearances,
+            else_rng = random.Random(seed)
+            flat_indices = _weighted_or_round_robin_flats(
+                leading_size=n_leading,
+                n_pairs=n_pairs,
+                n_conformers=n_conformers,
+                conformer_fastest=conformer_fastest,
+                cap=working_cap,
+                rng=else_rng,
+                best_conformer_index=best_ci,
+                **pair_meta,
             )
 
-            shape_axes = (n_conformers, n_tilt, n_az, n_pairs)
+            shape_axes = (
+                (n_bind, n_ff, n_tilt, n_az, n_pairs, n_conformers)
+                if conformer_fastest
+                else (n_conformers, n_bind, n_ff, n_tilt, n_az, n_pairs)
+            )
 
             def _else_items():
-                for flat in flat_indices:
-                    ci, tl_i, az_i, pair_i = _unravel_product_index(flat, shape_axes)
+                for flat in _stream_flats(flat_indices, n_total, else_rng):
+                    coords = _unravel_product_index(flat, shape_axes)
+                    if conformer_fastest:
+                        ei, ff_i, tl_i, az_i, pair_i, ci = coords
+                    else:
+                        ci, ei, ff_i, tl_i, az_i, pair_i = coords
                     site, z_fraction = site_z_pairs[pair_i]
                     yield _fields(
                         conformer_index=ci,
                         orientation_type=orient,
+                        face_flip=face_flips[ff_i],
+                        en_atom_index=ei if n_bind > 1 else None,
                         site_index=site,
-                        tilt_deg=_TILT_FULL[tl_i],
-                        azimuth_deg=_AZIMUTH[az_i],
+                        tilt_deg=tilts[tl_i],
+                        azimuth_deg=azimuths[az_i],
                         z_fraction=z_fraction,
                     )
 
             pool = _collect(_else_items(), cap=working_cap)
-            specs = _subsample(pool, n_desired, seed, site_list)
+            specs = _subsample(pool, n_desired, seed, subsample_site_order)
 
     for i, spec in enumerate(specs):
         spec.placement_index = i

@@ -1,15 +1,21 @@
 """Typed adsorption site records."""
 
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
 from ._constants import _VECTOR_NORM_EPS
 
+if TYPE_CHECKING:
+    from scipy.spatial import KDTree
+
 __all__ = [
     "Site",
+    "SiteCandidateBatch",
+    "empty_candidate_batch",
     "site_kind_from_type_and_supports",
+    "site_sort_key",
     "with_symmetry",
 ]
 
@@ -33,7 +39,11 @@ class Site:
     supports); placement height physics switches on this field.
     ``env_fingerprint`` is ``(support_symbols, distance_bins, side_label)``.
     ``tangent_basis`` is always set by shared classify for pose/orientation.
-    ``clearance`` / ``nn_distance`` retain accessibility probe metadata.
+    ``clearance`` and ``nn_distance`` retain accessibility metadata (unused
+    by placement height): ``clearance`` is the per-element radius-subtracted
+    probe clearance ``min(||probe - R_i|| - r_i)`` (Å), while ``nn_distance``
+    is the distance from the catalog anchor ``xyz`` to the nearest framework
+    atom (0 Å for atop sites, centre-to-nearest-atom distance for voids).
     """
 
     xyz: np.ndarray
@@ -53,13 +63,14 @@ class Site:
 
     def __post_init__(self) -> None:
         """Coerce array and sequence fields after initialization."""
-        object.__setattr__(
-            self, "xyz", np.asarray(self.xyz, dtype=float).reshape(3).copy()
-        )
+        xyz = np.asarray(self.xyz, dtype=float).reshape(3).copy()
+        xyz.flags.writeable = False
+        object.__setattr__(self, "xyz", xyz)
         normal = np.asarray(self.normal, dtype=float).reshape(3).copy()
         nrm = float(np.linalg.norm(normal))
         if nrm > _VECTOR_NORM_EPS:
             normal /= nrm
+        normal.flags.writeable = False
         object.__setattr__(self, "normal", normal)
         object.__setattr__(
             self, "slab_indices", tuple(int(i) for i in self.slab_indices)
@@ -72,6 +83,7 @@ class Site:
             )
         if self.tangent_basis is not None:
             tb = np.asarray(self.tangent_basis, dtype=float).reshape(2, 3).copy()
+            tb.flags.writeable = False
             object.__setattr__(self, "tangent_basis", tb)
         if self.kind is None:
             object.__setattr__(
@@ -91,10 +103,21 @@ class Site:
         return float(self.xyz[2])
 
 
-def site_sort_key(site: Site) -> tuple[float, float, float, str]:
-    """Stable sort key: Cartesian xyz then site type string."""
+def site_sort_key(
+    site: Site,
+) -> tuple[float, float, float, str, float, float, float]:
+    """Stable sort key: Cartesian xyz, site type string, then rounded normal."""
     xyz = np.asarray(site.xyz, dtype=float).reshape(3)
-    return (float(xyz[0]), float(xyz[1]), float(xyz[2]), str(site.site_type))
+    normal = np.asarray(site.normal, dtype=float).reshape(3)
+    return (
+        float(xyz[0]),
+        float(xyz[1]),
+        float(xyz[2]),
+        str(site.site_type),
+        round(float(normal[0]), 6) + 0.0,
+        round(float(normal[1]), 6) + 0.0,
+        round(float(normal[2]), 6) + 0.0,
+    )
 
 
 def with_symmetry(
@@ -118,4 +141,43 @@ def with_symmetry(
         site,
         symmetry_multiplicity=int(symmetry_multiplicity),
         symmetry_equivalent_sites=tuple(symmetry_equivalent_sites),
+    )
+
+
+@dataclass
+class SiteCandidateBatch:
+    """Pre-anchored candidate sites from a plugin before shared record build.
+
+    Every wall candidate carries exact geometric ``atom_indices`` and validated
+    outward ``normals``; void candidates carry empty ``atom_indices`` and
+    radius-subtracted ``clearances``. Optional ``support_positions`` stores
+    exact shifted support coordinates in the anchor frame so 1×1 and skewed
+    periodic cells avoid lossy MIC re-projection.
+    """
+
+    vertices: np.ndarray
+    source_hints: list[str]
+    atom_indices: list[tuple[int, ...]]
+    normals: np.ndarray
+    clearances: np.ndarray
+    accessibility_tree: "KDTree | None" = None
+    accessibility_tree_margin: float | None = None
+    support_positions: list[np.ndarray] | None = None
+
+
+def empty_candidate_batch(
+    *,
+    accessibility_tree: "KDTree | None" = None,
+    accessibility_tree_margin: float | None = None,
+) -> SiteCandidateBatch:
+    """Return an empty candidate batch."""
+    return SiteCandidateBatch(
+        vertices=np.empty((0, 3), dtype=float),
+        source_hints=[],
+        atom_indices=[],
+        normals=np.empty((0, 3), dtype=float),
+        clearances=np.empty(0, dtype=float),
+        accessibility_tree=accessibility_tree,
+        accessibility_tree_margin=accessibility_tree_margin,
+        support_positions=[],
     )

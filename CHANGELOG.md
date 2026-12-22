@@ -5,7 +5,257 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.12.0] - 2026-12-22
+
+### Added
+
+- Native TorchSim 0.7+ batched relaxation for substrate equilibration
+  (``relax_substrate``) and single-batch multi-variant ``deposit_adatoms``
+  (``relax_structures_batched``), plus ``TorchSimCalculator.from_precomputed``
+  so relaxed structures reuse the optimizer's final energy and forces without
+  an extra model pass.
+- ``charge`` and ``spin`` forwarding from ``Atoms.info`` into
+  ``TorchSimCalculator`` and ``batch_static`` (``ts.io.atoms_to_state`` +
+  ``ts.static``), alongside a self-retiring ``fairchem-core<=2.26`` 2D-PBC
+  compatibility bridge for TorchSim 0.7+ and a ``fairchem-core>=2.27``
+  ``download_large_files`` import bridge in ``create_slab_from_bulk``.
+- Saturation ``process_kwargs`` can set an explicit site-base cut via
+  ``base_slab_for_sites_n`` or ``base_slab_for_sites``, resolved by
+  ``resolve_saturation_slab_refs`` / ``SaturationSlabRefs``. Campaign helpers
+  ``run_saturation`` and ``run_saturation_bo`` forward the same dict, and
+  screening / joint paths accept optional ``base_slab_for_sites`` independently
+  of the freeze reference.
+- Path-traversal validation (``validate_safe_path_label``) for ``surface_type``
+  and molecule labels across result directories and campaign outputs.
+- Scheduled/manual ``slow`` pytest workflow (``.github/workflows/slow.yml``)
+  for porous-catalog and edge-chemistry coverage, consolidated CI quality
+  checks (``.github/actions/quality-checks`` with ``ruff``, ``mypy``,
+  ``vulture``), and ``CUDA_VISIBLE_DEVICES: ""`` in ``publish-pypi.yml``.
+
+### Changed
+
+- Upgraded MLIP dependency to ``torch-sim-atomistic>=0.7.0``, widened NumPy
+  compatibility to ``numpy>=1.26,<2.5``, and extended Python compatibility and
+  CI matrix testing to Python 3.14; consolidated
+  ``metalsurfer.optimization`` around native ``ts.optimize()``
+  (``InFlightAutoBatcher``), ``ts.static(..., autobatcher=BinningAutoBatcher)``,
+  ``ts.constraints.FixAtoms``, ``TorchSimCalculator(Calculator)``, and a
+  unified ``(model_id, device, padding)`` memory-scaler cache.
+- ``bo.acquisition`` defaults to ``"ei"`` (was ``"pi"``), with
+  ``bo.acquisition_xi`` (default ``0.01``) forwarded to EI and PI; auto-sized
+  BO candidate pools are capped at 2,500 specs (or four per BO evaluation,
+  whichever is larger) when ``bo.candidate_pool_size`` is unset.
+- Cross-step BO transfer uses a single ``weight_cap`` (``0.35``) with a true
+  upper-bound cap (never amplifying small prior pools) and measures similarity
+  with the antipodal-invariant ``_PoseMetricScaler`` metric (unified onto
+  ``_POSE_SCALER_STD_FLOOR = 1e-2``), which tree and gradient-boosting
+  surrogates also use internally.
+- Gaussian-process surrogates use pure epistemic
+  ``ConstantKernel * Matern(nu=2.5)`` (``length_scale_bounds=(1e-1, 1e2)``)
+  with deterministic MLIP nugget ``alpha=1e-4`` (``0.25`` on synthetic penalty
+  rows) and ``normalize_y=True`` (no ``WhiteKernel`` aleatoric floor or
+  small-*N* noise collapse).
+- Joint n-tuplet packing (``assemble_joint_config_groups``,
+  ``assemble_quota_joint_configs``, and joint BO assembly) adds a
+  chemistry-agnostic non-bonded lateral-contact regime ranked by
+  equilibrium-shell fit plus bounded species-pair-keyed ``S² × S²``
+  body-frame orientation diversity, holding the regime across cluster members,
+  deferring motif commits until multi-species packs succeed, and persisting
+  phase/motif state across joint-BO batches.
+- Unified auto-vs-explicit configuration defaults: ``placement_x_range``,
+  ``placement_y_range``, and ``flat_aromatic_parallel_fraction`` now default to
+  ``None`` (automatic footprint scaling / adaptive aromatic ratio), while
+  explicit values are respected verbatim without silent widening or override.
+- Monoatomic adsorbates (``shape="atomic"``) collapse their orientation grid to
+  a single ``(tilt=0, az=0)`` pose per ``(site, z)`` (eliminating 48× duplicate
+  placements); asymmetric linear molecules (e.g. ``CO``, ``NO``) sample both
+  poles (``face_flip in (False, True)``) by default; and multi-binder
+  non-aromatic molecules cycle across all binding atoms.
+- ``resize_substrate_for_molecule`` performs material-aware 3D supercell
+  expansion for ``porous`` frameworks alongside 2D in-plane expansion for
+  ``slab`` substrates; slab topology merges cocircular right-triangle pairs
+  into 4-fold hollows (``(100)`` squares and ``(110)`` rectangles) and detects
+  chordless planar 6-rings (graphene / h-BN); 2D nanoflakes emit dual-face
+  normals; porous wall-site occupancy uses a bounded overhead column tapering
+  smoothly to 3D MIC distance; and saturation freeze defaults to the full
+  prepared covered substrate independently of the site cut.
+- ``metalsurfer`` exports ``Substrate`` at the top level with static
+  ``TYPE_CHECKING`` re-exports for lazy public symbols; ``pyproject.toml``
+  adds ``readme``, ``[project.urls]``, PEP 639 ``license``, and dynamic
+  version metadata from ``metalsurfer._version.__version__``.
+- Named numerical constants centralized in ``_numeric_defaults`` /
+  ``placement._constants`` (exact CODATA 2018 ``k_B``); ``SiteContext`` is
+  frozen (``@dataclass(frozen=True)``) with read-only ``plugin_vertices`` and
+  cloned list fields on cache hits.
+- Unified ``BindingCampaignResult`` onto
+  ``failure_summary: dict[str, FailureSummary]`` and
+  ``format_failure_summary(self)``; missing reference energies in joint
+  n-tuplet screening respect ``fail_on_missing_reference``; direct
+  instantiation of ``BOConfig`` / ``BOTransferConfig``, ``prepare_substrate``,
+  ``relax_structures_batched``, and YAML ``molecules[]`` validate inputs early;
+  and TorchSim/ASE surface-prep relaxations emit consistent max-step warnings.
+
+### Fixed
+
+- **Porous geometry, 3D-PBC height solving & site detection**:
+  - ``_wall_cleared_bounds_from_frame`` enforces per-atom overhead ceilings
+    strictly from framework height above the support plane (independent of
+    adsorbate height, preventing multi-atom wall tunneling), includes
+    ``floor_d`` in ``valid_wall`` above protruding supports, caps wall poses at
+    opposite pore walls, and expands multi-image 3D-PBC frames for large
+    adsorbates in narrow anisotropic channels; void heights use exact
+    closed-form intervals.
+  - ``_directional_mic_half_span`` computes exact Gauss-reduced Wigner-Seitz
+    half-spans (exact on 60° hexagonal/sheared cells and ``inf`` along
+    non-periodic tilted slab axes).
+  - ``_resolve_porous_wall_normals`` uses radius-subtracted clearance
+    ``d_nn - r_framework_atom``, ``dt <= 0.5 * r_block``, and Gauss-reduced
+    periodic distances on skewed cells so rays block on staggered solid walls
+    instead of tunneling into neighboring pores.
+  - ``top_layer_mask_by_normal`` measures terrace gaps from the primary band
+    bottom while capping total bulk depth at ``tol + _STEP_TERRACE_MAX_GAP_ANGSTROM``.
+  - ``ligand_local_sites`` preserves porous primary M–L bridges and bottom-face
+    slab bridges, and emits only normals that pass ``ray_exposure_mask``;
+    ``_phased_axis_order`` forwards ``ligand_sites`` recursively and
+    ``_stratified_sample`` restricts void round-robin to pure-void buckets.
+  - ``_bin_prethin`` uses a 3-bit octant key and ``_wrap_dedup_mask`` is
+    normal-aware so opposing axial and equatorial pore walls are preserved;
+    ``SiteContext`` computes ``_base_context_digest`` fresh from current lists.
+  - ``_principal_axis_rotation`` breaks clearance ties by smallest circular
+    rotation angle (preferring ``0°`` and ``-10°`` over ``180°``);
+    ``occupied_neighbor_counts`` uses non-pore median fallback spacing;
+    ``dissociative`` skips ``pose_cache`` under coverage, keys clean batches
+    by geometry/config/context digest, caps sparse-NP ``max_adjacent_sep``,
+    and handles zero-cell NPs and pre-adsorbate clouds cleanly.
+  - Primitive ``1×1`` / ``1×2`` slabs preserve cross-boundary bridges/hollows
+    and vacuum-outward normals; rolling-probe breaks equal-skin ties by void
+    openness and snaps heteronuclear bridges to MIC midpoints;
+    ``should_keep_opposing_normals`` avoids duplicate opposing NP atops;
+    ``wrap_fractional`` snaps ``1 - ε`` canonically into ``[0, 1)``; covered
+    chain/3D footprints project along the molecular long axis; and
+    ``TopologySlabGenerator`` / ``VoronoiGenerator`` share Voronoi filtering
+    and atop/exposed-atom floors.
+- **Optimization & ML/BO**:
+  - ``TorchSimCalculator.check_state`` tracks ``charge`` / ``spin`` and
+    restricts PBC cache exemption strictly to the ``{(T,T,T), (T,T,F)}`` slab
+    pair; ``calculate`` commits ``self.results`` atomically only after
+    validating finite forces and stress; ``_make_convergence_fn`` uses
+    ``int32`` ``index_add_`` for NaN/Inf early retirement; ``batch_static``
+    shares progressive OOM backoff; and ``optimize_adsorbate_slab_batched``
+    preserves ``atoms.info``, forwards ``compute_stress``, guards empty/invalid
+    batches, and drains CUDA in ``finally``.
+  - ``select_candidates_batch_diverse`` uses an explicit ``mixed_log_tail``
+    contract (removing the ``<= -1.0`` magnitude heuristic cliff on ``-mu``
+    fallbacks); ``_apply_log_tail_fallback`` guards against ``-DBL_MAX``
+    overflow to ``NaN``; ``lcb_scores`` and improvement inputs validate
+    pre-ravel shapes and mask negative/NaN sigmas; ``ei_scores`` avoids
+    deep-tail ``z^2`` overflow; ``_min_feature_distances`` fits
+    ``_PoseMetricScaler`` on finite rows only; transfer OOF trust gating
+    avoids held-out anchor leakage and rejects non-finite MAEs; penalty rows
+    are excluded from residual-uncertainty floors and best-energy tracking;
+    ``spread_xyz`` uses raw isotropic coordinates; and
+    ``predict_with_uncertainty`` detects ``BaseForest`` and forwards ``n_jobs``.
+- **Workflow, Campaigns, Core, IO, Symmetry & Surface Prep**:
+  - Lateral-contact packing handles ``None`` quaternions safely, unwraps
+    PBC-split fragment COM/radius, prevents ``id(frag)`` cache aliasing in BO
+    joint packing, suppresses spurious novelty for single-atom adsorbates,
+    and avoids mutating motif history on failed multi-species packs.
+  - Multi-molecule joint saturation retains failure summaries for species
+    absent from ``valid_configs`` and updates ``slots_by_molecule`` after
+    unspent budget redistribution; ``save_saturation_results`` prunes stale
+    rows across all saturation CSVs (including ``saturation_placements_detailed.csv``
+    when rerunning with ``save_all=False``).
+  - ``campaign_schema`` validates substrate options early while accepting
+    ``0.0`` (disabled) for ``alloy_fraction`` and ``adatom_coverage``;
+    ``MoleculeCampaignSummary.from_results`` counts only finite adsorption
+    energies.
+  - ``_import_fairchem_bulk_slab`` is thread-safe with package ``__path__``
+    and ``fairchem.core.scripts`` binding; ``create_slab_from_bulk`` clears
+    FairChem ``FixAtoms`` before clean-slab relaxation;
+    ``_maybe_align_rotated_cluster_box`` skips outer-shell ``spglib`` probes on
+    non-degenerate C1 clusters and recovers full 48-op ``O_h`` symmetry on
+    large rotated Wulff shells; periodic symmetry KDTree matching uses the
+    Gauss-reduced basis on sheared cells.
+  - Fixed all porous ``SymmetryAnalysisError`` orbit failures by skipping the
+    identity op ``(I, 0)`` during orbit merging, blocking orbits by
+    ``(site_type, hollow_order, support_species)``, tightening normal
+    compatibility to ``dot > 0.95``, and computing origin- and wrap-invariant
+    intrinsic translations in ``_operations_fingerprint``; added 3D
+    Minkowski/Selling body-diagonal PBC reduction in ``_geom_pbc``.
+  - Rolling-probe site enumeration preserves distinct blocked bridge/hollow
+    pockets (``>= 45°``), emits analytical SO(3)-invariant normals for
+    unblocked 360° bridge rings and dual ``±normal`` candidates for coplanar
+    multi-atom rings/vacancy windows, exposes hollow nanotube interiors and
+    concave dents on 0D clusters, evaluates sightlines in the wrapped primary
+    frame with exact support-coordinate exclusion (fixing 1×1 primitive slabs),
+    and floors dissociative fragment spacing above adsorbate fusion cutoffs
+    (enabling heteroatomic/diatomic dissociative placement such as ``O2`` and
+    ``Cl2``).
+  - Propagated ``charge`` / ``spin`` on slab+adsorbate and composite assembly,
+    validated all atoms' forces when ``FixAtoms`` is absent, honored OOM
+    backoff caps in ``estimate_parallel_relaxation_capacity``, forced all atoms
+    frozen in ``relax_structures_batched(mode="cell_only")``, fixed
+    ``_PoseMetricScaler.fit`` NaN-row parity, validated ``FixAtoms`` bounds in
+    ``resolve_saturation_slab_refs``, and made ``check_decomposition``
+    reload-safe.
+  - Fixed premature pool truncation, pre-adsorbed coverage checks with
+    ``placement_clash_descent=False``, ``NaN``/``pd.NA`` parsing,
+    ``skip_existing`` resume behavior, unreadable CSV error handling,
+    ``PlacementDescriptor.from_row`` mixed lean+rich CSV reading,
+    ``_link_or_copy_replace`` same-inode writes, ``_build_run_metadata``
+    callable skipping, ``debug_write_initial_placements`` on BO/joint-BO paths,
+    and startup bugs in shipped scripts and ``surface_engineering.rst``.
+
+### Performance
+
+- SVD-free cached reduced PBC basis with BLAS matrix-form
+  ``minimum_image_cartesian_delta`` (cached ``corr_norm_sq``), direct
+  minimum-image nearest neighbours for small point sets, ``query_ball_tree``
+  periodic pair matching, O(1) precomputed wall-near image shifts, shared
+  ``k=6`` Voronoi queries, and batched ray-exposure queries in site detection.
+- Upper-triangle MIC pairwise distances/unwrapping in ``filters``, vectorized
+  ``query_ball_point`` in ``surface_prep/freeze.py``, zero-threshold dedup
+  short-circuits in ``filters`` / ``conformers``, single shared
+  ``_PoseMetricScaler`` in ``EnsembleRegressor``, O(1) masking in
+  ``_greedy_farthest_fill``, and cached adsorbate fragments / hoisted neighbor
+  tables and stubs in joint-tuplet workflows.
+- BFS occupancy neighbour counts over a cached shell graph, incremental
+  tuplet packing, direct tree-prediction uncertainty for random forests /
+  extra trees, precomputed RDKit reference fingerprints in ``filter_results``,
+  bucketed ``max_atoms_to_try`` in ``batch_static``, and pre-flight
+  ``skip_existing`` short-circuiting before ``prepare_substrate``.
+
+### Removed
+
+- ``AdsorptionConfig`` fields ``placement_z_range``,
+  ``placement_z_scale_by_covalent_radius``, ``stage1_steps``, ``stage2_steps``,
+  ``optimize_isolated_sequentially``, ``saturation_autobatcher_reuse``,
+  ``saturation_autobatcher_reuse_growth_atoms``, and
+  ``saturation_autobatcher_reuse_growth_fraction`` (with actionable migration
+  errors).
+- ``minimum_image_fractional_delta``, ``BO_CUMULATIVE_REFIT_WEIGHT_CAP_DEFAULT``,
+  unused ``molecule`` / ``surface_id`` parameters of
+  ``build_spec_features_geometry_aware``, ``write_run_metadata_from_out``,
+  ``placement.cutoffs.clear_of_cutoff``, ``examples/compare_adaptive_grid_ab.py``,
+  private ``_capped_prior_weights`` re-export from ``metalsurfer.ml.bayesian``,
+  and redundant ``clear_capacity`` parameter on ``clear_autobatcher_cache``.
+- Redundant placement modules ``placement/site_wall_common.py``,
+  ``placement/site_np.py``, and the 5-file ``placement/site_plugins/`` package
+  (consolidated into ``placement/site_plugins.py``,
+  ``placement/site_topology.py``, ``placement/site_coords.py``, and
+  ``placement/site_rolling_probe.py`` with public re-exports preserved).
+
+### Tests
+
+- Edge-placement snapshots regenerated with exact pins plus
+  ``tests/test_edge_snapshots_fresh.py`` (``slow``); stricter ``co2_mof`` GPU
+  gate; dynamic signature-binding drift guards in
+  ``tests/test_examples_scripts_api.py`` and ``tests/test_docs_drift.py``;
+  ``python -m build && twine check dist/*`` verification in CI; and unit
+  regression coverage across 3D-PBC multi-atom wall heights, Wigner-Seitz
+  half-spans, staggered porous walls, ligand bridges, lateral-contact packing,
+  joint-BO persistence, real PyTorch ``int32`` ``index_add_``, pure epistemic
+  GP surrogates, and rotated ``O_h``/C1 cluster symmetry.
 
 ## [0.11.0] - 2026-12-01
 
@@ -58,8 +308,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Config fields and helper kwarg defaults share one value per knob.
   Cumulative-refit library defaults stay
   ``BO_CUMULATIVE_REFIT_WEIGHT_CAP_DEFAULT`` (``0.5``) and
-  ``BO_CUMULATIVE_REFIT_PROXIMITY_FLOOR_DEFAULT`` (``0.05``). Campaigns pass
-  ``bo.transfer`` (weight cap ``0.35``, proximity floor ``0.0``) instead.
+  ``BO_CUMULATIVE_REFIT_PROXIMITY_FLOOR_DEFAULT`` (``0.0``, aligned with
+  ``bo.transfer.proximity_floor``).
 - An empty adsorption campaign worklist emits a ``UserWarning`` only.
   Saturation still logs the same message with ``logger.warning``.
 - Unknown campaign ``config:`` keys are reported together in one error, each

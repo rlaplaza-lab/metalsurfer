@@ -1,13 +1,22 @@
-"""TorchSim model setup and the ASE-compatible ``TorchSimCalculator`` wrapper."""
+"""TorchSim model setup, device/PBC helpers, and ``TorchSimCalculator``."""
 
 import contextlib
+import inspect
 import logging
 import pickle
-from typing import Any, NoReturn, cast
+import sys
+import threading
+from collections.abc import Iterator, Mapping
+from typing import Any, cast
 
 import numpy as np
-import scipy.special as sp_special
 from ase import Atoms
+from ase.calculators.calculator import (
+    Calculator,
+    PropertyNotImplementedError,
+    all_changes,
+)
+from ase.stress import full_3x3_to_voigt_6_stress
 
 from .._logging import torchsim_output_capture
 from .._numeric_defaults import (
@@ -16,26 +25,132 @@ from .._numeric_defaults import (
     DEFAULT_MODEL_NAME,
     DEFAULT_TASK_NAME,
 )
-from ..config import D3BJParameters, require_d3_preset, validate_uma_setup
+from ..config import (
+    AdsorptionConfig,
+    D3BJParameters,
+    require_d3_preset,
+    validate_uma_setup,
+)
 from ..exceptions import DependencyMissingError, OptimizationError
 from . import _deps
-from ._validation import (
-    _device_key,
-    _positions_cell_hash,
-    _resolve_device,
-    _validate_model_pbc,
-)
 
 logger = logging.getLogger(__name__)
 
+# Per-system ``Atoms.info`` keys forwarded to TorchSim (FairChem reads both).
+_SYSTEM_EXTRA_KEYS: tuple[str, ...] = ("charge", "spin")
+
+
+def _validate_model_pbc(atoms: Atoms, *, context: str) -> None:
+    """Reject mixed-PBC systems before passing them to UMA/FairChem."""
+    pbc = np.array(atoms.get_pbc(), dtype=bool)
+    if pbc.shape != (3,):
+        raise ValueError(
+            f"{context}: invalid PBC shape {pbc.shape}; expected 3 components."
+        )
+    if bool(pbc.all()) or bool((~pbc).all()):
+        return
+    raise ValueError(
+        f"{context}: mixed PBC {pbc.tolist()} is not supported by the UMA model. "
+        "Use either [True, True, True] with sufficient vacuum or [False, False, False]."
+    )
+
+
+def _device_is_cuda(device: Any) -> bool:
+    """Return True when *device* names a CUDA target (str or torch.device)."""
+    if isinstance(device, str):
+        return device.lower().startswith("cuda")
+    type_attr = getattr(device, "type", None)
+    return isinstance(type_attr, str) and type_attr.lower() == "cuda"
+
+
+def _device_key(device: Any) -> str:
+    """Return a stable string key for cache entries (``None`` -> ``'unknown'``)."""
+    return str(device) if device is not None else "unknown"
+
+
+def _resolve_device(device: str | None) -> str | None:
+    """Resolve device string, falling back to CPU when CUDA is unavailable."""
+    if device is None or not _device_is_cuda(device):
+        return device
+    torch = _deps.torch
+    if torch is None:
+        return "cpu"
+    try:
+        if not torch.cuda.is_available():
+            logger.warning(
+                "CUDA requested (%s) but not available; falling back to CPU", device
+            )
+            return "cpu"
+    except (RuntimeError, AttributeError) as exc:
+        logger.warning("CUDA probe failed (%s); falling back to CPU", exc)
+        return "cpu"
+    return device
+
+
+def _resolve_model_device(ts_model: Any, config: AdsorptionConfig) -> str:
+    """Resolve the device used for TorchSim state and autobatcher decisions."""
+    model_device = getattr(ts_model, "device", None)
+    if model_device is None:
+        model_device = _resolve_device(config.device)
+    if model_device is None:
+        model_device = "cpu"
+    return str(model_device)
+
+
+def _atoms_to_sim_state(
+    atoms_or_list: Atoms | list[Atoms],
+    *,
+    device: Any,
+    dtype: Any,
+) -> Any:
+    """Convert ASE Atoms to a TorchSim SimState carrying per-system charge/spin.
+
+    ``ts.io.atoms_to_state`` only reads an extra when *every* system sets it in
+    ``Atoms.info``; FairChem reads ``charge``/``spin`` unconditionally. Missing
+    values therefore default to ``0`` per system so mixed and bare batches work.
+    """
+    ts = _deps.ts
+    atoms_to_state_fn = getattr(getattr(ts, "io", None), "atoms_to_state", None)
+    if not callable(atoms_to_state_fn):
+        init_fn = getattr(ts, "initialize_state", None)
+        if callable(init_fn):
+            return init_fn(atoms_or_list, device=device, dtype=dtype)
+        return atoms_or_list
+    atoms_list = (
+        [atoms_or_list] if isinstance(atoms_or_list, Atoms) else list(atoms_or_list)
+    )
+    extras_map = {
+        key: key
+        for key in _SYSTEM_EXTRA_KEYS
+        if atoms_list and all(at.info.get(key) is not None for at in atoms_list)
+    }
+    state = atoms_to_state_fn(
+        atoms_or_list,
+        device=device,
+        dtype=dtype,
+        system_extras_map=extras_map,
+    )
+    sys_extras = getattr(state, "_system_extras", None)
+    torch = _deps.torch
+    if isinstance(sys_extras, dict) and torch is not None:
+        positions = state.positions
+        for key in _SYSTEM_EXTRA_KEYS:
+            if key not in sys_extras:
+                sys_extras[key] = torch.tensor(
+                    [float(at.info.get(key) or 0) for at in atoms_list],
+                    dtype=positions.dtype,
+                    device=positions.device,
+                )
+    return state
+
 
 def _unpack_static_energy_forces(
-    res: dict[str, Any],
+    res: Mapping[str, Any],
     *,
     require_energy: bool = True,
     require_finite_energy: bool = False,
 ) -> tuple[float, np.ndarray | None]:
-    """Unpack ``potential_energy`` / ``forces`` from one ``ts.static`` result dict."""
+    """Unpack ``potential_energy`` and ``forces`` from one ``ts.static`` result dict."""
     energy_t = res.get("potential_energy")
     forces_t = res.get("forces")
     if energy_t is None:
@@ -56,115 +171,139 @@ def _unpack_static_energy_forces(
     return energy, forces
 
 
-def _ensure_scipy_sph_harm() -> None:
-    """Restore ``scipy.special.sph_harm`` for FairChem on SciPy 1.17+.
+_FAIRCHEM_COMPAT_LOCK = threading.Lock()
 
-    FairChem still does ``from scipy.special import sph_harm`` during
-    ``setup_imports``. SciPy 1.17 removed that name in favor of ``sph_harm_y``.
+
+def _ensure_fairchem_torchsim_07_compat(fc_ts_mod: Any = None) -> None:
+    """Bridge FairChem <=2.26 1D ``SimState.pbc`` assumption on TorchSim >=0.7.
+
+    ``torch-sim-atomistic>=0.7.0`` stores ``SimState.pbc`` per system with shape
+    ``(n_systems, 3)``. ``fairchem-core<=2.26.0`` calls ``pbc.unsqueeze(0).expand(...)``
+    inside ``_simstate_to_atomicdata_batch``; upstream ``fairchem#2421`` fixes
+    that for ``fairchem-core>=2.27``. This shim inspects the function source
+    once and self-retires as soon as ``pbc.unsqueeze(0)`` is absent.
     """
-    if getattr(sp_special, "sph_harm", None) is not None:
+    mod = fc_ts_mod
+    if mod is None:
+        try:
+            import fairchem.core.calculate.torchsim_interface as imported_mod
+        except ImportError:
+            return
+        mod = imported_mod
+
+    with _FAIRCHEM_COMPAT_LOCK:
+        if getattr(mod, "_metalsurfer_pbc_compat", False):
+            return
+        orig_fn = getattr(mod, "_simstate_to_atomicdata_batch", None)
+        if not callable(orig_fn):
+            return
+        try:
+            needs_patch = "pbc.unsqueeze(0)" in inspect.getsource(orig_fn)
+        except (OSError, TypeError) as exc:
+            logger.debug(
+                "Could not inspect FairChem _simstate_to_atomicdata_batch source (%s); "
+                "skipping TorchSim 0.7 PBC compatibility patch",
+                exc,
+            )
+            needs_patch = False
+
+        if needs_patch:
+
+            class _WrappedStateProxy:
+                def __init__(self, state: Any) -> None:
+                    self._state = state
+                    self.positions = state.wrap_positions
+                    self.pbc = state.pbc.bool().new_zeros(3)
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._state, name)
+
+            def _compat_simstate_to_atomicdata_batch(
+                sim_state: Any, *args: Any, **kwargs: Any
+            ) -> Any:
+                if getattr(sim_state.pbc, "ndim", 1) == 2:
+                    batch = orig_fn(_WrappedStateProxy(sim_state), *args, **kwargs)
+                    batch.pbc = sim_state.pbc.bool().contiguous()
+                    return batch
+                return orig_fn(sim_state, *args, **kwargs)
+
+            mod._simstate_to_atomicdata_batch = _compat_simstate_to_atomicdata_batch
+
+        mod._metalsurfer_pbc_compat = True
+
+
+@contextlib.contextmanager
+def _e3nn_safe_globals() -> Iterator[None]:
+    """Allowlist ``slice`` for ``e3nn.o3._wigner`` ``constants.pt`` under PyTorch 2.6+."""
+    safe_globals_fn = getattr(
+        getattr(_deps.torch, "serialization", None), "safe_globals", None
+    )
+    if callable(safe_globals_fn):
+        with safe_globals_fn([slice]):
+            yield
         return
-    sph_harm_y = getattr(sp_special, "sph_harm_y", None)
-    if sph_harm_y is None:
-        return
-
-    def _legacy_sph_harm(
-        m: Any, n: Any, theta: Any, phi: Any, *_args: Any, **_kwargs: Any
-    ) -> Any:
-        # Legacy sph_harm(m, n, theta_azim, phi_polar) vs
-        # sph_harm_y(n, m, theta_polar, phi_azim).
-        return sph_harm_y(n, m, phi, theta)
-
-    cast(Any, sp_special).sph_harm = _legacy_sph_harm
+    yield
 
 
-def _ensure_torch_checkpoint_safe_globals() -> None:
-    """Allow PyTorch 2.6+ to unpickle FairChem checkpoints that reference ``slice``."""
+@contextlib.contextmanager
+def _cuda_device_context(dev: Any, device_str: str) -> Iterator[None]:
+    """Activate ``torch.cuda.device(dev)`` when targeting an indexed CUDA device."""
     torch = _deps.torch
-    if torch is None:
+    has_explicit_index = (
+        getattr(dev, "type", None) == "cuda" and getattr(dev, "index", None) is not None
+    ) or device_str.lower().startswith("cuda:")
+    if torch is not None and has_explicit_index:
+        device_cm_fn = getattr(getattr(torch, "cuda", None), "device", None)
+        if callable(device_cm_fn):
+            try:
+                cm = device_cm_fn(dev)
+            except (TypeError, ValueError, RuntimeError):
+                cm = None
+            if cm is not None and hasattr(cm, "__enter__") and hasattr(cm, "__exit__"):
+                with cm:
+                    yield
+                return
+    yield
+
+
+def _move_fairchem_predictor_to_device(model: Any, dev: Any) -> None:
+    """Move FairChem predictor weights and task normalizers/refs to *dev* eagerly."""
+    predictor = getattr(model, "predictor", None)
+    if predictor is None or dev is None:
         return
     try:
-        add_sg = torch.serialization.add_safe_globals
-    except AttributeError:
-        return
-    with contextlib.suppress(TypeError, ValueError):
-        add_sg([slice])
-
-
-def _fairchem_pytorch26_unpickling_message() -> str:
-    return (
-        "FairChem model loading failed due to PyTorch 2.6+ weights_only changes "
-        "(UnpicklingError involving slice). metalsurfer registers slice via "
-        "add_safe_globals; if this persists, see "
-        "https://pytorch.org/docs/stable/generated/torch.load.html and "
-        "https://github.com/facebookresearch/fairchem"
-    )
-
-
-def _fairchem_load_failure_message(error_msg: str, model_name: str) -> str:
-    return (
-        f"FairChem model loading failed: {error_msg}. "
-        f"Check HF token, network, and model name {model_name!r}. "
-        "See https://github.com/facebookresearch/fairchem"
-    )
-
-
-def _raise_fairchem_load_error(exc: Exception, model_name: str) -> NoReturn:
-    error_msg = str(exc)
-    if (
-        "UnpicklingError" in error_msg
-        and ("weights_only" in error_msg or "weights only" in error_msg)
-        and "slice" in error_msg
-    ):
-        raise OptimizationError(_fairchem_pytorch26_unpickling_message()) from exc
-    raise OptimizationError(
-        _fairchem_load_failure_message(error_msg, model_name)
-    ) from exc
-
-
-def _premove_fairchem_predictor_to_device(model: Any, dev: Any) -> None:
-    """Pre-move the FairChem predictor weights to ``dev`` before first predict.
-
-    fairchem-core >= 2.20 changed ``MLIPPredictUnit._lazy_init`` to run the
-    MOLE merge (``prepare_for_inference``) *before* ``move_to_device``. The
-    merge performs embedding lookups with batch indices; when torch-sim
-    hands over CUDA-resident batches (torch-sim-atomistic >= 0.6 behavior)
-    while the model weights are still on CPU, the first predict call dies
-    with "Expected all tensors to be on the same device". Moving the model
-    to the target device right after construction closes that window on
-    every fairchem version: on 2.11 the pre-move is redundant but harmless
-    (``move_to_device`` runs again in ``_lazy_init``), and on >= 2.20 it is
-    the difference between the merge working and crashing.
-    """
-    try:
-        predictor = getattr(model, "predictor", None)
         target = getattr(predictor, "device", None)
-        inner = getattr(predictor, "model", None)
-        if predictor is None or target is None or inner is None:
-            return
-        # ``dev`` may be torch.device("cuda") while the predictor resolves to
-        # "cuda:0"; treat any cuda target as the intended device.
-        if str(target) != str(dev) and not str(target).startswith("cuda"):
-            return
-        inner.to(target)
-        # Task normalizers / element references live outside ``model``.
-        tasks = getattr(predictor, "tasks", None) or {}
-        for task in tasks.values():
-            for sub in (
-                getattr(task, "normalizer", None),
-                getattr(task, "element_references", None),
-            ):
-                if sub is not None:
-                    sub.to(target)
+        dev_str = str(dev)
+        target_str = str(target) if target is not None else ""
+        if target is not None:
+            both_cuda = target_str.startswith("cuda") and dev_str.startswith("cuda")
+            if target_str != dev_str and not both_cuda:
+                return
+        resolved_dev = (
+            target
+            if dev_str == "cuda"
+            and target is not None
+            and target_str.startswith("cuda:")
+            else dev
+        )
+        with contextlib.suppress(AttributeError, TypeError):
+            predictor.device = resolved_dev
+        move_fn = getattr(predictor, "move_to_device", None)
+        if callable(move_fn):
+            move_fn()
+        elif hasattr(getattr(predictor, "model", None), "to"):
+            predictor.model.to(resolved_dev)
     except (AttributeError, TypeError, RuntimeError) as exc:
         logger.debug("FairChem predictor pre-move skipped: %s", exc)
 
 
 def fairchem_backbone(model: Any) -> Any:
-    """Return the FairChem model inside a dispersion ``SumModel``.
+    """Return the FairChem model inside a dispersion ``SumModel``, or *model* itself.
 
-    A bare FairChem model is returned unchanged. When dispersion is attached,
-    ``predictor`` lives on the FairChem child, not on the sum.
+    Parameters
+    ----------
+    model
+        Bare FairChem model or ``SumModel`` wrapping a FairChem backbone.
     """
     if model is None or getattr(model, "predictor", None) is not None:
         return model
@@ -183,18 +322,16 @@ def setup_torchsim_model(  # pragma: no cover - requires MLIP stack / GPU
     task_name: str = DEFAULT_TASK_NAME,
     *,
     dispersion: str = DEFAULT_DISPERSION,
+    compute_stress: bool = False,
 ):
-    """Create a TorchSim FairChemModel wrapper.
-
-    Uses torch-sim-atomistic FairChemModel API: model, device, task_name.
-    ``dispersion="d3"`` adds TorchSim DFT-D3(BJ) via ``SumModel``.
+    """Create a TorchSim ``FairChemModel`` wrapper (with optional DFT-D3(BJ)).
 
     Parameters
     ----------
     model_name
         FairChem model name.
     device
-        Device string (e.g. "cuda" or "cpu").
+        Device string (e.g. ``"cuda"`` or ``"cpu"``).
     task_name
         UMA/FairChem task head used for energy/force evaluation.
         ``"oc25"`` targets (electro)catalysis and is only available on
@@ -202,9 +339,10 @@ def setup_torchsim_model(  # pragma: no cover - requires MLIP stack / GPU
         ``uma-m-1p1`` models.
     dispersion
         ``"none"`` (default) or ``"d3"``. D3 is only legal for base UMA
-        ``omat`` (PBE) and ``uma-s-1p2p1-ft-r2scan`` (r²SCAN). TorchSim's
-        hard cutoff (95 Bohr) is used; that is wider than fairchem's ASE
-        wrapper (15 Å with C5 smoothing).
+        ``omat`` (PBE) and ``uma-s-1p2p1-ft-r2scan`` (r²SCAN).
+    compute_stress
+        Whether to enable stress tensor computation on the model (and D3 term
+        when ``dispersion="d3"``). Defaults to ``False``.
     """
     validate_uma_setup(model_name, task_name, dispersion)
     if _deps.ts is None:
@@ -216,51 +354,94 @@ def setup_torchsim_model(  # pragma: no cover - requires MLIP stack / GPU
             "fairchem",
             "setup_torchsim_model",
             "Install FairChem (e.g. pip install fairchem-core) and ensure "
-            "torch-sim-atomistic is built with FairChem support",
+            "torch-sim-atomistic>=0.7.0 is installed",
         ) from exc
 
+    fc_ts_mod = sys.modules.get(getattr(FairChemModel, "__module__", ""))
+    if fc_ts_mod is not None and hasattr(fc_ts_mod, "_simstate_to_atomicdata_batch"):
+        _ensure_fairchem_torchsim_07_compat(fc_ts_mod)
+    _ensure_fairchem_torchsim_07_compat()
     resolved_device = _resolve_device(device)
     assert resolved_device is not None
     device = resolved_device
-    _ensure_torch_checkpoint_safe_globals()
-    _ensure_scipy_sph_harm()
+    want_stress = bool(compute_stress)
     logger.info(
-        "Initializing TorchSim FairChemModel (%s, task=%s, dispersion=%s) on %s",
+        "Initializing TorchSim FairChemModel (%s, task=%s, dispersion=%s, stress=%s) on %s",
         model_name,
         task_name,
         dispersion,
+        want_stress,
         device,
     )
     torch = _deps.torch
+    if torch is None:
+        raise DependencyMissingError(
+            "torch",
+            "setup_torchsim_model",
+            "Install PyTorch (e.g. pip install torch) to load TorchSim models",
+        )
+    # PyTorch 2.13+ removed torch.jit.script while fairchem-core still decorates
+    # RadialMLP with @torch.jit.script; provide an eager no-op fallback.
+    if hasattr(torch, "jit") and not hasattr(torch.jit, "script"):
+
+        def _jit_script_noop(fn: Any = None, *_args: Any, **_kwargs: Any) -> Any:
+            if fn is not None:
+                return fn
+            return lambda inner: inner
+
+        torch.jit.script = _jit_script_noop
     dev = torch.device(device)
-    use_d3 = dispersion == "d3"
     try:
-        with torchsim_output_capture():
+        with (
+            _e3nn_safe_globals(),
+            _cuda_device_context(dev, device),
+            torchsim_output_capture(),
+        ):
             model = cast(Any, FairChemModel)(
                 model=model_name,
                 device=dev,
                 task_name=task_name,
-                compute_stress=use_d3,
+                compute_stress=want_stress,
             )
-            _premove_fairchem_predictor_to_device(model, dev)
+            _move_fairchem_predictor_to_device(model, dev)
     except DependencyMissingError:
         raise
+    except ImportError as exc:
+        missing_pkg = getattr(exc, "name", None) or "fairchem-core"
+        raise DependencyMissingError(
+            str(missing_pkg),
+            "setup_torchsim_model",
+            f"Install missing dependency for FairChemModel ({exc})",
+        ) from exc
     except (
-        ImportError,
         OSError,
         RuntimeError,
         ValueError,
         TypeError,
         pickle.UnpicklingError,
     ) as exc:
-        _raise_fairchem_load_error(exc, model_name)
-    if use_d3:
-        model = _attach_d3(model, require_d3_preset(model_name, task_name))
+        raise OptimizationError(
+            f"FairChem model loading failed: {exc}. "
+            f"Check HF token, network, and model name {model_name!r}. "
+            "See https://github.com/facebookresearch/fairchem"
+        ) from exc
+
+    if dispersion == "d3":
+        model = _attach_d3(
+            model,
+            require_d3_preset(model_name, task_name),
+            compute_stress=want_stress,
+        )
     logger.info("TorchSim model created successfully")
     return model
 
 
-def _attach_d3(model: Any, preset: D3BJParameters) -> Any:
+def _attach_d3(
+    model: Any,
+    preset: D3BJParameters,
+    *,
+    compute_stress: bool = False,
+) -> Any:
     """Add DFT-D3(BJ) with the same dtype and device as ``model``."""
     try:
         from torch_sim.models.dispersion import D3DispersionModel
@@ -269,32 +450,43 @@ def _attach_d3(model: Any, preset: D3BJParameters) -> Any:
         raise DependencyMissingError(
             "torch-sim-atomistic",
             "setup_torchsim_model",
-            "dispersion='d3' needs torch-sim-atomistic>=0.6.2 "
+            "dispersion='d3' needs torch-sim-atomistic>=0.7.0 "
             "(D3DispersionModel and SumModel)",
         ) from exc
-    d3 = D3DispersionModel(
-        a1=preset.a1,
-        a2=preset.a2,
-        s8=preset.s8,
-        s6=preset.s6,
-        device=model.device,
-        dtype=model.dtype,
-        compute_forces=True,
-        compute_stress=True,
-    )
-    return SumModel(model, d3)
+    try:
+        d3 = D3DispersionModel(
+            a1=preset.a1,
+            a2=preset.a2,
+            s8=preset.s8,
+            s6=preset.s6,
+            device=model.device,
+            dtype=model.dtype,
+            compute_forces=True,
+            compute_stress=bool(compute_stress),
+        )
+        return SumModel(model, d3)
+    except DependencyMissingError:
+        raise
+    except ImportError as exc:
+        missing_pkg = getattr(exc, "name", None) or "nvalchemiops"
+        raise DependencyMissingError(
+            str(missing_pkg),
+            "setup_torchsim_model",
+            f"dispersion='d3' requires optional dependency {missing_pkg!r} ({exc})",
+        ) from exc
 
 
-class TorchSimCalculator:
-    """ASE calculator that wraps a TorchSim ModelInterface for single-point energy/forces.
+class TorchSimCalculator(Calculator):
+    """ASE :class:`~ase.calculators.calculator.Calculator` wrapping a TorchSim model.
 
-    Uses ``ts.static()`` under the hood for efficient single-point evaluation.
-    Outputs are in ASE units (eV, eV/Å).
-
-    Cache invalidation uses a content hash of positions, cell, and atomic
-    numbers so that in-place mutations of the same ``Atoms`` object (common
-    during ASE optimization loops) are detected correctly.
+    Evaluates single points via ``ts.static()`` with ``charge`` / ``spin``
+    ``Atoms.info`` forwarding. ``check_state`` ignores ``"pbc"`` only when
+    periodicity class is preserved (e.g. ``[True, True, True]`` <->
+    ``[True, True, False]``) so restoring material-aware slab PBC does not
+    invalidate cached results while periodic <-> non-periodic switches do.
     """
+
+    implemented_properties = ["energy", "free_energy", "forces", "stress"]
 
     def __init__(
         self,
@@ -304,8 +496,9 @@ class TorchSimCalculator:
         device: str | None = None,
         task_name: str | None = None,
         dispersion: str = "none",
+        compute_stress: bool = False,
     ) -> None:
-        """Wrap a TorchSim model (e.g. FairChemModel) for ASE compatibility.
+        """Wrap a TorchSim model instance for ASE compatibility.
 
         Parameters
         ----------
@@ -319,14 +512,73 @@ class TorchSimCalculator:
             FairChem task head used at construction, if known.
         dispersion
             ``"none"`` or ``"d3"``.
+        compute_stress
+            Whether *ts_model* was initialized with stress tensor evaluation.
         """
+        super().__init__()
         self._model = ts_model
         self._model_name = model_name
         self._device = device
         self._task_name = task_name
         self._dispersion = dispersion
-        self.results: dict[str, Any] = {}
-        self._last_positions_hash: int | None = None
+        self._compute_stress = bool(compute_stress)
+
+    @classmethod
+    def from_precomputed(
+        cls,
+        ts_model: Any,
+        atoms: Atoms,
+        *,
+        energy: float,
+        forces: np.ndarray | None = None,
+        stress: np.ndarray | None = None,
+        model_name: str | None = None,
+        device: str | None = None,
+        task_name: str | None = None,
+        dispersion: str = "none",
+        compute_stress: bool = False,
+    ) -> "TorchSimCalculator":
+        """Construct a calculator pre-populated with known results for *atoms*.
+
+        Parameters
+        ----------
+        ts_model
+            TorchSim model instance.
+        atoms
+            Structure corresponding to the precomputed *energy* / *forces*.
+        energy
+            Potential energy in eV.
+        forces
+            Per-atom force array in eV/Å, shape ``(n_atoms, 3)``.
+        stress
+            Optional Voigt 6-component stress tensor.
+        model_name
+            FairChem checkpoint name used to build *ts_model*, if known.
+        device
+            Resolved device string used at construction, if known.
+        task_name
+            FairChem task head used at construction, if known.
+        dispersion
+            ``"none"`` or ``"d3"``.
+        compute_stress
+            Whether *ts_model* was initialized with stress tensor evaluation.
+        """
+        calc = cls(
+            ts_model,
+            model_name=model_name,
+            device=device,
+            task_name=task_name,
+            dispersion=dispersion,
+            compute_stress=compute_stress,
+        )
+        calc.atoms = atoms.copy()
+        e_val = float(energy)
+        calc.results = {"energy": e_val, "free_energy": e_val}
+        if forces is not None:
+            calc.results["forces"] = np.asarray(forces, dtype=float)
+        if stress is not None:
+            calc.results["stress"] = np.asarray(stress, dtype=float)
+        return calc
 
     def matches_setup(
         self,
@@ -334,149 +586,213 @@ class TorchSimCalculator:
         device: str,
         task_name: str,
         dispersion: str = "none",
+        *,
+        require_stress: bool = False,
     ) -> bool:
-        """Return whether this calculator was built for the given setup args."""
-        if self._model is None or self._model_name is None or self._task_name is None:
+        """Return whether this calculator was built for the given setup arguments.
+
+        Parameters
+        ----------
+        model_name
+            Expected model name.
+        device
+            Expected device string.
+        task_name
+            Expected task head name.
+        dispersion
+            Expected dispersion mode.
+        require_stress
+            Require stress computation to be enabled when ``True``.
+        """
+        if (
+            self._model is None
+            or self._model_name != model_name
+            or self._task_name != task_name
+            or self._dispersion != dispersion
+            or (require_stress and not self._compute_stress)
+            or self._device is None
+        ):
             return False
-        if self._model_name != model_name or self._task_name != task_name:
-            return False
-        if self._dispersion != dispersion:
-            return False
-        if self._device is None:
-            return False
-        resolved = _resolve_device(device)
-        return _device_key(self._device) == _device_key(resolved)
+        return _device_key(self._device) == _device_key(_resolve_device(device))
+
+    def check_state(self, atoms: Atoms, tol: float = 1e-15) -> list[str]:
+        """Return changed ASE state keys, ignoring periodic-slab PBC toggles and tracking charge/spin.
+
+        Parameters
+        ----------
+        atoms
+            Candidate ASE Atoms object to compare against cached state.
+        tol
+            Floating-point comparison tolerance.
+        """
+        changes = super().check_state(atoms, tol=tol)
+        if self.atoms is not None and "pbc" in changes:
+            old_pbc = tuple(bool(x) for x in self.atoms.pbc)
+            new_pbc = tuple(bool(x) for x in atoms.pbc)
+            slab_pbc_pair = ((True, True, True), (True, True, False))
+            if old_pbc in slab_pbc_pair and new_pbc in slab_pbc_pair:
+                changes = [c for c in changes if c != "pbc"]
+        if self.atoms is not None and any(
+            (self.atoms.info.get(k) or 0) != (atoms.info.get(k) or 0)
+            for k in _SYSTEM_EXTRA_KEYS
+        ):
+            changes.append("info")
+        return changes
 
     def calculate(
         self,
         atoms: Atoms | None = None,
         properties: list[str] | None = None,
-        *,
-        positions_hash: int | None = None,
+        system_changes: list[str] = all_changes,
     ) -> None:
-        """Run single-point calculation via ``ts.static()``.
+        """Run single-point evaluation via ``ts.static()``.
 
         Parameters
         ----------
         atoms
-            ASE Atoms object.
+            ASE Atoms object to evaluate.
         properties
-            List of requested properties (e.g. ["energy", "forces"]).
-        positions_hash
-            Optional precomputed geometry hash; skips a second hash when the
-            caller already computed one for cache invalidation.
+            Requested ASE property names.
+        system_changes
+            ASE system-change list since the previous evaluation.
         """
-        if atoms is None:
+        target = atoms if atoms is not None else self.atoms
+        if target is None:
             return
         ts = _deps.ts
         if ts is None:
             raise _deps.missing_torch_sim("TorchSimCalculator.calculate")
+        _validate_model_pbc(target, context="TorchSimCalculator.calculate")
+        super().calculate(target, properties or ["energy", "forces"], system_changes)
         self.results = {}
-        _validate_model_pbc(atoms, context="TorchSimCalculator.calculate")
-        properties = properties or ["energy", "forces"]
-        with torchsim_output_capture():
-            result_list = ts.static(system=atoms, model=self._model)
-        out = result_list[0]
-        e_val, forces = _unpack_static_energy_forces(
-            out, require_energy=True, require_finite_energy=True
-        )
-        self.results["energy"] = e_val
-        if forces is not None:
-            self.results["forces"] = forces
-        if "stress" in properties and "stress" in out and out["stress"] is not None:
-            s = out["stress"].detach().cpu().numpy()
-            self.results["stress"] = _voigt_6(s.squeeze())
-        self._last_positions_hash = (
-            positions_hash
-            if positions_hash is not None
-            else _positions_cell_hash(atoms)
-        )
+        try:
+            sys_arg = _atoms_to_sim_state(
+                target,
+                device=getattr(self._model, "device", self._device),
+                dtype=getattr(self._model, "dtype", None),
+            )
+            with torchsim_output_capture():
+                result_list = ts.static(system=sys_arg, model=self._model)
+            if not result_list:
+                raise OptimizationError(
+                    "ML model returned empty result list in ts.static."
+                )
+            out = result_list[0]
+            e_val, forces = _unpack_static_energy_forces(
+                out, require_energy=True, require_finite_energy=True
+            )
+            new_results: dict[str, Any] = {
+                "energy": e_val,
+                "free_energy": e_val,
+            }
+            if forces is not None:
+                if not bool(np.all(np.isfinite(forces))):
+                    raise OptimizationError(
+                        "ML model returned non-finite forces. "
+                        "Check GPU stability and model output."
+                    )
+                new_results["forces"] = forces
+            stress_t = out.get("stress")
+            if stress_t is not None:
+                stress_3x3 = np.asarray(
+                    stress_t.detach().cpu().numpy(), dtype=float
+                ).reshape(3, 3)
+                if not bool(np.all(np.isfinite(stress_3x3))):
+                    raise OptimizationError(
+                        "ML model returned non-finite stress. "
+                        "Check GPU stability and model output."
+                    )
+                new_results["stress"] = full_3x3_to_voigt_6_stress(stress_3x3)
+        except BaseException:
+            self.atoms = None
+            self.results = {}
+            raise
+        self.results = new_results
 
-    def _geometry_hash_if_changed(self, atoms) -> tuple[bool, int | None]:
-        """Return ``(changed, hash)`` for *atoms* relative to the last calculate."""
-        if atoms is None:
-            return True, None
-        current = _positions_cell_hash(atoms)
-        if self._last_positions_hash is None or current != self._last_positions_hash:
-            return True, current
-        return False, current
-
-    def get_potential_energy(self, atoms=None, force_consistent=False):
-        """Return energy in eV.
-
-        ``force_consistent`` is accepted for ASE compatibility but ignored.
+    def get_property(
+        self,
+        name: str,
+        atoms: Atoms | None = None,
+        allow_calculation: bool = True,
+    ) -> Any:
+        """Return *name* from cache or compute it, raising :class:`OptimizationError` on model omission.
 
         Parameters
         ----------
+        name
+            ASE property name.
         atoms
-            ASE Atoms object.
-        force_consistent
-            Accepted for ASE compatibility but ignored.
+            Optional ASE Atoms object.
+        allow_calculation
+            Whether to trigger ``calculate`` on a cache miss.
         """
-        _ = force_consistent
-        if atoms is not None:
-            changed, positions_hash = self._geometry_hash_if_changed(atoms)
-            if changed or "energy" not in self.results:
-                self.calculate(
-                    atoms, ["energy", "forces"], positions_hash=positions_hash
-                )
-        energy = self.results.get("energy")
-        if energy is None or not np.isfinite(energy):
+        if (
+            atoms is None
+            and self.atoms is None
+            and name not in self.results
+            and allow_calculation
+        ):
             raise OptimizationError(
-                f"Calculator has no valid energy (got {energy}). "
-                "The model may have failed to produce energy for this system."
+                f"Calculator has no {name!r} result and no atoms were provided."
             )
-        return energy
-
-    def get_forces(self, atoms=None):
-        """Return forces in eV/Å, shape (n_atoms, 3).
-
-        Parameters
-        ----------
-        atoms
-            ASE Atoms object.
-        """
-        if atoms is not None:
-            changed, positions_hash = self._geometry_hash_if_changed(atoms)
-            if changed or "forces" not in self.results:
-                self.calculate(
-                    atoms, ["energy", "forces"], positions_hash=positions_hash
-                )
-        forces = self.results.get("forces")
-        if forces is None:
-            n = len(atoms) if atoms is not None else 0
-            raise OptimizationError(
-                f"Calculator has no forces (expected shape ({n}, 3)). "
-                "The model may have failed to produce forces for this system."
+        try:
+            val = super().get_property(
+                name, atoms=atoms, allow_calculation=allow_calculation
             )
-        return forces
-
-    def get_stress(self, atoms=None):
-        """Return stress in Voigt order (xx, yy, zz, yz, xz, xy).
-
-        Parameters
-        ----------
-        atoms
-            ASE Atoms object.
-        """
-        if atoms is not None:
-            changed, positions_hash = self._geometry_hash_if_changed(atoms)
-            if changed or "stress" not in self.results:
-                self.calculate(
-                    atoms,
-                    ["energy", "forces", "stress"],
-                    positions_hash=positions_hash,
-                )
-        stress = self.results.get("stress")
-        if stress is None:
-            raise OptimizationError(
-                "Calculator has no stress. "
-                "The model may have failed to produce stress for this system."
-            )
-        return stress
+        except PropertyNotImplementedError as exc:
+            if name in self.implemented_properties:
+                raise OptimizationError(
+                    f"Calculator has no {name!r}; the model failed to produce "
+                    f"{name!r} for this system."
+                ) from exc
+            raise
+        if (
+            allow_calculation
+            and name in ("energy", "free_energy")
+            and (val is None or not np.isfinite(val))
+        ):
+            raise OptimizationError(f"Calculator has no valid energy (got {val}).")
+        return val
 
 
-def _voigt_6(stress_3x3) -> np.ndarray:
-    """Convert 3x3 stress to Voigt 6-component form."""
-    s = np.asarray(stress_3x3).reshape(3, 3)
-    return np.array([s[0, 0], s[1, 1], s[2, 2], s[1, 2], s[0, 2], s[0, 1]])
+def setup_single_model(  # pragma: no cover - requires MLIP stack / GPU
+    model_name: str = DEFAULT_MODEL_NAME,
+    device: str = DEFAULT_DEVICE,
+    task_name: str = DEFAULT_TASK_NAME,
+    *,
+    dispersion: str = DEFAULT_DISPERSION,
+    compute_stress: bool = False,
+):
+    """Create a single FairChemModel shared by :class:`TorchSimCalculator` and TorchSim.
+
+    Parameters
+    ----------
+    model_name
+        FairChem model name.
+    device
+        Device string (e.g. ``"cuda"`` or ``"cpu"``).
+    task_name
+        UMA/FairChem task head used for energy/force evaluation.
+    dispersion
+        ``"none"`` (default) or ``"d3"`` for the PBE / r²SCAN presets.
+    compute_stress
+        Whether to enable stress tensor computation on the model.
+    """
+    resolved_device = _resolve_device(device)
+    assert resolved_device is not None
+    ts_model = setup_torchsim_model(
+        model_name,
+        resolved_device,
+        task_name=task_name,
+        dispersion=dispersion,
+        compute_stress=compute_stress,
+    )
+    calculator = TorchSimCalculator(
+        ts_model,
+        model_name=model_name,
+        device=resolved_device,
+        task_name=task_name,
+        dispersion=dispersion,
+        compute_stress=compute_stress,
+    )
+    return calculator, ts_model

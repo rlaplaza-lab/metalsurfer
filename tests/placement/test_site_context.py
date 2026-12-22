@@ -88,14 +88,14 @@ def test_unique_sites_cache_key_includes_atoms_pbc():
 
 
 def test_unique_sites_cache_key_atoms_pbc_for_all_plugins():
-    """Topology, adaptive_grid, and rolling_probe all key on atoms PBC."""
+    """Topology and rolling_probe all key on atoms PBC."""
     from metalsurfer.placement.site_context import _unique_sites_cache_key
 
     slab_tt = make_slab(nx=2, ny=2)
     slab_tt.set_pbc([True, True, False])
     slab_ttt = slab_tt.copy()
     slab_ttt.set_pbc([True, True, True])
-    for plugin in ("topology", "adaptive_grid", "rolling_probe"):
+    for plugin in ("topology", "rolling_probe"):
         cfg = AdsorptionConfig(site_generator=plugin)
         assert _unique_sites_cache_key(
             slab_tt, cfg, material_type="slab"
@@ -129,28 +129,27 @@ def test_unique_sites_cache_key_includes_site_generator():
     )
 
 
-def test_side_policy_cache_key_for_wall_near_plugins():
-    """side_policy splits the cache for adaptive_grid and rolling_probe, not topology."""
+def test_side_policy_cache_key_for_all_plugins():
+    """side_policy splits the unique-sites cache across all site generators."""
     from metalsurfer.placement.site_context import _unique_sites_cache_key
 
     slab = make_slab(nx=2, ny=2)
-    topo_pos = AdsorptionConfig(site_generator="topology", side_policy="positive")
-    topo_all = AdsorptionConfig(site_generator="topology", side_policy="all")
-    assert _unique_sites_cache_key(
-        slab, topo_pos, material_type="slab"
-    ) == _unique_sites_cache_key(
-        slab,
-        topo_all,
-        material_type="slab",
-    )
-    for plugin in ("adaptive_grid", "rolling_probe"):
+    for plugin in ("auto", "topology", "voronoi", "rolling_probe"):
         pos = AdsorptionConfig(site_generator=plugin, side_policy="positive")
+        neg = AdsorptionConfig(site_generator=plugin, side_policy="negative")
         all_sides = AdsorptionConfig(site_generator=plugin, side_policy="all")
         assert _unique_sites_cache_key(
             slab, pos, material_type="slab"
         ) != _unique_sites_cache_key(
             slab,
             all_sides,
+            material_type="slab",
+        )
+        assert _unique_sites_cache_key(
+            slab, pos, material_type="slab"
+        ) != _unique_sites_cache_key(
+            slab,
+            neg,
             material_type="slab",
         )
 
@@ -199,8 +198,8 @@ def test_site_context_cache_key_includes_config_and_symmetry():
     )
 
     slab = make_slab()
-    c1 = AdsorptionConfig(voronoi_probe_radius=1.0)
-    c2 = AdsorptionConfig(voronoi_probe_radius=1.5)
+    c1 = AdsorptionConfig(site_probe_radius=1.0)
+    c2 = AdsorptionConfig(site_probe_radius=1.5)
     k1 = _site_context_cache_key(slab, c1, symmetry_broken=False, material_type="slab")
     k2 = _site_context_cache_key(slab, c1, symmetry_broken=True, material_type="slab")
     k3 = _site_context_cache_key(slab, c2, symmetry_broken=False, material_type="slab")
@@ -228,7 +227,9 @@ def test_site_context_cache_key_includes_config_and_symmetry():
     b = resolve_site_context_for_sampling(
         slab, c1, symmetry_broken=False, material_type="slab"
     )
-    assert a is b
+    assert a.sites == b.sites
+    assert a.sites is not b.sites
+    assert a.plugin_vertices is b.plugin_vertices
 
 
 def test_site_context_cache_key_includes_species_and_symmetry_tol():
@@ -260,53 +261,67 @@ def test_site_context_cache_key_includes_species_and_symmetry_tol():
 
 
 def test_site_context_cache_key_float_packing_no_collision():
-    from metalsurfer.placement._cache_key import _pack_optional_float
+    from metalsurfer.placement._cache_key import pack_site_config_bytes
     from metalsurfer.placement.site_context import _unique_sites_cache_key
 
     # Naive str concat collides for these triples; structured packing must not.
     assert f"{1.5}{20.0}{0.5}" == f"{1.52}{0.0}{0.5}"
-    packed_a = (
-        _pack_optional_float(1.5)
-        + _pack_optional_float(20.0)
-        + _pack_optional_float(0.5)
+    cfg_a = AdsorptionConfig(
+        site_probe_radius=1.5,
+        binding_distance_threshold=20.0,
+        top_layer_tolerance=0.5,
     )
-    packed_b = (
-        _pack_optional_float(1.52)
-        + _pack_optional_float(0.0)
-        + _pack_optional_float(0.5)
+    cfg_b = AdsorptionConfig(
+        site_probe_radius=1.52,
+        binding_distance_threshold=2.0,
+        top_layer_tolerance=0.5,
     )
-    assert packed_a != packed_b
+    assert pack_site_config_bytes(cfg_a, "slab") != pack_site_config_bytes(
+        cfg_b, "slab"
+    )
 
     slab = make_slab()
     a = AdsorptionConfig(
-        voronoi_probe_radius=1.5,
-        voronoi_max_site_distance=20.0,
+        site_generator="topology",
+        site_probe_radius=1.0,
+        site_contact_tolerance=0.12,
         top_layer_tolerance=0.5,
     )
     b = AdsorptionConfig(
-        voronoi_probe_radius=1.5,
-        voronoi_max_site_distance=20.0,
+        site_generator="topology",
+        site_probe_radius=1.0,
+        site_contact_tolerance=0.12,
         top_layer_tolerance=0.6,
     )
     assert _unique_sites_cache_key(
         slab, a, material_type="slab"
     ) != _unique_sites_cache_key(slab, b, material_type="slab")
+    # Non-topology generators ignore top_layer_tolerance so changing freeze depth
+    # does not bust rolling_probe / auto site caches.
+    assert _unique_sites_cache_key(
+        slab, AdsorptionConfig(top_layer_tolerance=0.5), material_type="slab"
+    ) == _unique_sites_cache_key(
+        slab, AdsorptionConfig(top_layer_tolerance=0.9), material_type="slab"
+    )
 
+    c_auto = AdsorptionConfig(site_probe_radius=1.0, site_void_min_clearance=None)
     c = AdsorptionConfig(
-        voronoi_probe_radius=1.5,
-        voronoi_max_site_distance=20.0,
-        top_layer_tolerance=0.5,
-        planar_z_variance_threshold=0.01,
+        site_probe_radius=1.0,
+        site_void_min_clearance=1.5,
+        site_include_voids=True,
     )
     d = AdsorptionConfig(
-        voronoi_probe_radius=1.5,
-        voronoi_max_site_distance=20.0,
-        top_layer_tolerance=0.5,
-        planar_z_variance_threshold=0.05,
+        site_probe_radius=1.0,
+        site_void_min_clearance=2.0,
+        site_include_voids=True,
     )
+    # None (auto) shares the 1.5 Å standalone substrate cache entry; 2.0 Å differs.
     assert _unique_sites_cache_key(
-        slab, c, material_type="slab"
-    ) != _unique_sites_cache_key(slab, d, material_type="slab")
+        slab, c_auto, material_type="porous"
+    ) == _unique_sites_cache_key(slab, c, material_type="porous")
+    assert _unique_sites_cache_key(
+        slab, c, material_type="porous"
+    ) != _unique_sites_cache_key(slab, d, material_type="porous")
 
 
 def test_surface_reference_uses_prefix_not_symbols():
@@ -324,7 +339,7 @@ def test_surface_reference_uses_prefix_not_symbols():
 def test_tilted_slab_site_xy_frac_uses_full_3d_projection():
     """Descriptor frac a/b are crystal fractions of the full COM, not [x, y, 0]."""
     slab = _tilted_make_slab()
-    config = adsorption_config_factory(num_placements=20, placement_z_range=(2.0, 3.0))
+    config = adsorption_config_factory(num_placements=20)
     spec, result = _first_successful_placement(
         water_conformers(), slab, config, "O", n_desired=20
     )
@@ -924,3 +939,72 @@ def test_debug_write_sites_off_writes_nothing(tmp_path, monkeypatch):
     xyz_dir = tmp_path / f"results_{surface_type}" / "xyz_structures"
     assert not (xyz_dir / "sites_plugin.xyz").exists()
     assert not (xyz_dir / "sites_final.xyz").exists()
+
+
+def test_attach_ligand_sites_content_key_caches_empty_extra():
+    """_LIGAND_CONTEXT_CACHE keys by content digest (not id) and caches empty extra."""
+    from metalsurfer.placement.site_context import (
+        _LIGAND_CONTEXT_CACHE,
+        SiteContext,
+        attach_ligand_sites,
+    )
+
+    slab = make_slab(nx=2, ny=2)
+    full = slab.copy()
+    # Buried atom inside bulk yields empty exposed ligand_local_sites.
+    full.extend(Atoms("H", positions=[[0.0, 0.0, 0.0]]))
+    cfg = AdsorptionConfig()
+    ctx1 = resolve_site_context_for_sampling(
+        slab, cfg, material_type="slab", symmetry_broken=True
+    )
+    ctx2 = SiteContext(
+        sites=list(ctx1.sites),
+        use_sites=ctx1.use_sites,
+        source=ctx1.source,
+        raw_unclustered=ctx1.raw_unclustered,
+        clustered_sites=list(ctx1.clustered_sites or []),
+        plugin_vertices=ctx1.plugin_vertices,
+    )
+    _LIGAND_CONTEXT_CACHE.clear()
+    out1 = attach_ligand_sites(ctx1, slab, full, material_type="slab")
+    assert len(_LIGAND_CONTEXT_CACHE) == 1
+    out2 = attach_ligand_sites(ctx2, slab, full, material_type="slab")
+    assert len(_LIGAND_CONTEXT_CACHE) == 1
+    assert out1.sites == out2.sites
+    assert out1.sites is not out2.sites
+    assert out1.ligand_geometry_key == out2.ligand_geometry_key
+    assert out1.ligand_geometry_key is not None
+
+
+def test_site_context_is_frozen_and_cache_isolated():
+    """SiteContext is frozen, returns cloned lists, and keys ligands by material/n_sub."""
+    from dataclasses import FrozenInstanceError
+
+    from metalsurfer.placement.site_context import attach_ligand_sites
+
+    slab = make_slab(nx=2, ny=2)
+    cfg = AdsorptionConfig()
+    ctx = resolve_site_context_for_sampling(
+        slab, cfg, material_type="slab", symmetry_broken=True
+    )
+    with pytest.raises(FrozenInstanceError):
+        ctx.source = "mutated"  # type: ignore[misc]
+    n_orig = len(ctx.sites)
+    ctx.sites.clear()
+    fresh = resolve_site_context_for_sampling(
+        slab, cfg, material_type="slab", symmetry_broken=True
+    )
+    assert len(fresh.sites) == n_orig
+
+    top_z = float(slab.positions[:, 2].max())
+    full = slab.copy() + Atoms("O", positions=[[1.0, 1.0, top_z + 2.0]])
+    attached_slab = attach_ligand_sites(fresh, slab, full, material_type="slab")
+    attached_np = attach_ligand_sites(fresh, slab, full, material_type="nanoparticle")
+    assert attached_slab.ligand_geometry_key != attached_np.ligand_geometry_key
+
+    # Mutating ctx.sites in place must produce a new _base_context_digest.
+    from metalsurfer.placement.site_context import _base_context_digest
+
+    d_before = _base_context_digest(fresh)
+    fresh.sites.pop()
+    assert _base_context_digest(fresh) != d_before

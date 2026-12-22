@@ -73,7 +73,7 @@ def test_all_site_plugins_explore_vacuum_richer_face_on_inverted_slab():
     heights = height_along_slab_normal(pos, cell)
     h_mid = 0.5 * (float(np.min(heights)) + float(np.max(heights)))
     outward = slab_outward_normal(pos, cell)
-    for plugin in ("topology", "voronoi", "adaptive_grid", "rolling_probe"):
+    for plugin in ("auto", "rolling_probe", "topology"):
         sites = get_unified_sites(
             slab,
             site_generator=plugin,
@@ -84,8 +84,8 @@ def test_all_site_plugins_explore_vacuum_richer_face_on_inverted_slab():
         site_h = height_along_slab_normal(
             np.asarray([s.xyz for s in sites], dtype=float), cell
         )
-        assert float(np.mean(site_h <= h_mid)) >= 0.95
+        assert float(np.mean(site_h <= h_mid)) == 1.0
         dots = np.asarray(
             [float(np.dot(np.asarray(s.normal, dtype=float), outward)) for s in sites]
         )
-        assert float(np.mean(dots >= -1e-6)) >= 0.95
+        assert float(np.mean(dots >= -1e-6)) == 1.0

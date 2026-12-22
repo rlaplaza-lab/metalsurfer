@@ -150,13 +150,14 @@ def test_run_saturation_passes_config_to_save_saturation_results(monkeypatch):
     captured: dict[str, object] = {}
 
     def fake_save(
-        results: object,
+        results: list[SaturationRunResult],
         surface_type: str = "manual",
         config: AdsorptionConfig | None = None,
         *,
         material_type: str = "slab",
+        write_settings: bool = True,
     ) -> None:
-        del material_type
+        del material_type, write_settings
         captured["save_config"] = config
         captured["surface_type"] = surface_type
         captured["n_results"] = len(results)
@@ -404,7 +405,7 @@ def test_run_adsorption_warns_when_all_skipped(workdir, caplog):
         "molecule,energy_adsorption\nwater,-1.0\n",
         encoding="utf-8",
     )
-    with caplog.at_level(logging.WARNING, logger="metalsurfer.campaigns"):
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.workflow.shared"):
         campaign = run_adsorption(
             substrate=_dummy_substrate(),
             molecules=[("O", "water")],
@@ -508,7 +509,7 @@ def test_run_saturation_logs_when_all_skipped(workdir, monkeypatch, caplog):
 def test_run_adsorption_warns_when_input_empty(workdir, caplog):
     csv_path = workdir / "empty.csv"
     csv_path.write_text("smiles,name\n", encoding="utf-8")
-    with caplog.at_level(logging.WARNING, logger="metalsurfer.campaigns"):
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.workflow.shared"):
         campaign = run_adsorption(
             substrate=_dummy_substrate(),
             molecules=str(csv_path),
@@ -594,10 +595,6 @@ def test_run_adsorption_save_results_false_skips_disk_writes(workdir, monkeypatc
         "metalsurfer.campaigns.save_summary_results",
         lambda *args, **kwargs: saved.__setitem__("summary", True),
     )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.setup_directories",
-        lambda surface_types, **kwargs: None,
-    )
 
     campaign = run_adsorption(
         substrate=slab_container,
@@ -612,6 +609,7 @@ def test_run_adsorption_save_results_false_skips_disk_writes(workdir, monkeypatc
     assert isinstance(campaign, BindingCampaignResult)
     assert campaign.n_molecules == 1
     assert saved == {"single": False, "summary": False}
+    assert not (workdir / "results_no_save_csv").exists()
 
 
 def test_bootstrap_screening_run_validates_substrate_before_model(monkeypatch):
@@ -795,3 +793,67 @@ def test_write_settings_alone_writes_timing_metadata(workdir, monkeypatch):
     assert meta["campaign"] == "multi_molecule_binding"
     assert "timing" in meta
     assert "config" in meta
+
+
+def test_run_saturation_all_skipped_preserves_existing_run_metadata(workdir):
+    """Completed saturation resume must not overwrite existing run_metadata.json."""
+    import json
+
+    surface_type = "preserve_meta_sat"
+    results_dir = workdir / f"results_{surface_type}"
+    results_dir.mkdir(parents=True)
+    (results_dir / "saturation_summary.csv").write_text(
+        "molecule,n_molecules_at_saturation\nwater,2\n", encoding="utf-8"
+    )
+    sentinel = {"campaign": "saturation", "molecules": ["water"], "sentinel": True}
+    meta_path = results_dir / "run_metadata.json"
+    meta_path.write_text(json.dumps(sentinel), encoding="utf-8")
+
+    campaign = run_saturation(
+        substrate=_dummy_substrate(),
+        molecules=[("O", "water")],
+        config=AdsorptionConfig(seed=1),
+        surface_type=surface_type,
+        skip_existing=True,
+        write_settings=True,
+    )
+    assert campaign.runs == []
+    assert json.loads(meta_path.read_text(encoding="utf-8")) == sentinel
+
+
+def test_run_campaign_short_circuits_before_prepare_substrate_when_all_skipped(
+    workdir, monkeypatch
+):
+    """When skip_existing=True leaves no work, prepare_substrate must not run."""
+    from metalsurfer.campaign_schema import parse_campaign_dict
+    from metalsurfer.campaigns import run_campaign
+
+    surface_type = "skip_before_prep"
+    results_dir = workdir / f"results_{surface_type}"
+    results_dir.mkdir(parents=True)
+    (results_dir / "saturation_summary.csv").write_text(
+        "molecules,n_molecules_at_saturation\nwater_methane,2\n", encoding="utf-8"
+    )
+
+    doc = parse_campaign_dict(
+        {
+            "campaign": "saturation",
+            "surface_type": surface_type,
+            "substrate": {"bulk_id": "mp-30", "material_type": "slab"},
+            "molecules": [
+                {"smiles": "O", "name": "water"},
+                {"smiles": "C", "name": "methane"},
+            ],
+            "config": {"multi_molecule_saturation": True},
+        }
+    )
+    prep_called = {"called": False}
+    monkeypatch.setattr(
+        "metalsurfer.campaigns.prepare_substrate",
+        lambda **_kw: prep_called.__setitem__("called", True),
+    )
+
+    result = run_campaign(doc, skip_existing=True)
+    assert isinstance(result, SaturationCampaignResult)
+    assert result.runs == []
+    assert prep_called["called"] is False

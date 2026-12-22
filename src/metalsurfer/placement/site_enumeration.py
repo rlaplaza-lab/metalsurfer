@@ -1,29 +1,29 @@
-"""Unified site enumeration, clustering, symmetry reduction, and z-base helpers."""
+"""Unified site enumeration, clustering, and symmetry reduction."""
+
+from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from dataclasses import dataclass
+from typing import cast
 
 import numpy as np
 from ase import Atoms
-from scipy.spatial import Delaunay
 
-from .._logging import warn_once
 from .._messages import no_accessible_sites_message
-from .._numeric_defaults import DEFAULT_N_JOBS
+from .._numeric_defaults import (
+    BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
+    DEFAULT_N_JOBS,
+    DEFAULT_SITE_CONTACT_TOLERANCE,
+    DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
+    DEFAULT_SITE_PROBE_RADIUS,
+    DEFAULT_SITE_VOID_MIN_CLEARANCE,
+    DEFAULT_SYMMETRY_TOLERANCE,
+    DEFAULT_TOP_LAYER_TOLERANCE,
+)
 from .._utils import cell_has_volume
+from ..config import AdsorptionConfig
 from ..exceptions import GeometryValidationError
 from ..symmetry import SymmetryAnalyzer
-from ._constants import (
-    _ADSORBATE_COVALENT_RADIUS_FALLBACK,
-    _DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD,
-    _DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
-    _DEFAULT_SYMMETRY_TOLERANCE,
-    _PARALLEL_Z_MIN_HI_MARGIN,
-    _SLAB_Z_ABS_TOLERANCE_DEFAULT_ANGSTROM,
-    _SURFACE_COVALENT_RADIUS_FALLBACK,
-    _VORONOI_AUTO_WIDEN_MAX_SCALE,
-    _VORONOI_AUTO_WIDEN_PROBE_SCALE,
-)
 from ._material import (
     material_aware_pbc,
     material_type_for_placement,
@@ -31,346 +31,167 @@ from ._material import (
     symmetry_mode_for_material,
     validate_material_type,
 )
-from .site_classify import (
-    _TOPOLOGY_SOURCE_TO_TYPE,
-    _build_site_records,
-    _candidates_fully_pretyped,
-    _DelaunayClassifyInputs,
-)
+from .site_classify import build_site_records
 from .site_coords import (
+    SidePolicy,
     _cart_to_frac,
-    _derive_top_layer_tolerance,
-    _derive_voronoi_distance_window,
     _height_along_slab_normal,
-    _mean_covalent_radius,
     _minimum_image_cartesian_delta,
+    _normals_oppose,
     _pbc_merge_pair_set,
     _periodic_image_offsets,
-    _pore_threshold_from_mean_radius,
-    _project_to_slab_plane,
+    _require_side_policy,
     _slab_normal,
     _slab_plane_projectors,
-    _top_layer_tolerance_from_mean_radius,
-    _union_find_cluster,
+    _wrap_cartesian,
     _wrap_fractional,
+    deduplicate_points_hemisphere_aware,
     periodic_accessibility_tree,
-    top_layer_mask_by_normal,
 )
-from .site_np import try_delaunay
 from .site_plugins import (
     SiteGenerationContext,
-    resolve_site_generator,
+    concat_candidate_batches,
+    resolve_site_generators,
 )
-from .site_plugins.helpers import (
-    PlanarWidenScratch as _PlanarWidenScratch,
-)
-from .site_plugins.helpers import (
+from .site_plugins import (
     bounding_box_cell as _bounding_box_cell,
 )
-from .site_plugins.helpers import (
-    top_layer_is_planar_from_arrays as _top_layer_is_planar_from_arrays,
-)
 from .site_types import Site, site_sort_key
-from .site_voronoi import (
-    _build_delaunay_classification_index,
-)
 
 logger = logging.getLogger(__name__)
 
 
-def _delaunay_classify_inputs(
-    positions: np.ndarray,
-    cell: np.ndarray,
-    pbc: np.ndarray,
+@dataclass(frozen=True)
+class _EnumerationOptions:
+    """Internal bundle of site-enumeration options shared across helpers."""
+
+    material_type: str
+    site_generator: str = "auto"
+    probe_radius: float = DEFAULT_SITE_PROBE_RADIUS
+    contact_tolerance: float = DEFAULT_SITE_CONTACT_TOLERANCE
+    include_voids: bool = True
+    void_min_clearance: float = DEFAULT_SITE_VOID_MIN_CLEARANCE
+    void_max_distance: float | None = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM
+    top_layer_tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE
+    equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE
+    n_jobs: int = DEFAULT_N_JOBS
+    side_policy: str = "positive"
+
+
+def enumeration_options_from_config(
+    config: AdsorptionConfig,
     *,
     material_type: str,
-    site_classification_method: str,
-    slab_top_atom_indices: np.ndarray | None,
-    topology_primary_delaunay: Delaunay | None,
-    expanded_xy: np.ndarray | None = None,
-    expanded_origin: list[int] | None = None,
-    expanded_tri: Delaunay | None = None,
-) -> _DelaunayClassifyInputs | None:
-    """Build prebuilt Delaunay classification inputs, or ``None`` when disabled."""
-    if site_classification_method == "delaunay" and material_type != "slab":
-        warn_once(
-            logger,
-            f"site_classification.delaunay:{material_type}",
-            "site_classification_method='delaunay' is slab-only; "
-            "keeping topology labels (nanoparticle) or distance-ratio "
-            "(porous) for material_type=%r",
-            material_type,
-        )
-    if material_type != "slab" or site_classification_method not in (
-        "delaunay",
-        "auto",
-    ):
-        return None
-    if slab_top_atom_indices is None:
-        raise ValueError(
-            "slab_top_atom_indices must be set for Delaunay classification"
-        )
-    top_positions_2d = _project_to_slab_plane(positions[slab_top_atom_indices], cell)
-    tri = topology_primary_delaunay
-    if tri is None:
-        tri = try_delaunay(top_positions_2d, delaunay_cls=Delaunay)
-        if tri is None:
-            return None
-    class_index = _build_delaunay_classification_index(
-        top_positions_2d,
-        slab_top_atom_indices,
-        tri,
-        cell=cell,
-        pbc=pbc,
-        expanded_xy=expanded_xy,
-        expanded_origin=expanded_origin,
-        expanded_tri=expanded_tri,
-    )
-    return _DelaunayClassifyInputs(
-        top_positions_2d,
-        slab_top_atom_indices,
-        class_index,
+    top_layer_tolerance: float | None = None,
+) -> _EnumerationOptions:
+    """Build :class:`_EnumerationOptions` from an :class:`AdsorptionConfig`."""
+    return _EnumerationOptions(
+        material_type=material_type,
+        site_generator=config.site_generator,
+        probe_radius=float(config.site_probe_radius),
+        contact_tolerance=float(config.site_contact_tolerance),
+        include_voids=bool(config.site_include_voids),
+        void_min_clearance=(
+            DEFAULT_SITE_VOID_MIN_CLEARANCE
+            if config.site_void_min_clearance is None
+            else float(config.site_void_min_clearance)
+        ),
+        void_max_distance=float(config.binding_distance_threshold),
+        top_layer_tolerance=(
+            float(top_layer_tolerance)
+            if top_layer_tolerance is not None
+            else float(config.top_layer_tolerance)
+        ),
+        equivalence_tolerance=float(config.site_equivalence_tolerance),
+        n_jobs=int(config.n_jobs),
+        side_policy=config.side_policy,
     )
 
 
 def get_unified_sites(
     atoms: Atoms,
-    probe_radius: float | None = None,
-    max_site_distance: float | None = None,
-    top_layer_tolerance: float | None = None,
-    pore_threshold: float | None = None,
-    enrich: bool = True,
-    site_classification_method: str = "auto",
     *,
     material_type: str,
-    auto_widen: bool = True,
-    planar_z_variance_threshold: float | None = None,
     site_generator: str = "auto",
-    adaptive_grid_spacing: float | None = None,
-    adaptive_grid_refine_levels: int = 0,
-    adaptive_grid_nms_framework_scale: float | None = None,
+    probe_radius: float = DEFAULT_SITE_PROBE_RADIUS,
+    contact_tolerance: float = DEFAULT_SITE_CONTACT_TOLERANCE,
+    include_voids: bool = True,
+    void_min_clearance: float = DEFAULT_SITE_VOID_MIN_CLEARANCE,
+    void_max_distance: float | None = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
+    top_layer_tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE,
+    equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
     n_jobs: int = DEFAULT_N_JOBS,
     side_policy: str = "positive",
 ) -> list[Site]:
     """Return adsorption/placement sites for *atoms*.
 
-    Candidates come from a plugin selected by *site_generator*
-    (``auto`` / ``topology`` / ``voronoi`` / ``adaptive_grid`` / ``rolling_probe``).
-    With ``auto``, slabs and nanoparticles use topology; porous frameworks
-    use Voronoi. ``adaptive_grid`` and ``rolling_probe`` work on all materials
-    but are not selected by ``auto``.
-
-    - **slab** (topology): Delaunay atop/bridge/hollow; planar top layers skip
-      Voronoi; rough slabs merge Voronoi enrichment.
-    - **nanoparticle** (topology): hull + NN only.
-    - **porous** (voronoi): free-volume vertices with optional ridge enrichment.
-    - **adaptive_grid**: atom-centred Cartesian shells with exposure filtering
-      for every material type. Density is the absolute
-      ``adaptive_grid_spacing`` (Å) and ``adaptive_grid_refine_levels``.
-    - **rolling_probe**: Connolly / SAS 1/2/3-sphere contacts (wall-near,
-      including MOF pore walls; not pore centres).
-
-    Parameters
-    ----------
-    atoms
-        :class:`~ase.Atoms` structure to detect sites on.
-    probe_radius
-        Accessibility probe radius (auto-derived if None).
-    max_site_distance
-        Maximum site-to-atom distance (auto-derived if None).
-    top_layer_tolerance
-        Height tolerance for the top layer (auto-derived if None).
-    material_type
-        ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
-    pore_threshold
-        Pore classification threshold (auto-derived if None).
-    enrich
-        Whether to enrich Voronoi ridge candidates.
-    site_classification_method
-        Site classification method (``"auto"``, ``"delaunay"``, etc.).
-    auto_widen
-        When True and the first pass finds no sites, retry once with a widened
-        probe / max-distance window.
-    planar_z_variance_threshold
-        Max top-layer height variance (Å²) for classifying a slab as planar.
-        ``None`` uses the library default.
-    site_generator
-        ``"auto"`` (material default), ``"topology"``, ``"voronoi"``,
-        ``"adaptive_grid"``, or ``"rolling_probe"``.
-    adaptive_grid_spacing
-        Absolute shell increment in Å (``AdsorptionConfig.adaptive_grid_spacing``).
-    adaptive_grid_refine_levels
-        Number of refine halvings (0 = coarse shell only).
-    adaptive_grid_nms_framework_scale
-        Floor NMS merge radius as a fraction of framework median NN.
-    n_jobs
-        Joblib-style CPU workers for ``adaptive_grid`` shell/refine,
-        ``rolling_probe`` contacts, and Voronoi ridge enrichment
-        (default ``-2``).
-    side_policy
-        Face / exposure policy for ``adaptive_grid`` and ``rolling_probe``
-        (default ``positive``).
+    - **auto** (default): exact rolling-probe wall contacts on all materials,
+      plus 3D periodic Voronoi free-volume pore centres on ``porous`` frameworks
+      when *include_voids* is True.
+    - **rolling_probe**: wall-near exact empty-sphere contacts only (all materials).
+    - **voronoi**: 3D periodic free-volume pore centres only (``porous``).
+    - **topology**: fast Delaunay / covalent-hull motifs (``slab`` / ``nanoparticle``).
     """
-    sites, _ = _get_unified_sites_with_plugin_vertices(
-        atoms,
-        probe_radius=probe_radius,
-        max_site_distance=max_site_distance,
-        top_layer_tolerance=top_layer_tolerance,
+    opts = _EnumerationOptions(
         material_type=material_type,
-        pore_threshold=pore_threshold,
-        enrich=enrich,
-        site_classification_method=site_classification_method,
-        auto_widen=auto_widen,
-        planar_z_variance_threshold=planar_z_variance_threshold,
         site_generator=site_generator,
-        adaptive_grid_spacing=adaptive_grid_spacing,
-        adaptive_grid_refine_levels=adaptive_grid_refine_levels,
-        adaptive_grid_nms_framework_scale=adaptive_grid_nms_framework_scale,
-        n_jobs=n_jobs,
+        probe_radius=float(probe_radius),
+        contact_tolerance=float(contact_tolerance),
+        include_voids=bool(include_voids),
+        void_min_clearance=float(void_min_clearance),
+        void_max_distance=void_max_distance,
+        top_layer_tolerance=float(top_layer_tolerance),
+        equivalence_tolerance=float(equivalence_tolerance),
+        n_jobs=int(n_jobs),
         side_policy=side_policy,
     )
+    sites, _ = _get_unified_sites_with_plugin_vertices(atoms, opts)
     return sites
 
 
 def _get_unified_sites_with_plugin_vertices(
     atoms: Atoms,
-    probe_radius: float | None = None,
-    max_site_distance: float | None = None,
-    top_layer_tolerance: float | None = None,
-    pore_threshold: float | None = None,
-    enrich: bool = True,
-    site_classification_method: str = "auto",
-    *,
-    material_type: str,
-    auto_widen: bool = True,
-    planar_z_variance_threshold: float | None = None,
-    site_generator: str = "auto",
-    adaptive_grid_spacing: float | None = None,
-    adaptive_grid_refine_levels: int = 0,
-    adaptive_grid_nms_framework_scale: float | None = None,
-    n_jobs: int = DEFAULT_N_JOBS,
-    side_policy: str = "positive",
+    opts: _EnumerationOptions,
 ) -> tuple[list[Site], np.ndarray]:
     """Like :func:`get_unified_sites`, also returning raw plugin vertices."""
-    scratch = _PlanarWidenScratch()
-    sites, plugin_vertices = _enumerate_unified_sites(
-        atoms,
-        probe_radius=probe_radius,
-        max_site_distance=max_site_distance,
-        top_layer_tolerance=top_layer_tolerance,
-        material_type=material_type,
-        pore_threshold=pore_threshold,
-        enrich=enrich,
-        site_classification_method=site_classification_method,
-        planar_z_variance_threshold=planar_z_variance_threshold,
-        site_generator=site_generator,
-        adaptive_grid_spacing=adaptive_grid_spacing,
-        adaptive_grid_refine_levels=adaptive_grid_refine_levels,
-        adaptive_grid_nms_framework_scale=adaptive_grid_nms_framework_scale,
-        n_jobs=n_jobs,
-        side_policy=side_policy,
-        _widen_scratch=scratch,
-    )
-    if sites or not auto_widen:
-        return sites, plugin_vertices
-
-    plugin = resolve_site_generator(site_generator, material_type)
-    if not plugin.widens_distance_window:
-        return sites, plugin_vertices
-
-    positions = atoms.get_positions()
-    symbols = list(atoms.get_chemical_symbols())
-    cell = np.asarray(atoms.get_cell(), dtype=float)
-    pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
-    derived_probe, derived_max = _derive_voronoi_distance_window(
-        positions, symbols, pbc, cell
-    )
-    eff_probe = float(probe_radius) if probe_radius is not None else derived_probe
-    eff_max = float(max_site_distance) if max_site_distance is not None else derived_max
-    wide_probe = float(eff_probe * _VORONOI_AUTO_WIDEN_PROBE_SCALE)
-    wide_max = float(max(eff_max * _VORONOI_AUTO_WIDEN_MAX_SCALE, wide_probe))
-    logger.info(
-        "%s auto-widen: retrying site detection with probe=%.3f max=%.3f "
-        "(was probe=%.3f max=%.3f)",
-        plugin.name,
-        wide_probe,
-        wide_max,
-        eff_probe,
-        eff_max,
-    )
-    reuse = (
-        scratch if scratch.planar_skip_voronoi and scratch.exp_tri is not None else None
-    )
-    return _enumerate_unified_sites(
-        atoms,
-        probe_radius=wide_probe,
-        max_site_distance=wide_max,
-        top_layer_tolerance=top_layer_tolerance,
-        material_type=material_type,
-        pore_threshold=pore_threshold,
-        enrich=enrich,
-        site_classification_method=site_classification_method,
-        planar_z_variance_threshold=planar_z_variance_threshold,
-        site_generator=site_generator,
-        adaptive_grid_spacing=adaptive_grid_spacing,
-        adaptive_grid_refine_levels=adaptive_grid_refine_levels,
-        adaptive_grid_nms_framework_scale=adaptive_grid_nms_framework_scale,
-        n_jobs=n_jobs,
-        side_policy=side_policy,
-        _reuse_topology=reuse,
-    )
-
-
-def _enumerate_unified_sites(
-    atoms: Atoms,
-    probe_radius: float | None = None,
-    max_site_distance: float | None = None,
-    top_layer_tolerance: float | None = None,
-    pore_threshold: float | None = None,
-    enrich: bool = True,
-    site_classification_method: str = "auto",
-    planar_z_variance_threshold: float | None = None,
-    site_generator: str = "auto",
-    *,
-    material_type: str,
-    adaptive_grid_spacing: float | None = None,
-    adaptive_grid_refine_levels: int = 0,
-    adaptive_grid_nms_framework_scale: float | None = None,
-    n_jobs: int = DEFAULT_N_JOBS,
-    side_policy: str = "positive",
-    _widen_scratch: _PlanarWidenScratch | None = None,
-    _reuse_topology: _PlanarWidenScratch | None = None,
-) -> tuple[list[Site], np.ndarray]:
-    """Core site enumeration (single pass, no auto-widen).
-
-    Returns ``(sites, plugin_vertices)`` where *plugin_vertices* is a copy of
-    ``batch.vertices`` from the selected plugin before shared post-processing.
-    """
     if len(atoms) == 0:
         raise GeometryValidationError("atoms must contain at least one atom")
+    material_type = opts.material_type
     validate_material_type(material_type)
-    plugin = resolve_site_generator(site_generator, material_type)
+    _require_side_policy(opts.side_policy)
+    validated_side_policy = cast(SidePolicy, opts.side_policy)
 
-    positions = atoms.get_positions()
-    cell = np.asarray(atoms.get_cell(), dtype=float)
-    # Geometry follows atoms PBC after the type/mask check; never rewrite flags.
-    pbc_for_sites = require_atoms_pbc_matches_material(
-        atoms, material_type, context="site enumeration"
+    if not np.isfinite(opts.probe_radius) or opts.probe_radius <= 0.0:
+        raise ValueError(
+            f"probe_radius must be finite and > 0, got {opts.probe_radius!r}"
+        )
+    if not np.isfinite(opts.contact_tolerance) or opts.contact_tolerance < 0.0:
+        raise ValueError(
+            f"contact_tolerance must be finite and >= 0, got {opts.contact_tolerance!r}"
+        )
+    if not np.isfinite(opts.void_min_clearance) or opts.void_min_clearance <= 0.0:
+        raise ValueError(
+            "void_min_clearance must be finite and > 0, "
+            f"got {opts.void_min_clearance!r}"
+        )
+    if opts.void_max_distance is not None and (
+        not np.isfinite(opts.void_max_distance) or opts.void_max_distance <= 0.0
+    ):
+        raise ValueError(
+            "void_max_distance must be finite and > 0 when set, "
+            f"got {opts.void_max_distance!r}"
+        )
+
+    plugins = resolve_site_generators(
+        opts.site_generator,
+        material_type,
+        include_voids=bool(opts.include_voids),
     )
 
-    symbols = atoms.get_chemical_symbols()
-    if top_layer_tolerance is None or pore_threshold is None:
-        # One all-symbols mean for top-layer depth and pore threshold; Voronoi
-        # window may use a top-layer subset and is derived separately.
-        mean_radius = _mean_covalent_radius(symbols)
-        if top_layer_tolerance is None:
-            top_layer_tolerance = _top_layer_tolerance_from_mean_radius(mean_radius)
-        if pore_threshold is None:
-            pore_threshold = _pore_threshold_from_mean_radius(mean_radius)
-    z_var_threshold = (
-        float(planar_z_variance_threshold)
-        if planar_z_variance_threshold is not None
-        else _DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD
+    positions = np.asarray(atoms.get_positions(), dtype=float)
+    cell = np.asarray(atoms.get_cell(), dtype=float)
+    pbc_for_sites = require_atoms_pbc_matches_material(
+        atoms, material_type, context="site enumeration"
     )
 
     if not cell_has_volume(cell):
@@ -380,115 +201,67 @@ def _enumerate_unified_sites(
                 "provide a non-zero periodic cell during preparation."
             )
         cell = _bounding_box_cell(positions)
+    elif np.any(pbc_for_sites):
+        positions = _wrap_cartesian(positions, cell, pbc_for_sites)
 
-    if probe_radius is None or max_site_distance is None:
-        derived_probe, derived_max = _derive_voronoi_distance_window(
-            positions, symbols, pbc_for_sites, cell
-        )
-        probe_radius = derived_probe if probe_radius is None else probe_radius
-        max_site_distance = (
-            derived_max if max_site_distance is None else max_site_distance
-        )
-
+    symbols = list(atoms.get_chemical_symbols())
     ctx = SiteGenerationContext(
         positions=positions,
         cell=cell,
         pbc=pbc_for_sites,
-        symbols=list(symbols),
+        symbols=symbols,
         material_type=material_type,
-        probe_radius=float(probe_radius),
-        max_site_distance=float(max_site_distance),
-        top_layer_tolerance=float(top_layer_tolerance),
-        enrich=bool(enrich),
-        planar_z_variance_threshold=float(z_var_threshold),
-        adaptive_grid_spacing=adaptive_grid_spacing,
-        adaptive_grid_refine_levels=int(adaptive_grid_refine_levels),
-        adaptive_grid_nms_framework_scale=adaptive_grid_nms_framework_scale,
-        n_jobs=int(n_jobs),
-        side_policy=side_policy,
+        probe_radius=float(opts.probe_radius),
+        contact_tolerance=float(opts.contact_tolerance),
+        include_voids=bool(opts.include_voids),
+        void_min_clearance=float(opts.void_min_clearance),
+        void_max_distance=opts.void_max_distance,
+        top_layer_tolerance=float(opts.top_layer_tolerance),
+        equivalence_tolerance=float(opts.equivalence_tolerance),
+        n_jobs=int(opts.n_jobs),
+        side_policy=validated_side_policy,
     )
-    batch = plugin.generate(ctx, reuse=_reuse_topology)
 
-    if _widen_scratch is not None and isinstance(batch.reuse, _PlanarWidenScratch):
-        _widen_scratch.planar_skip_voronoi = batch.reuse.planar_skip_voronoi
-        _widen_scratch.primary_delaunay = batch.reuse.primary_delaunay
-        _widen_scratch.exp_xy = batch.reuse.exp_xy
-        _widen_scratch.exp_origin = batch.reuse.exp_origin
-        _widen_scratch.exp_tri = batch.reuse.exp_tri
-
+    batches = [plugin.generate(ctx) for plugin in plugins]
+    batch = concat_candidate_batches(batches)
     plugin_vertices = np.asarray(batch.vertices, dtype=float).reshape(-1, 3).copy()
 
-    if batch.early_empty:
+    if len(batch.vertices) == 0:
+        logger.warning(
+            "%s",
+            no_accessible_sites_message(
+                len(atoms),
+                probe_radius=float(opts.probe_radius),
+                void_min_clearance=float(opts.void_min_clearance),
+                material_type=material_type,
+            ),
+        )
         return [], plugin_vertices
 
-    vertices = batch.vertices
-    source_hints = list(batch.source_hints)
-    atom_indices = list(batch.atom_indices)
-    normals = batch.normals
-    clearances = batch.clearances
     local_tree = batch.accessibility_tree
     if local_tree is None:
         local_tree = periodic_accessibility_tree(
             positions,
             cell,
             pbc_for_sites,
-            float(max_site_distance),
+            max(float(opts.probe_radius) + 4.0, float(opts.void_min_clearance) + 4.0),
         )
 
-    if len(vertices) == 0:
-        logger.warning(
-            "%s",
-            no_accessible_sites_message(
-                len(atoms),
-                probe_radius=probe_radius,
-                max_distance=max_site_distance,
-                material_type=material_type,
-            ),
-        )
-        return [], plugin_vertices
-
-    # Empty supports still need the Delaunay index. A pretyped batch does not.
-    pretyped = _candidates_fully_pretyped(
-        len(vertices), source_hints, atom_indices, normals
-    )
-    topology_needs_delaunay = any(
-        h in _TOPOLOGY_SOURCE_TO_TYPE and h != "atop_injected" for h in source_hints
-    )
-    supports_complete = bool(atom_indices) and all(atom_indices)
-    if not pretyped and (topology_needs_delaunay or not supports_complete):
-        delaunay_inputs = _delaunay_classify_inputs(
-            positions,
-            cell,
-            pbc_for_sites,
-            material_type=material_type,
-            site_classification_method=site_classification_method,
-            slab_top_atom_indices=batch.slab_top_atom_indices,
-            topology_primary_delaunay=batch.topology_primary_delaunay,
-            expanded_xy=batch.topology_expanded_xy,
-            expanded_origin=batch.topology_expanded_origin,
-            expanded_tri=batch.topology_expanded_tri,
-        )
-    else:
-        delaunay_inputs = None
-
-    sites = _build_site_records(
-        vertices,
+    sites = build_site_records(
+        batch.vertices,
         positions,
         symbols,
         local_tree,
         material_type,
-        pore_threshold,
         cell=cell,
-        source_hints=source_hints,
         pbc=pbc_for_sites,
-        delaunay=delaunay_inputs,
-        atom_indices=atom_indices,
-        normals=normals,
-        clearances=clearances,
-        probe_radius=float(probe_radius) if probe_radius is not None else None,
+        source_hints=batch.source_hints,
+        atom_indices=batch.atom_indices,
+        normals=batch.normals,
+        clearances=batch.clearances,
+        support_positions=batch.support_positions,
     )
-    if cell_has_volume(cell):
-        # Deterministic fractional-xyz order for stable site_index / raw catalog.
+    if cell_has_volume(cell) and sites:
         all_xyz = np.asarray([s.xyz for s in sites], dtype=float).reshape(-1, 3)
         all_frac = _wrap_fractional(_cart_to_frac(all_xyz, cell), pbc_for_sites)
 
@@ -509,83 +282,32 @@ def _enumerate_unified_sites(
 
 def get_hollow_sites_for_adatoms(
     slab: Atoms,
-    top_layer_tolerance: float | None = None,
+    top_layer_tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE,
     *,
     material_type: str,
-    probe_radius: float | None = None,
-    max_site_distance: float | None = None,
-    enrich: bool = True,
-    site_classification_method: str = "auto",
     site_generator: str = "auto",
-    site_equivalence_tolerance: float = _DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
-    auto_widen: bool = True,
-    planar_z_variance_threshold: float | None = None,
+    probe_radius: float = DEFAULT_SITE_PROBE_RADIUS,
+    contact_tolerance: float = DEFAULT_SITE_CONTACT_TOLERANCE,
+    include_voids: bool = True,
+    void_min_clearance: float = DEFAULT_SITE_VOID_MIN_CLEARANCE,
+    void_max_distance: float | None = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
+    site_equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
     side_policy: str = "positive",
-    adaptive_grid_spacing: float | None = None,
-    adaptive_grid_refine_levels: int = 0,
-    adaptive_grid_nms_framework_scale: float | None = None,
     n_jobs: int = DEFAULT_N_JOBS,
 ) -> list[Site]:
-    """Return hollow/pore sites for adatom placement from the clustered catalog.
-
-    Uniqueness uses :func:`_cluster_equivalent_sites` with
-    *site_equivalence_tolerance* (same metric as molecular placement).
-
-    Parameters
-    ----------
-    slab
-        :class:`~ase.Atoms` substrate.
-    top_layer_tolerance
-        Height tolerance for the top layer (auto-derived if None).
-    material_type
-        ``"slab"``, ``"nanoparticle"``, or ``"porous"``. Required so that the
-        PBC semantics always match the caller's intent (same as
-        :func:`get_unified_sites`).
-    probe_radius
-        Voronoi probe radius (auto-derived if None).
-    max_site_distance
-        Maximum site-to-atom distance (auto-derived if None).
-    enrich
-        Whether to enrich Voronoi ridge candidates.
-    site_classification_method
-        Site classification method (``"auto"``, ``"delaunay"``, etc.).
-    site_generator
-        Site generator plugin (``"auto"``, ``"topology"``, ``"voronoi"``,
-        ``"adaptive_grid"``, ``"rolling_probe"``).
-    site_equivalence_tolerance
-        Fingerprint-aware clustering tolerance (Å).
-    auto_widen
-        Retry once with a wider accessibility window if the first pass is empty.
-    planar_z_variance_threshold
-        Max top-layer height variance (Å²) for planar classification.
-    side_policy
-        Face / exposure policy for ``adaptive_grid`` and ``rolling_probe``
-        (default ``positive``).
-    adaptive_grid_spacing
-        Absolute shell increment (Å) for ``adaptive_grid``.
-    adaptive_grid_refine_levels
-        Refine halvings after the coarse shell for ``adaptive_grid``.
-    adaptive_grid_nms_framework_scale
-        Floor on ``merge_radius`` as a fraction of framework median NN.
-    n_jobs
-        Joblib-style parallelism for plugins that use it (Voronoi ridge enrich,
-        adaptive_grid shells, rolling_probe contacts).
-    """
+    """Return hollow/pore sites for adatom placement from the clustered catalog."""
     raw = get_unified_sites(
         slab,
-        probe_radius=probe_radius,
-        max_site_distance=max_site_distance,
-        top_layer_tolerance=top_layer_tolerance,
         material_type=material_type,
-        enrich=enrich,
-        site_classification_method=site_classification_method,
         site_generator=site_generator,
-        auto_widen=auto_widen,
-        planar_z_variance_threshold=planar_z_variance_threshold,
+        probe_radius=probe_radius,
+        contact_tolerance=contact_tolerance,
+        include_voids=include_voids,
+        void_min_clearance=void_min_clearance,
+        void_max_distance=void_max_distance,
+        top_layer_tolerance=top_layer_tolerance,
+        equivalence_tolerance=site_equivalence_tolerance,
         side_policy=side_policy,
-        adaptive_grid_spacing=adaptive_grid_spacing,
-        adaptive_grid_refine_levels=adaptive_grid_refine_levels,
-        adaptive_grid_nms_framework_scale=adaptive_grid_nms_framework_scale,
         n_jobs=n_jobs,
     )
     if not raw:
@@ -604,42 +326,37 @@ def _env_fingerprint(site: Site) -> tuple:
     return tuple(site.env_fingerprint)
 
 
-def _cluster_with_metric(
-    n: int,
-    coords: np.ndarray,
-    fps: list[tuple],
-    *,
-    image_offsets: list[np.ndarray] | None,
-    kdtree_radius: float,
-    pair_filter: Callable[[int, int], bool] | None = None,
-) -> list[int]:
-    """KDTree query_pairs + union-find; one representative index per cluster."""
-    candidates = _pbc_merge_pair_set(coords, kdtree_radius, image_offsets=image_offsets)
-
-    merge_set: set[tuple[int, int]] = set()
-    for key in candidates:
-        a, b = key
-        if fps[a] != fps[b]:
-            continue
-        if pair_filter is not None and not pair_filter(a, b):
-            continue
-        merge_set.add(key)
-
-    components = _union_find_cluster(n, list(merge_set))
-    return sorted(min(comp) for comp in components)
+def _fps_compatible(fp_a: tuple, fp_b: tuple) -> bool:
+    """Match support chemistry and side; tolerate ±1 distance-bin boundary drift."""
+    if fp_a == fp_b:
+        return True
+    if len(fp_a) != 3 or len(fp_b) != 3:
+        return False
+    if fp_a[0] != fp_b[0] or fp_a[2] != fp_b[2]:
+        return False
+    bins_a, bins_b = fp_a[1], fp_b[1]
+    if not isinstance(bins_a, tuple) or not isinstance(bins_b, tuple):
+        return False
+    if len(bins_a) != len(bins_b):
+        return False
+    return all(
+        abs(int(ba) - int(bb)) <= 1 for ba, bb in zip(bins_a, bins_b, strict=True)
+    )
 
 
 def _cluster_equivalent_sites(
     sites: list[Site],
     cell: np.ndarray,
-    tolerance: float = _DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
+    tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
     z_abs_tolerance: float | None = None,
 ) -> list[Site]:
     """Group equivalent sites; return unique representatives.
 
-    Merges only when spatially close (PBC-aware metric) and
-    ``env_fingerprint`` matches. ``site_source`` is ignored so topology,
-    Voronoi, and atop-injected candidates in the same pocket collapse.
+    Uses non-transitive hemisphere-aware greedy clustering across 0D, 2D, and
+    3D materials, merging only when spatially close (PBC-aware MIC),
+    ``env_fingerprint`` is compatible (±1 distance-bin boundary drift), and
+    wall normals do not oppose. Passing an explicit *z_abs_tolerance* on a 2D
+    slab switches to cylindrical ``(d_xy < tolerance, |dz| < z_abs_tolerance)``.
     """
     if not sites:
         return []
@@ -650,96 +367,122 @@ def _cluster_equivalent_sites(
     )
     pbc = np.asarray(material_aware_pbc(mat_type), dtype=bool)
     n_periodic = int(np.count_nonzero(pbc))
-
-    def _get_xyz(s: Site) -> np.ndarray:
-        return np.asarray(s.xyz, dtype=float)
-
-    order = sorted(range(n), key=lambda i: site_sort_key(sites[i]))
-    sorted_sites = [sites[i] for i in order]
-    fps = [_env_fingerprint(s) for s in sorted_sites]
-    coords = np.array([_get_xyz(s) for s in sorted_sites])
-
-    if n_periodic == 0 or not cell_has_volume(cell):
-        reps = _cluster_with_metric(
-            n,
-            coords,
-            fps,
-            image_offsets=None,
-            kdtree_radius=tolerance,
-        )
-        result = [sorted_sites[i] for i in reps]
-        return sorted(result, key=site_sort_key)
-
-    if n_periodic == 3:
-        image_offsets = _periodic_image_offsets(cell, pbc, tolerance)
-        reps = _cluster_with_metric(
-            n,
-            coords,
-            fps,
-            image_offsets=image_offsets,
-            kdtree_radius=tolerance,
-        )
-        result = [sorted_sites[i] for i in reps]
-
-        def _void_priority(s: Site) -> tuple:
-            xyz = _get_xyz(s)
-            nn = float(s.nn_distance) if s.nn_distance is not None else -1.0
-            void_rank = 0 if s.kind == "void" else 1
-            return (void_rank, -nn, float(xyz[0]), float(xyz[1]), float(xyz[2]))
-
-        return sorted(result, key=_void_priority)
-
-    if n_periodic != 2:
+    if n_periodic not in (0, 2, 3):
         raise ValueError(
             f"Unsupported PBC for site clustering: {pbc.tolist()} "
             f"(material_type={mat_type!r}); expected 0, 2, or 3 periodic axes"
         )
 
-    # Two periodic axes: in-plane MIC + height tolerance (slab path).
-    z_tol = (
-        z_abs_tolerance
-        if z_abs_tolerance is not None
-        else _SLAB_Z_ABS_TOLERANCE_DEFAULT_ANGSTROM
+    order = sorted(range(n), key=lambda i: site_sort_key(sites[i]))
+    sorted_sites = [sites[i] for i in order]
+    fps = [_env_fingerprint(s) for s in sorted_sites]
+    coords = np.asarray([s.xyz for s in sorted_sites], dtype=float).reshape(n, 3)
+    normals = np.asarray(
+        [
+            np.zeros(3, dtype=float)
+            if s.kind == "void"
+            else np.asarray(s.normal, dtype=float).reshape(3)
+            for s in sorted_sites
+        ],
+        dtype=float,
     )
-    pinv_ab_T, _ = _slab_plane_projectors(cell)
-    heights = _height_along_slab_normal(coords, cell)
-    r_search = float(np.hypot(tolerance, z_tol))
-    image_offsets = _periodic_image_offsets(cell, pbc, r_search)
-    n_hat = _slab_normal(cell)
-    inv_cell = np.linalg.inv(cell)
 
-    def _slab_pair_filter(a: int, b: int) -> bool:
-        delta_cart = _minimum_image_cartesian_delta(
-            coords[b] - coords[a], cell, pbc, inv_cell=inv_cell
+    def _pair_fp_ok(a: int, b: int) -> bool:
+        return _fps_compatible(fps[a], fps[b])
+
+    eff_pbc = pbc if cell_has_volume(cell) else np.zeros(3, dtype=bool)
+
+    if n_periodic == 2 and cell_has_volume(cell) and z_abs_tolerance is not None:
+        # Explicit cylindrical slab tolerance (non-transitive, normal-aware).
+        z_tol = float(z_abs_tolerance)
+        heights = _height_along_slab_normal(coords, cell)
+        r_search = float(np.hypot(float(tolerance), z_tol))
+        image_offsets = _periodic_image_offsets(cell, pbc, r_search)
+        n_hat = _slab_normal(cell)
+        raw_pairs = _pbc_merge_pair_set(coords, r_search, image_offsets=image_offsets)
+        kept_pairs = [
+            (a, b)
+            for a, b in raw_pairs
+            if _pair_fp_ok(a, b)
+            and abs(float(heights[a]) - float(heights[b])) < z_tol
+            and not _normals_oppose(normals[a], normals[b])
+        ]
+        neighbors: list[list[int]] = [[] for _ in range(n)]
+        if kept_pairs:
+            idx_a = np.fromiter(
+                (a for a, _ in kept_pairs), dtype=int, count=len(kept_pairs)
+            )
+            idx_b = np.fromiter(
+                (b for _, b in kept_pairs), dtype=int, count=len(kept_pairs)
+            )
+            deltas = _minimum_image_cartesian_delta(
+                coords[idx_b] - coords[idx_a], cell, pbc
+            )
+            proj = deltas - (deltas @ n_hat)[:, None] * n_hat
+            dxy_sq = np.einsum("ij,ij->i", proj, proj)
+            tol_sq = float(tolerance) * float(tolerance)
+            for (a, b), d2 in zip(kept_pairs, dxy_sq, strict=True):
+                if float(d2) < tol_sq:
+                    neighbors[a].append(b)
+                    neighbors[b].append(a)
+        suppressed = np.zeros(n, dtype=bool)
+        keep_mask = np.zeros(n, dtype=bool)
+        for i in range(n):
+            if suppressed[i]:
+                continue
+            keep_mask[i] = True
+            for j in neighbors[i]:
+                if j > i:
+                    suppressed[j] = True
+    else:
+        keep_mask = deduplicate_points_hemisphere_aware(
+            coords,
+            float(tolerance),
+            cell=cell,
+            pbc=eff_pbc,
+            normals=normals,
+            pair_compatible=_pair_fp_ok,
         )
-        delta_plane = delta_cart - float(np.dot(delta_cart, n_hat)) * n_hat
-        dxy = float(np.linalg.norm(delta_plane))
-        dz = abs(float(heights[a]) - float(heights[b]))
-        return dxy < tolerance and dz < z_tol
 
-    reps = _cluster_with_metric(
-        n,
-        coords,
-        fps,
-        image_offsets=image_offsets,
-        kdtree_radius=r_search,
-        pair_filter=_slab_pair_filter,
-    )
-    result = [sorted_sites[i] for i in reps]
+    result = [sorted_sites[i] for i in np.flatnonzero(keep_mask)]
 
-    rep_xyz = np.asarray([_get_xyz(s) for s in result], dtype=float).reshape(-1, 3)
+    if n_periodic == 0 or not cell_has_volume(cell):
+        return sorted(result, key=site_sort_key)
+
+    if n_periodic == 3:
+
+        def _void_priority(s: Site) -> tuple:
+            xyz = np.asarray(s.xyz, dtype=float)
+            norm = np.asarray(s.normal, dtype=float).reshape(3)
+            nn = float(s.nn_distance) if s.nn_distance is not None else -1.0
+            void_rank = 0 if s.kind == "void" else 1
+            return (
+                void_rank,
+                -nn,
+                float(xyz[0]),
+                float(xyz[1]),
+                float(xyz[2]),
+                round(float(norm[0]), 6) + 0.0,
+                round(float(norm[1]), 6) + 0.0,
+                round(float(norm[2]), 6) + 0.0,
+            )
+
+        return sorted(result, key=_void_priority)
+
+    pinv_ab_T, _ = _slab_plane_projectors(cell)
+    rep_xyz = np.asarray([s.xyz for s in result], dtype=float).reshape(-1, 3)
     rep_heights = _height_along_slab_normal(rep_xyz, cell)
 
-    def _slab_coord(i: int) -> np.ndarray:
-        xyz = rep_xyz[i]
-        frac2 = xyz @ pinv_ab_T
-        frac2 = frac2 - np.floor(frac2)
-        h = float(rep_heights[i])
-        return np.array([float(frac2[0]), float(frac2[1]), h])
-
     def _slab_key(i: int) -> tuple:
-        c = _slab_coord(i)
-        return (float(c[0]), float(c[1]), float(c[2]), str(result[i].site_type))
+        frac2 = rep_xyz[i] @ pinv_ab_T
+        frac2 = frac2 - np.floor(frac2)
+        frac2 = np.where((frac2 >= 1.0 - 1e-12) | (frac2 < 0.0), 0.0, frac2)
+        return (
+            float(frac2[0]),
+            float(frac2[1]),
+            float(rep_heights[i]),
+            str(result[i].site_type),
+        )
 
     order_by_slab = sorted(range(len(result)), key=_slab_key)
     return [result[i] for i in order_by_slab]
@@ -747,119 +490,64 @@ def _cluster_equivalent_sites(
 
 def get_symmetry_aware_sites(
     slab: Atoms,
-    top_layer_tolerance: float | None = None,
-    symmetry_tolerance: float = _DEFAULT_SYMMETRY_TOLERANCE,
+    top_layer_tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE,
+    symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE,
     *,
     material_type: str,
-    probe_radius: float | None = None,
-    max_site_distance: float | None = None,
-    enrich: bool = True,
-    site_classification_method: str = "auto",
-    raw_sites: list[Site] | None = None,
-    planar_z_variance_threshold: float | None = None,
     site_generator: str = "auto",
+    probe_radius: float = DEFAULT_SITE_PROBE_RADIUS,
+    contact_tolerance: float = DEFAULT_SITE_CONTACT_TOLERANCE,
+    include_voids: bool = True,
+    void_min_clearance: float = DEFAULT_SITE_VOID_MIN_CLEARANCE,
+    void_max_distance: float | None = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
+    equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
+    raw_sites: list[Site] | None = None,
     side_policy: str = "positive",
-    adaptive_grid_spacing: float | None = None,
-    adaptive_grid_refine_levels: int = 0,
-    adaptive_grid_nms_framework_scale: float | None = None,
     n_jobs: int = DEFAULT_N_JOBS,
 ) -> list[Site]:
-    """Return symmetry-reduced adsorption sites using spglib.
-
-    Production sampling passes the **clustered** catalog via *raw_sites*
-    (see :func:`~metalsurfer.placement.site_context.resolve_site_context_for_sampling`).
-    Orbits are blocked by classified ``site_type`` only; ``site_source`` does
-    not participate.
-
-    Parameters
-    ----------
-    slab
-        :class:`~ase.Atoms` substrate.
-    top_layer_tolerance
-        Height tolerance for the top layer (auto-derived if None).
-    symmetry_tolerance
-        Spatial tolerance for symmetry analysis.
-    material_type
-        ``"slab"``, ``"nanoparticle"``, or ``"porous"``. Required so that the
-        symmetry mode and PBC semantics always match the caller's intent (same
-        as :func:`get_unified_sites`): ``cluster`` for nanoparticles,
-        ``periodic`` for slabs/porous (ignores ``slab.get_pbc()``).
-    probe_radius
-        Voronoi probe radius (auto-derived if None).
-    max_site_distance
-        Maximum site-to-atom distance (auto-derived if None).
-    enrich
-        Whether to enrich Voronoi ridge candidates.
-    site_classification_method
-        Site classification method (``"auto"``, ``"delaunay"``, etc.).
-    raw_sites
-        Optional pre-computed site list (typically the clustered catalog).
-        When omitted, sites are enumerated via :func:`get_unified_sites`.
-    planar_z_variance_threshold
-        Max top-layer height variance (Å²) for planar classification.
-        ``None`` uses the library default.
-    site_generator
-        Site generator plugin (``"auto"``, ``"topology"``, ``"voronoi"``,
-        ``"adaptive_grid"``, ``"rolling_probe"``).
-    side_policy
-        Face / exposure policy for ``adaptive_grid`` and ``rolling_probe``
-        (default ``positive``).
-    adaptive_grid_spacing
-        Absolute shell increment (Å) for ``adaptive_grid``.
-    adaptive_grid_refine_levels
-        Refine halvings after the coarse shell for ``adaptive_grid``.
-    adaptive_grid_nms_framework_scale
-        Floor on ``merge_radius`` as a fraction of framework median NN.
-    n_jobs
-        Joblib-style parallelism for plugins that use it.
-    """
+    """Return symmetry-reduced adsorption sites using spglib."""
     validate_material_type(material_type)
+    _require_side_policy(side_policy)
 
-    if top_layer_tolerance is None:
-        top_layer_tolerance = _derive_top_layer_tolerance(
-            slab.get_chemical_symbols(),
-        )
-    z_var_threshold = (
-        float(planar_z_variance_threshold)
-        if planar_z_variance_threshold is not None
-        else _DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD
-    )
+    if len(slab) == 0 or (raw_sites is not None and not raw_sites):
+        return []
 
     if raw_sites is not None:
         site_list = raw_sites
     else:
-        site_list = get_unified_sites(
+        raw = get_unified_sites(
             slab,
-            probe_radius=probe_radius,
-            max_site_distance=max_site_distance,
-            top_layer_tolerance=top_layer_tolerance,
             material_type=material_type,
-            enrich=enrich,
-            site_classification_method=site_classification_method,
-            planar_z_variance_threshold=z_var_threshold,
             site_generator=site_generator,
+            probe_radius=probe_radius,
+            contact_tolerance=contact_tolerance,
+            include_voids=include_voids,
+            void_min_clearance=void_min_clearance,
+            void_max_distance=void_max_distance,
+            top_layer_tolerance=top_layer_tolerance,
+            equivalence_tolerance=equivalence_tolerance,
             side_policy=side_policy,
-            adaptive_grid_spacing=adaptive_grid_spacing,
-            adaptive_grid_refine_levels=adaptive_grid_refine_levels,
-            adaptive_grid_nms_framework_scale=adaptive_grid_nms_framework_scale,
             n_jobs=n_jobs,
+        )
+        site_list = (
+            _cluster_equivalent_sites(
+                raw,
+                np.asarray(slab.get_cell(), dtype=float),
+                tolerance=equivalence_tolerance,
+            )
+            if raw
+            else []
         )
     if not site_list:
         return []
 
     sym_mode = symmetry_mode_for_material(material_type)
-    planar_for_symmetry = False
-    if material_type == "slab":
-        positions = slab.get_positions()
-        cell = np.asarray(slab.get_cell(), dtype=float)
-        top_mask = top_layer_mask_by_normal(positions, cell, float(top_layer_tolerance))
-        planar_for_symmetry = _top_layer_is_planar_from_arrays(
-            positions,
-            cell,
-            float(top_layer_tolerance),
-            z_var_threshold,
-            top_mask=top_mask,
-        )
+    # Slabs auto-detect planarity from actual site heights inside SymmetryAnalyzer.
+    planar_for_symmetry: bool | None = (
+        None
+        if material_type == "slab" and side_policy in ("positive", "negative")
+        else False
+    )
 
     symmetry_analyzer = SymmetryAnalyzer(
         slab,
@@ -870,68 +558,3 @@ def get_symmetry_aware_sites(
         site_list,
         planar=planar_for_symmetry,
     )
-
-
-def _get_site_surface_radii(
-    slab: Atoms,
-    site: Site | None = None,
-    *,
-    top_indices: np.ndarray | list[int] | tuple[int, ...] | None = None,
-) -> float:
-    """Mean covalent radius of framework atoms nearest to the placement site."""
-    positions = slab.get_positions()
-    symbols = slab.get_chemical_symbols()
-    cell = np.asarray(slab.get_cell(), dtype=float)
-
-    indices: tuple[int, ...] | None = None
-    if site is not None and site.slab_indices:
-        indices = tuple(int(i) for i in site.slab_indices)
-
-    if indices is None:
-        if top_indices is not None:
-            indices = tuple(int(i) for i in top_indices)
-        else:
-            top_depth = _derive_top_layer_tolerance(symbols)
-            top_mask = top_layer_mask_by_normal(positions, cell, float(top_depth))
-            indices = tuple(int(i) for i in np.nonzero(top_mask)[0])
-
-    site_symbols = [symbols[int(i)] for i in indices]
-    return _mean_covalent_radius(
-        site_symbols, fallback=_SURFACE_COVALENT_RADIUS_FALLBACK
-    )
-
-
-def _compute_site_z_base(
-    config,
-    slab: Atoms,
-    site: Site | None,
-    mol_symbols: list[str],
-    r_surface: float | None = None,
-) -> tuple[float, float]:
-    """Compute z-offset range for placement above *site*.
-
-    When ``placement_z_scale_by_covalent_radius`` is True (default), each bound
-    is ``placement_z_range[i] * (r_mol + r_surface)``. Otherwise the config
-    tuple is returned as literal Å offsets.
-
-    *r_surface* may be supplied to avoid recomputing the surface radius (e.g.
-    when the caller already fetched it once per pose via
-    :func:`_get_site_surface_radii`).
-    """
-    z_lo, z_hi = config.placement_z_range
-
-    if not config.placement_z_scale_by_covalent_radius:
-        return z_lo, z_hi
-
-    if r_surface is None:
-        r_surface = _get_site_surface_radii(slab, site)
-    r_mol = _mean_covalent_radius(
-        mol_symbols, fallback=_ADSORBATE_COVALENT_RADIUS_FALLBACK
-    )
-    r_sum = r_mol + r_surface
-
-    z_lo = float(z_lo) * r_sum
-    z_hi = float(z_hi) * r_sum
-    if z_hi < z_lo + _PARALLEL_Z_MIN_HI_MARGIN:
-        z_hi = z_lo + _PARALLEL_Z_MIN_HI_MARGIN
-    return z_lo, z_hi

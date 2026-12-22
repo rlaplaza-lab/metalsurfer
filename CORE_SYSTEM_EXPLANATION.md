@@ -75,7 +75,9 @@ flowchart LR
 Step by step, for a single molecule:
 
 1. **Prepare the substrate.** The material — a slab, a nanoparticle, or a porous
-   framework — is cleaned up and, optionally, lightly relaxed. Site *finding*
+   framework — is cleaned up and, by default, equilibrated via TorchSim
+   `ts.optimize()` (including single-batch multi-variant relaxation when
+   `deposit_adatoms` is used). Site *finding*
    always looks at the bare substrate atoms (where the surface geometry lives).
    Once molecules are already on the surface, *sampling* still uses that same
    site list: every remaining equivalent copy of a site is considered, and
@@ -98,8 +100,9 @@ Step by step, for a single molecule:
    *placement* is therefore one concrete candidate structure: a specific
    conformer, at a specific site, in a specific orientation, at a specific
    height. (See §4.)
-6. **Relax.** All candidates are relaxed together in one batch using a
-   machine-learned potential (UMA via TorchSim by default: model
+6. **Relax.** All candidates are relaxed together in one batch via TorchSim
+   0.7+'s native `ts.optimize()` (`InFlightAutoBatcher`) using a
+   machine-learned potential (UMA via FairChem by default: model
    `uma-s-1p2`, task head `oc25`, dispersion off — configurable on
    `AdsorptionConfig` as `model_name` / `task_name` / `dispersion`).
    Opt-in checkpoints are `uma-s-1p2p1` (same heads), `uma-s-1p2p1-ft-d4rev`
@@ -145,9 +148,10 @@ the code keeps deliberately separate:
 3. **Prep freeze vs adsorption freeze**
    During surface preparation the bare substrate may be allowed to equilibrate
    (`slab_relaxation_mode`). During adsorbate relaxation, the substrate atoms
-   that are frozen come from ASE `FixAtoms` attached back at prep time. In
-   saturation the original substrate length is preserved so newly added
-   adsorbate atoms are free to move.
+   that are frozen come from ASE `FixAtoms` attached back at prep time and are
+   preserved on relaxed `Atoms` and saturation outputs (`final_slab_atoms` and
+   VASP `POSCAR`). In saturation the original substrate length is preserved so
+   newly added adsorbate atoms are free to move.
 
 ## 3. System types: how sites are found
 
@@ -174,145 +178,91 @@ away from the material) and a *site type*. The site types are:
 - `hollow` — above a gap surrounded by three or four surface atoms;
 - `pore` — inside the open void of a framework, far from any wall (only porous).
 
-Sites are labelled by looking at the distances from the candidate point to the
-nearest surface atoms: if the nearest atom is far closer than the second, it is
-atop; if the nearest two are about equally close, it is a bridge; if the nearest
-three or four are equal, it is a hollow; if the nearest atom is unusually far,
-it is a pore.
+Sites are labelled exactly from their geometric support cardinality:
+0 supports is a free-volume `pore` (`kind="void"`), 1 support is `atop`,
+2 supports is `bridge`, and 3 or more supports is `hollow` (with `hollow_order`
+recording 3-fold, 4-fold, etc.).
 
 Which *points* are proposed is controlled by `site_generator` (default
-`auto`): slabs and nanoparticles use the **topology** plugin; porous
-frameworks use **Voronoi**. Explicit `topology` / `voronoi` override that
-mapping when the pair is compatible with `material_type`. Opt-in
-`adaptive_grid` lays a Cartesian grid around every atom (spacing in Å via
-`adaptive_grid_spacing`); opt-in `rolling_probe` places Connolly / SAS
-contacts tangent to one, two, or three framework spheres (atop / bridge /
-hollow, including MOF pore walls). Both use the validated atoms PBC mask
-(2D face filter via `side_policy` on slabs; no face drop on 3D systems) and
-follow the same classify → cluster → symmetry path. Neither is chosen by
-`auto`. On slabs, every site path explores the face with more vacuum along
-`a×b` by default (`side_policy="positive"`); `"negative"` is the opposite
-face and `"all"` keeps both.
+`auto`):
+
+- **`rolling_probe`** (used by `auto` on slabs, nanoparticles, and porous
+  walls) rolls a probe sphere of radius `site_probe_radius` (default `1.0` Å)
+  outside each framework atom's covalent radius (`R_i = r_i + site_probe_radius`),
+  finding exact clash-free contacts tangent to 1 (atop), 2 (bridge), or 3+
+  (hollow) spheres. Support-shell completion within `site_contact_tolerance`
+  (default `0.12` Å) automatically merges 4-fold hollows and suppresses
+  diagonal pseudo-bridges; a non-support sightline check filters occluded bonds;
+  and a unified outward ray check drops buried pockets.
+- **`voronoi`** (composed into `auto` on porous frameworks when
+  `site_include_voids=True`) computes 3D periodic Voronoi free-volume pore
+  centres with per-element radius-subtracted clearance
+  `>= site_void_min_clearance` (default `1.5` Å), capped at
+  `binding_distance_threshold` so detached mesopore centres do not fail
+  desorption checks, and subdividing long channel ridges automatically.
+- **`topology`** (optional fast path for `slab` and `nanoparticle`) builds 2D
+  Delaunay motifs on the slab top layer (`top_layer_tolerance`) or convex-hull
+  + covalent-bond motifs on nanoparticles.
+
+On slabs, every site path explores the face with more vacuum along `a×b` by
+default (`side_policy="positive"`); `"negative"` is the opposite face, `"all"`
+keeps both, and `"external"` disables the face filter on `rolling_probe`.
 
 ### 3.1 Slab
 
-A slab top layer is the vacuum-richer atomic face along `a×b`. Because that
-layer is *coplanar*, a 3D Voronoi diagram would collapse to a flat plane, so
-the default topology plugin never attempts one there. Instead it reads the
-exposed layer — including its ±1 periodic images along the two surface
-directions —
-and explicitly constructs:
-
-- **atop** candidates, one above each top-layer atom (lifted by a fraction of
-  the median surface spacing for accessibility gating, then projected back to
-  the support plane for the catalog);
-- **bridge** candidates, at the midpoint of every top-layer edge (so cross-cell
-  edges are not missed);
-- **hollow** candidates, at the centroid of every top-layer triangle.
-
-Plugin lift / clearance snap is probe-only: after classify, wall-near
-``Site.xyz`` is the support-plane anchor; pore / free-volume vertices stay at
-the void centre. Support-plane anchors/heights and dissociative fragment pairs
-use the same Cartesian MIC as normals and env distances. Normals keep the
-pre-projection outward direction. `clearance` / `nn_distance` retain
-accessibility probe metadata.
-
-After the topology candidates are built, an *accessibility window* still
-gates them: a candidate is kept only if its distance to the nearest framework
-atom sits between `voronoi_probe_radius` and `voronoi_max_site_distance`. These
-two knobs are scaled by the surface's covalent radii unless overridden, and
-they remain active on slabs — they simply drive the topology accessibility
-window rather than a Voronoi pass. (Ridge *enrichment*,
-`voronoi_site_enrichment`, spaces samples along the Cartesian minimum-image
-edge. It does nothing on a planar slab or on nanoparticles; that knob only
-matters for porous frameworks and rough/non-planar slabs that run Voronoi.)
-
-Two extra slab behaviours:
-
-- A **height mask** keeps only candidates at or above the surface layer, so a
-  site that ended up behind a step edge is dropped.
-- When `site_classification_method` is `auto` (the default) or `delaunay`, the
-  code triangulates the top layer and re-classifies each candidate as atop /
-  bridge / hollow against that mesh. This makes cross-periodic-boundary
-  bridges and hollows classifiable that a plain distance ratio would mislabel.
-  `distance_ratio` uses the raw nearest-neighbour distance rules instead.
-
-If the topology generator produced no atop site, a small **atop-injection**
-safety net lifts a candidate above each top-layer atom along the surface normal
-and keeps those gated by the same window. (Slabs that already have topology atop
-skip this, since it would be redundant.)
+Default `auto` (`rolling_probe`) handles flat close-packed and open facets
+(`(111)`, `(100)`, `(110)`), stepped/defected slabs, alloys, and corrugated
+oxides with the same geometric contact engine. Wall-near `Site.xyz` is stored
+as the unlifted support-plane anchor; `clearance` and `nn_distance` retain
+accessibility metadata. The optional `topology` plugin constructs atop, bridge,
+and 3-/4-fold hollow motifs directly from a 2D Delaunay triangulation of the
+`top_layer_tolerance` band.
 
 ### 3.2 Nanoparticle
 
-A nanoparticle is a finite cluster with no periodicity. Sites come from the
-**convex hull plus nearest-neighbour edges** (the slab analogue for a closed
-surface): atoms on the hull skin become atops, nearest-neighbour edges become
-bridges, and chordless 3-/4-cycles become hollows. Candidates are lifted along
-**hull-facet normals**, so the same path works for highly symmetric and
-lopsided convex clusters. Voronoi is skipped — its voids are not adsorption
-sites on a metal nanoparticle.
-
-If the hull cannot be built (or topology yields no atop), a single
-**atop-injection** pass lifts candidates above hull-skin atoms along the same
-facet normals and gates them with the accessibility window.
+A nanoparticle is a finite cluster with no periodicity. Default `auto`
+(`rolling_probe`) finds exterior 1/2/3/4+-atom contacts across convex polyhedra,
+cuboctahedral `(100)` facets, vacancy dents, and both sides of 2D flakes. The
+optional `topology` plugin uses the convex hull plus covalent nearest-neighbour
+edges.
 
 ### 3.3 Porous
 
-A porous framework (a MOF/COF) is fully 3D periodic, so its Voronoi vertices
-fill the void space. Vertices are the primary source plus optional ridge
-enrichment. Pores versus walls are distinguished by the
-nearest-atom distance: a vertex whose nearest framework atom is farther than a
-covalent-radius-based threshold is a `pore` (free volume); a closer one is a
-`hollow`. Open pores — those with a *larger* nearest-atom distance — are
-preferred, because they are less likely to clash with the walls.
-
-Porous frameworks do **not** use atop injection (covalent radii do not define a
-unique "up" inside a confined void). Free-volume ``pore`` sites skip the
-contact-solved height in §4; wall-near porous sites use the same pairwise
-solver as slabs and nanoparticles.
+A porous framework (zeolite/MOF/COF) is fully 3D periodic. Default `auto`
+composes `rolling_probe` (every internal pore wall) with `voronoi` (3D periodic
+free-volume `pore` centres when `site_include_voids=True`). Free-volume `pore`
+sites skip the wall contact solve in §4; wall-near porous sites use the same
+pairwise solver as slabs and nanoparticles.
 
 ### 3.4 Shared behaviour across all three types
 
-Regardless of material type, three things happen to the raw candidate set:
+Regardless of material type, two catalog steps run on the classified sites:
 
 - **Clustering** merges near-duplicate points into one representative within
-  `site_equivalence_tolerance`. Sites merge only when they are spatially close
-  *and* share the same `env_fingerprint`: sorted support-atom symbols, binned
-  distances to those support atoms, and a side label (which face of a slab).
-  Classified `site_type` (atop / bridge / hollow / …) is **not** part of that
-  fingerprint. Which plugin proposed the point (`site_source`) is also ignored,
-  so two generators that land in the same pocket collapse to one representative.
-  Separation is the Cartesian minimum image; slabs also require matching
-  height along the surface normal. Dissociative pairs and adatom hollow
-  placement use this full clustered list (hollow/pore subset) so they see every
-  translational copy.
+  `site_equivalence_tolerance`. Sites merge only when they are spatially close,
+  have non-opposing normals, *and* share the same `env_fingerprint`: sorted
+  support-atom symbols, binned distances to those support atoms, and a side
+  label (which face of a slab). Classified `site_type` and `site_source` are
+  **not** part of that fingerprint. Separation is the Cartesian minimum image;
+  slabs also require matching height along the surface normal. Dissociative
+  pairs and adatom hollow placement use this full clustered list (hollow/pore
+  subset) so they see every translational copy.
 - **Symmetry reduction** uses spglib to keep one representative of each
   crystallographically equivalent site, cutting wasted work on a clean bare
   substrate. It runs after clustering. A match is the Cartesian minimum image
   under the material periodicity; cluster mode does not fold those deltas, and
   each representative stores the orbit members' xyz. Sites of different classified
   `site_type` are not collapsed into each other. Adsorbates alone do not count
-  as “broken symmetry”: saturation strips the adsorbate suffix before that
+  as "broken symmetry": saturation strips the adsorbate suffix before that
   check. Once anything is adsorbed, or when more than one molecule will be
   placed in the same step (`saturation_molecules_per_step` > 1), sampling uses
   the full clustered list again and drops occupied spots. Substrate
   reconstruction, strong ionic motion, or a failed symmetry analysis also skip
-  the reduction. Multi-molecule `adaptive_grid` saturation shares one catalog;
-  other generators reuse the per-geometry cache. Bayesian transfer uses
-  geometry features, not site indices.
-- **One-shot auto-widen.** If the very first accessibility window finds no sites
-  at all, the code retries once with a wider window (tighter probe radius and a
-  larger max distance, scaled by the covalent-radius-derived defaults) before
-  giving up. This is `voronoi_auto_widen`.
+  the reduction. Multi-molecule steps reuse the per-geometry cache. Bayesian
+  transfer uses geometry features, not site indices.
 
-Before those catalog steps, plugins may merge candidate *vertices* with a fixed
-0.1 Å spatial tolerance (and, when Voronoi enrichment is appended to topology,
-existing topology points stay frozen). That is generation-time housekeeping;
-afterward uniqueness is always `site_equivalence_tolerance` (plus optional
-`symmetry_tolerance` when symmetry reduction runs for molecular sampling).
-
-Site detection results are cached per substrate geometry and relevant site /
-Voronoi settings, so repeating the same material does not recompute them.
+Site detection results are cached per substrate geometry and relevant site
+settings, so repeating the same material does not recompute them.
 
 ## 4. How a placement is built from a site
 
@@ -341,11 +291,15 @@ Two orientation families result:
   nitrogen, sulfur, or halogen) points toward the surface.
 
 For flat aromatics the *fraction* of placements done parallel versus binder-down
-is controlled by `flat_aromatic_parallel_fraction`. When
-`adaptive_parallel_fraction` is on (the default), that fraction is estimated
-from the molecule: a ring with no binders leans heavily parallel (≈0.8), a ring
-with a single binder leans binder-down (≈0.3), and rings with several binders
-scale between those based on how many binders sit on the ring.
+is controlled by `flat_aromatic_parallel_fraction` (default `None`). When left
+at `None` and `adaptive_parallel_fraction` is on (the default), that fraction
+is estimated from the molecule: a ring with no binders leans heavily parallel
+(≈0.8), a ring with a single binder leans binder-down (≈0.3), and rings with
+several binders scale between those based on how many binders sit on the ring.
+Setting `flat_aromatic_parallel_fraction` to an explicit float overrides the
+adaptive estimate directly. Monoatomic adsorbates collapse to a single
+orientation per `(site, z)` to avoid duplicates, and asymmetric linear
+molecules (such as `CO` or `NO`) sample both poles by default.
 
 ### 4.2 Height / z-offset
 
@@ -355,11 +309,12 @@ without contact-solve).
 
 1. Fix the lateral seed at the catalog ``Site.xyz`` (support-plane anchor) and
    the oriented molecule frame.
-2. Solve the smallest COM height along the site normal such that **every**
-   nearby adsorbate–substrate atom pair meets the same clearance gate used by
-   validation (``max(min_initial_distance, covalent_sum * min_contact_ratio)``,
-   plus the VDW-sum floor when `reject_vdw_overlaps` is on). A 1e-6 Å pad
-   keeps rigid poses off the ``dists < allowed`` edge under MIC wrap noise.
+2. Solve the lowest cleared COM height interval along the site normal such that
+   **every** nearby adsorbate–substrate atom pair meets the same clearance gate
+   used by validation (`max(min_initial_distance, covalent_sum * min_contact_ratio)`,
+   plus the VDW-sum floor when `reject_vdw_overlaps` is on), while remaining
+   below any opposite pore wall in 3D periodic frameworks. A 1e-6 Å pad keeps
+   rigid poses off the `dists < allowed` edge under MIC wrap noise.
 3. On walls and dissociative poses, ``z_fraction`` 0.5, 0.7, and 0.9 are the
    covalent contact, the halfway height, and the van der Waals standoff (at
    least 0.8 Å above the contact). Values below 0.5 repeat the contact. Void
@@ -485,9 +440,9 @@ get close to `num_placements` valid structures:
 
 Three ways to grow the coverage, set on `AdsorptionConfig`:
 
-- **Sequential (default).** One molecule at a time; each step screens that
-  molecule's pool and folds its best binder into the slab. Molecules are
-  processed in input order, each on the slab left by the previous one.
+- **Sequential (default).** One molecule at a time; each molecule is
+  saturated independently starting from the clean initial slab, folding its
+  own best binder into the slab across its steps.
 - **Competitive multi-molecule** (`multi_molecule_saturation=True`, two or
   more molecules). All molecules compete at every step: the placement budget
   is split across them in proportion to how many placements each can still

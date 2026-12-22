@@ -31,8 +31,9 @@ RadiusKind = Literal["covalent", "vdw"]
 _PERIOD_HI: tuple[int, ...] = (2, 10, 18, 36, 54, 86, 118)
 
 __all__ = [
-    "clear_of_cutoff",
+    "max_pair_gate",
     "mixed_covalent_thresholds",
+    "mixed_covalent_vdw_thresholds",
     "pair_thresholds",
     "radius_for_symbol",
     "substrate_floor_thresholds",
@@ -140,6 +141,7 @@ def radius_for_symbol(symbol: str, kind: RadiusKind) -> float:
 
 def tabulated_radii(symbols: Sequence[str], *, kind: RadiusKind) -> np.ndarray:
     """Per-symbol radii (Å). Unknown symbols raise; table holes are filled."""
+    label, _table = _labeled_table(kind)
     seq = list(symbols)
     out = np.empty(len(seq), dtype=float)
     missing: list[str] = []
@@ -150,7 +152,6 @@ def tabulated_radii(symbols: Sequence[str], *, kind: RadiusKind) -> np.ndarray:
             continue
         out[i] = radius_for_symbol(str(sym), kind)
     if missing:
-        label, _table = _labeled_table(kind)
         uniq = ", ".join(sorted(set(missing)))
         raise ValueError(f"no positive {label} radius for symbol(s): {uniq}")
     return out
@@ -203,11 +204,6 @@ def within_cutoff(dists: np.ndarray, thresholds: np.ndarray) -> np.ndarray:
     return np.asarray(dists, dtype=float) <= np.asarray(thresholds, dtype=float)
 
 
-def clear_of_cutoff(dists: np.ndarray, thresholds: np.ndarray) -> np.ndarray:
-    """Return true where ``d > threshold``."""
-    return np.asarray(dists, dtype=float) > np.asarray(thresholds, dtype=float)
-
-
 def substrate_floor_thresholds(
     moving_radii: np.ndarray,
     fixed_radii: np.ndarray,
@@ -248,3 +244,73 @@ def mixed_covalent_thresholds(
             absolute_floor=absolute_floor,
         )
     return thresholds
+
+
+def mixed_covalent_vdw_thresholds(
+    moving_cov_radii: np.ndarray,
+    fixed_cov_radii: np.ndarray,
+    *,
+    n_substrate: int,
+    substrate_scale: float,
+    adsorbate_scale: float,
+    absolute_floor: float,
+    enforce_vdw: bool = False,
+    moving_vdw_radii: np.ndarray | None = None,
+    fixed_sub_vdw_radii: np.ndarray | None = None,
+    vdw_scale: float = 1.0,
+) -> np.ndarray:
+    """Mixed covalent cutoffs with optional van der Waals floor on substrate columns."""
+    n_sub = int(n_substrate)
+    thresholds = mixed_covalent_thresholds(
+        moving_cov_radii,
+        fixed_cov_radii,
+        n_substrate=n_sub,
+        substrate_scale=substrate_scale,
+        adsorbate_scale=adsorbate_scale,
+        absolute_floor=absolute_floor,
+    )
+    if enforce_vdw and n_sub > 0:
+        if moving_vdw_radii is None or fixed_sub_vdw_radii is None:
+            raise ValueError(
+                "moving_vdw_radii and fixed_sub_vdw_radii are required "
+                "when van der Waals checks are enabled"
+            )
+        vdw_thresh = pair_thresholds(
+            moving_vdw_radii,
+            fixed_sub_vdw_radii,
+            float(vdw_scale),
+        )
+        thresholds[:, :n_sub] = np.maximum(thresholds[:, :n_sub], vdw_thresh)
+    return thresholds
+
+
+def max_pair_gate(
+    moving_symbols: Sequence[str],
+    fixed_symbols: Sequence[str],
+    *,
+    min_distance: float,
+    min_contact_ratio: float,
+    connectivity_multiplier: float,
+    n_substrate: int | None = None,
+    include_vdw: bool = False,
+    vdw_overlap_scale: float = 1.0,
+) -> float:
+    """Upper bound (Å) on any pair clearance gate between *moving* and *fixed*."""
+    if not moving_symbols or not fixed_symbols:
+        return float(min_distance)
+    mov_cov = tabulated_radii(moving_symbols, kind="covalent")
+    fix_cov = tabulated_radii(fixed_symbols, kind="covalent")
+    max_mov_cov = float(np.max(mov_cov))
+    n_sub = len(fixed_symbols) if n_substrate is None else int(n_substrate)
+    gate = float(min_distance)
+    if n_sub > 0:
+        max_sub_cov = float(np.max(fix_cov[:n_sub]))
+        gate = max(gate, float(min_contact_ratio) * (max_mov_cov + max_sub_cov))
+    if n_sub < len(fixed_symbols):
+        max_ads_cov = float(np.max(fix_cov[n_sub:]))
+        gate = max(gate, float(connectivity_multiplier) * (max_mov_cov + max_ads_cov))
+    if include_vdw and n_sub > 0:
+        max_mov_vdw = float(np.max(tabulated_radii(moving_symbols, kind="vdw")))
+        max_sub_vdw = float(np.max(tabulated_radii(fixed_symbols[:n_sub], kind="vdw")))
+        gate = max(gate, float(vdw_overlap_scale) * (max_mov_vdw + max_sub_vdw))
+    return float(gate)

@@ -17,6 +17,7 @@ from kaggle_log_common import parse_kaggle_log, redact_text
 # (a rejected push still exits 0 and leaves that status in place).
 _ACTIVE_STATUS_MARKERS = ("queued", "running", "pending")
 _STALE_COMPLETE_SECONDS = 300
+_MAX_CONSECUTIVE_POLL_FAILURES = 10
 
 
 def run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -121,12 +122,30 @@ def download_kernel_log(slug: str, output_dir: Path) -> Path | None:
     return log_files[0] if log_files else None
 
 
-def wait_for_kernel(slug: str, *, fetch_seconds: int) -> str:
+def wait_for_kernel(
+    slug: str,
+    *,
+    fetch_seconds: int,
+    max_poll_failures: int = _MAX_CONSECUTIVE_POLL_FAILURES,
+) -> str:
     saw_active = False
     stale_elapsed = 0
+    poll_failures = 0
     while True:
         completed = run_cmd(["kaggle", "kernels", "status", slug], check=False)
         status = (completed.stdout or completed.stderr or "").strip()
+        if completed.returncode != 0:
+            poll_failures += 1
+            print(
+                f"Transient status poll failure ({poll_failures}/{max_poll_failures}, "
+                f"rc={completed.returncode}): {status}",
+                file=sys.stderr,
+            )
+            if poll_failures >= max_poll_failures:
+                return "error"
+            time.sleep(fetch_seconds)
+            continue
+        poll_failures = 0
         print(status)
         decision, saw_active, stale_elapsed = advance_kernel_wait(
             status,

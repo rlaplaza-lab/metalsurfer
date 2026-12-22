@@ -6,42 +6,52 @@ this batch step, not here. Decomposition can check connectivity
 (at multiple radii), formula, bond-pair counts, and coordination vs reference SMILES.
 
 :func:`adsorbate_connected_components` splits the adsorbate region into bonded
-fragments; saturation uses it for topology checks before best-slab selection
-when ``saturation_discard_topology_rearrangements`` is enabled.
+fragments, and :func:`count_adsorbate_connected_components` counts them without
+allocating fragment ``Atoms`` slices; saturation uses them for topology checks
+before best-slab selection when ``saturation_discard_topology_rearrangements``
+is enabled.
 :func:`interadsorbate_clearance` is the adsorbate–adsorbate clash /
 BO occupancy-sigma decision (placement, n-tuplet packing, clash recovery).
 :func:`check_decomposition` is used by :func:`filter_results`.
 """
 
 import logging
+import math
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import numpy as np
 from ase import Atoms
 from ase.data import atomic_numbers
-from ase.geometry import find_mic
 from scipy.optimize import linear_sum_assignment
 from scipy.sparse.csgraph import connected_components
 
+from ._geom_pbc import mic_unwrapped_positions, minimum_image_cartesian_delta
 from ._logging import warn_once
 from ._messages import SKIP_TOPOLOGY_CHECK_WARNING, warn_skip_desorption_check
-from ._numeric_defaults import BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM
-from ._rdkit import Chem, require_rdkit_chem
-from ._utils import cell_has_volume
+from ._numeric_defaults import (
+    BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
+    DEFAULT_CONNECTIVITY_MULTIPLIER,
+)
+from ._rdkit import (
+    Chem,
+    parse_smiles_preserving_mapped_hs,
+    require_rdkit_chem,
+)
+from ._utils import cell_has_volume, deduplicate_sorted_by_energy_window
 from .config import AdsorptionConfig
 from .exceptions import GeometryValidationError
 from .models import ScreeningResult
 from .placement._constants import _OCCUPANCY_SIGMA_SHELL_SCALE
 from .placement._material import material_aware_pbc
-from .placement.clash import atom_radii_for_symbols
 from .placement.cutoffs import pair_thresholds, tabulated_radii
 from .placement.geometry import (
     _mol_slab_pairwise_distances,
     calculate_min_distance,
 )
-from .placement.occupancy import lateral_contact_shell as lateral_contact_shell
+from .placement.occupancy import lateral_contact_shell
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +89,15 @@ def _mic_pairwise_distances(
         return np.zeros((n, n))
     cell = np.asarray(atoms.get_cell(), dtype=float)
     pbc = _pbc_for_cell(material_type, cell)
-    # Shared placement primitive (same MIC math as every other distance gate).
-    return _mol_slab_pairwise_distances(coords, coords, cell, pbc)
+    iu, ju = np.triu_indices(n, k=1)
+    deltas = coords[ju] - coords[iu]
+    if any(pbc):
+        deltas = minimum_image_cartesian_delta(deltas, cell, pbc)
+    pair_dists = np.linalg.norm(deltas, axis=1)
+    dist_matrix = np.zeros((n, n), dtype=float)
+    dist_matrix[iu, ju] = pair_dists
+    dist_matrix[ju, iu] = pair_dists
+    return dist_matrix
 
 
 def _covalent_threshold_matrix(syms: np.ndarray, multiplier: float) -> np.ndarray:
@@ -89,36 +106,27 @@ def _covalent_threshold_matrix(syms: np.ndarray, multiplier: float) -> np.ndarra
     return pair_thresholds(radii, radii, multiplier)
 
 
-def _lateral_covalent_radii(symbols: Sequence[str]) -> np.ndarray:
-    """Per-atom covalent radii for adsorbate–adsorbate lateral clearance.
-
-    Delegates to :func:`placement.clash.atom_radii_for_symbols` (same table as
-    clash descent). Unknown symbols raise.
-    """
-    return atom_radii_for_symbols(symbols, use_vdw=False)
-
-
 def _nonsurface_distance_and_threshold(
     atoms: Atoms,
     surface_symbols: list[str] | None,
     multiplier: float,
     *,
     material_type: str,
+    prefix_atoms: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Mask out surface atoms and return (syms, dist_matrix, threshold).
-
-    Shared preamble for the bond-count and coordination-fingerprint filters: the
-    non-surface symbol mask, the MIC-aware pairwise distances, and the covalent
-    threshold matrix are computed identically in both.
-    """
-    syms = np.array(atoms.get_chemical_symbols())
-    mask = (
-        ~np.isin(syms, surface_symbols)
-        if surface_symbols is not None
-        else np.ones(len(syms), dtype=bool)
-    )
-    coords = atoms.get_positions()[mask]
-    syms = syms[mask]
+    """Slice or mask out surface atoms and return ``(syms, dist_matrix, threshold)``."""
+    if prefix_atoms is not None:
+        coords = np.asarray(atoms.get_positions()[prefix_atoms:], dtype=float)
+        syms = np.asarray(atoms.get_chemical_symbols()[prefix_atoms:])
+    else:
+        syms = np.array(atoms.get_chemical_symbols())
+        mask = (
+            ~np.isin(syms, surface_symbols)
+            if surface_symbols is not None
+            else np.ones(len(syms), dtype=bool)
+        )
+        coords = atoms.get_positions()[mask]
+        syms = syms[mask]
     dist_matrix = _mic_pairwise_distances(coords, atoms, material_type=material_type)
     threshold = _covalent_threshold_matrix(syms, multiplier)
     return syms, dist_matrix, threshold
@@ -132,20 +140,24 @@ def _bonded_matrix(dist_matrix: np.ndarray, threshold_matrix: np.ndarray) -> np.
 
 
 def _adjacency_mask(
-    dist_matrix: np.ndarray, threshold_matrix: np.ndarray
+    dist_matrix: np.ndarray,
+    threshold_matrix: np.ndarray,
+    bonded: np.ndarray | None = None,
 ) -> np.ndarray:
     """Upper-triangle boolean mask where distance <= threshold."""
-    return np.triu(_bonded_matrix(dist_matrix, threshold_matrix), k=1)
+    if bonded is None:
+        bonded = _bonded_matrix(dist_matrix, threshold_matrix)
+    return np.triu(bonded, k=1)
 
 
 def _bond_counts_from_dist(
     syms: np.ndarray,
     dist_matrix: np.ndarray,
     threshold: np.ndarray,
+    bonded: np.ndarray | None = None,
 ) -> Counter:
     """Count bonds (by element-pair) from a precomputed distance matrix."""
-    bonded = _adjacency_mask(dist_matrix, threshold)
-    pairs_i, pairs_j = np.nonzero(bonded)
+    pairs_i, pairs_j = np.nonzero(_adjacency_mask(dist_matrix, threshold, bonded))
 
     bonds: Counter = Counter()
     for i, j in zip(pairs_i, pairs_j, strict=True):
@@ -160,18 +172,30 @@ class _UnparsedReference:
 _UNPARSED_REFERENCE = _UnparsedReference()
 
 
+class _ReferenceFingerprint(NamedTuple):
+    """Precomputed reference formula, bond-count, and coordination fingerprint."""
+
+    formula: Counter[str]
+    bonds: Counter[frozenset[str]]
+    coord: dict[str, list[int]]
+
+
+def _fingerprint_from_mol(mol) -> _ReferenceFingerprint:
+    return _ReferenceFingerprint(
+        formula=_formula_from_mol(mol),
+        bonds=_bond_counts_from_mol(mol),
+        coord=_coordination_fingerprint_from_mol(mol),
+    )
+
+
 def _mol_from_smiles(smiles: str):
-    """Parse SMILES to an RDKit mol with Hs, or None if rdkit missing or parse fails."""
+    """Parse SMILES to an RDKit mol with Hs; ``None`` only if missing/unparseable."""
     if Chem is None:
         return None
-    try:
-        mol = Chem.MolFromSmiles(smiles)
-        if mol is None:
-            return None
-        return Chem.AddHs(mol)
-    except (ValueError, TypeError, RuntimeError) as e:
-        logger.debug("Failed to parse SMILES: %s", e)
+    mol = parse_smiles_preserving_mapped_hs(smiles, feature="_mol_from_smiles")
+    if mol is None or mol.GetNumAtoms() == 0:
         return None
+    return Chem.AddHs(mol)
 
 
 def _bond_counts_from_mol(mol) -> Counter:
@@ -189,33 +213,16 @@ def _formula_from_mol(mol) -> Counter:
     return Counter(atom.GetSymbol() for atom in mol.GetAtoms())
 
 
-def _formula_from_smiles(smiles: str) -> Counter | None:
-    """Return the molecular formula as a Counter of element symbols."""
-    mol = _mol_from_smiles(smiles)
-    if mol is None:
-        return None
-    return _formula_from_mol(mol)
-
-
-def _formula_from_atoms(
-    atoms: Atoms,
-    surface_symbols: list[str] | None = None,
-) -> Counter:
-    """Return elemental composition of non-surface atoms."""
-    syms = atoms.get_chemical_symbols()
-    if surface_symbols is None:
-        return Counter(syms)
-    surface = set(surface_symbols)
-    return Counter(s for s in syms if s not in surface)
-
-
 def _coordination_fingerprint_from_dist(
     syms: np.ndarray,
     dist_matrix: np.ndarray,
     threshold: np.ndarray,
+    bonded: np.ndarray | None = None,
 ) -> dict[str, list[int]]:
     """Per-element sorted coordination numbers from a distance matrix."""
-    coord_counts = _bonded_matrix(dist_matrix, threshold).sum(axis=1).astype(int)
+    if bonded is None:
+        bonded = _bonded_matrix(dist_matrix, threshold)
+    coord_counts = bonded.sum(axis=1).astype(int)
 
     fingerprint: dict[str, list[int]] = {}
     for i, s in enumerate(syms):
@@ -237,6 +244,25 @@ def _coordination_fingerprint_from_mol(mol) -> dict[str, list[int]]:
     return fingerprint
 
 
+def _adsorbate_component_labels(
+    coords: np.ndarray,
+    syms: np.ndarray,
+    atoms: Atoms,
+    multiplier: float,
+    *,
+    material_type: str,
+) -> tuple[int, np.ndarray]:
+    """Return ``(n_components, labels)`` for bonded clusters in *coords*."""
+    n = len(coords)
+    if n <= 1:
+        return n, np.zeros(n, dtype=int)
+    dist_matrix = _mic_pairwise_distances(coords, atoms, material_type=material_type)
+    threshold = _covalent_threshold_matrix(syms, multiplier)
+    bonded = _bonded_matrix(dist_matrix, threshold)
+    n_components, labels = connected_components(bonded, directed=False)
+    return int(n_components), labels
+
+
 def _connected_components_from_coords(
     coords: np.ndarray,
     syms: np.ndarray,
@@ -246,20 +272,60 @@ def _connected_components_from_coords(
     material_type: str,
 ) -> list[np.ndarray]:
     """Return boolean masks (one per fragment) for bonded clusters in *coords*."""
-    if len(coords) <= 1:
-        return [np.ones(len(coords), dtype=bool)] if len(coords) == 1 else []
+    n_components, labels = _adsorbate_component_labels(
+        coords, syms, atoms, multiplier, material_type=material_type
+    )
+    return [labels == label for label in range(n_components)]
 
-    dist_matrix = _mic_pairwise_distances(coords, atoms, material_type=material_type)
-    threshold = _covalent_threshold_matrix(syms, multiplier)
-    bonded = _bonded_matrix(dist_matrix, threshold)
 
-    n_components, labels = connected_components(bonded, directed=False)
-    masks: list[np.ndarray] = []
-    for label in range(n_components):
-        mask = labels == label
-        if np.any(mask):
-            masks.append(mask)
-    return masks
+def _validate_base_slab_len(atoms: Atoms, base_slab_len: int) -> None:
+    """Validate that ``0 <= base_slab_len <= len(atoms)``."""
+    if isinstance(base_slab_len, bool) or not isinstance(base_slab_len, int):
+        raise ValueError(f"base_slab_len must be an int, got {base_slab_len!r}")
+    if base_slab_len < 0 or base_slab_len > len(atoms):
+        raise ValueError(
+            f"base_slab_len ({base_slab_len}) must be in [0, {len(atoms)}] (len(atoms))"
+        )
+
+
+def count_adsorbate_connected_components(
+    atoms: Atoms,
+    base_slab_len: int,
+    connectivity_multiplier: float = DEFAULT_CONNECTIVITY_MULTIPLIER,
+    *,
+    material_type: str = "slab",
+) -> int:
+    """Count connected adsorbate components in ``atoms[base_slab_len:]``.
+
+    Operates directly on positions, chemical symbols, and covalent radii
+    without allocating intermediate ``Atoms`` slice objects.
+
+    Parameters
+    ----------
+    atoms
+        Combined slab+adsorbate ASE Atoms.
+    base_slab_len
+        Number of atoms belonging to the base slab.
+    connectivity_multiplier
+        Covalent-radius multiplier for bond detection.
+    material_type
+        Geometric PBC via :func:`material_aware_pbc`.
+    """
+    _validate_base_slab_len(atoms, base_slab_len)
+    n_ads = len(atoms) - base_slab_len
+    if n_ads <= 1:
+        return n_ads
+
+    coords = np.asarray(atoms.get_positions()[base_slab_len:], dtype=float)
+    syms = np.asarray(atoms.get_chemical_symbols()[base_slab_len:])
+    n_components, _ = _adsorbate_component_labels(
+        coords,
+        syms,
+        atoms,
+        connectivity_multiplier,
+        material_type=material_type,
+    )
+    return n_components
 
 
 def adsorbate_connected_components(
@@ -282,16 +348,17 @@ def adsorbate_connected_components(
     material_type
         Geometric PBC via :func:`material_aware_pbc`.
     """
-    ads = atoms[base_slab_len:]
-    if len(ads) == 0:
+    _validate_base_slab_len(atoms, base_slab_len)
+    if base_slab_len == len(atoms):
         return []
 
+    ads = atoms[base_slab_len:]
     syms = np.array(ads.get_chemical_symbols())
     coords = ads.get_positions()
     masks = _connected_components_from_coords(
         coords,
         syms,
-        ads,
+        atoms,
         connectivity_multiplier,
         material_type=material_type,
     )
@@ -308,7 +375,7 @@ def min_interadsorbate_covalent_ratio(
     """Minimum ``d_ij / (r_i + r_j)`` between atoms of *a* and *b* (MIC).
 
     Returns ``inf`` when either cloud is empty. Radii match clash / placement
-    via :func:`_lateral_covalent_radii` (missing symbols raise).
+    via :func:`~metalsurfer.placement.cutoffs.tabulated_radii` (missing symbols raise).
     """
     if len(a) == 0 or len(b) == 0:
         return float("inf")
@@ -324,8 +391,8 @@ def min_interadsorbate_covalent_ratio(
         cell_arr,
         pbc,
     )
-    r_a = _lateral_covalent_radii(list(a.get_chemical_symbols()))
-    r_b = _lateral_covalent_radii(list(b.get_chemical_symbols()))
+    r_a = tabulated_radii(list(a.get_chemical_symbols()), kind="covalent")
+    r_b = tabulated_radii(list(b.get_chemical_symbols()), kind="covalent")
     r_sum = r_a[:, None] + r_b[None, :]
     return float(np.min(dists / r_sum))
 
@@ -342,15 +409,15 @@ def occupancy_sigma_scale(
     *s* (empty cloud) yields 1; non-positive *s* (coincident) yields the peak.
     """
     s = float(covalent_ratio)
-    m = float(connectivity_multiplier)
-    if m <= 0.0:
-        raise ValueError(f"connectivity_multiplier must be positive, got {m!r}")
+    inner, outer = lateral_contact_shell(connectivity_multiplier)
+    if inner <= 0.0:
+        raise ValueError(f"connectivity_multiplier must be positive, got {inner!r}")
     shell = float(_OCCUPANCY_SIGMA_SHELL_SCALE)
     if not np.isfinite(s):
         return 1.0
     if s <= 0.0:
         return shell
-    return float(min(shell, max(1.0, shell * m / s)))
+    return float(min(shell, max(1.0, outer / s)))
 
 
 def interadsorbate_clearance(
@@ -404,11 +471,13 @@ def _is_molecule_connected_from_dist(
     syms: np.ndarray,
     dist_matrix: np.ndarray,
     threshold: np.ndarray,
+    bonded: np.ndarray | None = None,
 ) -> bool:
     """Return ``True`` if atoms form a single connected fragment."""
     if len(syms) <= 1:
         return True
-    bonded = _bonded_matrix(dist_matrix, threshold)
+    if bonded is None:
+        bonded = _bonded_matrix(dist_matrix, threshold)
     n_components, _ = connected_components(bonded, directed=False)
     return n_components == 1
 
@@ -439,7 +508,9 @@ def check_decomposition(
     adsorbate_prefix_atoms: int | None = None,
     *,
     material_type: str,
-    reference_mol: object | None = _UNPARSED_REFERENCE,
+    reference_fingerprint: _ReferenceFingerprint | None | _UnparsedReference = (
+        _UNPARSED_REFERENCE
+    ),
 ) -> tuple[bool, str]:
     """Return ``(ok, reason)`` indicating whether the adsorbate decomposed.
 
@@ -464,8 +535,9 @@ def check_decomposition(
         When set, only ``atoms[adsorbate_prefix_atoms:]`` is checked.
     material_type
         Geometric PBC via :func:`material_aware_pbc` (see :func:`check_desorption`).
-    reference_mol
-        Parsed reference, or ``None`` when parsing already failed. Omit to parse.
+    reference_fingerprint
+        Precomputed reference fingerprint, or ``None`` if parsing already failed.
+        Omit to parse *reference_smiles*.
     """
     if adsorbate_prefix_atoms is not None:
         if adsorbate_prefix_atoms < 0 or adsorbate_prefix_atoms > len(atoms):
@@ -474,65 +546,61 @@ def check_decomposition(
                 f"invalid adsorbate_prefix_atoms ({adsorbate_prefix_atoms} "
                 f"for {len(atoms)} atoms)",
             )
-        atoms = atoms[adsorbate_prefix_atoms:]
-        if len(atoms) == 0:
+        if adsorbate_prefix_atoms == len(atoms):
             return False, "no adsorbate atoms after prefix"
-        surface_symbols = None
-
     syms, dist_matrix, threshold = _nonsurface_distance_and_threshold(
         atoms,
         surface_symbols,
         connectivity_multiplier,
         material_type=material_type,
+        prefix_atoms=adsorbate_prefix_atoms,
     )
-    if not _is_molecule_connected_from_dist(syms, dist_matrix, threshold):
+    if len(syms) == 0:
+        return False, "no adsorbate atoms found"
+
+    bonded = _bonded_matrix(dist_matrix, threshold)
+    if not _is_molecule_connected_from_dist(syms, dist_matrix, threshold, bonded):
         return False, f"adsorbate not connected (multiplier={connectivity_multiplier})"
 
     if reference_smiles is None:
         return True, "connectivity intact (no SMILES reference for deeper checks)"
 
-    require_rdkit_chem("check_decomposition")
-
-    ref_mol = (
-        _mol_from_smiles(reference_smiles)
-        if reference_mol is _UNPARSED_REFERENCE
-        else reference_mol
-    )
-    if ref_mol is not None:
-        ref_formula = _formula_from_mol(ref_mol)
-        ref_bonds = _bond_counts_from_mol(ref_mol)
-        ref_coord = _coordination_fingerprint_from_mol(ref_mol)
+    if reference_fingerprint is None:
+        ref_fp = None
+    elif isinstance(reference_fingerprint, _UnparsedReference) or (
+        type(reference_fingerprint).__name__ == "_UnparsedReference"
+    ):
+        require_rdkit_chem("check_decomposition")
+        ref_mol = _mol_from_smiles(reference_smiles)
+        ref_fp = _fingerprint_from_mol(ref_mol) if ref_mol is not None else None
     else:
-        ref_formula = None
-        ref_bonds = None
-        ref_coord = None
+        ref_fp = reference_fingerprint
 
-    if ref_formula is not None:
-        actual_formula = _formula_from_atoms(atoms, surface_symbols=surface_symbols)
-        if actual_formula != ref_formula:
-            return False, _mismatch_reason(
-                "formula", ref_formula, actual_formula, as_dict=True
-            )
-
-    if ref_bonds is not None:
-        actual_bonds = _bond_counts_from_dist(syms, dist_matrix, threshold)
-        if actual_bonds != ref_bonds:
-            return False, _mismatch_reason(
-                "bond pattern", ref_bonds, actual_bonds, as_dict=True
-            )
-
-    if ref_coord is not None:
-        actual_coord = _coordination_fingerprint_from_dist(syms, dist_matrix, threshold)
-        if actual_coord != ref_coord:
-            return False, _mismatch_reason(
-                "coordination fingerprint", ref_coord, actual_coord, as_dict=False
-            )
-
-    if ref_mol is None:
+    if ref_fp is None:
         return (
             False,
             f"unparseable reference SMILES {reference_smiles!r}; "
             "cannot verify formula/bond/coordination fingerprint",
+        )
+
+    actual_formula = Counter(syms.tolist())
+    if actual_formula != ref_fp.formula:
+        return False, _mismatch_reason(
+            "formula", ref_fp.formula, actual_formula, as_dict=True
+        )
+
+    actual_bonds = _bond_counts_from_dist(syms, dist_matrix, threshold, bonded)
+    if actual_bonds != ref_fp.bonds:
+        return False, _mismatch_reason(
+            "bond pattern", ref_fp.bonds, actual_bonds, as_dict=True
+        )
+
+    actual_coord = _coordination_fingerprint_from_dist(
+        syms, dist_matrix, threshold, bonded
+    )
+    if actual_coord != ref_fp.coord:
+        return False, _mismatch_reason(
+            "coordination fingerprint", ref_fp.coord, actual_coord, as_dict=False
         )
 
     return True, "connectivity intact"
@@ -558,26 +626,32 @@ def _adsorbate_surface_min_distance(
     Returns ``None`` when the combined structure has no adsorbate atoms.
     """
     slab_size = len(slab)
-    adsorbate = atoms[slab_size:]
-    if len(adsorbate) == 0:
+    if len(atoms) <= slab_size:
         return None
 
-    cell = atoms.get_cell()
-    optimized_slab = atoms[:slab_size]
-    slab_positions = optimized_slab.get_positions()
+    cell_arr = np.asarray(atoms.get_cell(), dtype=float)
+    positions = np.asarray(atoms.get_positions(), dtype=float)
+    adsorbate_positions = positions[slab_size:]
+    slab_positions = positions[:slab_size]
     if surface_prefix_atoms is not None:
-        if surface_prefix_atoms < 0 or surface_prefix_atoms > slab_size:
+        if (
+            isinstance(surface_prefix_atoms, bool)
+            or surface_prefix_atoms < 1
+            or surface_prefix_atoms > slab_size
+        ):
             raise ValueError(
                 f"surface_prefix_atoms ({surface_prefix_atoms}) must be in "
-                f"[0, {slab_size}] (len(slab))"
+                f"[1, {slab_size}] (len(slab))"
             )
         slab_positions = slab_positions[:surface_prefix_atoms]
+    elif slab_size < 1:
+        raise ValueError("slab must contain at least 1 surface atom")
 
-    pbc_for_dist = material_aware_pbc(material_type)
+    pbc_for_dist = _pbc_for_cell(material_type, cell_arr)
     return calculate_min_distance(
-        adsorbate.get_positions(),
+        adsorbate_positions,
         slab_positions,
-        cell,
+        cell_arr,
         use_pbc=True,
         pbc=pbc_for_dist,
     )
@@ -648,12 +722,8 @@ def _mic_unwrapped_positions(
     cell: np.ndarray,
     pbc: list[bool],
 ) -> np.ndarray:
-    """Place *pos* in one image relative to the first atom."""
-    coords = np.asarray(pos, dtype=float)
-    if len(coords) <= 1 or not any(pbc):
-        return coords
-    deltas, _ = find_mic(coords - coords[0], cell, pbc)
-    return coords[0] + deltas
+    """Unwrap *pos* contiguously via Prim's Minimum Spanning Tree over MIC edges."""
+    return mic_unwrapped_positions(pos, cell, pbc)
 
 
 def _local_pose_atoms(
@@ -674,6 +744,66 @@ def _local_pose_atoms(
     return pos, list(symbols)
 
 
+class _CachedLocalPose(NamedTuple):
+    """Precomputed centered, MST-unwrapped, element-grouped local adsorbate pose."""
+
+    n_local: int
+    composition: tuple[tuple[str, int], ...]
+    element_coords: dict[str, np.ndarray]
+
+
+def _prepare_cached_local_pose(
+    atoms: Atoms,
+    *,
+    prefix_atoms: int,
+    cell: np.ndarray,
+    pbc: list[bool],
+) -> _CachedLocalPose | None:
+    """Build a centered, unwrapped element-grouped local pose for ``atoms[prefix_atoms:]``."""
+    if prefix_atoms < 0 or len(atoms) <= prefix_atoms:
+        return None
+    pos = np.asarray(atoms.get_positions()[prefix_atoms:], dtype=float)
+    syms = list(atoms.get_chemical_symbols()[prefix_atoms:])
+    composition = tuple(sorted(Counter(syms).items()))
+    local_pos, local_syms = _local_pose_atoms(pos, syms)
+    unwrapped = _mic_unwrapped_positions(local_pos, cell, pbc)
+    centered = unwrapped - unwrapped.mean(axis=0)
+    groups: dict[str, list[int]] = {}
+    for idx, symbol in enumerate(local_syms):
+        groups.setdefault(symbol, []).append(idx)
+    element_coords = {element: centered[indices] for element, indices in groups.items()}
+    return _CachedLocalPose(
+        n_local=len(centered),
+        composition=composition,
+        element_coords=element_coords,
+    )
+
+
+def _cached_pose_assignment_rmsd(
+    pose1: _CachedLocalPose,
+    pose2: _CachedLocalPose,
+) -> float:
+    """Element-matched assignment RMSD between two pre-centered local poses."""
+    if (
+        pose1.composition != pose2.composition
+        or pose1.n_local != pose2.n_local
+        or pose1.n_local == 0
+    ):
+        return float("inf")
+    total = 0.0
+    for element, left in pose1.element_coords.items():
+        right = pose2.element_coords[element]
+        if len(left) == 1:
+            diff = left[0] - right[0]
+            total += float(np.dot(diff, diff))
+        else:
+            diff = left[:, None, :] - right[None, :, :]
+            cost_sq = np.einsum("ijk,ijk->ij", diff, diff)
+            rows, cols = linear_sum_assignment(cost_sq)
+            total += float(np.sum(cost_sq[rows, cols]))
+    return float(np.sqrt(total / pose1.n_local))
+
+
 def _adsorbate_assignment_rmsd(
     a1: Atoms,
     a2: Atoms,
@@ -683,16 +813,14 @@ def _adsorbate_assignment_rmsd(
 ) -> float:
     """Element-matched RMSD of the centered local pose. No rotation.
 
-    Each adsorbate is unwrapped into one image about its own first atom, then
-    its Cartesian centroid is subtracted. That removes a site-to-site or
-    periodic-image translation, including one longer than half a cell vector.
-    A MIC shift of the centroid difference does not: ``find_mic`` wraps a
-    long translation toward zero while the unwrapped coordinates stay a cell
-    apart, so the RMSD is about one lattice length and the copy is kept.
+    Each adsorbate is unwrapped contiguously via Prim's MST over pairwise MIC
+    displacements, then its Cartesian centroid is subtracted. That removes a
+    site-to-site or periodic-image translation, including one longer than half
+    a cell vector, and is strictly invariant to atom ordering.
     """
-    pos1 = np.asarray(a1.get_positions()[prefix_atoms:], dtype=float)
-    pos2 = np.asarray(a2.get_positions()[prefix_atoms:], dtype=float)
-    if len(pos1) != len(pos2) or len(pos1) == 0:
+    n1 = len(a1) - prefix_atoms
+    n2 = len(a2) - prefix_atoms
+    if prefix_atoms < 0 or n1 != n2 or n1 <= 0:
         return float("inf")
     sym1 = list(a1.get_chemical_symbols()[prefix_atoms:])
     sym2 = list(a2.get_chemical_symbols()[prefix_atoms:])
@@ -700,28 +828,15 @@ def _adsorbate_assignment_rmsd(
         return float("inf")
     cell = np.asarray(a1.get_cell(), dtype=float)
     pbc = _pbc_for_cell(material_type, cell)
-    pos1, sym1 = _local_pose_atoms(pos1, sym1)
-    pos2, sym2 = _local_pose_atoms(pos2, sym2)
-    u1 = _mic_unwrapped_positions(pos1, cell, pbc)
-    u2 = _mic_unwrapped_positions(pos2, cell, pbc)
-    u1 = u1 - u1.mean(axis=0)
-    u2 = u2 - u2.mean(axis=0)
-
-    groups1: dict[str, list[int]] = {}
-    groups2: dict[str, list[int]] = {}
-    for i, symbol in enumerate(sym1):
-        groups1.setdefault(symbol, []).append(i)
-    for i, symbol in enumerate(sym2):
-        groups2.setdefault(symbol, []).append(i)
-    total = 0.0
-    for element, idx1 in groups1.items():
-        left = u1[idx1]
-        right = u2[groups2[element]]
-        cost = np.linalg.norm(left[:, None, :] - right[None, :, :], axis=2)
-        rows, cols = linear_sum_assignment(cost)
-        chosen = cost[rows, cols]
-        total += float(np.dot(chosen, chosen))
-    return float(np.sqrt(total / len(u1)))
+    pose1 = _prepare_cached_local_pose(
+        a1, prefix_atoms=prefix_atoms, cell=cell, pbc=pbc
+    )
+    pose2 = _prepare_cached_local_pose(
+        a2, prefix_atoms=prefix_atoms, cell=cell, pbc=pbc
+    )
+    if pose1 is None or pose2 is None:
+        return float("inf")
+    return _cached_pose_assignment_rmsd(pose1, pose2)
 
 
 def _deduplicate_by_energy_and_rmsd(
@@ -740,12 +855,11 @@ def _deduplicate_by_energy_and_rmsd(
     same local geometry on another terrace site is one pose. The comparison
     is element assignment on the centered local pose (no rotation).
     """
-    sorted_results = sorted(results, key=lambda r: r.energy_adsorption)
-    unique: list[ScreeningResult] = []
-    unique_energy: list[float] = []
-    unique_n_ads: list[int] = []
-    deduplicated: list[ScreeningResult] = []
+    finite_results = [r for r in results if math.isfinite(float(r.energy_adsorption))]
+    if not finite_results:
+        return [], []
 
+    sorted_results = sorted(finite_results, key=lambda r: float(r.energy_adsorption))
     ref_cell = np.asarray(sorted_results[0].atoms.get_cell(), dtype=float)
     # Unwrapping shares one cell; mixed-cell inputs are undefined.
     for entry in sorted_results[1:]:
@@ -756,40 +870,60 @@ def _deduplicate_by_energy_and_rmsd(
                 "got mixed cells across ScreeningResult.atoms"
             )
 
+    if (
+        len(sorted_results) == 1
+        or energy_dedup_threshold <= 0.0
+        or rmsd_dedup_threshold <= 0.0
+    ):
+        return list(sorted_results), []
+
+    has_adsorbates = any(
+        len(entry.atoms) > prefix_atoms and prefix_atoms >= 0
+        for entry in sorted_results
+    )
+    pbc = (
+        _pbc_for_cell(material_type, ref_cell)
+        if has_adsorbates
+        else material_aware_pbc(material_type)
+    )
+
+    prepared_records: list[
+        tuple[ScreeningResult, float, int, _CachedLocalPose | None]
+    ] = []
     for entry in sorted_results:
-        e = entry.energy_adsorption
+        e = float(entry.energy_adsorption)
         n_ads = len(entry.atoms) - prefix_atoms
-        if n_ads < 0:
-            unique.append(entry)
-            unique_energy.append(e)
-            unique_n_ads.append(n_ads)
-            continue
-        is_dup = False
-        for u_idx, (unique_e, unique_n) in enumerate(
-            zip(unique_energy, unique_n_ads, strict=True)
-        ):
-            if abs(e - unique_e) >= energy_dedup_threshold:
-                continue
-            if n_ads != unique_n:
-                continue
-            rmsd = _adsorbate_assignment_rmsd(
+        pose = (
+            None
+            if n_ads <= 0 or prefix_atoms < 0
+            else _prepare_cached_local_pose(
                 entry.atoms,
-                unique[u_idx].atoms,
-                material_type=material_type,
                 prefix_atoms=prefix_atoms,
+                cell=ref_cell,
+                pbc=pbc,
             )
-            if rmsd < rmsd_dedup_threshold:
-                is_dup = True
-                break
+        )
+        prepared_records.append((entry, e, n_ads, pose))
 
-        if not is_dup:
-            unique.append(entry)
-            unique_energy.append(e)
-            unique_n_ads.append(n_ads)
-        else:
-            deduplicated.append(entry)
+    def _is_pose_dup(
+        cand: tuple[ScreeningResult, float, int, _CachedLocalPose | None],
+        kept: tuple[ScreeningResult, float, int, _CachedLocalPose | None],
+    ) -> bool:
+        _, _, cand_n, cand_pose = cand
+        _, _, kept_n, kept_pose = kept
+        if cand_n <= 0 or prefix_atoms < 0 or cand_n != kept_n:
+            return False
+        if cand_pose is None or kept_pose is None:
+            return False
+        return _cached_pose_assignment_rmsd(cand_pose, kept_pose) < rmsd_dedup_threshold
 
-    return unique, deduplicated
+    unique_records, dup_records = deduplicate_sorted_by_energy_window(
+        prepared_records,
+        energy_fn=lambda rec: rec[1],
+        energy_threshold=energy_dedup_threshold,
+        is_duplicate_fn=_is_pose_dup,
+    )
+    return [rec[0] for rec in unique_records], [rec[0] for rec in dup_records]
 
 
 # ---------------------------------------------------------------------------
@@ -895,42 +1029,46 @@ def filter_results(
 
     if not config.skip_topology_check:
         prefix = len(slab)
-        ref_mol = None
-        if reference_smiles:
+        ref_fp: _ReferenceFingerprint | None = None
+        decomp_pred: Callable[[ScreeningResult], tuple[bool, str]]
+        if reference_smiles is not None:
             require_rdkit_chem("check_decomposition")
             ref_mol = _mol_from_smiles(reference_smiles)
-            ref_formula = _formula_from_mol(ref_mol) if ref_mol is not None else None
-        else:
-            ref_formula = None
-        if ref_formula is not None:
-            expected_suffix = sum(ref_formula.values())
-            for entry in results:
-                got = len(entry.atoms) - prefix
-                if got != expected_suffix:
-                    raise ValueError(
-                        "filter_results slab prefix contract violated for "
-                        f"placement_id={entry.placement_id}: len(entry.atoms)="
-                        f"{len(entry.atoms)} minus len(slab)={prefix} leaves {got} "
-                        f"adsorbate atoms, but reference_smiles {reference_smiles!r} has "
-                        f"{expected_suffix}. Pass the cumulative substrate prefix (bare "
-                        "slab + all previously accepted adsorbates) as `slab`."
-                    )
-
-        def _decomposition(entry: ScreeningResult) -> tuple[bool, str]:
-            return check_decomposition(
+            if ref_mol is None:
+                unparseable_reason = (
+                    f"unparseable reference SMILES {reference_smiles!r}; "
+                    "cannot verify formula/bond/coordination fingerprint"
+                )
+                decomp_pred = lambda _entry: (False, unparseable_reason)  # noqa: E731
+            else:
+                ref_fp = _fingerprint_from_mol(ref_mol)
+                expected_suffix = sum(ref_fp.formula.values())
+                for entry in results:
+                    got = len(entry.atoms) - prefix
+                    if got != expected_suffix:
+                        raise ValueError(
+                            "filter_results slab prefix contract violated for "
+                            f"placement_id={entry.placement_id}: len(entry.atoms)="
+                            f"{len(entry.atoms)} minus len(slab)={prefix} leaves {got} "
+                            f"adsorbate atoms, but reference_smiles {reference_smiles!r} has "
+                            f"{expected_suffix}. Pass the cumulative substrate prefix (bare "
+                            "slab + all previously accepted adsorbates) as `slab`."
+                        )
+        if reference_smiles is None or ref_fp is not None:
+            decomp_pred = lambda entry: check_decomposition(  # noqa: E731
                 entry.atoms,
                 reference_smiles=reference_smiles,
                 surface_symbols=None,
                 connectivity_multiplier=config.connectivity_multiplier,
                 adsorbate_prefix_atoms=prefix,
                 material_type=material_type,
-                reference_mol=ref_mol,
+                reference_fingerprint=ref_fp,
             )
 
         results = _run_filter_phase(
             "Decomposition",
             results,
-            _decomposition,
+            decomp_pred,
             drop_noun="decomposed",
             report_reasons=True,
         )
@@ -955,6 +1093,7 @@ def filter_results(
         )
 
     # -- duplicates -----------------------------------------------------------
+    results = [r for r in results if math.isfinite(float(r.energy_adsorption))]
     if len(results) <= 1:
         return results
 

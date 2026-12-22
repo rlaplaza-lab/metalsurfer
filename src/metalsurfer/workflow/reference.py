@@ -1,21 +1,23 @@
 """Reference-energy setup helpers for workflow orchestration."""
 
 import logging
+import math
 from collections.abc import Mapping
 
 import numpy as np
 from ase import Atoms
 
 from .._logging import warn_once
-from .._messages import (
-    could_not_create_from_smiles,
-    failed_to_optimise_conformers,
-)
 from ..config import AdsorptionConfig
-from ..conformers import create_conformers_from_smiles, is_single_atom_pack
+from ..conformers import (
+    create_conformers_from_smiles,
+    is_single_atom_pack,
+    remove_duplicate_conformers,
+)
 from ..exceptions import OptimizationError
 from ..models import ReferenceEnergies
 from ..optimization import (
+    TorchSimCalculator,
     clear_autobatcher_cache,
     optimize_isolated_molecules_batched,
 )
@@ -69,11 +71,17 @@ def _lookup_atom_ref(
         value = float(energy)
     except (TypeError, ValueError):
         return None
-    return value if np.isfinite(value) else None
+    return value if math.isfinite(value) else None
 
 
 def _predictor_atom_refs(ts_model: object, calculator: object) -> object:
-    for obj in (ts_model, getattr(calculator, "_model", None)):
+    calc_model = (
+        getattr(calculator, "_model", None)
+        if isinstance(calculator, TorchSimCalculator)
+        or "_model" in getattr(calculator, "__dict__", {})
+        else None
+    )
+    for obj in (ts_model, calc_model):
         backbone = fairchem_backbone(obj)
         if backbone is None:
             continue
@@ -105,10 +113,15 @@ def calculate_reference_energies(
     smiles_list
         SMILES strings aligned with molecules.
     ts_model
-        Transition-state model (optional).
+        TorchSim model (optional).
     config
         Adsorption configuration.
     """
+    resolved_ts_model = (
+        calculator._model
+        if ts_model is None and isinstance(calculator, TorchSimCalculator)
+        else ts_model
+    )
     slab_energy = _compute_slab_energy(slab.atoms, calculator, label="reference slab")
     if not np.isfinite(slab_energy):
         raise OptimizationError(
@@ -125,18 +138,29 @@ def calculate_reference_energies(
 
     molecule_energies: dict[str, float] = {}
     conformer_packs: dict[str, tuple[list[Atoms], list[float]]] = {}
-    atom_refs = _predictor_atom_refs(ts_model, calculator)
+    atom_refs = _predictor_atom_refs(resolved_ts_model, calculator)
+    raw_by_smiles: dict[str, tuple[list[Atoms], list[float]] | None] = {}
+    multi_atom_mols_by_smiles: dict[str, list[str]] = {}
+
     for mol_name, smiles in zip(molecules, smiles_list, strict=True):
         logger.info("Calculating isolated %s energy", mol_name)
-        result = create_conformers_from_smiles(
-            smiles, calculator=calculator, config=config, ts_model=ts_model
-        )
+        if smiles in raw_by_smiles:
+            result = raw_by_smiles[smiles]
+        else:
+            result = create_conformers_from_smiles(
+                smiles,
+                calculator=calculator,
+                config=config,
+                ts_model=resolved_ts_model,
+            )
+            raw_by_smiles[smiles] = result
         if result is None:
+            msg = f"Could not create {mol_name} from SMILES: {smiles}"
             if config.fail_on_conformer_failure:
-                raise OptimizationError(could_not_create_from_smiles(mol_name, smiles))
-            logger.warning("%s", could_not_create_from_smiles(mol_name, smiles))
+                raise OptimizationError(msg)
+            logger.warning("%s", msg)
             continue
-        conformers, conformer_energies = result
+        conformers, _conformer_energies = result
         if is_single_atom_pack(conformers):
             atoms0 = conformers[0]
             z = int(atoms0.get_atomic_numbers()[0])
@@ -146,6 +170,27 @@ def calculate_reference_energies(
                 z,
                 int(atoms0.info.get("charge", 0)),
             )
+            source = "UMA atom_refs"
+            if (
+                energy is None
+                and atom_refs is None
+                and resolved_ts_model is None
+                and calculator is not None
+            ):
+                try:
+                    single_atom = atoms0.copy()
+                    single_atom.calc = calculator
+                    candidate = float(single_atom.get_potential_energy())
+                    if math.isfinite(candidate):
+                        energy = candidate
+                        source = "calculator"
+                except Exception as exc:
+                    logger.warning(
+                        "Single-atom calculator evaluation failed for %s (Z=%d): %s",
+                        mol_name,
+                        z,
+                        exc,
+                    )
             if energy is None:
                 reason = f"No UMA isolated-atom energy for {mol_name} (Z={z})"
                 if config.fail_on_conformer_failure or config.fail_on_missing_reference:
@@ -153,43 +198,98 @@ def calculate_reference_energies(
                 logger.warning("%s; omitting molecule", reason)
                 continue
             pack_energies = [energy] * len(conformers)
-            conformer_packs[mol_name] = (list(conformers), pack_energies)
+            conformer_packs[mol_name] = (
+                [conf.copy() for conf in conformers],
+                pack_energies,
+            )
             molecule_energies[mol_name] = energy
             logger.info(
-                "%s isolated energy: %.4f eV (UMA atom_refs)",
+                "%s isolated energy: %.4f eV (%s)",
                 mol_name,
                 energy,
+                source,
             )
             continue
-        # Keep the pre–isolated-opt pack for placement (must not use post-opt geoms).
-        conformer_packs[mol_name] = (list(conformers), list(conformer_energies))
-        opt_results = optimize_isolated_molecules_batched(
-            conformers,
-            ts_model,
-            fmax=config.fmax,
-            steps=config.reference_optimization_steps,
-            config=config,
-        )
-        if not opt_results:
-            if config.fail_on_conformer_failure:
-                raise OptimizationError(failed_to_optimise_conformers(mol_name))
-            logger.warning("%s", failed_to_optimise_conformers(mol_name))
-            continue
-        best_e, best_i = min(
-            ((e, i) for i, (_, e) in enumerate(opt_results)),
-            key=lambda item: item[0],
-        )
-        molecule_energies[mol_name] = best_e
-        logger.info(
-            "%s isolated energy: %.4f eV (best conformer: %d)",
-            mol_name,
-            best_e,
-            best_i,
-        )
+        multi_atom_mols_by_smiles.setdefault(smiles, []).append(mol_name)
 
-    # Model/substrate boundary: the reference stage is done, so drop the probed
-    # capacity estimates too rather than carrying them into later stages.
-    clear_autobatcher_cache(clear_capacity=True)
+    opt_by_smiles: dict[str, list[tuple[Atoms, float] | None]] = {}
+    if multi_atom_mols_by_smiles:
+        if resolved_ts_model is None:
+            for smiles in multi_atom_mols_by_smiles:
+                raw_pack = raw_by_smiles[smiles]
+                assert raw_pack is not None
+                confs, conf_energies = raw_pack
+                opt_by_smiles[smiles] = list(zip(confs, conf_energies, strict=True))
+        else:
+            batched_conformers: list[Atoms] = []
+            slices: list[tuple[str, int, int]] = []
+            for smiles in multi_atom_mols_by_smiles:
+                raw_pack = raw_by_smiles[smiles]
+                assert raw_pack is not None
+                confs, _ = raw_pack
+                start = len(batched_conformers)
+                batched_conformers.extend(confs)
+                slices.append((smiles, start, len(batched_conformers)))
+
+            batched_opt = optimize_isolated_molecules_batched(
+                batched_conformers,
+                resolved_ts_model,
+                fmax=config.fmax,
+                steps=config.reference_optimization_steps,
+                config=config,
+            )
+            if len(batched_opt) == len(batched_conformers):
+                for smiles, start, end in slices:
+                    opt_by_smiles[smiles] = batched_opt[start:end]
+            else:
+                logger.warning(
+                    "Isolated molecule batch optimization returned %d results for %d "
+                    "conformers; discarding mismatched batch",
+                    len(batched_opt),
+                    len(batched_conformers),
+                )
+                for smiles, _, _ in slices:
+                    opt_by_smiles[smiles] = []
+
+    for smiles, mol_names in multi_atom_mols_by_smiles.items():
+        opt_results = opt_by_smiles.get(smiles, [])
+        finite_opt = [
+            (item[0], float(item[1]))
+            for item in opt_results
+            if item is not None and math.isfinite(float(item[1]))
+        ]
+        if not finite_opt:
+            for mol_name in mol_names:
+                msg = f"Failed to optimise any conformers for {mol_name}"
+                if config.fail_on_conformer_failure or config.fail_on_missing_reference:
+                    raise OptimizationError(msg)
+                logger.warning("%s", msg)
+            continue
+        relaxed_confs = [atoms.copy() for atoms, _ in finite_opt]
+        relaxed_energies = [e for _, e in finite_opt]
+        dedup_confs, dedup_energies = remove_duplicate_conformers(
+            relaxed_confs,
+            relaxed_energies,
+            distance_threshold=float(config.rmsd_dedup_threshold),
+            energy_threshold=float(config.energy_dedup_threshold),
+        )
+        best_e = float(dedup_energies[0])
+        for mol_name in mol_names:
+            conformer_packs[mol_name] = (
+                [atoms.copy() for atoms in dedup_confs],
+                list(dedup_energies),
+            )
+            molecule_energies[mol_name] = best_e
+            logger.info(
+                "%s isolated energy: %.4f eV (%d unique relaxed conformer(s))",
+                mol_name,
+                best_e,
+                len(dedup_confs),
+            )
+
+    # Model/substrate boundary: the reference stage is done, so drop cached
+    # autobatchers and drain CUDA allocations before later stages.
+    clear_autobatcher_cache(drain_cuda=True)
     return ReferenceEnergies(
         slab_energy=slab_energy,
         molecule_energies=molecule_energies,

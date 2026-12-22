@@ -34,10 +34,13 @@ writes the usual CSVs; ``skip_existing=True`` skips molecules already present.
 ~~~~~~~~~~~~~~~~~~~~~~
 
 :func:`~metalsurfer.surface_prep.prepare_substrate` builds or loads a structure
-with required ``material_type``, equilibrates ionic positions by default
-(``slab_relaxation_mode="ionic_only"``), optionally alloys / deposits adatoms,
-and attaches ASE ``FixAtoms`` via prep kwargs (default: freeze the entire
-substrate). Freeze policy is **prep-only**. For slabs,
+with required ``material_type``, equilibrates ionic positions by default via
+TorchSim ``ts.optimize()`` (``slab_relaxation_mode="ionic_only"``, with ASE
+fallback for plain ASE calculators, non-``FixAtoms`` constraints, or 2D masked
+slab cell relaxation), optionally alloys / deposits adatoms (batch-relaxing
+adatom variants in one ``ts.optimize()`` call), and attaches ASE ``FixAtoms``
+via prep kwargs (default: freeze the entire substrate). Freeze policy is
+**prep-only**. For slabs,
 ``relax_top_layer=True`` frees a simple height band within
 ``top_layer_tolerance`` of the exposed surface (not the stepped site-discovery
 mask). Empty freeze sets fall back to freezing the whole substrate. Omitting
@@ -58,9 +61,10 @@ Import from :mod:`metalsurfer.workflow` (not the package root):
   :class:`~metalsurfer.AdsorptionConfig` and return
   :class:`~metalsurfer.workflow.MoleculeScreenOutcome` (``results``,
   optional stage-typed ``failure_summary``, optional BO memory / transfer).
-  Campaign-level
-  :class:`~metalsurfer.SaturationCampaignResult` stores ``failure_summary``
-  keyed by molecule name (``dict[str, FailureSummary]``).
+  Campaign-level :class:`~metalsurfer.BindingCampaignResult` and
+  :class:`~metalsurfer.SaturationCampaignResult` both store ``failure_summary``
+  keyed by molecule name (``dict[str, FailureSummary]``) and expose
+  ``format_failure_summary()``.
 - :func:`~metalsurfer.workflow.run_saturation_screening` (pass
   ``bo_enabled=True`` for BO steps; campaign APIs set this for you)
 - ``calculate_reference_energies``, ``load_molecules``
@@ -106,7 +110,7 @@ Physical stages across run modes:
 
    Saturation refreshes ``E_slab`` each step (``slab_energy_override``).
    ``E_molecule`` is the lowest MLIP-optimized conformer energy, or the
-   UMA isolated-atom ``atom_refs`` skin when the adsorbate is a single
+   UMA isolated-atom ``atom_refs`` table when the adsorbate is a single
    atom (``workflow/reference.py``). Clean-slab energy must be finite and not ~0.
    The reference step also stores each molecule's pre-optimized conformer
    pack on :class:`~metalsurfer.ReferenceEnergies` (``conformer_packs`` /
@@ -166,7 +170,7 @@ Module layout
    ├── optimization/         # MLIP setup, batched relaxation (TorchSim / FairChem)
    ├── surface_prep/         # Substrate, prepare_substrate, freeze, …
    ├── symmetry.py           # spglib-based symmetry analysis
-   ├── ml/                   # features, schema 3.2, regression; bayesian/ package
+   ├── ml/                   # features, schema 4.0, regression; bayesian/ package
    ├── placement/            # site_* + generators / pose/ / policy
    └── workflow/             # orchestration by run mode
        ├── core.py           # standard per-molecule screening
@@ -180,15 +184,13 @@ Module layout
 
 ``ml/bayesian/`` holds ``surrogate``, ``acquisition``, and ``transfer``
 (same import path: ``metalsurfer.ml.bayesian``). ``placement/`` internals:
-``site_types``, ``site_coords``, ``site_voronoi``, ``site_classify``,
-``site_enumeration``, ``site_adaptive_grid``, ``site_rolling_probe``,
-``site_wall_near_common`` (shared clearance / empty-result / exposure
-helpers for adaptive-grid and rolling-probe), ``site_plugins``,
+``site_types``, ``site_coords``, ``site_voronoi``, ``site_topology``,
+``site_classify``, ``site_enumeration``, ``site_rolling_probe``,
+``site_plugins``,
 ``site_context``, ``occupancy``, ``policy``, ``orientation``,
 ``pose/`` (``build``, ``height``, ``checks``, ``recovery``,
 ``finalize``), ``dissociative``, ``geometry``, ``_material``; public
-orchestration in ``generators.py``. Catalog MIC distances use
-``metalsurfer._geom_pbc.mic_point_distance``. Site APIs are imported from
+orchestration in ``generators.py``. Site APIs are imported from
 ``site_enumeration`` / ``site_coords`` (also re-exported from
 ``metalsurfer.placement``).
 
@@ -196,19 +198,22 @@ orchestration in ``generators.py``. Catalog MIC distances use
 Site detection
 --------------
 
-Implementation: ``placement/site_*`` plus ``placement/site_plugins/``
+Implementation: ``placement/site_*`` plus ``placement/site_plugins.py``
 (entry point: ``get_unified_sites``). Plugin names live in
-``site_plugin_ids.py``. Core algorithms include ``site_adaptive_grid`` and
-``site_rolling_probe``.
+``site_plugin_ids.py``. Core engines are ``site_rolling_probe`` (exact
+Connolly / SAS wall contacts), ``site_voronoi`` (3D periodic free-volume
+voids for porous frameworks), and ``site_topology`` (optional 2D slab
+Delaunay and nanoparticle hull mesh).
 
 Which points get proposed depends on ``site_generator``
-(``auto`` / ``topology`` / ``voronoi`` / ``adaptive_grid`` / ``rolling_probe``).
-Shared prep (periodicity, probe window) and post-steps (classification,
-outward-normal check, catalog clustering / sort) stay in the enumerator.
-Plugins emit candidate batches; topology and Voronoi own atop injection and
-the slab height mask themselves. Catalog ``Site.xyz`` is the unlifted
-anchor (support-plane projection for wall sites, void centre for pores).
-The only adsorbate lift is the contact solve in pose.
+(``auto`` / ``rolling_probe`` / ``voronoi`` / ``topology``).
+Shared prep (validated PBC, radii) and post-steps (exact support-cardinality
+classification, catalog clustering, optional spglib symmetry reduction,
+deterministic sort) stay in the enumerator. Every plugin emits pre-anchored
+candidates with validated outward normals and exact ``atom_indices`` (empty for
+free-volume voids). Catalog ``Site.xyz`` is the unlifted anchor (support-plane
+projection for wall sites, void centre for pores); the only adsorbate lift is
+the contact solve in pose.
 
 .. list-table::
    :header-rows: 1
@@ -219,90 +224,64 @@ The only adsorbate lift is the contact solve in pose.
      - Behaviour
    * - ``auto`` (default)
      - all
-     - slab/NP → topology; porous → voronoi
-   * - ``topology``
-     - slab, nanoparticle
-     - Slab: atop/bridge/hollow from the top-layer mesh (Voronoi enrich when
-       the surface is rough). NP: convex hull + nearest-neighbour edges
-   * - ``voronoi``
-     - slab, porous
-     - Free-volume Voronoi vertices (+ optional ridge enrich). On slabs skips
-       topology (A/B path)
-   * - ``adaptive_grid``
-     - all
-     - Opt-in near-atom Cartesian grid (spacing in Å). **One PBC/clearance
-       path** for every material: shells around framework atoms with clearance
-       + exposure filters — wall-near, not pore centres. Face / exposure policy
-       comes from PBC geometry (not material labels). One representative per
-       support key, snapped to a lateral pocket anchor at a target clearance,
-       then a modest ``merge_radius`` NMS. Does not inject atops or apply the
-       slab height mask (those stay in topology / Voronoi). Sampling increment is
-       ``adaptive_grid_spacing``; optional refine halvings via
-       ``adaptive_grid_refine_levels``. Same classify / cluster / symmetry /
-       placement path afterward. Selectable in config / YAML;
-       **not** chosen by ``auto``.
+     - ``slab`` / ``nanoparticle`` → ``rolling_probe``;
+       ``porous`` → ``rolling_probe`` (walls) + ``voronoi`` (free-volume voids
+       when ``site_include_voids=True``)
    * - ``rolling_probe``
      - all
-     - Opt-in Connolly / SAS wall-near contacts (probe tangent to 1/2/3
-       framework spheres → atop / bridge / hollow). Geometric supports are
-       retained. Covers slab faces, NP exterior, and MOF **pore walls** (not
-       free-volume pore centres). Catalog density matches default
-       ``adaptive_grid`` NMS. Uses ``side_policy`` on 2D (slab) PBC only
-       (default ``positive``; ``external`` skips the face filter when contact
-       normals are noisy); 3D masks ignore the knob. Selectable in config /
-       YAML; **not** chosen by ``auto``.
+     - Exact rolling-probe (Connolly / SAS) wall contacts: probe sphere of
+       radius ``site_probe_radius`` outside per-element covalent radii
+       (``R_i = r_i + site_probe_radius``), tangent to 1 (atop), 2 (bridge), or
+       3+ (hollow) framework atoms, with support-shell completion within
+       ``site_contact_tolerance``, non-support sightline occlusion filtering,
+       and unified outward ray exposure. Covers flat/stepped/oxide slabs,
+       nanoparticles (including dents and 2D flakes), and porous pore walls.
+   * - ``voronoi``
+     - porous
+     - 3D periodic Voronoi free-volume pore centres with per-element clearance
+       ``>= site_void_min_clearance`` (capped at ``binding_distance_threshold``
+       so detached mesopore centres do not fail desorption checks) and automatic
+       long-channel ridge subdivision. Emits ``pore`` / ``void`` sites only.
+   * - ``topology``
+     - slab, nanoparticle
+     - Fast crystal / convex-hull mesh generator: 2D Delaunay atop / bridge /
+       3- and 4-fold hollow motifs on flat slabs (respecting ``side_policy`` and
+       ``top_layer_tolerance``) and convex-hull + NN motifs on nanoparticles.
 
 Generation follows the slab normal (``a × b``) and the surface plane — not
 Cartesian ``z``.
 
 Pipeline:
 
-1. Resolve plugin from ``site_generator`` + ``material_type``.
-2. Periodic images (3×3×1 slabs, 3×3×3 porous, none for clusters) before
-   Voronoi (when the plugin runs Voronoi).
-3. Default probe/max distances from framework covalent radii
-   (``_derive_voronoi_distance_window``). Slabs use **top-layer** atoms along
-   the slab normal; NP/porous use mean radii over all atoms.
-4. Plugin ``generate`` → candidate batch. Topology slab: planar top layer
-   skips Voronoi; rough slabs merge Voronoi enrichment. Topology NP: hull +
-   nearest-neighbour edges. Voronoi: free-volume vertices.
-5. Vertices filtered to the primary cell within
-   ``[voronoi_probe_radius, voronoi_max_site_distance]``.
-6. Optional ridge enrichment (``voronoi_site_enrichment``) samples along the
-   Cartesian minimum-image edge. On planar slabs the topology path does not
-   use ridge enrichment; the flag matters for porous frameworks,
-   rough/non-planar slabs, and explicit Voronoi.
-7. Typing: distance ratios on six nearest neighbours, or top-layer mesh
-   classify (``delaunay`` / ``auto`` on slabs). Labels are ``atop``,
-   ``bridge``, ``hollow`` (hollows may carry ``hollow_order``, 3- or
-   4-fold), and ``pore`` when the nearest framework atom is farther than
-   the pore threshold. ``pore`` is a void label; wall sites stay
-   atop / bridge / hollow.
-8. ``Site`` records: ``xyz``, local ``normal``, ``kind`` (``wall`` /
-   ``void``), ``site_type``, ``slab_indices``, ``env_fingerprint``,
-   ``site_source``, ``material_type``. Placement switches on ``kind``;
-   ``site_type`` stays for stratified sampling and CSV provenance.
-9. Uniqueness in layers: (1) plugin-internal wrap / near-duplicate thinning;
-   (2) enumerator vertex merge (~0.1 Å; when Voronoi is appended to topology,
-   existing topology points stay frozen); (3) catalog clustering with
-   ``site_equivalence_tolerance`` — sites merge when close **and** they share
-   the same ``env_fingerprint`` (support-atom symbols + distance bins + side
-   label; **not** ``site_source`` or classified ``site_type``); clustering
-   uses the Cartesian minimum image for the material PBC mask (none, in-plane
-   plus height along ``a × b``, or full). (4) optional spglib symmetry
-   reduction on the clustered list for molecular sampling on a clean
-   substrate. Periodic matches use that same Cartesian minimum image; cluster
-   mode does not fold site–site deltas. Each representative stores the orbit
-   members' ``xyz``.
-10. Final list sorted by fractional coordinates for deterministic
-    ``site_index``. Sampling rank prefers voids, then hollow / bridge / atop,
-    then larger clearance; a capped list reserves room for wall sites when
-    both kinds exist.
+1. Resolve generator tuple from ``site_generator`` + ``material_type`` +
+   ``site_include_voids``.
+2. Run each plugin's ``generate`` → ``SiteCandidateBatch`` with pre-anchored
+   ``vertices``, exact ``atom_indices``, outward ``normals``, and
+   radius-subtracted ``clearances``.
+3. Exact support-cardinality classification in ``build_site_records``:
+   ``0 → pore (void)``, ``1 → atop (wall)``, ``2 → bridge (wall)``,
+   ``≥3 → hollow (wall, hollow_order = len(support))``.
+4. ``Site`` records: ``xyz``, local ``normal``, ``kind`` (``wall`` /
+   ``void``), ``site_type``, ``slab_indices``, ``hollow_order``,
+   ``env_fingerprint``, ``site_source``, ``material_type``. Placement switches
+   on ``kind``; ``site_type`` stays for stratified sampling and CSV provenance.
+5. Uniqueness in layers: (1) hemisphere-aware near-coincident thinning inside
+   plugins; (2) catalog clustering with ``site_equivalence_tolerance`` — sites
+   merge when close **and** they share the same ``env_fingerprint`` (support
+   symbols + distance bins + side label; **not** ``site_source`` or classified
+   ``site_type``) with non-opposing normals; clustering uses Cartesian MIC for
+   the material PBC mask; (3) optional spglib symmetry reduction on the
+   clustered list for molecular sampling on a clean substrate. Periodic matches
+   use Cartesian MIC; cluster mode does not fold site–site deltas.
+6. Final list sorted by fractional coordinates for deterministic
+   ``site_index``. Sampling rank prefers voids, then hollow / bridge / atop,
+   then larger clearance; a capped list reserves room for wall sites when
+   both kinds exist.
 
 ``_get_unique_sites_for_specs`` returns a ``SiteContext`` with the sampling
 catalog (``sites``), the full clustered list (``clustered_sites``), and the
 resolved plugin name. A small bounded cache (keyed by geometry fingerprint +
-site / Voronoi settings) backs ``resolve_site_context_for_sampling``, which:
+site settings) backs ``resolve_site_context_for_sampling``, which:
 
 1. Reuses unique-sites context when present, then applies symmetry.
 2. Uses the full clustered list if substrate symmetry is broken
@@ -315,9 +294,11 @@ site / Voronoi settings) backs ``resolve_site_context_for_sampling``, which:
 Once the full slab has an adsorbate suffix, or when
 ``saturation_molecules_per_step`` > 1, sampling expands to the full clustered
 list even if the substrate space group is unchanged. Occupancy then drops
-vertices within ``min_adsorbate_separation`` of existing adsorbate atoms.
-``adaptive_grid`` multi-molecule steps share one catalog; other generators
-reuse the per-geometry cache. BO features are geometry, not ``site_index``.
+vertices within ``min_adsorbate_separation`` of existing adsorbate atoms (using
+bounded-column in-plane MIC distance that tapers continuously to 3D Euclidean
+distance across pore cavities for wall sites, and 3D Euclidean MIC distance for
+void sites). Multi-molecule steps reuse the per-geometry site cache. BO
+features are geometry, not ``site_index``.
 
 ``SiteContext.sites`` is what molecular sampling draws from (clustered, then
 optionally symmetry-reduced on a **clean** substrate; full clustered list under
@@ -336,59 +317,28 @@ Material strategies:
    * - Type
      - Site strategy
    * - slab
-     - Planar: topology atop/bridge/hollow on the top band, plus the same
-       motifs on exposed atoms within one nearest-neighbour below it (a
-       step or vacancy floor). A covered second layer is not meshed. A
-       preadsorbed ligand stays out of that mask; exposed ligand atoms get
-       an atop site and bridges to nearby metal. Rough: topology + Voronoi
-       enrichment on the top-layer band
+     - Default ``auto`` runs ``rolling_probe``: exact 1/2/3/4+-atom wall
+       contacts on flat, stepped, alloy, and oxide surfaces, respecting
+       ``side_policy`` (``positive`` / ``negative`` / ``all`` / ``external``).
+       Optional ``topology`` builds a fast 2D Delaunay mesh on the
+       ``top_layer_tolerance`` band.
    * - nanoparticle
-     - Convex-hull + nearest-neighbour topology (atop / bridge / 3- and
-       4-fold hollow), plus atoms within one nearest-neighbour of the hull
-       that still have an open outward ray (dents). Voronoi is skipped.
-       Hull-facet normals lift sites on both symmetric and lopsided convex
-       clusters. Cluster symmetry wraps transformed fractional coordinates in
-       the padded box but does not fold site–site deltas through periodic
-       images. Non-crystallographic groups (e.g. Ih) map to the nearest
-       crystallographic subgroup spglib can return. A preadsorbed ligand
-       adds atop sites on exposed ligand atoms and bridges to substrate
-       atoms in the neighbour window; occupancy does not delete those.
+     - Default ``auto`` runs ``rolling_probe``: exact exterior 1/2/3/4+-atom
+       contacts across regular polyhedra, cuboctahedral ``(100)`` facets,
+       vacancy dents, and both faces of 2D flakes. Optional ``topology`` uses
+       convex-hull + covalent-radius NN motifs. Cluster symmetry wraps
+       transformed fractional coordinates in the padded box without folding
+       site–site deltas.
    * - porous
-     - 3×3×3 images; pore sites when the framework spans the cell
+     - Default ``auto`` composes ``rolling_probe`` (every internal pore wall)
+       with ``voronoi`` (3D periodic free-volume pore centres with clearance
+       ``>= site_void_min_clearance`` when ``site_include_voids=True``).
 
-Key knobs: ``site_generator`` (``auto`` / ``topology`` / ``voronoi`` /
-``adaptive_grid`` / ``rolling_probe``),
-``voronoi_probe_radius``, ``voronoi_max_site_distance``,
-``top_layer_tolerance``, ``symmetry_tolerance``,
-``site_equivalence_tolerance``, ``site_classification_method``
-(``auto`` / ``distance_ratio`` / ``delaunay``), ``voronoi_auto_widen``,
-``adaptive_grid_spacing``, ``adaptive_grid_refine_levels``,
-``adaptive_grid_nms_framework_scale``, ``side_policy``, ``n_jobs``.
-
-.. list-table:: Plugin parallelism and enrichment knobs
-   :header-rows: 1
-   :widths: 22 78
-
-   * - Plugin
-     - Uses ``n_jobs`` / notable knobs
-   * - topology (slab)
-     - Ridge enrich on **rough** slabs via ``n_jobs`` + ``voronoi_site_enrichment``;
-       planar slabs skip Voronoi. Window: ``voronoi_probe_radius`` /
-       ``voronoi_max_site_distance`` / ``voronoi_auto_widen``
-   * - topology (NP)
-     - Serial hull + NN graph (``n_jobs`` is a no-op by design). Same accessibility window
-   * - voronoi
-     - Ridge enrich via ``n_jobs`` when ``voronoi_site_enrichment=True``; emits
-       wall-near support atoms for fingerprints (pores keep empty supports)
-   * - adaptive_grid
-     - Shell / refine chunks via ``n_jobs``; density via ``adaptive_grid_*`` and
-       ``side_policy`` (2D slab face filter: ``positive`` / ``negative`` /
-       ``all`` / ``external``). No material_type branches, no atop inject /
-       height mask
-   * - rolling_probe
-     - Contact enumeration via ``n_jobs``; same 2D ``side_policy`` as
-       adaptive_grid (``external`` = no face filter). Wall-near only; no
-       public spacing knob (shares default adaptive_grid NMS density)
+Key knobs: ``site_generator`` (``auto`` / ``rolling_probe`` / ``voronoi`` /
+``topology``), ``site_probe_radius``, ``site_contact_tolerance``,
+``site_include_voids``, ``site_void_min_clearance``, ``side_policy``,
+``top_layer_tolerance``, ``site_equivalence_tolerance``,
+``symmetry_tolerance``, ``n_jobs``.
 
 .. list-table:: Which site-generator knobs apply where
    :header-rows: 1
@@ -396,49 +346,41 @@ Key knobs: ``site_generator`` (``auto`` / ``topology`` / ``voronoi`` /
 
    * - Knob group
      - Applies to
-   * - Shared window: ``voronoi_probe_radius``, ``voronoi_max_site_distance``, ``voronoi_auto_widen``
-     - Accessibility window for all plugins; one-shot widen retry for topology / Voronoi only
-   * - ``top_layer_tolerance``, ``planar_z_variance_threshold``
-     - Topology slab (planarity + top-layer band); slab height mask / symmetry planar flag
-   * - ``voronoi_site_enrichment``
-     - Voronoi (porous / explicit slab); topology slab when the top layer is rough (planar topology and NP skip Voronoi → no-op)
-   * - ``adaptive_grid_spacing``, ``adaptive_grid_refine_levels``, ``adaptive_grid_nms_framework_scale``
-     - ``adaptive_grid`` only
+   * - ``site_probe_radius``, ``site_contact_tolerance``
+     - ``rolling_probe`` (and ``auto`` on all materials)
+   * - ``site_include_voids``
+     - ``auto`` on ``porous`` only (toggle 3D Voronoi voids alongside walls)
+   * - ``site_void_min_clearance``
+     - ``voronoi`` (and ``auto`` on ``porous`` when ``site_include_voids=True``)
    * - ``side_policy``
-     - ``adaptive_grid`` / ``rolling_probe`` on 2D slabs only (``external`` =
-       no face filter; ignored on NP/porous; site-cache key for those plugins)
+     - 2D ``slab`` only (``positive`` / ``negative`` / ``all`` / ``external``;
+       ignored on nanoparticles and porous frameworks)
+   * - ``top_layer_tolerance``
+     - Optional ``topology`` slab plugin (and prep-time ``relax_top_layer``
+       freeze band)
    * - ``n_jobs``
-     - ``adaptive_grid`` shells / refine; ``rolling_probe`` contacts; Voronoi ridge enrich (and rough topology-slab enrich). Topology NP is serial (hull + NN graph) by design
-   * - ``site_classification_method``, ``site_equivalence_tolerance``, ``symmetry_tolerance``
-     - Shared post-process after every plugin
+     - ``rolling_probe`` per-atom contact enumeration
+   * - ``site_equivalence_tolerance``, ``symmetry_tolerance``
+     - Shared clustering and symmetry post-process after every plugin
 
-Demo takeaways (``examples/compare_adaptive_grid_ab.py``):
+Plugin selection guidelines:
 
-- Keep ``auto`` for production. Use ``adaptive_grid`` / ``rolling_probe`` only
-  for uniform wall-near paths (stepped slabs, MOF **walls**) — not MOF
-  pore centres.
-- Stick to the adaptive_grid defaults (``spacing=0.70``, ``refine_levels=0``,
-  ``nms_framework_scale=0.25``, ``side_policy="positive"``) and
-  ``voronoi_site_enrichment=True``.
+- Keep ``site_generator="auto"`` for production across slabs, nanoparticles,
+  and porous frameworks.
+- Tune ``site_probe_radius`` (default ``1.0`` Å) to probe tighter or wider
+  wall pockets, ``site_void_min_clearance`` (default ``None``, auto-adapted
+  to adsorbate size with a ``1.5`` Å standalone baseline) to control
+  minimum porous channel/cage size, or ``site_include_voids=False`` for
+  porous wall-only screening.
+- Use ``site_generator="topology"`` when you specifically want the fast flat
+  Delaunay / convex-hull mesh on ideal crystals or clusters.
 
-**Intentional asymmetries** (not unfinished ports): top-layer mesh + topology
-on slabs (pure Voronoi floods the batch with weak candidates); hull +
-nearest-neighbour topology on nanoparticles (Voronoi voids are not adsorption
-sites); distance-window auto-widen for topology / Voronoi only (adaptive grid
-and rolling probe skip it); dissociative wall hollow/bridge pairs on any
-material when the flag is on (void sites are never dissociation anchors).
-Catalog ``Site.xyz`` is the unlifted support-plane or void-centre anchor
-(plugin lift/snap is probe-only; classify projects wall anchors onto the
-support plane and flips or drops inward normals). Support-plane anchors
-and placement heights use the Cartesian minimum image of the coordinating
-atoms — the same image used for normals and environment distances. Pore
-and free-volume vertices stay at the void centre. ``surface_ref`` is always
+Catalog ``Site.xyz`` is always the unlifted support-plane or void-centre
+anchor. Support-plane anchors, placement heights, normals, environment
+distances, and dissociative fragment pairs all use the same Cartesian minimum
+image. Pore void vertices stay at the void centre; ``surface_ref`` is always
 the local site frame (max support height along ``site.normal``; voids use
-the void vertex). ``adaptive_grid`` and ``rolling_probe`` register in
-``placement/site_plugins/`` with the same candidate-batch contract and a
-**single** generation path for all materials (config-selectable, not chosen
-by ``auto``). Topology / Voronoi keep system-specific heuristics; the
-wall-near opt-in plugins do not.
+the void vertex).
 
 
 Placement
@@ -446,12 +388,15 @@ Placement
 
 Surface reference under coverage
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-``_build_surface_reference_slab`` prefers a **prefix** of length
-``len(base_slab_for_frozen)`` (saturation appends adsorbates as a suffix).
-Symbol-set stripping is only a fallback when the covered slab is shorter than
-the freeze reference. Site enumeration and substrate distance checks use this
-substrate-only view; the full slab is relaxed. Prefix length keeps
-same-element adatoms from being treated as substrate.
+``_build_surface_reference_slab`` prefers a **prefix** whose length is the
+site-base reference (saturation ``base_slab_for_sites`` /
+``base_slab_for_sites_n``, or ``base_slab_for_frozen`` when that object still
+plays the dual site+freeze role). Saturation appends adsorbates as a suffix
+beyond the permanent covered slab; atoms between the site-base cut and the
+permanent length are occupancy. Site enumeration and substrate distance
+checks use the site-base view; the full slab is relaxed. Freeze defaults to
+``FixAtoms`` on the prepared covered substrate and is independent of the site
+cut.
 
 Occupancy pruning
 ~~~~~~~~~~~~~~~~~
@@ -526,8 +471,7 @@ Enumeration / materialization
   covalent contact, 0.7 is halfway, and 0.9 is the van der Waals standoff
   (``vdw_overlap_scale`` times the summed van der Waals radii, at least
   0.8 Å above the contact). Values below 0.5 still repeat the contact on
-  walls and are dropped. Flat-aromatic ``placement_z_range`` shrink does not
-  change this interval. Void sites stay on the free-volume centre; their
+  walls and are dropped. Void sites stay on the free-volume centre; their
   half-width makes a 0.2 ``z_fraction`` step the same distance as the wall
   step from 0.5 to 0.7. When a ligand suffix is present, pair clearance
   includes those atoms. Empty intervals fail as ``infeasible_pose``;
@@ -539,15 +483,12 @@ Enumeration / materialization
   the normal; mostly in-plane clashes skip height; huge normal penetration
   fails before Packmol. Then chemistry-scaled clash descent when
   ``placement_clash_descent`` is on (discrete XY only when clash is off).
-  On a slab those in-plane offsets wrap fractional *a*/*b* and leave *c*
-  unchanged. ``site_xy_frac_a/b`` record those wrapped crystal fractions of
-  the COM, including a dissociative centroid. ``adsorbate_overlap`` skips
-  height. Void sites (``kind == "void"``)
+  On slabs and porous frameworks those in-plane offsets wrap periodic
+  fractional coordinates cleanly. ``site_xy_frac_a/b`` record wrapped crystal
+  fractions of the COM, including a dissociative centroid. ``adsorbate_overlap``
+  skips height. Void sites (``kind == "void"``)
   invert the height nudge toward the free-volume centre — not
   ``material_type``.
-- **Distance-window auto-widen** (default on): topology and Voronoi retry once
-  with a wider probe/max when the first window finds no sites; adaptive grid
-  and rolling probe skip that retry.
 - **Dissociative** (``dissociative.py`` / ``_place_dissociative_two_sites``):
   homonuclear diatomics when ``enable_dissociative_placement=True``. Keep
   ``skip_topology_check=True`` to disable post-relax connectivity checks for
@@ -617,7 +558,7 @@ The surrogate sees **resolved absolute geometry**, not discrete site IDs.
    * - ``PlacementDescriptor`` / ``PlacementPose``
      - ``x_abs``, ``y_abs``, ``z_abs``, quat, …
    * - ``PlacementRecord``
-     - ML row (schema **3.2**); stores a ``descriptor: PlacementDescriptor``
+     - ML row (schema **4.0**); stores a ``descriptor: PlacementDescriptor``
        plus energies/labels/context (CSV still flattens)
    * - ``extract_features``
      - **8 features:** x, y, z, ``conformer_index``, quat_w/x/y/z
@@ -633,8 +574,8 @@ Replay paths (all tested): spec → descriptor → pose →
 ``PlacementRecord.to_placement_descriptor`` (returns ``record.descriptor``);
 sklearn row → ``placement_pose_from_features`` →
 ``generate_placement_from_pose``. BO candidates use
-``build_spec_features_geometry_aware`` (materialize → record →
-``extract_features``).
+``build_spec_features_geometry_aware`` (materialize → descriptor →
+``extract_descriptor_features``).
 
 Determinism: fractional site ordering, order-independent site dedup/clustering,
 geometry-keyed site caches, seeded stratified subsample. Within a fixed
@@ -649,11 +590,13 @@ Many slab+adsorbate relaxations run **in parallel** on GPU
 ``SumModel`` for base ``omat`` (PBE) or ``uma-s-1p2p1-ft-r2scan``. The
 default is off; ``oc25`` rejects a second dispersion term.
 
-On CUDA, ``optimize_adsorbate_slab_batched`` streams constrained OptimStates
-into ``InFlightAutoBatcher.load_states`` (TorchSim's iterator API). Waiting
-placements stay as ASE ``Atoms`` on CPU, so ``num_placements`` is not a VRAM
-limit. The high-level ``ts.optimize`` path concatenates the full list first and
-is used on CPU.
+On CUDA, ``optimize_adsorbate_slab_batched``, ``optimize_isolated_molecules_batched``,
+and ``relax_structures_batched`` all delegate to TorchSim 0.7+'s native
+``ts.optimize()`` (chunked ``BinningAutoBatcher`` initialization feeding an
+``InFlightAutoBatcher`` hot-swap loop), while ``batch_static`` uses
+``ts.static(..., autobatcher=BinningAutoBatcher)``. On CPU (or single-system
+batches), ``autobatcher=False`` runs directly while retiring converged systems
+early.
 
 .. list-table::
    :header-rows: 1
@@ -661,19 +604,16 @@ is used on CPU.
 
    * - Mechanism
      - Role
-   * - ``optimize_adsorbate_slab_batched`` + ``InFlightAutoBatcher``
-     - Stream placements; pack N relaxations per inflight wave
+   * - ``ts.optimize`` + ``InFlightAutoBatcher``
+     - Chunked init + inflight wave packing with early non-finite eviction
    * - ``estimate_parallel_relaxation_capacity``
      - One GPU memory probe; returns parallel width plus ``max_memory_scaler``
-   * - ``resolve_workload_config``
-     - Autotune ``num_placements`` / BO batches and write the probed scaler
-   * - ``resolve_saturation_step_workload_config``
-     - Resolve once; later steps reuse the written-back scaler
-   * - ``stage1_steps`` + ``stage2_steps``
-     - Two-stage FIRE/LBFGS budget (default FIRE)
-   * - ``saturation_reuse`` / ``saturation_autobatcher_reuse``
-     - Reuse the batcher when the slab grows slightly (default 32 atoms / 10%);
-       probe-cap key is ignored (varies with ``n_systems``).
+   * - ``(model_id, device, padding, regime, ...)`` scaler cache
+     - Reused automatically across BO rounds and growing saturation slabs
+   * - ``resolve_workload_config`` / ``resolve_saturation_step_workload_config``
+     - Autotune ``num_placements`` / BO batches and persist the probed scaler
+   * - ``relaxation_steps``
+     - Total FIRE/LBFGS/BFGS step budget (default FIRE)
 
 Leaving ``num_placements`` (and BO batch fields) as ``None`` is intentional:
 the library sizes parallel work to GPU memory and fills
@@ -695,10 +635,16 @@ restore material PBC via
 boundary. Post-relax desorption / decomposition / RMSD keep material-aware
 PBC so calculator TTT cannot invent vacuum wraps.
 
-**Prep vs adsorption relaxation:** prep uses ASE
-``slab_relaxation_mode``. Adsorption freeze masks come from ASE ``FixAtoms``
-on the substrate reference. Saturation pins ``base_slab_for_frozen`` so
-indices ≥ original substrate length may relax. Size in-plane during prep
+**Prep vs adsorption relaxation:** TorchSim-backed substrate relaxations
+(``ionic_only`` on all materials, and 3D ``cell_only`` / ``full`` via
+``CellFilter.unit``) and multi-variant ``deposit_adatoms`` relaxations run
+through native ``ts.optimize()``; masked 2D cell relaxations, custom ASE
+constraints, and plain ASE calculators fall back to ASE's ``UnitCellFilter`` /
+optimizer loop. Adsorption freeze masks come from ASE ``FixAtoms``
+on the substrate reference. Saturation freezes from the prepared covered
+slab by default (or an explicit ``base_slab_for_frozen`` override) so
+indices ≥ that permanent length may relax; the site-base cut is a separate
+``process_kwargs`` knob. Size in-plane during prep
 (``auto_resize_substrate_for_molecule`` / ``resize_substrate_for_molecule``).
 
 
@@ -711,10 +657,10 @@ Validation layers
    skippable), ``max_adsorption_energy``.
 2. **Batch** (``filter_results``): decomposition vs reference SMILES
    (``skip_topology_check`` disables), desorption re-check, then dedup.
-   Dedup unwraps the trailing adsorbate into one image, subtracts its
-   centroid, and matches atoms of one element with no rotation. The same
-   binding pose on another terrace site or periodic image collapses, and
-   the lowest energy inside ``energy_dedup_threshold`` is kept.
+   Dedup unwraps the trailing adsorbate along a minimum-spanning-tree bonded
+   MIC path, subtracts its centroid, and matches atoms of one element with no
+   rotation. The same binding pose on another terrace site or periodic image
+   collapses, and the lowest energy inside ``energy_dedup_threshold`` is kept.
 3. **Saturation step** (``_filter_saturation_topology_results``): adsorbate
    pool must have expected connected-fragment count. Disabled when
    ``saturation_discard_topology_rearrangements=False`` or
@@ -733,13 +679,20 @@ Bayesian screening and transfer
 
 Finite ``PlacementSpec`` pool → initial batch (``bo.initial_sampling``,
 default ``spread_xyz``) → geometry-aware features → surrogate → acquisition
-(LCB / EI / PI; default PI) until ``bo.total_batches`` acquisition rounds
+(LCB / EI / PI; default EI with ``bo.acquisition_xi=0.01``) until ``bo.total_batches`` acquisition rounds
 after the initial batch.
 
 Surrogates (``bo.surrogate``): ``random_forest``, ``extra_trees``,
 ``gradient_boost`` (default), ``ridge``, ``gaussian_process``, ``ensemble``.
-Transfer-capable models accept per-sample weights; ``gaussian_process`` does
-not.
+Tree surrogates split directly on the 8-D pose features (with small-sample leaf
+clamping during early batches), whereas continuous Euclidean metrics
+(``gaussian_process``, ``ridge``, residual 1-NN uncertainty, and ``spread``
+diversity) embed unit quaternions via the antipodal-invariant chordal map
+:math:`\tfrac{1}{2}\operatorname{vec}(R(q))`. Transfer-capable models accept
+per-sample weights; ``gaussian_process`` does not (and is omitted inside
+``ensemble`` when transfer weights are active). Decomposed or topologically
+rearranged poses are treated as penalty observations inside the BO loop so
+invalid structures cannot poison ``best_energy`` or ``BOStepMemory``.
 
 Eval budget once autotuned:
 ``bo.initial_random + bo.total_batches * bo.batch_size``.
@@ -750,7 +703,7 @@ Nested config: :class:`~metalsurfer.BOConfig` on ``AdsorptionConfig.bo``
 
 Saturation transfer
 ~~~~~~~~~~~~~~~~~~~
-``BOStepMemory`` and records ``BOTransferInfo`` on
+Each step returns a ``BOStepMemory`` and records ``BOTransferInfo`` on
 ``SaturationStepResult.transfer`` (multi-mol:
 ``transfer_by_molecule``). Next step receives prior memory via
 ``_bo_transfer_memory_in``:
@@ -762,7 +715,7 @@ Saturation transfer
 
 Trust logic can auto-disable transfer when it hurts fit. Multi-molecule
 saturation keeps **per-adsorbate** memory chains (no cross-species
-sharing). Pair with ``saturation_autobatcher_reuse`` for deep coverage.
+sharing).
 
 
 Run modes
@@ -826,8 +779,7 @@ started, not the relaxed geometry (relaxed structures remain in XYZ/POSCAR;
 Utilities: ``extract_features``, ``placement_pose_from_features``,
 ``PlacementRecord.to_placement_descriptor`` /
 ``to_config``. Schema versioning in ``ml/schema.py`` (``SCHEMA_VERSION``
-**3.2**, which adds ``contact_covalent_scale`` on ``ComputationContext``
-and still records ``dispersion``). Shared
+**4.0**). Shared
 numerics in ``_numeric_defaults.py``.
 Lean reload requires pose, energies, and identity columns; rich reload
 requires the full ``ctx_*`` and ``initial_*`` sets.

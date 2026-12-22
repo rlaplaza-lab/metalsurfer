@@ -11,7 +11,6 @@ from metalsurfer.conformers import create_conformers_from_smiles
 from metalsurfer.models import PlacementSpec
 from metalsurfer.placement.clash import atom_radii_for_symbols
 from metalsurfer.placement.generators import (
-    _adsorbate_atoms_on_substrate,
     _enumerate_covered_specs,
     _SpecGridInfo,
     enumerate_placement_specs,
@@ -20,6 +19,7 @@ from metalsurfer.placement.generators import (
     log_site_sample,
 )
 from metalsurfer.placement.geometry import occupied_neighbor_counts
+from metalsurfer.placement.occupancy import bound_adsorbate_cloud
 from metalsurfer.placement.site_context import SiteContext
 from metalsurfer.placement.site_types import Site, with_symmetry
 from metalsurfer.surface_prep import Substrate, deposit_adatoms
@@ -416,10 +416,7 @@ def test_deposit_adatoms_then_generate_placement_from_spec():
         relaxation_mode="none",
         config=AdsorptionConfig(),
     )
-    config = AdsorptionConfig(
-        num_placements=8,
-        placement_z_range=(2.0, 3.0),
-    )
+    config = AdsorptionConfig(num_placements=8)
     result = create_conformers_from_smiles(
         "O", config=AdsorptionConfig(num_conformers=1)
     )
@@ -669,7 +666,7 @@ def test_floating_chain_does_not_occupy_the_surface():
             [1.2, 0.0, top + 10.0],
         ]
     )
-    kept_pos, kept_radii = _adsorbate_atoms_on_substrate(
+    kept_pos, kept_radii = bound_adsorbate_cloud(
         positions,
         radii,
         slab,
@@ -694,7 +691,7 @@ def test_upright_tail_does_not_thicken_the_footprint():
     )
     oxygen = anchor + np.array([0.0, 0.0, 1.05 * (oxygen_radius + metal_radius)])
     carbon = anchor + np.array([0.4, 0.0, 2.5 * (carbon_radius + metal_radius)])
-    kept_pos, _kept_radii = _adsorbate_atoms_on_substrate(
+    kept_pos, _kept_radii = bound_adsorbate_cloud(
         np.vstack([oxygen, carbon]),
         np.array([oxygen_radius, carbon_radius]),
         slab,

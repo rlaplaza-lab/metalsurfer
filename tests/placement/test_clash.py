@@ -224,14 +224,17 @@ def test_clash_bounds_scale_with_molecule_size():
     r_w = incoming_inplane_radius(water, footprint_scale=1.0)
     r_b = incoming_inplane_radius(bulky, footprint_scale=1.0)
     assert r_b > r_w
-    cfg = AdsorptionConfig(
-        placement_x_range=(-0.5, 0.5),
-        placement_y_range=(-0.5, 0.5),
-    )
+    cfg = AdsorptionConfig()
     b_w = clash_bounds_for_adsorbate(water, cfg, z_window=2.0, footprint_radius=r_w)
     b_b = clash_bounds_for_adsorbate(bulky, cfg, z_window=3.5, footprint_radius=r_b)
     assert b_b[0][1] > b_w[0][1]
     assert b_b[2] > b_w[2]
+    tight = AdsorptionConfig(
+        placement_x_range=(-0.2, 0.2), placement_y_range=(-0.2, 0.2)
+    )
+    assert clash_bounds_for_adsorbate(bulky, tight, z_window=3.5, footprint_radius=r_b)[
+        0
+    ] == (-0.2, 0.2)
     pinned = AdsorptionConfig(
         placement_x_range=(0.0, 0.0), placement_y_range=(0.0, 0.0)
     )
@@ -246,10 +249,7 @@ def test_clash_bounds_uses_supplied_moving_radii_for_zero_footprint(monkeypatch)
     from metalsurfer.placement.clash import clash_bounds_for_adsorbate
 
     mono = Atoms("O", positions=[[0.0, 0.0, 0.0]])
-    cfg = AdsorptionConfig(
-        placement_x_range=(-0.5, 0.5),
-        placement_y_range=(-0.5, 0.5),
-    )
+    cfg = AdsorptionConfig()
     supplied = np.array([1.25], dtype=float)
     calls: list[int] = []
     orig = clash_mod.atom_radii_for_symbols
@@ -397,3 +397,36 @@ def test_resolve_rigid_clash_final_coords_use_one_mic(monkeypatch):
     )
     # Exactly one combined f+viol evaluation on the final coordinates.
     assert final_mic_calls["n"] == 1
+
+
+def test_clash_normalize_pair_scales_and_zero_width_bounds() -> None:
+    from metalsurfer.placement.clash import _normalize_pair_scales
+
+    out_seq = _normalize_pair_scales([1.0, 1.2], 2)
+    assert out_seq is not None
+    np.testing.assert_allclose(out_seq, np.array([1.0, 1.2], dtype=float))
+    out_0d = _normalize_pair_scales(np.array(1.15), 3)
+    assert out_0d is not None
+    np.testing.assert_allclose(out_0d, np.array([1.15, 1.15, 1.15], dtype=float))
+    with pytest.raises(ValueError):
+        _normalize_pair_scales([0.0, 1.0], 2)
+    with pytest.raises(ValueError):
+        _normalize_pair_scales([float("nan"), 1.0], 2)
+
+    # Zero lateral travel + zero z window + zero azimuth bound resolves cleanly without crash.
+    moving = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    fixed = np.array([[5.0, 0.0, 0.0]], dtype=float)
+    frame = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
+    _pos, _d_az, resolved = resolve_rigid_clash(
+        moving,
+        fixed,
+        np.array([0.7]),
+        origin=np.zeros(3),
+        site_frame=frame,
+        cell=np.eye(3) * 20.0,
+        pbc=[False, False, False],
+        config=AdsorptionConfig(),
+        rotate_azimuth=False,
+        bounds=((0.0, 0.0), (0.0, 0.0), 0.0),
+    )
+    assert resolved

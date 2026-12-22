@@ -195,7 +195,7 @@ def _append_count_lines(lines: list[str], header: str, counts: dict[str, int]) -
     if not counts:
         return
     lines.append(header)
-    for reason, count in sorted(counts.items(), key=lambda x: -x[1]):
+    for reason, count in sorted(counts.items(), key=lambda x: (-x[1], x[0])):
         lines.append(f"    {reason}: {count}")
 
 
@@ -231,7 +231,7 @@ def format_results_saved_line(
         Whether POSCAR outputs are included.
     """
     suffix = results_output_suffix(write_vasp_inputs=write_vasp_inputs)
-    return f"Results saved to {Path(results_dir).as_posix()}/{suffix}"
+    return f"Results saved to {Path(results_dir).as_posix()}/ {suffix}"
 
 
 def format_saturation_completion(

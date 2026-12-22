@@ -1,6 +1,7 @@
 """Occupancy-aware packing, recovery and fill strategies."""
 
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import numpy as np
 import pytest
@@ -129,7 +130,7 @@ def _enumerate_from(
         *,
         material_type="slab",
     ):
-        del material_type
+        del conformer_energies, grid_info, material_type
         return make_specs(n_desired, filter_spec)
 
     return fake_enumerate
@@ -137,7 +138,7 @@ def _enumerate_from(
 
 def _patch_fill(
     monkeypatch: pytest.MonkeyPatch,
-    fill_mod: object,
+    fill_mod: Any,
     *,
     enumerate_fn: Callable[..., list[PlacementSpec]] | None = None,
     materialize_fn: Callable[..., tuple] | None = None,
@@ -149,7 +150,7 @@ def _patch_fill(
 
 
 def _materialize_all_succeed() -> Callable[..., tuple]:
-    def fake_materialize(**kwargs: object) -> tuple:
+    def fake_materialize(**kwargs: Any) -> tuple:
         combined, ids, descs = [], [], []
         for spec in kwargs["specs"]:
             desc = make_placement_descriptor(placement_id=spec.placement_index)
@@ -229,7 +230,7 @@ def _run_two_round_fill(
 
 
 def _materialize_all_fail(reason: str = "too_close") -> Callable[..., tuple]:
-    def fake_materialize(**kwargs: object) -> tuple:
+    def fake_materialize(**kwargs: Any) -> tuple:
         return (
             [],
             [],
@@ -252,7 +253,7 @@ def _materialize_every_other() -> Callable[..., tuple]:
     """Succeed on even indices within each batch (≈50% yield)."""
     succeed = _materialize_all_succeed()
 
-    def fake_materialize(**kwargs: object) -> tuple:
+    def fake_materialize(**kwargs: Any) -> tuple:
         specs = kwargs["specs"]
         keep = [s for i, s in enumerate(specs) if i % 2 == 0]
         fail = [s for i, s in enumerate(specs) if i % 2 == 1]
@@ -263,7 +264,7 @@ def _materialize_every_other() -> Callable[..., tuple]:
     return fake_materialize
 
 
-def _run_fill(fill_mod: object, config: AdsorptionConfig, *, slab: Atoms | None = None):
+def _run_fill(fill_mod: Any, config: AdsorptionConfig, *, slab: Atoms | None = None):
     slab_atoms = make_slab() if slab is None else slab
     return fill_mod.fill_materialized_placements(
         conformers=[make_water()],
@@ -659,9 +660,7 @@ def test_overlap_recovery_rescues_lateral_clash():
         site=None,
         mat_type="slab",
         surface_ref=z_top,
-        is_local_ref=False,
         source="test",
-        canonical_pos=water.get_positions().copy(),
         use_sites=False,
         rotated_pos=water.get_positions().copy(),
         z_base_lo=1.5,
@@ -698,12 +697,7 @@ def test_clearance_aware_height_raises_protruding_pose():
     from metalsurfer.placement.pose import _pose_from_spec
 
     slab = make_slab()
-    config = AdsorptionConfig(
-        num_placements=1,
-        placement_z_range=(2.0, 3.0),
-        placement_z_scale_by_covalent_radius=False,
-        seed=0,
-    )
+    config = AdsorptionConfig(num_placements=1, seed=0)
     # Elongated chain; binder-aligned orientation uses O as contact atom.
     chain = Atoms(
         "OCC",
@@ -861,7 +855,7 @@ def test_packing_yield_improves_with_occupancy_prune():
 
 @pytest.mark.parametrize(
     "plugin",
-    ["topology", "voronoi", "adaptive_grid", "rolling_probe"],
+    ["auto", "rolling_probe", "topology"],
 )
 def test_inplane_occupancy_rejects_overhead_adsorbate(plugin):
     """Adsorbate above an unlifted anchor along the site normal still occupies it."""
@@ -1420,7 +1414,7 @@ def test_fill_logs_site_sample_once(monkeypatch, caplog) -> None:
         *,
         material_type="slab",
     ):
-        del material_type
+        del conformer_energies, grid_info, material_type
         calls["n"] += 1
         # Second wave uses fresh site indices so the diversity retry is not
         # banned by the first wave's too_close keys.
@@ -1766,3 +1760,59 @@ def test_pose_validation_and_pack_agree_with_clearance_helper():
     )
     assert packed is not None
     assert [w.placement_id for w in packed] == [0, 1]
+
+
+def test_porous_wall_overhead_cone_and_void_3d_distance() -> None:
+    """Opposite pore wall across a 6 Å cavity is not falsely blocked along +normal."""
+    cell = np.diag([20.0, 20.0, 20.0])
+    pbc = [True, True, True]
+    wall_bottom = Site(
+        xyz=np.array([5.0, 5.0, 2.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="atop",
+        slab_indices=(0,),
+        material_type="porous",
+        site_source="test",
+        env_fingerprint=(("Si",), (), 0),
+        kind="wall",
+    )
+    wall_opposite = Site(
+        xyz=np.array([5.0, 5.0, 10.0]),
+        normal=np.array([0.0, 0.0, -1.0]),
+        site_type="atop",
+        slab_indices=(1,),
+        material_type="porous",
+        site_source="test",
+        env_fingerprint=(("Si",), (), 0),
+        kind="wall",
+    )
+    void_center = Site(
+        xyz=np.array([5.0, 5.0, 6.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="pore",
+        slab_indices=(),
+        material_type="porous",
+        site_source="test",
+        env_fingerprint=((), (), 0),
+        kind="void",
+    )
+    # Adsorbate placed near bottom wall at z = 3.5 (1.5 Å above bottom, 6.5 Å from top).
+    cloud = np.array([[5.0, 5.0, 3.5]], dtype=float)
+    sites_test = [wall_bottom, wall_opposite, void_center]
+    mask, dists, lat = _sites_clearance_and_anchor_mask(
+        sites_test,
+        cloud,
+        cell=cell,
+        pbc=pbc,
+        min_separation=2.0,
+        need_mic_vecs=True,
+    )
+    # Bottom wall is blocked (within overhead cone, lateral == 0); opposite wall is open!
+    assert not bool(mask[0])
+    assert bool(mask[1])
+    assert float(dists[2]) == pytest.approx(2.5, abs=1e-9)
+    assert lat.shape == (3, 1)
+    fp = _footprint_clearances_from_mic(
+        sites_test, lat, np.array([0.7], dtype=float), incoming_radius=1.0
+    )
+    assert float(fp[1]) > 1.0

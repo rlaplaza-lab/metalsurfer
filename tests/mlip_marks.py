@@ -7,6 +7,7 @@ or ``gpu`` tests. ``pytest -m quick`` leaves that stack unloaded.
 from __future__ import annotations
 
 import functools
+import importlib.util
 
 import pytest
 
@@ -17,12 +18,8 @@ _CUDA_REASON = "CUDA GPU required; skipped in CI (no GPU)"
 
 
 def torch_is_installed() -> bool:
-    """Whether torch imports. Skips the CUDA probe when the session cannot use it."""
-    if not _session_flags.mlip_probe_enabled:
-        return False
-    from .optional_deps import has_torch
-
-    return bool(has_torch)
+    """Whether ``torch`` is installed, checked via ``find_spec`` without importing."""
+    return importlib.util.find_spec("torch") is not None
 
 
 def _skip_without_mlip() -> pytest.MarkDecorator:

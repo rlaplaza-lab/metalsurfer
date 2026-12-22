@@ -20,18 +20,25 @@ and ``distance``.
 """
 
 import logging
+import math
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from ase import Atoms
 
+from .._geom_pbc import minimum_image_cartesian_delta
 from .._logging import log_prefix_context
+from .._utils import cell_has_volume
 from ..config import AdsorptionConfig
-from ..filters import adsorbates_mutually_disconnected
-from ..models import ScreeningResult
+from ..filters import (
+    adsorbates_mutually_disconnected,
+    min_interadsorbate_covalent_ratio,
+)
+from ..models import PlacementDescriptor, ScreeningResult, saturation_molecule_label
 from ..optimization import optimize_adsorbate_slab_batched
+from ..placement._constants import _OCCUPANCY_NEIGHBOR_GRAPH_DISTANCE
 from ..placement._material import calculator_pbc_for_atoms, material_aware_pbc
 from ..placement.clash import (
     atom_radii_for_symbols,
@@ -40,17 +47,26 @@ from ..placement.clash import (
     resolve_rigid_clash,
     tuplet_clash_rescue_floor,
 )
-from ..placement.cutoffs import mixed_covalent_thresholds
+from ..placement.cutoffs import mixed_covalent_vdw_thresholds, tabulated_radii
 from ..placement.geometry import (
+    SiteNeighborTable,
     _mol_slab_pairwise_distances,
+    build_site_neighbor_table,
     calculate_min_distance,
     compute_surface_site_frame,
-    occupied_neighbor_counts,
+    quaternion_to_rotation_matrix,
+    unit_normal,
 )
-from ..placement.occupancy import incoming_inplane_radius
+from ..placement.occupancy import incoming_inplane_radius, lateral_contact_shell
+from ..placement.pose.checks import _validate_posed_adsorbate
+from ..placement.pose.finalize import _optional_slab_xy_frac
+from ..placement.site_context import SiteContext
 from ..placement.site_coords import _slab_normal
-from ..surface_prep.freeze import check_frozen_substrate_displacement
-from .shared import _combine_slab_adsorbate, _copy_with_material_pbc, _validate_geometry
+from .shared import (
+    _copy_with_material_pbc,
+    _maybe_write_initial_placements,
+    _validate_relaxed_structure_common,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,23 +100,55 @@ def build_composite_candidate(
         constraints refer to the untouched substrate prefix.
     """
     composite = slab_atoms.copy()
-    if not adsorbates:
-        composite.set_pbc(calculator_pbc_for_atoms(composite))
-        return composite
     for adsorbate in adsorbates:
-        composite = _combine_slab_adsorbate(composite, adsorbate)
+        composite.extend(adsorbate)
+    from .shared import _propagate_charge_and_spin
+
+    _propagate_charge_and_spin(composite, slab_atoms, *adsorbates)
+    composite.set_pbc(calculator_pbc_for_atoms(composite))
     return composite
 
 
-def _suffix_positions(result: ScreeningResult) -> np.ndarray:
-    return np.asarray(result.atoms.get_positions()[result.slab_size :], dtype=float)
+_FragCache = dict[int, tuple[ScreeningResult, Atoms]]
 
 
-def _slab_site_frame(slab_atoms: Atoms) -> np.ndarray:
-    """Local site frame from slab cell normal (planar default)."""
+def _fragment_of(
+    result: ScreeningResult,
+    cache: _FragCache | None = None,
+) -> Atoms:
+    """Return the adsorbate suffix fragment of *result*, guarding id() reuse."""
+    if cache is None:
+        return result.atoms[result.slab_size :]
+    key = id(result)
+    cached = cache.get(key)
+    if cached is not None and cached[0] is result:
+        return cached[1]
+    frag = result.atoms[result.slab_size :]
+    cache[key] = (result, frag)
+    return frag
+
+
+def _resolve_site_normal(
+    candidate: ScreeningResult,
+    slab_atoms: Atoms,
+    *,
+    site_context: SiteContext | None = None,
+    site_normal: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return unit outward normal from *site_normal*/*site_context*, else slab normal."""
     cell = np.asarray(slab_atoms.get_cell(), dtype=float)
-    normal = _slab_normal(cell)
-    return compute_surface_site_frame(normal)
+    fallback = _slab_normal(cell)
+    if site_normal is not None:
+        arr = np.asarray(site_normal, dtype=float).reshape(3)
+        if float(np.linalg.norm(arr)) > 1e-12:
+            return unit_normal(arr, fallback=fallback)
+    if site_context is not None and site_context.sites:
+        idx = int(candidate.placement_descriptor.site_index)
+        if 0 <= idx < len(site_context.sites):
+            arr = np.asarray(site_context.sites[idx].normal, dtype=float).reshape(3)
+            if float(np.linalg.norm(arr)) > 1e-12:
+                return unit_normal(arr, fallback=fallback)
+    return fallback
 
 
 def _fixed_cloud_from_coverage_and_results(
@@ -109,18 +157,16 @@ def _fixed_cloud_from_coverage_and_results(
     suffixes: Sequence[np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return coverage-slab positions and covalent radii, plus packed suffixes."""
-    fixed_pos = np.asarray(slab_atoms.get_positions(), dtype=float)
-    fixed_radii = atom_radii_for_symbols(list(slab_atoms.get_chemical_symbols()))
+    pos_chunks = [np.asarray(slab_atoms.get_positions(), dtype=float)]
+    rad_chunks = [atom_radii_for_symbols(list(slab_atoms.get_chemical_symbols()))]
     for other, prev in zip(suffixes, results, strict=True):
-        fixed_pos = np.vstack([fixed_pos, other])
-        prev_syms = list(prev.atoms.get_chemical_symbols()[prev.slab_size :])
-        fixed_radii = np.concatenate(
-            [
-                fixed_radii,
-                atom_radii_for_symbols(prev_syms),
-            ]
+        pos_chunks.append(other)
+        rad_chunks.append(
+            atom_radii_for_symbols(
+                list(prev.atoms.get_chemical_symbols()[prev.slab_size :])
+            )
         )
-    return fixed_pos, fixed_radii
+    return np.vstack(pos_chunks), np.concatenate(rad_chunks)
 
 
 def _min_dist_to_suffixes(
@@ -146,6 +192,8 @@ def _apply_suffix_to_result(
     *,
     az_delta: float | None = None,
     slab_atoms: Atoms,
+    site_normal: np.ndarray | None = None,
+    material_type: str = "slab",
 ) -> ScreeningResult:
     """Return a copy with adsorbate suffix positions (and descriptor COM/quat) updated."""
     atoms = result.atoms.copy()
@@ -159,7 +207,7 @@ def _apply_suffix_to_result(
     quat_y = desc.quat_y
     quat_z = desc.quat_z
     cell = np.asarray(slab_atoms.get_cell(), dtype=float)
-    n_hat = _slab_normal(cell)
+    n_hat = _resolve_site_normal(result, slab_atoms, site_normal=site_normal)
     if (
         az_delta is not None
         and quat_w is not None
@@ -176,6 +224,10 @@ def _apply_suffix_to_result(
         float(desc.surface_ref_z_abs) if desc.surface_ref_z_abs is not None else 0.0
     )
     z_offset = float(np.dot(com, n_hat) - surface_ref)
+    site_xy_frac_a = desc.site_xy_frac_a
+    site_xy_frac_b = desc.site_xy_frac_b
+    if material_type in ("slab", "porous") and cell_has_volume(cell):
+        site_xy_frac_a, site_xy_frac_b = _optional_slab_xy_frac(com, cell)
     new_desc = replace(
         desc,
         x=float(com[0]),
@@ -184,6 +236,8 @@ def _apply_suffix_to_result(
         y_abs=float(com[1]),
         z_abs=float(com[2]),
         z_offset=z_offset,
+        site_xy_frac_a=site_xy_frac_a,
+        site_xy_frac_b=site_xy_frac_b,
         quat_w=quat_w,
         quat_x=quat_x,
         quat_y=quat_y,
@@ -202,12 +256,17 @@ def _try_rescue_suffix(
     cell: np.ndarray,
     pbc: list[bool],
     config: AdsorptionConfig,
+    material_type: str = "slab",
+    site_context: SiteContext | None = None,
+    site_normal: np.ndarray | None = None,
 ) -> ScreeningResult | None:
     """Clash-descend a candidate suffix against *fixed_pos*; None if unsalvageable."""
-    suffix = _suffix_positions(candidate)
     ads = candidate.atoms[candidate.slab_size :].copy()
-    origin = np.mean(suffix, axis=0)
-    frame = _slab_site_frame(slab_atoms)
+    origin = np.mean(np.asarray(ads.get_positions(), dtype=float), axis=0)
+    n_hat = _resolve_site_normal(
+        candidate, slab_atoms, site_context=site_context, site_normal=site_normal
+    )
+    frame = compute_surface_site_frame(n_hat)
     footprint = incoming_inplane_radius(
         ads,
         footprint_scale=float(config.occupancy_footprint_scale),
@@ -217,14 +276,29 @@ def _try_rescue_suffix(
         config,
         footprint_radius=footprint,
     )
-    moving_r = atom_radii_for_symbols(list(ads.get_chemical_symbols()))
-    thresholds = mixed_covalent_thresholds(
+    ads_syms = list(ads.get_chemical_symbols())
+    moving_r = atom_radii_for_symbols(ads_syms)
+    n_sub = int(n_substrate)
+    enforce_vdw = bool(config.reject_vdw_overlaps) and n_sub > 0
+    thresholds = mixed_covalent_vdw_thresholds(
         moving_r,
         fixed_radii,
-        n_substrate=int(n_substrate),
+        n_substrate=n_sub,
         substrate_scale=float(config.min_contact_ratio),
         adsorbate_scale=float(config.connectivity_multiplier),
         absolute_floor=float(config.min_initial_distance),
+        enforce_vdw=enforce_vdw,
+        moving_vdw_radii=(
+            atom_radii_for_symbols(ads_syms, use_vdw=True) if enforce_vdw else None
+        ),
+        fixed_sub_vdw_radii=(
+            atom_radii_for_symbols(
+                list(slab_atoms.get_chemical_symbols()[:n_sub]), use_vdw=True
+            )
+            if enforce_vdw
+            else None
+        ),
+        vdw_scale=float(config.vdw_overlap_scale),
     )
     new_pos, az_delta, ok = resolve_rigid_clash(
         ads,
@@ -241,9 +315,103 @@ def _try_rescue_suffix(
     )
     if not ok:
         return None
-    return _apply_suffix_to_result(
-        candidate, new_pos, az_delta=az_delta, slab_atoms=slab_atoms
+    rescued_ads = ads.copy()
+    rescued_ads.set_positions(new_pos)
+    sub_for_sites = slab_atoms[:n_sub] if 0 < n_sub < len(slab_atoms) else None
+    fail_reason = _validate_posed_adsorbate(
+        rescued_ads,
+        slab_atoms,
+        config,
+        slab_for_sites=sub_for_sites,
+        material_type=material_type,
     )
+    if fail_reason is not None:
+        return None
+    return _apply_suffix_to_result(
+        candidate,
+        new_pos,
+        az_delta=az_delta,
+        slab_atoms=slab_atoms,
+        site_normal=n_hat,
+        material_type=material_type,
+    )
+
+
+def _append_to_packed_tuplet(
+    packed: Sequence[ScreeningResult],
+    winner: ScreeningResult,
+    slab_atoms: Atoms,
+    config: AdsorptionConfig,
+    *,
+    material_type: str,
+    n_substrate: int | None = None,
+    site_context: SiteContext | None = None,
+    frag_cache: _FragCache | None = None,
+) -> ScreeningResult | None:
+    """Validate (and optionally clash-rescue) *winner* against already-packed units."""
+    substrate_n = len(slab_atoms) if n_substrate is None else int(n_substrate)
+    if substrate_n < 0 or substrate_n > len(slab_atoms):
+        raise ValueError(
+            f"n_substrate ({substrate_n}) must be in [0, {len(slab_atoms)}] "
+            "(coverage slab length)"
+        )
+    if not packed:
+        return winner
+
+    cell = np.asarray(slab_atoms.get_cell(), dtype=float)
+    pbc = material_aware_pbc(material_type)
+    adsorbate_scale = float(config.connectivity_multiplier)
+    fragments = [_fragment_of(prev, frag_cache) for prev in packed]
+    cand_frag = _fragment_of(winner, frag_cache)
+    pre_ads_frag = slab_atoms[substrate_n:] if substrate_n < len(slab_atoms) else None
+    clearance_frags = (
+        [*fragments, pre_ads_frag] if pre_ads_frag is not None else fragments
+    )
+
+    def _is_clear(frag: Atoms) -> bool:
+        return all(
+            adsorbates_mutually_disconnected(
+                frag, other, adsorbate_scale, material_type=material_type, cell=cell
+            )
+            for other in clearance_frags
+        )
+
+    if _is_clear(cand_frag):
+        return winner
+    if not config.placement_clash_descent:
+        return None
+
+    suffix = np.asarray(cand_frag.get_positions(), dtype=float)
+    suffixes = [np.asarray(f.get_positions(), dtype=float) for f in fragments]
+    fixed_syms = [s for f in clearance_frags for s in f.get_chemical_symbols()]
+    clearance_targets = [
+        pos
+        for f in clearance_frags
+        if (pos := np.asarray(f.get_positions(), dtype=float)).size
+    ]
+    if _min_dist_to_suffixes(
+        suffix, clearance_targets, cell=cell, pbc=pbc
+    ) < tuplet_clash_rescue_floor(list(cand_frag.get_chemical_symbols()), fixed_syms):
+        return None
+
+    fixed_pos, fixed_radii = _fixed_cloud_from_coverage_and_results(
+        slab_atoms, packed, suffixes
+    )
+    rescued = _try_rescue_suffix(
+        winner,
+        fixed_pos,
+        fixed_radii,
+        n_substrate=substrate_n,
+        slab_atoms=slab_atoms,
+        cell=cell,
+        pbc=pbc,
+        config=config,
+        material_type=material_type,
+        site_context=site_context,
+    )
+    if rescued is None:
+        return None
+    return rescued if _is_clear(rescued.atoms[rescued.slab_size :]) else None
 
 
 def pack_exact_tuplet(
@@ -253,119 +421,33 @@ def pack_exact_tuplet(
     *,
     material_type: str,
     n_substrate: int | None = None,
+    site_context: SiteContext | None = None,
 ) -> list[ScreeningResult] | None:
-    """Pack *winners* into one exact-length tuplet or return ``None``.
-
-    Unit 1 stays at its screened pose. Each later unit must either be mutually
-    disconnected under ``connectivity_multiplier`` against the packed set, or
-    (when ``placement_clash_descent`` is on) be rescued by rigid-body descent
-    against the coverage slab + packed units and then re-validated with the same
-    connectivity rule. Overlap with clash descent off, or a failed rescue /
-    post-rescue bond, rejects the whole pack. Partial packs are never returned.
-
-    *n_substrate* is the bare-substrate atom count used for per-atom clash
-    scales (defaults to ``len(slab_atoms)`` when the coverage frame is bare).
-    """
+    """Pack *winners* into one exact-length tuplet or return ``None``."""
     if not winners:
         return None
     if len(winners) == 1:
         return [winners[0]]
-
-    substrate_n = len(slab_atoms) if n_substrate is None else int(n_substrate)
-    if substrate_n < 0 or substrate_n > len(slab_atoms):
-        raise ValueError(
-            f"n_substrate ({substrate_n}) must be in [0, {len(slab_atoms)}] "
-            "(coverage slab length)"
-        )
-
-    cell = np.asarray(slab_atoms.get_cell(), dtype=float)
-    pbc = material_aware_pbc(material_type)
-    adsorbate_scale = float(config.connectivity_multiplier)
-    clash_on = bool(config.placement_clash_descent)
-
+    frag_cache: _FragCache = {}
     packed: list[ScreeningResult] = [winners[0]]
-    packed_suffixes: list[np.ndarray] = [_suffix_positions(winners[0])]
-
     for winner in winners[1:]:
-        suffix = _suffix_positions(winner)
-        clear = all(
-            adsorbates_mutually_disconnected(
-                winner.atoms[winner.slab_size :],
-                prev.atoms[prev.slab_size :],
-                adsorbate_scale,
-                material_type=material_type,
-                cell=cell,
-            )
-            for prev in packed
-        )
-        if clear:
-            packed.append(winner)
-            packed_suffixes.append(suffix)
-            continue
-
-        if not clash_on:
-            return None
-
-        cand_syms = list(winner.atoms.get_chemical_symbols()[winner.slab_size :])
-        fixed_syms: list[str] = []
-        for prev in packed:
-            fixed_syms.extend(list(prev.atoms.get_chemical_symbols()[prev.slab_size :]))
-        clearance_targets: list[np.ndarray] = list(packed_suffixes)
-        if substrate_n < len(slab_atoms):
-            fixed_syms.extend(list(slab_atoms.get_chemical_symbols()[substrate_n:]))
-            pre_ads = np.asarray(slab_atoms.get_positions()[substrate_n:], dtype=float)
-            if pre_ads.size:
-                clearance_targets.append(pre_ads)
-        rescue_floor = tuplet_clash_rescue_floor(cand_syms, fixed_syms)
-        if (
-            _min_dist_to_suffixes(suffix, clearance_targets, cell=cell, pbc=pbc)
-            < rescue_floor
-        ):
-            return None
-
-        fixed_pos, fixed_radii = _fixed_cloud_from_coverage_and_results(
-            slab_atoms,
+        accepted = _append_to_packed_tuplet(
             packed,
-            packed_suffixes,
-        )
-        rescued = _try_rescue_suffix(
             winner,
-            fixed_pos,
-            fixed_radii,
-            n_substrate=substrate_n,
-            slab_atoms=slab_atoms,
-            cell=cell,
-            pbc=pbc,
-            config=config,
+            slab_atoms,
+            config,
+            material_type=material_type,
+            n_substrate=n_substrate,
+            site_context=site_context,
+            frag_cache=frag_cache,
         )
-        if rescued is None:
+        if accepted is None:
             return None
-        # Descent clears its own thresholds; accept only when the shared
-        # disconnect predicate agrees.
-        still_clear = all(
-            adsorbates_mutually_disconnected(
-                rescued.atoms[rescued.slab_size :],
-                prev.atoms[prev.slab_size :],
-                adsorbate_scale,
-                material_type=material_type,
-                cell=cell,
-            )
-            for prev in packed
-        )
-        if still_clear and substrate_n < len(slab_atoms):
-            still_clear = adsorbates_mutually_disconnected(
-                rescued.atoms[rescued.slab_size :],
-                slab_atoms[substrate_n:],
-                adsorbate_scale,
-                material_type=material_type,
-                cell=cell,
-            )
-        if not still_clear:
-            return None
-        packed.append(rescued)
-        packed_suffixes.append(_suffix_positions(rescued))
-
+        packed.append(accepted)
     return packed
+
+
+_DEFAULT_PACK_EXACT_TUPLET = pack_exact_tuplet
 
 
 def _pose_site(pose: ScreeningResult) -> int:
@@ -385,31 +467,48 @@ def _site_positions(poses: Sequence[ScreeningResult]) -> dict[int, np.ndarray]:
     return {sid: np.mean(np.stack(rows), axis=0) for sid, rows in acc.items()}
 
 
-def _count_bins_for_candidates(
-    candidates: Sequence[int],
-    occupied_sites: set[int],
-    *,
-    site_at: Callable[[int], int | None],
+_SiteNeighborTable = SiteNeighborTable
+
+
+def _build_site_neighbor_table(
     positions: Mapping[int, np.ndarray],
     cell: np.ndarray,
     pbc: Sequence[bool],
     site_types: Mapping[int, str] | None = None,
-) -> dict[int, list[int]]:
-    """Incoming-order candidates grouped by occupied-neighbor count."""
-    counts = occupied_neighbor_counts(
-        positions,
-        occupied_sites,
-        cell,
-        pbc,
-        site_types=site_types,
+    *,
+    max_distance: int = _OCCUPANCY_NEIGHBOR_GRAPH_DISTANCE,
+) -> _SiteNeighborTable:
+    """Precompute catalog neighbor adjacency once for repeated occupancy lookups."""
+    return build_site_neighbor_table(
+        positions, cell, pbc, site_types, max_distance=max_distance
     )
-    bins: dict[int, list[int]] = defaultdict(list)
-    for index in candidates:
-        site = site_at(index)
-        if site is None or int(site) in occupied_sites:
-            continue
-        bins[int(counts.get(int(site), 0))].append(index)
-    return bins
+
+
+def _neighbor_table_for_poses(
+    poses: Sequence[ScreeningResult],
+    slab_atoms: Atoms,
+    material_type: str,
+    site_positions: Mapping[int, np.ndarray] | None,
+    site_types: Mapping[int, str] | None,
+) -> _SiteNeighborTable:
+    """Resolve site coordinates/types and build the neighbor table once."""
+    positions = (
+        dict(site_positions) if site_positions is not None else _site_positions(poses)
+    )
+    typed = _typed_catalog(
+        positions,
+        site_types,
+        poses,
+        (),
+        pose_at=poses.__getitem__,
+        site_at=lambda index: _pose_site(poses[index]),
+    )
+    return _build_site_neighbor_table(
+        positions,
+        np.asarray(slab_atoms.get_cell(), dtype=float),
+        material_aware_pbc(material_type),
+        typed,
+    )
 
 
 def _accept_packed_pose(
@@ -423,16 +522,28 @@ def _accept_packed_pose(
     config: AdsorptionConfig,
     material_type: str,
     n_substrate: int | None,
+    site_context: SiteContext | None = None,
+    frag_cache: _FragCache | None = None,
 ) -> tuple[list[ScreeningResult], int] | None:
     """Materialize *index* and keep it when the exact pack is clash-free."""
     site = site_at(index)
     if site is None or int(site) in packed_sites:
         return None
     pose = pose_at(index)
-    if pose is None:
+    if pose is None or _pose_site(pose) in packed_sites:
         return None
-    if _pose_site(pose) in packed_sites:
-        return None
+    if pack_exact_tuplet is _DEFAULT_PACK_EXACT_TUPLET:
+        accepted = _append_to_packed_tuplet(
+            group,
+            pose,
+            slab_atoms,
+            config,
+            material_type=material_type,
+            n_substrate=n_substrate,
+            site_context=site_context,
+            frag_cache=frag_cache,
+        )
+        return ([*group, accepted], index) if accepted is not None else None
     packed = pack_exact_tuplet(
         [*group, pose],
         slab_atoms,
@@ -440,9 +551,7 @@ def _accept_packed_pose(
         material_type=material_type,
         n_substrate=n_substrate,
     )
-    if packed is None:
-        return None
-    return packed, index
+    return (packed, index) if packed is not None else None
 
 
 def _typed_catalog(
@@ -483,56 +592,290 @@ def _typed_catalog(
     return None
 
 
+_ContactMotif = tuple[np.ndarray, np.ndarray]
+_SpeciesPairKey = tuple[str, str]
+_MotifHistory = dict[_SpeciesPairKey, list[_ContactMotif]]
+_MAX_MOTIF_DIST_SQ = 8.0  # max ||u1 - u2||^2 + ||v1 - v2||^2 on S^2 x S^2
+_MOTIF_NOVELTY_WEIGHT = 0.5
+
+
+@dataclass(frozen=True)
+class _LateralPoseFrame:
+    """Cached bounding sphere and body-frame rotation for lateral-contact packing."""
+
+    com: np.ndarray
+    radius: float
+    max_cov_r: float
+    rot: np.ndarray
+    isotropic: bool
+
+
+_FrameCache = dict[int, tuple[Atoms, _LateralPoseFrame]]
+
+
+def _pose_lateral_frame(
+    frag: Atoms,
+    descriptor: PlacementDescriptor,
+    cache: _FrameCache,
+    *,
+    cell: np.ndarray | None = None,
+    pbc: np.ndarray | None = None,
+) -> _LateralPoseFrame:
+    """Return cached PBC-safe bounding-sphere and rotation metadata for an adsorbate pose."""
+    key = id(frag)
+    cached = cache.get(key)
+    if cached is not None and cached[0] is frag:
+        return cached[1]
+    pos = np.asarray(frag.get_positions(), dtype=float)
+    raw_q = (
+        descriptor.quat_w,
+        descriptor.quat_x,
+        descriptor.quat_y,
+        descriptor.quat_z,
+    )
+    has_rot = all(q is not None and math.isfinite(float(q)) for q in raw_q)
+    rot = (
+        quaternion_to_rotation_matrix(
+            np.array([float(q) for q in raw_q], dtype=float)  # type: ignore[arg-type]
+        )
+        if has_rot
+        else np.eye(3, dtype=float)
+    )
+    if len(pos) == 0:
+        frame = _LateralPoseFrame(np.zeros(3, dtype=float), 0.0, 0.0, rot, True)
+    else:
+        unwrapped = (
+            pos[0] + minimum_image_cartesian_delta(pos - pos[0], cell, pbc)
+            if (
+                len(pos) > 1
+                and cell is not None
+                and pbc is not None
+                and bool(np.any(pbc))
+                and cell_has_volume(cell)
+            )
+            else pos
+        )
+        com = np.mean(unwrapped, axis=0)
+        radius = float(np.max(np.linalg.norm(unwrapped - com, axis=1)))
+        cov = tabulated_radii(frag.get_chemical_symbols(), kind="covalent")
+        frame = _LateralPoseFrame(
+            com=com,
+            radius=radius,
+            max_cov_r=float(np.max(cov)),
+            rot=rot,
+            isotropic=(len(pos) <= 1) or (radius <= 1e-6) or (not has_rot),
+        )
+    cache[key] = (frag, frame)
+    return frame
+
+
+def _motif_dist_sq(
+    left: _ContactMotif, right: _ContactMotif, *, symmetric: bool
+) -> float:
+    """Squared distance between two ``(u_A, u_B)`` body-frame contacts."""
+    u1, v1 = left
+    u2, v2 = right
+    direct = float(np.dot(u1 - u2, u1 - u2) + np.dot(v1 - v2, v1 - v2))
+    if not symmetric:
+        return direct
+    return min(direct, float(np.dot(u1 - v2, u1 - v2) + np.dot(v1 - u2, v1 - u2)))
+
+
+def _lateral_contact_geometry(
+    cand_frag: Atoms,
+    cand_frame: _LateralPoseFrame,
+    group_frags: Sequence[Atoms],
+    group_frames: Sequence[_LateralPoseFrame],
+    *,
+    cand_mol: str = "",
+    group_mols: Sequence[str] | None = None,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    material_type: str,
+    inner: float,
+    outer: float,
+    seen_motifs: Mapping[_SpeciesPairKey, Sequence[_ContactMotif]],
+) -> tuple[int, float, float, list[tuple[_SpeciesPairKey, _ContactMotif]]]:
+    """Return ``(n_lateral, novelty, best_ratio, keyed_motifs)``; ``n_lateral == -1`` on clash."""
+    n_lat = 0
+    best_ratio = float("inf")
+    motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] = []
+    g_mols = list(group_mols) if group_mols is not None else [""] * len(group_frags)
+    for gf, g_frame, g_mol in zip(group_frags, group_frames, g_mols, strict=True):
+        delta = minimum_image_cartesian_delta(
+            (cand_frame.com - g_frame.com).reshape(1, 3), cell, pbc
+        )[0]
+        dist = float(np.linalg.norm(delta))
+        if (
+            dist
+            > cand_frame.radius
+            + g_frame.radius
+            + outer * (cand_frame.max_cov_r + g_frame.max_cov_r)
+            + 1e-6
+        ):
+            continue
+        ratio = min_interadsorbate_covalent_ratio(
+            cand_frag, gf, material_type=material_type, cell=cell
+        )
+        if ratio <= inner:
+            return -1, 0.0, float("inf"), []
+        if ratio <= outer:
+            n_lat += 1
+            best_ratio = min(best_ratio, ratio)
+            if dist > 1e-12 and not (g_frame.isotropic and cand_frame.isotropic):
+                v_gc = delta / dist
+                u_g = np.zeros(3) if g_frame.isotropic else g_frame.rot.T @ v_gc
+                u_c = (
+                    np.zeros(3) if cand_frame.isotropic else cand_frame.rot.T @ (-v_gc)
+                )
+                motifs.append(
+                    ((g_mol, cand_mol), (u_g, u_c))
+                    if g_mol <= cand_mol
+                    else ((cand_mol, g_mol), (u_c, u_g))
+                )
+    if not motifs:
+        return n_lat, 0.0, best_ratio, []
+    novelty = max(
+        _MAX_MOTIF_DIST_SQ
+        if not (prior := seen_motifs.get(pair_key, ()))
+        else min(
+            _motif_dist_sq(cm, sm, symmetric=(pair_key[0] == pair_key[1]))
+            for sm in prior
+        )
+        for pair_key, cm in motifs
+    )
+    return n_lat, novelty, best_ratio, motifs
+
+
 def _select_packing_partner(
     group: Sequence[ScreeningResult],
     candidates: Sequence[int],
     *,
     pose_at: Callable[[int], ScreeningResult | None],
     site_at: Callable[[int], int | None],
-    positions: Mapping[int, np.ndarray],
+    neighbor_table: _SiteNeighborTable,
     slab_atoms: Atoms,
     config: AdsorptionConfig,
     material_type: str,
     n_substrate: int | None,
     count_phase: int,
-    site_types: Mapping[int, str] | None = None,
-) -> tuple[list[ScreeningResult], int, int] | None:
-    """Next clash-free member. Later members round-robin occupancy counts."""
+    site_context: SiteContext | None = None,
+    frag_cache: _FragCache | None = None,
+    peek_adsorbate: Callable[[int], tuple[Atoms, PlacementDescriptor] | None]
+    | None = None,
+    mol_at: Callable[[int], str] | None = None,
+    frame_cache: _FrameCache | None = None,
+    seen_motifs: Mapping[_SpeciesPairKey, Sequence[_ContactMotif]] | None = None,
+) -> (
+    tuple[
+        list[ScreeningResult],
+        int,
+        int,
+        list[tuple[_SpeciesPairKey, _ContactMotif]],
+    ]
+    | None
+):
+    """Next clash-free member. Later members round-robin occupancy & contact bins."""
     if not candidates:
         return None
     if not group:
         pose = pose_at(candidates[0])
-        if pose is None:
-            return None
-        return [pose], candidates[0], count_phase
+        return ([pose], candidates[0], count_phase, []) if pose is not None else None
 
-    cell = np.asarray(slab_atoms.get_cell(), dtype=float)
-    pbc = material_aware_pbc(material_type)
     packed_sites = {_pose_site(pose) for pose in group}
-    typed = _typed_catalog(
-        positions,
-        site_types,
-        group,
-        candidates,
-        pose_at=pose_at,
-        site_at=site_at,
+    cell = np.asarray(slab_atoms.get_cell(), dtype=float)
+    pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
+    inner, outer = lateral_contact_shell(config.connectivity_multiplier)
+    shell_mid = 0.5 * (inner + outer)
+    shell_half = max(0.5 * (outer - inner), 1e-6)
+    f_cache: _FrameCache = frame_cache if frame_cache is not None else {}
+    motifs_history = seen_motifs if seen_motifs is not None else {}
+    group_frags = (
+        [_fragment_of(pose, frag_cache) for pose in group]
+        if peek_adsorbate is not None
+        else []
     )
-    bins = _count_bins_for_candidates(
-        candidates,
-        packed_sites,
-        site_at=site_at,
-        positions=positions,
-        cell=cell,
-        pbc=pbc,
-        site_types=typed,
+    group_mols = [pose.molecule for pose in group]
+    group_frames = (
+        [
+            _pose_lateral_frame(
+                gf, pose.placement_descriptor, f_cache, cell=cell, pbc=pbc
+            )
+            for gf, pose in zip(group_frags, group, strict=True)
+        ]
+        if group_frags
+        else []
     )
+
+    bins: dict[tuple[int, int], list[tuple[tuple[float, ...], int]]] = defaultdict(list)
+    motifs_by_idx: dict[int, list[tuple[_SpeciesPairKey, _ContactMotif]]] = {}
+    for pos_i, index in enumerate(candidates):
+        site = site_at(index)
+        if site is None or int(site) in packed_sites:
+            continue
+        nc = neighbor_table.count(int(site), packed_sites)
+        peeked = peek_adsorbate(index) if peek_adsorbate is not None else None
+        if peeked is not None:
+            cand_frag, cand_desc = peeked
+            cand_mol = mol_at(index) if mol_at is not None else group_mols[0]
+            n_lat, novelty, best_r, cand_motifs = _lateral_contact_geometry(
+                cand_frag,
+                _pose_lateral_frame(cand_frag, cand_desc, f_cache, cell=cell, pbc=pbc),
+                group_frags,
+                group_frames,
+                cand_mol=cand_mol,
+                group_mols=group_mols,
+                cell=cell,
+                pbc=pbc,
+                material_type=material_type,
+                inner=inner,
+                outer=outer,
+                seen_motifs=motifs_history,
+            )
+            motifs_by_idx[index] = cand_motifs
+            if n_lat > 0:
+                shell_fit = max(0.0, 1.0 - abs(best_r - shell_mid) / shell_half)
+                norm_nov = min(novelty, _MAX_MOTIF_DIST_SQ) / _MAX_MOTIF_DIST_SQ
+                contact_score = -(shell_fit + _MOTIF_NOVELTY_WEIGHT * norm_nov)
+            else:
+                contact_score = 0.0
+            if nc > 0:
+                bins[(1, 0)].append(
+                    (
+                        (
+                            0.0 if n_lat >= 0 else 1.0,
+                            -float(nc),
+                            -float(n_lat),
+                            contact_score,
+                            best_r,
+                            float(pos_i),
+                        ),
+                        index,
+                    )
+                )
+            elif n_lat > 0:
+                bins[(2, 0)].append(
+                    ((-float(n_lat), contact_score, best_r, float(pos_i)), index)
+                )
+            else:
+                bins[(0, 0)].append(((0.0 if n_lat == 0 else 1.0, float(pos_i)), index))
+        elif peek_adsorbate is not None:
+            if nc > 0:
+                bins[(1, 0)].append(
+                    ((0.0, -float(nc), 0.0, 0.0, float("inf"), float(pos_i)), index)
+                )
+            else:
+                bins[(0, 0)].append(((0.0, float(pos_i)), index))
+        else:
+            key = (0, 0) if nc == 0 else (1, nc)
+            bins[key].append(((float(pos_i),), index))
     if not bins:
         return None
     keys = sorted(bins)
     start = int(count_phase) % len(keys)
     for offset in range(len(keys)):
         key = keys[(start + offset) % len(keys)]
-        for index in bins[key]:
+        for _rank, index in sorted(bins[key], key=lambda item: item[0]):
             picked = _accept_packed_pose(
                 group,
                 index,
@@ -543,11 +886,18 @@ def _select_packing_partner(
                 config=config,
                 material_type=material_type,
                 n_substrate=n_substrate,
+                site_context=site_context,
+                frag_cache=frag_cache,
             )
             if picked is None:
                 continue
             packed, chosen = picked
-            return packed, chosen, int(count_phase) + offset + 1
+            return (
+                packed,
+                chosen,
+                int(count_phase) + offset + 1,
+                motifs_by_idx.get(chosen, []),
+            )
     return None
 
 
@@ -557,91 +907,78 @@ def _grow_packed_group(
     *,
     pose_at: Callable[[int], ScreeningResult | None],
     site_at: Callable[[int], int | None],
-    positions_at: Callable[
-        [Sequence[ScreeningResult], Sequence[int]], Mapping[int, np.ndarray]
-    ],
     slab_atoms: Atoms,
     config: AdsorptionConfig,
     material_type: str,
     n_substrate: int | None,
     count_phase: int,
     n_target: int,
+    positions: Mapping[int, np.ndarray] | None = None,
     site_types: Mapping[int, str] | None = None,
+    neighbor_table: _SiteNeighborTable | None = None,
+    site_context: SiteContext | None = None,
+    frag_cache: _FragCache | None = None,
+    peek_adsorbate: Callable[[int], tuple[Atoms, PlacementDescriptor] | None]
+    | None = None,
+    mol_at: Callable[[int], str] | None = None,
+    frame_cache: _FrameCache | None = None,
+    seen_motifs: _MotifHistory | None = None,
+    commit_motifs: bool = True,
+    out_motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] | None = None,
 ) -> tuple[list[ScreeningResult], list[int], int]:
-    """Extend *group* up to *n_target*.
-
-    *positions_at* receives the group so far and the indices already consumed.
-    *site_types* labels every catalog waypoint. Occupied nodes stay the sites
-    already in the group.
-    """
+    """Extend *group* up to *n_target* within a consistent packing regime."""
     packed = list(group)
     chosen: list[int] = []
     blocked: set[int] = set()
     phase = int(count_phase)
+    next_phase = phase
+    table = neighbor_table
+    cache = frag_cache if frag_cache is not None else {}
+    f_cache: _FrameCache = frame_cache if frame_cache is not None else {}
+    group_motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] = []
     while len(packed) < n_target:
         live = [index for index in candidates if index not in blocked]
+        if table is None and packed:
+            pos_map = positions if positions is not None else {}
+            typed = _typed_catalog(
+                pos_map, site_types, packed, live, pose_at=pose_at, site_at=site_at
+            )
+            table = _build_site_neighbor_table(
+                pos_map,
+                np.asarray(slab_atoms.get_cell(), dtype=float),
+                material_aware_pbc(material_type),
+                typed,
+            )
         picked = _select_packing_partner(
             packed,
             live,
             pose_at=pose_at,
             site_at=site_at,
-            positions=positions_at(packed, chosen),
+            neighbor_table=table or _SiteNeighborTable({}, {}),
             slab_atoms=slab_atoms,
             config=config,
             material_type=material_type,
             n_substrate=n_substrate,
             count_phase=phase,
-            site_types=site_types,
+            site_context=site_context,
+            frag_cache=cache,
+            peek_adsorbate=peek_adsorbate,
+            mol_at=mol_at,
+            frame_cache=f_cache,
+            seen_motifs=seen_motifs,
         )
         if picked is None:
             break
-        packed, index, phase = picked
+        packed, index, next_phase, new_motifs = picked
         blocked.add(index)
         chosen.append(index)
-    return packed, chosen, phase
-
-
-def _take_packing_member(
-    group: Sequence[ScreeningResult],
-    remaining: Sequence[ScreeningResult],
-    *,
-    slab_atoms: Atoms,
-    config: AdsorptionConfig,
-    material_type: str,
-    n_substrate: int | None,
-    count_phase: int,
-    positions: Mapping[int, np.ndarray] | None = None,
-    site_types: Mapping[int, str] | None = None,
-) -> tuple[list[ScreeningResult], int, int] | None:
-    """Next packed member from an already-materialized pose list."""
-    if not remaining:
-        return None
-    if positions is None:
-        positions = _site_positions([*group, *remaining]) if group else {}
-
-    def _positions(
-        _current: Sequence[ScreeningResult],
-        _chosen: Sequence[int],
-    ) -> Mapping[int, np.ndarray]:
-        return positions
-
-    grown, chosen, phase = _grow_packed_group(
-        group,
-        range(len(remaining)),
-        pose_at=remaining.__getitem__,
-        site_at=lambda index: _pose_site(remaining[index]),
-        positions_at=_positions,
-        slab_atoms=slab_atoms,
-        config=config,
-        material_type=material_type,
-        n_substrate=n_substrate,
-        count_phase=count_phase,
-        n_target=len(group) + 1,
-        site_types=site_types,
-    )
-    if len(chosen) != 1:
-        return None
-    return grown, chosen[0], phase
+        group_motifs.extend(new_motifs)
+    if out_motifs is not None and (len(packed) == n_target or not commit_motifs):
+        out_motifs.extend(group_motifs)
+    if len(packed) == n_target and commit_motifs and seen_motifs is not None:
+        for pair_key, motif in group_motifs:
+            seen_motifs.setdefault(pair_key, []).append(motif)
+    return packed, chosen, next_phase
 
 
 def assemble_joint_config_groups(
@@ -655,55 +992,53 @@ def assemble_joint_config_groups(
     n_substrate: int | None = None,
     site_positions: Mapping[int, np.ndarray] | None = None,
     site_types: Mapping[int, str] | None = None,
+    neighbor_table: _SiteNeighborTable | None = None,
+    site_context: SiteContext | None = None,
 ) -> list[list[ScreeningResult]]:
     """Build up to *n_configs* groups of exactly *n_per_config* poses.
 
-    Later members round-robin occupancy-count bins of sites already in the
-    group (catalog neighbor-graph distance at most 2). *site_positions* and
-    *site_types* are the full catalog when the caller has one, so unsampled
-    sites stay waypoints. A ratio at or below the connectivity cutoff is a
-    hard clash. Poses are consumed across groups, and the count round-robin
-    continues from one group to the next.
+    Later members round-robin isolated and interacting (catalog-neighbor or
+    non-bonded lateral-contact) regimes, ranking interacting contacts by
+    covalent-shell closeness and bounded body-frame orientation diversity,
+    while holding the regime across members of a cluster.
     """
-    if n_per_config <= 0 or n_configs <= 0 or not poses:
+    if n_per_config <= 0 or n_configs <= 0 or len(poses) < n_per_config:
         return []
-    positions = (
-        dict(site_positions) if site_positions is not None else _site_positions(poses)
-    )
     remaining = list(poses)
-
-    def _positions(
-        _current: Sequence[ScreeningResult],
-        _chosen: Sequence[int],
-        fixed: Mapping[int, np.ndarray] = positions,
-    ) -> Mapping[int, np.ndarray]:
-        return fixed
-
+    table = neighbor_table or _neighbor_table_for_poses(
+        remaining, slab_atoms, material_type, site_positions, site_types
+    )
+    frag_cache: _FragCache = {}
+    frame_cache: _FrameCache = {}
+    seen_motifs: _MotifHistory = {}
     groups: list[list[ScreeningResult]] = []
     count_phase = 0
-    misses = 0
-    while len(groups) < n_configs and remaining:
-        if misses >= len(remaining):
-            break
+    while len(groups) < n_configs and len(remaining) >= n_per_config:
         group, chosen, count_phase = _grow_packed_group(
             [],
             range(len(remaining)),
             pose_at=remaining.__getitem__,
             site_at=lambda index: _pose_site(remaining[index]),
-            positions_at=_positions,
             slab_atoms=slab_atoms,
             config=config,
             material_type=material_type,
             n_substrate=n_substrate,
             count_phase=count_phase,
             n_target=n_per_config,
-            site_types=site_types,
+            neighbor_table=table,
+            site_context=site_context,
+            frag_cache=frag_cache,
+            peek_adsorbate=lambda index: (
+                _fragment_of(remaining[index], frag_cache),
+                remaining[index].placement_descriptor,
+            ),
+            mol_at=lambda index: remaining[index].molecule,
+            frame_cache=frame_cache,
+            seen_motifs=seen_motifs,
         )
         if len(group) != n_per_config:
             remaining.pop(0)
-            misses += 1
             continue
-        misses = 0
         for index in sorted(chosen, reverse=True):
             remaining.pop(index)
         groups.append(group)
@@ -721,6 +1056,8 @@ def assemble_quota_joint_configs(
     n_substrate: int | None = None,
     site_positions: Mapping[int, np.ndarray] | None = None,
     site_types: Mapping[int, str] | None = None,
+    neighbor_table: _SiteNeighborTable | None = None,
+    site_context: SiteContext | None = None,
 ) -> list[list[ScreeningResult]]:
     """Build joint configs with exact per-species slot counts from *quotas*.
 
@@ -729,11 +1066,11 @@ def assemble_quota_joint_configs(
     n_total = sum(int(q) for q in quotas.values())
     if n_total <= 0 or n_configs <= 0:
         return []
-    if len(quotas) == 1 and int(next(iter(quotas.values()))) == 2:
+    if len(quotas) == 1:
         mol = next(iter(quotas))
         return assemble_joint_config_groups(
             pools.get(mol, []),
-            n_per_config=2,
+            n_per_config=n_total,
             n_configs=n_configs,
             slab_atoms=slab_atoms,
             config=config,
@@ -741,56 +1078,90 @@ def assemble_quota_joint_configs(
             n_substrate=n_substrate,
             site_positions=site_positions,
             site_types=site_types,
+            neighbor_table=neighbor_table,
+            site_context=site_context,
         )
     remaining: dict[str, list[ScreeningResult]] = {
         mol: list(pools.get(mol, [])) for mol in quotas
     }
-
     recipe = [mol for mol, q in quotas.items() for _ in range(int(q))]
+    table = neighbor_table or _neighbor_table_for_poses(
+        [pose for poses in remaining.values() for pose in poses],
+        slab_atoms,
+        material_type,
+        site_positions,
+        site_types,
+    )
+    frag_cache: _FragCache = {}
+    frame_cache: _FrameCache = {}
+    seen_motifs: _MotifHistory = {}
     groups: list[list[ScreeningResult]] = []
     count_phase = 0
-    catalog = (
-        dict(site_positions)
-        if site_positions is not None
-        else _site_positions([pose for poses in remaining.values() for pose in poses])
-    )
     seed_mol = recipe[0]
-    misses = 0
     while len(groups) < n_configs:
         if any(len(remaining[mol]) < int(quotas[mol]) for mol in quotas):
             break
-        if misses >= len(remaining[seed_mol]):
-            break
         group: list[ScreeningResult] = []
-        taken: list[tuple[str, ScreeningResult]] = []
+        taken: list[tuple[str, int, ScreeningResult]] = []
+        pending_motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] = []
         failed = False
+        next_phase = count_phase
         for mol in recipe:
-            picked = _take_packing_member(
+            mol_pool = remaining[mol]
+
+            def _mol_site(
+                index: int, pool: Sequence[ScreeningResult] = mol_pool
+            ) -> int:
+                return _pose_site(pool[index])
+
+            def _mol_ads(
+                index: int, pool: Sequence[ScreeningResult] = mol_pool
+            ) -> tuple[Atoms, PlacementDescriptor]:
+                pose = pool[index]
+                return _fragment_of(pose, frag_cache), pose.placement_descriptor
+
+            def _mol_name(
+                index: int, pool: Sequence[ScreeningResult] = mol_pool
+            ) -> str:
+                return pool[index].molecule
+
+            grown, chosen, next_phase = _grow_packed_group(
                 group,
-                remaining[mol],
+                range(len(mol_pool)),
+                pose_at=mol_pool.__getitem__,
+                site_at=_mol_site,
                 slab_atoms=slab_atoms,
                 config=config,
                 material_type=material_type,
                 n_substrate=n_substrate,
                 count_phase=count_phase,
-                positions=catalog,
-                site_types=site_types,
+                n_target=len(group) + 1,
+                neighbor_table=table,
+                site_context=site_context,
+                frag_cache=frag_cache,
+                peek_adsorbate=_mol_ads,
+                mol_at=_mol_name,
+                frame_cache=frame_cache,
+                seen_motifs=seen_motifs,
+                commit_motifs=False,
+                out_motifs=pending_motifs,
             )
-            if picked is None:
+            if len(chosen) != 1:
                 failed = True
                 break
-            packed, index, count_phase = picked
-            group = packed
-            taken.append((mol, remaining[mol].pop(index)))
+            index = chosen[0]
+            group = grown
+            taken.append((mol, index, mol_pool.pop(index)))
         if failed or len(group) != n_total:
-            for mol, pose in reversed(taken):
-                remaining[mol].insert(0, pose)
+            for mol, index, pose in reversed(taken):
+                remaining[mol].insert(index, pose)
             if not remaining[seed_mol]:
                 break
             remaining[seed_mol].pop(0)
-            misses += 1
             continue
-        misses = 0
+        for pair_key, motif in pending_motifs:
+            seen_motifs.setdefault(pair_key, []).append(motif)
+        count_phase = next_phase
         groups.append(group)
     return groups
 
@@ -887,43 +1258,40 @@ def _validate_relaxed_composite(
     config: AdsorptionConfig,
     material_type: str,
     topology_check: Callable[[Atoms, list[str]], tuple[bool, str]] | None,
+    site_base: Atoms | None = None,
 ) -> tuple[list[float], str]:
     """Return per-unit surface distances or ``([], reason)`` on failure."""
-    ok, reason = check_frozen_substrate_displacement(
-        opt_atoms,
-        base_slab,
-        slab_size=len(base_slab),
+    ok, kind, reason = _validate_relaxed_structure_common(
+        opt_atoms, slab_atoms, base_slab, config, material_type
     )
     if not ok:
-        logger.warning("composite frozen substrate drift: %s", reason)
-        return [], f"frozen_drift: {reason}"
+        return [], f"{kind}: {reason}"
 
-    ok, reason = _validate_geometry(
-        opt_atoms, slab_atoms, config, material_type=material_type
-    )
-    if not ok:
-        logger.debug("composite geometry fail: %s", reason)
-        return [], f"geometry: {reason}"
-
+    surface_prefix = site_base if site_base is not None else base_slab
     unit_distances = _per_unit_surface_distances(
         opt_atoms,
         n_substrate=len(slab_atoms),
         unit_sizes=_unit_suffix_bounds(winners),
         material_type=material_type,
-        surface_prefix_atoms=len(base_slab),
+        surface_prefix_atoms=len(surface_prefix),
     )
-    if not config.skip_desorption_check:
-        for k, dist in enumerate(unit_distances):
-            if dist > config.binding_distance_threshold:
-                logger.debug(
-                    "composite unit %d (%s) desorbed: %.2f A",
-                    k,
-                    winners[k].molecule,
-                    dist,
-                )
-                return [], (
-                    f"desorbed: unit {k} ({winners[k].molecule}) ({dist:.2f} A)"
-                )
+    for k, dist in enumerate(unit_distances):
+        if not np.isfinite(dist):
+            return (
+                [],
+                f"desorbed: non-finite distance for unit {k} ({winners[k].molecule})",
+            )
+        if (
+            not config.skip_desorption_check
+            and dist > config.binding_distance_threshold
+        ):
+            logger.debug(
+                "composite unit %d (%s) desorbed: %.2f A",
+                k,
+                winners[k].molecule,
+                dist,
+            )
+            return [], (f"desorbed: unit {k} ({winners[k].molecule}) ({dist:.2f} A)")
 
     if topology_check is not None:
         ok, reason = topology_check(opt_atoms, [w.molecule for w in winners])
@@ -944,6 +1312,7 @@ def _finalize_relaxed_composite(
     material_type: str,
     E_slab: float,
     topology_check: Callable[[Atoms, list[str]], tuple[bool, str]] | None,
+    site_base: Atoms | None = None,
 ) -> tuple[list[ScreeningResult], str]:
     """Validate + rewrite one relaxed composite; ``([], reason)`` on failure."""
     if opt_atoms is None:
@@ -956,6 +1325,7 @@ def _finalize_relaxed_composite(
         config=config,
         material_type=material_type,
         topology_check=topology_check,
+        site_base=site_base,
     )
     if failure:
         return [], failure
@@ -967,6 +1337,8 @@ def _finalize_relaxed_composite(
         material_type=material_type,
         unit_distances=unit_distances,
     )
+    if not np.isfinite(e_ads_per_mol):
+        return [], f"geometry: non-finite E_ads per molecule: {e_ads_per_mol}"
     if e_ads_per_mol > config.max_adsorption_energy:
         return [], f"energy_cap: E_ads per molecule too high: {e_ads_per_mol:.4f} eV"
     logger.info(
@@ -984,6 +1356,7 @@ class CompositeBatchResult:
 
     valid: list[list[ScreeningResult]]
     failures: list[str]
+    failed_groups: list[tuple[list[ScreeningResult], str]] = field(default_factory=list)
 
 
 def evaluate_composite_batch(
@@ -997,16 +1370,41 @@ def evaluate_composite_batch(
     E_slab: float,
     topology_check: Callable[[Atoms, list[str]], tuple[bool, str]] | None = None,
     log_prefix: str = "",
+    site_base: Atoms | None = None,
+    surface_type: str = "manual",
+    molecule_name: str | None = None,
 ) -> CompositeBatchResult:
-    """Relax and validate many joint configs."""
+    """Relax and validate many joint configs.
+
+    *base_slab* supplies freeze constraints and drift reference. Optional
+    *site_base* sets the desorption surface prefix; defaults to *base_slab*.
+    """
     if not config_groups:
-        return CompositeBatchResult(valid=[], failures=[])
+        return CompositeBatchResult(valid=[], failures=[], failed_groups=[])
     composites = [
         build_composite_candidate(slab_atoms, [w.atoms[w.slab_size :] for w in group])
         for group in config_groups
     ]
+    if config.debug_write_initial_placements:
+        anchor_ids = [int(group[0].placement_id) for group in config_groups]
+        dump_ids = (
+            anchor_ids
+            if len(set(anchor_ids)) == len(anchor_ids)
+            else list(range(len(composites)))
+        )
+        dump_label = molecule_name or saturation_molecule_label(
+            list(dict.fromkeys(w.molecule for g in config_groups for w in g))
+        )
+        _maybe_write_initial_placements(
+            composites,
+            dump_ids,
+            config=config,
+            surface_type=surface_type,
+            molecule_name=dump_label,
+        )
     valid: list[list[ScreeningResult]] = []
     failures: list[str] = []
+    failed_groups: list[tuple[list[ScreeningResult], str]] = []
     with log_prefix_context(log_prefix):
         optimized = optimize_adsorbate_slab_batched(
             composites,
@@ -1014,7 +1412,6 @@ def evaluate_composite_batch(
             ts_model,
             config=config,
             base_slab_for_frozen=base_slab,
-            saturation_reuse=True,
         )
         for group, opt_atoms in zip(config_groups, optimized, strict=True):
             rewritten, failure = _finalize_relaxed_composite(
@@ -1026,9 +1423,13 @@ def evaluate_composite_batch(
                 material_type=material_type,
                 E_slab=E_slab,
                 topology_check=topology_check,
+                site_base=site_base,
             )
             if rewritten:
                 valid.append(rewritten)
             elif failure:
                 failures.append(failure)
-    return CompositeBatchResult(valid=valid, failures=failures)
+                failed_groups.append((list(group), failure))
+    return CompositeBatchResult(
+        valid=valid, failures=failures, failed_groups=failed_groups
+    )

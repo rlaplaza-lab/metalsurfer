@@ -1,29 +1,27 @@
 """File I/O: XYZ, VASP inputs, CSV summaries, run metadata."""
 
+import csv
 import errno
 import json
 import logging
 import os
+import re
 import shutil
+import stat
+import tempfile
+import threading
 from collections.abc import Callable, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, fields, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 import pandas as pd
 from ase import Atoms
 
-from ._messages import (
-    EXISTING_CSV_MISSING_KEY_COL_WARNING,
-    NO_RESULTS_TO_SAVE,
-    NO_RESULTS_TO_SAVE_FOR_FMT,
-    NO_SATURATION_RESULTS_TO_SAVE,
-    UNREADABLE_EXISTING_FILE_WARNING,
-    UNREADABLE_EXISTING_FILE_WILL_REPLACE,
-    WRITTEN_TO_FMT,
-)
+from ._csv_coerce import PANDAS_NA_VALUES as _PANDAS_DEFAULT_NA_VALUES
+from ._utils import cell_has_volume
 from .config import AdsorptionConfig
 from .ml.schema import SCHEMA_VERSION, config_to_context_row
 from .models import (
@@ -54,26 +52,70 @@ from .result_paths import (
     saturation_vasp_dir,
     saturation_xyz_dir,
     step_placements_dirname,
+    validate_safe_path_label,
 )
 
 logger = logging.getLogger(__name__)
 
+_STRING_KEY_COLUMNS: frozenset[str] = frozenset(
+    {"molecule", "molecules", "winning_molecule", "committed_molecule"}
+)
+_VASP_INCAR_UNSAFE_RE = re.compile(r"[\r\n;#!]+")
+
+
+class _WrittenAtomsRecord(NamedTuple):
+    """Cached artifact paths for an ``Atoms`` instance within one write batch."""
+
+    atoms_ref: Atoms
+    xyz_file: Path
+    slab_size: int
+    adsorbate_xyz_file: Path
+    vasp_subdir: Path | None
+
 
 def _warn_unreadable_existing(path: Path, exc: BaseException) -> None:
     """Warn that an existing results file could not be read and will be replaced."""
-    logger.warning(UNREADABLE_EXISTING_FILE_WILL_REPLACE, path, exc)
+    logger.warning("Could not read existing %s (%s); it will be replaced", path, exc)
 
 
-def _atomic_replace_write(path: Path, write_fn: Callable[[Path], None]) -> None:
+_UMASK_LOCK = threading.Lock()
+
+
+def _default_new_file_mode() -> int:
+    """Return ``0o666 & ~umask`` without leaving a modified process umask."""
+    with _UMASK_LOCK:
+        cur = os.umask(0o022)
+        os.umask(cur)
+    return 0o666 & ~cur
+
+
+def _atomic_replace_write(path: Path, write_fn: Callable[[Path], Any]) -> None:
     """Write via a same-directory temp file, then ``os.replace`` into *path*."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tf:
+        tmp = Path(tf.name)
     try:
         write_fn(tmp)
+        mode = (
+            stat.S_IMODE(path.stat().st_mode)
+            if path.exists()
+            else _default_new_file_mode()
+        )
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text to *path*."""
+    _atomic_replace_write(path, lambda tmp: tmp.write_text(content, encoding="utf-8"))
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -95,27 +137,36 @@ def _atomic_to_csv(df: pd.DataFrame, path: Path) -> None:
     _atomic_replace_write(path, _write)
 
 
-def _read_csv_or_none(
-    path: Path,
-    *,
-    warn_replace: bool = False,
-) -> pd.DataFrame | None:
-    """Read a CSV, or return ``None`` (with a warning) if missing/unreadable."""
+def _read_csv_or_none(path: Path) -> pd.DataFrame | None:
+    """Read a CSV, or ``None`` if missing. Raises ``OSError`` if unreadable."""
     if not path.exists():
         return None
     try:
-        return pd.read_csv(path)
-    except (
-        OSError,
-        UnicodeDecodeError,
-        pd.errors.EmptyDataError,
-        pd.errors.ParserError,
-    ) as exc:
-        if warn_replace:
-            _warn_unreadable_existing(path, exc)
-        else:
-            logger.warning(UNREADABLE_EXISTING_FILE_WARNING, path, exc)
+        with path.open("r", encoding="utf-8-sig", newline="") as f:
+            header_cols = next((row for row in csv.reader(f) if row), None)
+        if header_cols is None:
+            _warn_unreadable_existing(
+                path, pd.errors.EmptyDataError("No columns to parse from file")
+            )
+            return None
+        na_map: dict[Any, list[str]] = {
+            col: [""] if col in _STRING_KEY_COLUMNS else list(_PANDAS_DEFAULT_NA_VALUES)
+            for col in header_cols
+        }
+        dtype_map: dict[Any, Any] = {
+            col: object for col in header_cols if col in _STRING_KEY_COLUMNS
+        }
+        return pd.read_csv(
+            path,
+            keep_default_na=False,
+            na_values=na_map,
+            dtype=dtype_map,
+        )
+    except pd.errors.EmptyDataError as exc:
+        _warn_unreadable_existing(path, exc)
         return None
+    except (OSError, UnicodeDecodeError, pd.errors.ParserError, csv.Error) as exc:
+        raise OSError(f"Existing results CSV is unreadable ({path}): {exc}") from exc
 
 
 def _link_or_copy_replace(src: Path | str, dst: Path | str) -> None:
@@ -126,15 +177,27 @@ def _link_or_copy_replace(src: Path | str, dst: Path | str) -> None:
     """
     src_p = Path(src)
     dst_p = Path(dst)
-    tmp = dst_p.with_name(f".{dst_p.name}.{os.getpid()}.tmp")
-    tmp.unlink(missing_ok=True)
+    if src_p.exists() and dst_p.exists() and os.path.samefile(src_p, dst_p):
+        return
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=dst_p.parent,
+        prefix=f".{dst_p.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tf:
+        tmp = Path(tf.name)
     try:
+        tmp.unlink(missing_ok=True)
         try:
             os.link(src_p, tmp)
         except OSError as exc:
             if exc.errno in (
                 errno.EXDEV,
                 errno.EPERM,
+                errno.EACCES,
+                errno.EMLINK,
+                errno.EINVAL,
                 errno.EOPNOTSUPP,
                 getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
             ):
@@ -154,7 +217,13 @@ def _build_run_metadata(
     extra_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the canonical run metadata payload."""
-    config_dict = {k: v for k, v in asdict(config).items() if not callable(v)}
+    config_dict = {
+        cfg_field.name: (
+            asdict(val) if is_dataclass(val) and not isinstance(val, type) else val
+        )
+        for cfg_field in fields(config)
+        if not callable(val := getattr(config, cfg_field.name))
+    }
     metadata: dict[str, Any] = {
         "timestamp": datetime.now(UTC).isoformat(),
         "surface_type": surface_type,
@@ -192,7 +261,15 @@ def _write_run_metadata_file(results_dir: Path, metadata: dict[str, Any]) -> Pat
     if path.is_file():
         try:
             with path.open(encoding="utf-8") as f:
-                existing = json.load(f)
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                existing = loaded
+            else:
+                _warn_unreadable_existing(
+                    path,
+                    ValueError(f"Expected JSON object, got {type(loaded).__name__}"),
+                )
+                existing = None
         except (OSError, json.JSONDecodeError) as exc:
             _warn_unreadable_existing(path, exc)
             existing = None
@@ -227,7 +304,7 @@ def write_run_settings(
         extra_fields=run_info,
     )
     path = _write_run_metadata_file(results_dir, metadata)
-    logger.info(WRITTEN_TO_FMT, "Run settings", path)
+    logger.info("%s written to %s", "Run settings", path)
 
 
 def setup_directories(
@@ -257,31 +334,65 @@ def _write_placement_artifacts(
     *,
     xyz_dir: Path | str,
     adsorbate_xyz_dir: Path | str,
-    vasp_parent: Path | str,
+    vasp_parent: Path | str | None,
     molecule_name: str,
     system_name: str | None,
     config: AdsorptionConfig,
     log_save: bool = True,
+    seen_atoms: dict[int, _WrittenAtomsRecord] | None = None,
 ) -> None:
     """Write full-slab XYZ, adsorbate-only XYZ, and VASP inputs for one placement."""
     pid = entry.placement_id
     xyz_base = Path(xyz_dir)
     ads_base = Path(adsorbate_xyz_dir)
-    vasp_base = Path(vasp_parent)
     xyz_file = xyz_base / conformer_xyz_name(pid)
     adsorbate_xyz_file = ads_base / conformer_adsorbate_xyz_name(pid)
-    vasp_subdir = vasp_base / conformer_dir_name(pid)
-    _write_clean_xyz(entry.atoms, str(xyz_file))
-    adsorbate_atoms = entry.atoms[entry.slab_size :]
-    _write_clean_xyz(adsorbate_atoms, str(adsorbate_xyz_file))
-    if config.write_vasp_inputs:
-        _write_vasp_inputs(
-            entry.atoms,
-            str(vasp_subdir),
-            molecule_name,
-            system_name=system_name,
-            config=config,
-        )
+    vasp_subdir = (
+        Path(vasp_parent) / conformer_dir_name(pid)
+        if config.write_vasp_inputs and vasp_parent is not None
+        else None
+    )
+
+    atoms_id = id(entry.atoms)
+    prior = seen_atoms.get(atoms_id) if seen_atoms is not None else None
+    if prior is not None and prior.atoms_ref is entry.atoms:
+        if prior.xyz_file != xyz_file:
+            _link_or_copy_replace(prior.xyz_file, xyz_file)
+        if prior.slab_size == entry.slab_size:
+            if prior.adsorbate_xyz_file != adsorbate_xyz_file:
+                _link_or_copy_replace(prior.adsorbate_xyz_file, adsorbate_xyz_file)
+        else:
+            adsorbate_atoms = entry.atoms[entry.slab_size :]
+            _write_clean_xyz(adsorbate_atoms, str(adsorbate_xyz_file))
+        if vasp_subdir is not None and prior.vasp_subdir != vasp_subdir:
+            _write_vasp_inputs(
+                entry.atoms,
+                str(vasp_subdir),
+                molecule_name,
+                system_name=system_name,
+                config=config,
+            )
+    else:
+        _write_clean_xyz(entry.atoms, str(xyz_file))
+        adsorbate_atoms = entry.atoms[entry.slab_size :]
+        _write_clean_xyz(adsorbate_atoms, str(adsorbate_xyz_file))
+        if vasp_subdir is not None:
+            _write_vasp_inputs(
+                entry.atoms,
+                str(vasp_subdir),
+                molecule_name,
+                system_name=system_name,
+                config=config,
+            )
+        if seen_atoms is not None:
+            seen_atoms[atoms_id] = _WrittenAtomsRecord(
+                atoms_ref=entry.atoms,
+                xyz_file=xyz_file,
+                slab_size=entry.slab_size,
+                adsorbate_xyz_file=adsorbate_xyz_file,
+                vasp_subdir=vasp_subdir,
+            )
+
     if log_save:
         logger.info(
             "Saved placement %d: E_ads = %.4f eV -> %s (adsorbate: %s)",
@@ -324,6 +435,7 @@ def save_molecule_results(
     if config.write_vasp_inputs:
         vasp_dir.mkdir(parents=True, exist_ok=True)
 
+    seen_atoms: dict[int, _WrittenAtomsRecord] = {}
     for entry in results:
         _write_placement_artifacts(
             entry,
@@ -334,6 +446,7 @@ def save_molecule_results(
             system_name=system_name,
             config=config,
             log_save=True,
+            seen_atoms=seen_atoms,
         )
 
 
@@ -395,7 +508,7 @@ def save_single_molecule_results(
         Whether to write the detailed and summary CSV files.
     """
     if not results:
-        logger.warning(NO_RESULTS_TO_SAVE_FOR_FMT, molecule_name)
+        logger.warning("No results to save for %s", molecule_name)
         return
     save_molecule_results(
         molecule_name,
@@ -449,6 +562,17 @@ def _concat_union_frames(*frames: pd.DataFrame) -> pd.DataFrame:
     return pd.concat(stripped, ignore_index=True).reindex(columns=columns)
 
 
+def _matching_csv_key_mask(
+    df: pd.DataFrame, keys: set[str], *, key_col: str
+) -> pd.Series:
+    """Return boolean mask of rows in *df* matching *keys* on *key_col*."""
+    existing_keys = df[key_col].map(lambda v: "" if pd.isna(v) else str(v))
+    mask = existing_keys.isin(keys)
+    if key_col == "molecule" and "molecules" in df.columns:
+        mask = mask & (df["molecules"].isna() | (df["molecules"] == ""))
+    return mask
+
+
 def _merge_preserving_existing_molecules(
     path: Path, new_df: pd.DataFrame, *, key_col: str = "molecule"
 ) -> pd.DataFrame:
@@ -462,9 +586,11 @@ def _merge_preserving_existing_molecules(
     other molecule are carried over. Columns are unioned so a schema change
     between runs widens the file instead of misaligning it.
     """
-    existing = _read_csv_or_none(path, warn_replace=True)
+    existing = _read_csv_or_none(path)
     if existing is None:
         return new_df
+    if new_df.empty:
+        return existing
     if key_col not in new_df.columns:
         return new_df
     if key_col not in existing.columns:
@@ -472,10 +598,14 @@ def _merge_preserving_existing_molecules(
         if other_key in existing.columns:
             return _concat_union_frames(existing, new_df)
         logger.warning(
-            EXISTING_CSV_MISSING_KEY_COL_WARNING, path, key_col, len(existing)
+            "Existing %s has no %r column; dropping %d prior row(s) and writing new results only",
+            path,
+            key_col,
+            len(existing),
         )
         return new_df
-    retained = existing[~existing[key_col].isin(set(new_df[key_col]))]
+    new_keys = {str(v) for v in new_df[key_col].dropna().tolist() if str(v) != ""}
+    retained = existing[~_matching_csv_key_mask(existing, new_keys, key_col=key_col)]
     if retained.empty:
         return new_df
     logger.info(
@@ -534,7 +664,7 @@ def save_summary_results(
             row["schema_version"] = SCHEMA_VERSION
             all_rows.append(row)
     if not all_rows:
-        logger.warning("%s", NO_RESULTS_TO_SAVE)
+        logger.warning("No results to save")
         return
 
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -559,17 +689,11 @@ def save_summary_results(
     logger.info("Saved summary results to %s", results_dir)
 
 
-def _saturation_results_dirs(
-    surface_type: str, *, write_vasp: bool
-) -> tuple[str, str | None]:
-    """Return ``(results_dir, vasp_base_or_None)``, creating results_dir."""
+def _saturation_results_dir(surface_type: str) -> str:
+    """Create and return the POSIX ``results_dir`` path for *surface_type*."""
     results_dir = results_dir_for(surface_type)
     results_dir.mkdir(parents=True, exist_ok=True)
-    vasp_base = results_dir / "vasp_inputs" if write_vasp else None
-    return (
-        results_dir.as_posix(),
-        vasp_base.as_posix() if vasp_base is not None else None,
-    )
+    return results_dir.as_posix()
 
 
 def _write_saturation_csv_bundle(
@@ -580,29 +704,50 @@ def _write_saturation_csv_bundle(
     summary_rows: list[dict[str, Any]],
     save_all: bool,
 ) -> None:
-    """Write the saturation CSV bundle, preserving molecules from earlier runs.
+    """Write the saturation CSV bundle, preserving untouched molecules.
 
-    ``SATURATION_SUMMARY_CSV`` is what ``skip_saturation_file`` reads back, so a
-    truncating write here would delete the very rows that drive incremental
-    reruns.
+    When a rerun produces zero steps for a molecule, any stale detail or
+    placement rows for that molecule are pruned from existing CSVs.
     """
+    replaced_key_col = (
+        "molecules" if any("molecules" in row for row in summary_rows) else "molecule"
+    )
+    replaced_keys = {
+        str(row[replaced_key_col])
+        for row in summary_rows
+        if row.get(replaced_key_col) not in (None, "")
+    }
 
-    def _write(path_str: str, rows: list[dict[str, Any]]) -> None:
+    def _write_or_prune(path_str: str, rows: list[dict[str, Any]]) -> None:
         path = Path(path_str)
-        new_df = pd.DataFrame(rows)
-        key_col = "molecules" if "molecules" in new_df.columns else "molecule"
-        merged = _merge_preserving_existing_molecules(path, new_df, key_col=key_col)
-        _atomic_to_csv(merged, path)
+        if rows:
+            new_df = pd.DataFrame(rows)
+            key_col = "molecules" if "molecules" in new_df.columns else "molecule"
+            merged = _merge_preserving_existing_molecules(path, new_df, key_col=key_col)
+            present = {
+                str(v) for v in new_df[key_col].dropna().tolist() if str(v) != ""
+            }
+            prune = replaced_keys - present if key_col == replaced_key_col else set()
+        else:
+            existing = _read_csv_or_none(path)
+            if existing is None or existing.empty:
+                return
+            merged, key_col, prune = existing, replaced_key_col, replaced_keys
+        if prune and key_col in merged.columns:
+            drop = _matching_csv_key_mask(merged, prune, key_col=key_col)
+            if rows or bool(drop.any()):
+                _atomic_to_csv(merged[~drop], path)
+            return
+        if rows:
+            _atomic_to_csv(merged, path)
 
-    if detail_rows:
-        _write(f"{results_dir}/{SATURATION_DETAILS_CSV}", detail_rows)
-    if save_all and placement_rows:
-        _write(
-            f"{results_dir}/{SATURATION_PLACEMENTS_DETAILED_CSV}",
-            placement_rows,
-        )
+    _write_or_prune(f"{results_dir}/{SATURATION_DETAILS_CSV}", detail_rows)
+    _write_or_prune(
+        f"{results_dir}/{SATURATION_PLACEMENTS_DETAILED_CSV}",
+        placement_rows if save_all else [],
+    )
     if summary_rows:
-        _write(f"{results_dir}/{SATURATION_SUMMARY_CSV}", summary_rows)
+        _write_or_prune(f"{results_dir}/{SATURATION_SUMMARY_CSV}", summary_rows)
 
 
 def _write_saturation_step_bundle(
@@ -635,17 +780,18 @@ def _write_saturation_placement_tree(
 ) -> None:
     if not results:
         return
-    vasp_parent = str(step_vasp) if step_vasp is not None else ""
+    seen_atoms: dict[int, _WrittenAtomsRecord] = {}
     for entry in results:
         _write_placement_artifacts(
             entry,
             xyz_dir=step_xyz,
             adsorbate_xyz_dir=step_xyz,
-            vasp_parent=vasp_parent,
+            vasp_parent=step_vasp,
             molecule_name=molecule_name,
             system_name=None,
             config=config,
             log_save=False,
+            seen_atoms=seen_atoms,
         )
 
 
@@ -678,15 +824,16 @@ def _write_saturation_run_structures(
         rel = step_placements_dirname(step)
         if isinstance(step_result, MultiMolSaturationStepResult):
             for pmol, res_list in step_result.per_molecule_results.items():
+                safe_pmol = validate_safe_path_label(pmol, field_name="molecule_name")
                 _write_saturation_placement_tree(
                     res_list,
-                    step_xyz=Path(mol_dir) / rel / pmol,
+                    step_xyz=Path(mol_dir) / rel / safe_pmol,
                     step_vasp=(
-                        Path(vasp_mol_dir) / rel / pmol
+                        Path(vasp_mol_dir) / rel / safe_pmol
                         if vasp_mol_dir is not None
                         else None
                     ),
-                    molecule_name=pmol,
+                    molecule_name=safe_pmol,
                     config=config,
                 )
         else:
@@ -704,7 +851,6 @@ def _persist_saturation_outputs(
     surface_type: str,
     config: AdsorptionConfig,
     results_dir: str,
-    vasp_base: str | None,
     detail_rows: list[dict[str, Any]],
     placement_rows: list[dict[str, Any]],
     summary_rows: list[dict[str, Any]],
@@ -716,13 +862,13 @@ def _persist_saturation_outputs(
             Any,
         ]
     ],
-    run_settings_kwargs: dict[str, Any],
+    run_settings_kwargs: dict[str, Any] | None,
     log_message: str,
 ) -> None:
     """Shared writer for single- and multi-molecule saturation artifacts.
 
     Writes detail/placement/summary CSVs, per-run step trees + final slabs, and
-    run settings. Callers only specialize label columns when building rows.
+    optional run settings. Callers only specialize label columns when building rows.
     """
     save_all = config.saturation_save_all_placements
     _write_saturation_csv_bundle(
@@ -736,7 +882,7 @@ def _persist_saturation_outputs(
         mol_dir = saturation_xyz_dir(results_dir, dir_label).as_posix()
         vasp_mol_dir = (
             saturation_vasp_dir(results_dir, dir_label).as_posix()
-            if vasp_base is not None
+            if config.write_vasp_inputs
             else None
         )
         _write_saturation_run_structures(
@@ -749,11 +895,12 @@ def _persist_saturation_outputs(
         )
         if final_slab_atoms is not None:
             _write_final_saturated_slab(final_slab_atoms, mol_dir)
-    write_run_settings(surface_type, config, **run_settings_kwargs)
+    if run_settings_kwargs is not None:
+        write_run_settings(surface_type, config, **run_settings_kwargs)
     logger.info(log_message, results_dir)
 
 
-# Columns copied verbatim from the best row when emitting additional per-winner
+# Columns copied verbatim from each committed unit when emitting per-winner
 # detail rows for an n-tuplet step (one row per committed winner, shared step
 # number and cumulative ``n_molecules_on_slab``).
 _TUPLET_WINNER_COLUMNS = (
@@ -774,38 +921,42 @@ def _collect_saturation_csv_rows(
     include_provenance: bool,
     save_all: bool,
     write_vasp: bool,
-    detail_kwargs: dict[str, Any],
-    rows_kwargs: dict[str, Any],
+    step_kwargs: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     detail_rows: list[dict[str, Any]] = []
     placement_rows: list[dict[str, Any]] = []
     for step_result in steps:
-        detail_row = step_result.to_detail_row(
+        base_detail_row = step_result.to_detail_row(
             results_dir=results_dir,
             context_row=context_row,
             include_provenance=include_provenance,
-            **detail_kwargs,
+            **step_kwargs,
         )
         committed_units = step_result.committed()
-        # One detail row per n-tuplet winner; ``committed_molecule`` only when
-        # more than one unit committed.
-        if len(committed_units) > 1:
-            detail_row["committed_molecule"] = committed_units[0].molecule
-        detail_row["schema_version"] = SCHEMA_VERSION
-        detail_rows.append(detail_row)
-        for winner in committed_units[1:]:
-            winner_row = dict(detail_row)
-            winner_row.update(
-                {col: getattr(winner, col) for col in _TUPLET_WINNER_COLUMNS}
-            )
-            winner_row.update(
-                winner.placement_descriptor.to_row(
-                    include_provenance=include_provenance
+        if not committed_units:
+            base_detail_row["schema_version"] = SCHEMA_VERSION
+            detail_rows.append(base_detail_row)
+        else:
+            # Populate every detail row (including index 0) from its committed
+            # unit; ``committed_molecule`` is emitted only on n-tuplet steps.
+            is_tuplet = len(committed_units) > 1
+            is_multi_mol = isinstance(step_result, MultiMolSaturationStepResult)
+            for winner in committed_units:
+                winner_row = dict(base_detail_row)
+                winner_row.update(
+                    {col: getattr(winner, col) for col in _TUPLET_WINNER_COLUMNS}
                 )
-            )
-            winner_row["committed_molecule"] = winner.molecule
-            winner_row["schema_version"] = SCHEMA_VERSION
-            detail_rows.append(winner_row)
+                winner_row.update(
+                    winner.placement_descriptor.to_row(
+                        include_provenance=include_provenance
+                    )
+                )
+                if is_multi_mol:
+                    winner_row["molecule"] = winner.molecule
+                if is_tuplet:
+                    winner_row["committed_molecule"] = winner.molecule
+                winner_row["schema_version"] = SCHEMA_VERSION
+                detail_rows.append(winner_row)
         if not save_all:
             continue
         for prow in step_result.to_rows(
@@ -813,7 +964,7 @@ def _collect_saturation_csv_rows(
             context_row=context_row,
             write_vasp_inputs=write_vasp,
             include_provenance=include_provenance,
-            **rows_kwargs,
+            **step_kwargs,
         ):
             prow["schema_version"] = SCHEMA_VERSION
             placement_rows.append(prow)
@@ -829,7 +980,6 @@ def _persist_saturation_run(
         tuple[
             Sequence[SaturationStepResult | MultiMolSaturationStepResult],
             dict[str, Any],
-            dict[str, Any],
         ]
     ],
     summary_rows_factory: Callable[[str], list[dict[str, Any]]],
@@ -841,7 +991,7 @@ def _persist_saturation_run(
             Any,
         ]
     ],
-    run_settings_kwargs: dict[str, Any],
+    run_settings_kwargs: dict[str, Any] | None,
     log_message: str,
 ) -> None:
     """Shared persistence path for single- and multi-molecule saturation runs.
@@ -850,9 +1000,7 @@ def _persist_saturation_run(
     keeps the run-specific label column (``molecule`` vs ``molecules``).
     """
     write_vasp = config.write_vasp_inputs
-    results_dir, vasp_base = _saturation_results_dirs(
-        surface_type, write_vasp=write_vasp
-    )
+    results_dir = _saturation_results_dir(surface_type)
     include_provenance = bool(config.export_placement_provenance)
     context_row = config_to_context_row(
         config,
@@ -862,7 +1010,7 @@ def _persist_saturation_run(
     detail_rows: list[dict[str, Any]] = []
     placement_rows: list[dict[str, Any]] = []
     save_all = config.saturation_save_all_placements
-    for steps, detail_kwargs, rows_kwargs in batches:
+    for steps, step_kwargs in batches:
         d_rows, p_rows = _collect_saturation_csv_rows(
             steps,
             results_dir=results_dir,
@@ -870,8 +1018,7 @@ def _persist_saturation_run(
             include_provenance=include_provenance,
             save_all=save_all,
             write_vasp=write_vasp,
-            detail_kwargs=detail_kwargs,
-            rows_kwargs=rows_kwargs,
+            step_kwargs=step_kwargs,
         )
         detail_rows.extend(d_rows)
         placement_rows.extend(p_rows)
@@ -879,7 +1026,6 @@ def _persist_saturation_run(
         surface_type=surface_type,
         config=config,
         results_dir=results_dir,
-        vasp_base=vasp_base,
         detail_rows=detail_rows,
         placement_rows=placement_rows,
         summary_rows=summary_rows_factory(results_dir),
@@ -895,6 +1041,7 @@ def save_saturation_results(
     *,
     config: AdsorptionConfig,
     material_type: str,
+    write_settings: bool = True,
 ) -> None:
     """Write saturation CSV summaries and per-step structures.
 
@@ -918,7 +1065,7 @@ def save_saturation_results(
         ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
     """
     if not saturation_results:
-        logger.warning("%s", NO_SATURATION_RESULTS_TO_SAVE)
+        logger.warning("No saturation results to save")
         return
 
     singles: list[SaturationRunResult] = []
@@ -934,64 +1081,123 @@ def save_saturation_results(
     if n_unknown:
         logger.warning("Skipping %d unrecognized saturation result(s)", n_unknown)
 
-    for multi in multis:
-        save_multi_mol_saturation_results(
-            multi,
+    if not singles and not multis:
+        return
+
+    if multis:
+        _save_multi_mol_saturation_results_impl(
+            multis,
             surface_type=surface_type,
             config=config,
             material_type=material_type,
+            write_settings=False,
         )
 
-    if not singles:
-        return
-
-    if len(singles) > 1:
-        logger.warning(
-            "Save_saturation_results received %d single-molecule results; "
-            "all entries will be saved (no per-molecule truncation)",
-            len(singles),
+    if singles:
+        if len(singles) > 1:
+            logger.warning(
+                "save_saturation_results received %d single-molecule results; "
+                "all entries will be saved (no per-molecule truncation)",
+                len(singles),
+            )
+        _persist_saturation_run(
+            surface_type=surface_type,
+            config=config,
+            material_type=material_type,
+            batches=[
+                (
+                    sr.steps,
+                    {"saturation_molecule": sr.molecule},
+                )
+                for sr in singles
+            ],
+            summary_rows_factory=lambda results_dir: [
+                {
+                    "molecule": sr.molecule,
+                    "n_molecules_at_saturation": sr.n_molecules_at_saturation,
+                    "n_steps": len(sr.steps),
+                    "final_slab_path": (
+                        saturation_xyz_dir(results_dir, sr.molecule)
+                        / FINAL_SATURATED_SLAB_XYZ
+                    ).as_posix(),
+                }
+                for sr in singles
+            ],
+            structure_runs=[
+                (
+                    sr.molecule,
+                    sr.steps,
+                    sr.final_slab_atoms,
+                    (lambda _step_result, mol=sr.molecule: mol),
+                )
+                for sr in singles
+            ],
+            run_settings_kwargs=None,
+            log_message="Saved saturation results to %s",
         )
+
+    if write_settings:
+        write_run_settings(
+            surface_type,
+            config,
+            n_molecules=len(singles) + sum(len(m.molecules) for m in multis),
+            total_steps=sum(len(sr.steps) for sr in singles)
+            + sum(len(m.steps) for m in multis),
+            n_molecules_at_saturation=sum(
+                sr.n_molecules_at_saturation for sr in singles
+            )
+            + sum(m.n_molecules_at_saturation for m in multis),
+        )
+
+
+def _save_multi_mol_saturation_results_impl(
+    results: Sequence[MultiMolSaturationRunResult],
+    surface_type: str,
+    *,
+    config: AdsorptionConfig,
+    material_type: str,
+    write_settings: bool,
+) -> None:
+    labeled = [(saturation_molecule_label(r.molecules), r) for r in results]
     _persist_saturation_run(
         surface_type=surface_type,
         config=config,
         material_type=material_type,
-        batches=[
-            (
-                sr.steps,
-                {"saturation_molecule": sr.molecule},
-                {"saturation_molecule": sr.molecule, "step_prefix": True},
-            )
-            for sr in singles
-        ],
+        batches=[(r.steps, {"molecules_label": mol_label}) for mol_label, r in labeled],
         summary_rows_factory=lambda results_dir: [
             {
-                "molecule": sr.molecule,
-                "n_molecules_at_saturation": sr.n_molecules_at_saturation,
-                "n_steps": len(sr.steps),
+                "molecules": mol_label,
+                "n_molecules_at_saturation": r.n_molecules_at_saturation,
+                "n_steps": len(r.steps),
+                "molecule_counts": str(r.molecule_counts),
                 "final_slab_path": (
-                    saturation_xyz_dir(results_dir, sr.molecule)
+                    saturation_xyz_dir(results_dir, mol_label)
                     / FINAL_SATURATED_SLAB_XYZ
                 ).as_posix(),
             }
-            for sr in singles
+            for mol_label, r in labeled
         ],
         structure_runs=[
             (
-                sr.molecule,
-                sr.steps,
-                sr.final_slab_atoms,
-                (lambda _step_result, mol=sr.molecule: mol),
+                mol_label,
+                r.steps,
+                r.final_slab_atoms,
+                lambda sr: sr.winning_molecule,
             )
-            for sr in singles
+            for mol_label, r in labeled
         ],
-        run_settings_kwargs={
-            "n_molecules": len(singles),
-            "total_steps": sum(len(sr.steps) for sr in singles),
-            "n_molecules_at_saturation": sum(
-                sr.n_molecules_at_saturation for sr in singles
-            ),
-        },
-        log_message="Saved saturation results to %s",
+        run_settings_kwargs=(
+            {
+                "n_molecules": sum(len(r.molecules) for r in results),
+                "total_steps": sum(len(r.steps) for r in results),
+                "n_molecules_at_saturation": sum(
+                    r.n_molecules_at_saturation for r in results
+                ),
+            }
+            if write_settings
+            else None
+        ),
+        log_message="Saved multi-mol saturation results to %s",
     )
 
 
@@ -1023,85 +1229,12 @@ def save_multi_mol_saturation_results(
     material_type
         ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
     """
-    mol_label = saturation_molecule_label(result.molecules)
-    _persist_saturation_run(
+    _save_multi_mol_saturation_results_impl(
+        [result],
         surface_type=surface_type,
         config=config,
         material_type=material_type,
-        batches=[
-            (
-                result.steps,
-                {"molecules_label": mol_label},
-                {"molecules_label": mol_label},
-            )
-        ],
-        summary_rows_factory=lambda results_dir: [
-            {
-                "molecules": mol_label,
-                "n_molecules_at_saturation": result.n_molecules_at_saturation,
-                "n_steps": len(result.steps),
-                "molecule_counts": str(result.molecule_counts),
-                "final_slab_path": (
-                    saturation_xyz_dir(results_dir, mol_label)
-                    / FINAL_SATURATED_SLAB_XYZ
-                ).as_posix(),
-            }
-        ],
-        structure_runs=[
-            (
-                mol_label,
-                result.steps,
-                result.final_slab_atoms,
-                lambda sr: sr.winning_molecule,
-            )
-        ],
-        run_settings_kwargs={
-            "n_molecules": len(result.molecules),
-            "total_steps": len(result.steps),
-            "n_molecules_at_saturation": result.n_molecules_at_saturation,
-        },
-        log_message="Saved multi-mol saturation results to %s",
-    )
-
-
-def write_run_metadata_from_out(
-    run_metadata_out: dict[str, Any],
-    *,
-    surface_type: str,
-    config: AdsorptionConfig,
-    molecules: list[tuple[str, str]] | str,
-) -> None:
-    """Persist run metadata from a populated ``run_metadata_out`` dict.
-
-    Parameters
-    ----------
-    run_metadata_out
-        Dict populated with timing and count metadata.
-    surface_type
-        Campaign surface type label.
-    config
-        Adsorption configuration.
-    molecules
-        In-memory molecule list or path to a CSV file.
-    """
-    if not run_metadata_out:
-        return
-    required_keys = ("n_molecules", "total_configs", "t_ref_s", "t_total_s")
-    if not all(key in run_metadata_out for key in required_keys):
-        logger.warning(
-            "Skipping run metadata write: incomplete run_metadata_out keys %s",
-            sorted(run_metadata_out.keys()),
-        )
-        return
-    smiles_file = molecules if isinstance(molecules, str) else "<inline-molecules>"
-    write_run_metadata(
-        surface_type=surface_type,
-        config=config,
-        smiles_file=smiles_file,
-        n_molecules=int(run_metadata_out["n_molecules"]),
-        total_configs=int(run_metadata_out["total_configs"]),
-        t_ref_s=float(run_metadata_out["t_ref_s"]),
-        t_total_s=float(run_metadata_out["t_total_s"]),
+        write_settings=True,
     )
 
 
@@ -1178,7 +1311,40 @@ def write_run_metadata(
         ),
     )
     path = _write_run_metadata_file(results_dir, metadata)
-    logger.info(WRITTEN_TO_FMT, "Run metadata", path)
+    logger.info("%s written to %s", "Run metadata", path)
+
+
+def _sanitize_vasp_system_label(text: str) -> str:
+    """Strip newlines and VASP INCAR comment/statement separators."""
+    cleaned = _VASP_INCAR_UNSAFE_RE.sub(" ", str(text))
+    cleaned = " ".join(cleaned.split())
+    return cleaned or "system"
+
+
+def _write_poscar_if_valid(
+    atoms: Atoms,
+    poscar_path: Path | str,
+    *,
+    label: str,
+) -> bool:
+    """Atomically write a VASP5 POSCAR if *atoms* has a valid right-handed cell."""
+    cell = np.asarray(atoms.get_cell(), dtype=float)
+    if not cell_has_volume(cell, positive_only=True):
+        reason = (
+            "left-handed cell (det < 0) is invalid for VASP POSCAR"
+            if cell_has_volume(cell)
+            else "cell has zero or non-finite volume"
+        )
+        logger.warning(
+            "Skipping POSCAR write for %s (%s): %s", label, poscar_path, reason
+        )
+        return False
+    atoms_copy = _clean_atoms_for_xyz(atoms)
+    _atomic_replace_write(
+        Path(poscar_path),
+        lambda tmp: atoms_copy.write(str(tmp), format="vasp", vasp5=True, direct=True),
+    )
+    return True
 
 
 def _write_vasp_inputs(
@@ -1190,22 +1356,25 @@ def _write_vasp_inputs(
     config: AdsorptionConfig,
 ) -> None:
     vasp_path = Path(vasp_dir)
-    vasp_path.mkdir(parents=True, exist_ok=True)
-    atoms.write(str(vasp_path / "POSCAR"), format="vasp", vasp5=True, direct=True)
+    if not _write_poscar_if_valid(atoms, vasp_path / "POSCAR", label=molecule_name):
+        return
 
+    system_label = _sanitize_vasp_system_label(
+        f"{molecule_name} on {system_name or 'surface'}"
+    )
     incar = (
-        f"SYSTEM = {molecule_name} on {system_name or 'surface'}\n"
+        f"SYSTEM = {system_label}\n"
         f"ISTART = 0\nICHARG = 2\nENCUT = {config.vasp_encut}\n"
         f"EDIFF = {config.vasp_ediff}\nEDIFFG = {config.vasp_ediffg}\n"
         f"NSW = {config.vasp_nsw}\nIBRION = 2\nISIF = 2\n"
         "LREAL = Auto\nALGO = Normal\nPREC = Normal\n"
         "LWAVE = .FALSE.\nLCHARG = .FALSE.\n"
     )
-    (vasp_path / "INCAR").write_text(incar, encoding="utf-8")
+    _atomic_write_text(vasp_path / "INCAR", incar)
 
     kp = config.vasp_kpoints
     kpoints = f"Automatic mesh\n0\nGamma\n{kp[0]} {kp[1]} {kp[2]}\n0 0 0\n"
-    (vasp_path / "KPOINTS").write_text(kpoints, encoding="utf-8")
+    _atomic_write_text(vasp_path / "KPOINTS", kpoints)
 
 
 def _clean_atoms_for_xyz(atoms: Atoms) -> Atoms:
@@ -1221,9 +1390,11 @@ def _clean_atoms_for_xyz(atoms: Atoms) -> Atoms:
 
 
 def _write_clean_xyz(atoms: Atoms, filename: str) -> None:
-    Path(filename).parent.mkdir(parents=True, exist_ok=True)
     atoms_copy = _clean_atoms_for_xyz(atoms)
-    atoms_copy.write(filename, format="extxyz")
+    _atomic_replace_write(
+        Path(filename),
+        lambda tmp: atoms_copy.write(str(tmp), format="extxyz"),
+    )
 
 
 def _write_site_overlay_xyz(
@@ -1260,17 +1431,16 @@ def _write_debug_site_overlays(
     _write_site_overlay_xyz(slab, final_xyz, out / f"sites_final{suffix}.xyz")
 
 
-_saturation_molecule_label = saturation_molecule_label
-
-
 def _write_saturation_step_xyz(best: ScreeningResult, mol_dir: str, step: int) -> None:
     """Write best-slab, energy-tagged, and adsorbate-only XYZ for one saturation step."""
-    paths = _saturation_step_structure_paths(
-        Path(mol_dir), step, best.energy_adsorption
-    )
+    mol_dir_path = Path(mol_dir)
+    paths = _saturation_step_structure_paths(mol_dir_path, step, best.energy_adsorption)
     primary = paths["step_structure_path"]
-    energy_path = paths["step_structure_energy_path"]
+    energy_path = Path(paths["step_structure_energy_path"])
     _write_clean_xyz(best.atoms, primary)
     _link_or_copy_replace(primary, energy_path)
+    for stale in mol_dir_path.glob(f"step_{step:03d}_Eads_*.xyz"):
+        if stale != energy_path:
+            stale.unlink(missing_ok=True)
     adsorbate = best.atoms[best.slab_size :]
     _write_clean_xyz(adsorbate, paths["step_adsorbate_path"])

@@ -21,9 +21,10 @@ from metalsurfer.placement.site_enumeration import (
 )
 from metalsurfer.placement.site_rolling_probe import (
     _atom_contacts,
+    _exact_bridge_arc_midpoints,
     _fibonacci_sphere,
     _three_sphere_intersections,
-    _two_sphere_circle_samples,
+    _two_sphere_circle_geometry,
 )
 
 from ..conftest import make_nanoparticle, make_porous_framework, make_slab, mic_delta
@@ -38,6 +39,11 @@ def test_rolling_probe_accepted_on_adsorption_config():
 
 def test_triplet_gate_uses_chosen_image_separation_not_mic(monkeypatch):
     """A far image pair is not a hollow just because another copy is closer."""
+    from metalsurfer.placement.site_rolling_probe import WallFrameworkSetup
+    from metalsurfer.placement.site_types import (
+        empty_candidate_batch as empty_wall_contact_result,
+    )
+
     positions = np.array(
         [[0.0, 0.0, 0.0], [2.2, 0.0, 0.0], [-2.2, 0.0, 0.0]],
         dtype=float,
@@ -52,23 +58,36 @@ def test_triplet_gate_uses_chosen_image_separation_not_mic(monkeypatch):
     assert straight > cutoff
     assert mic <= cutoff
 
-    def _accept_all(points, *args, **kwargs):
-        return np.ones(len(points), dtype=bool)
-
     def _fake_intersection(*args, **kwargs):
         return [np.array([0.0, 0.0, 8.0], dtype=float)]
 
-    monkeypatch.setattr(rolling_probe_module, "_clash_free", _accept_all)
+    monkeypatch.setattr(
+        rolling_probe_module, "_point_clash_free_local", lambda *a, **k: True
+    )
     monkeypatch.setattr(
         rolling_probe_module, "_three_sphere_intersections", _fake_intersection
     )
+    tree = KDTree(positions)
+    setup = WallFrameworkSetup(
+        positions=positions,
+        cell=cell,
+        pbc=pbc,
+        side_policy="positive",
+        n_atoms=3,
+        framework_radii=radii,
+        probe_radius=skin,
+        tree=tree,
+        tree_margin=0.0,
+        tree_image_shifts=np.zeros((1, 3), dtype=int),
+        empty=empty_wall_contact_result(accessibility_tree=tree),
+    )
+    dirs, chord, adj = rolling_probe_module._cached_sphere_lattice(12)
     contacts = _atom_contacts(
         0,
-        positions=positions,
-        framework_radii=radii,
-        tree=KDTree(positions),
-        skin=skin,
-        atop_dirs=np.eye(3),
+        setup=setup,
+        atop_dirs=dirs,
+        covering_chord_scale=chord,
+        atop_adj=adj,
     )
     assert all(len(contact.support_images) < 3 for contact in contacts)
 
@@ -91,32 +110,38 @@ def test_three_sphere_intersection_equilateral():
         assert abs(float(np.linalg.norm(p - c3)) - 1.5) < 1e-6
 
 
-def test_two_sphere_circle_samples_on_radius():
-    samples = _two_sphere_circle_samples(
-        np.array([0.0, 0.0, 0.0]), 1.5, np.array([2.0, 0.0, 0.0]), 1.5, 8
+def test_exact_bridge_arc_midpoints_and_circle_geometry():
+    c1 = np.array([0.0, 0.0, 0.0])
+    c2 = np.array([2.0, 0.0, 0.0])
+    geom = _two_sphere_circle_geometry(c1, 1.5, c2, 1.5)
+    assert geom is not None
+    mid, h, u, v = geom
+    # Place one blocker directly along +u so the unique open arc centers on -u.
+    blocker = mid + (h + 0.5) * u
+    thetas = _exact_bridge_arc_midpoints(
+        mid, h, u, v, np.array([c2, blocker]), np.array([1.5, 1.0]), ignore_idx=0
     )
-    assert len(samples) == 8
-    for p in samples:
-        assert abs(float(np.linalg.norm(p - [0.0, 0.0, 0.0])) - 1.5) < 1e-6
-        assert abs(float(np.linalg.norm(p - [2.0, 0.0, 0.0])) - 1.5) < 1e-6
+    assert len(thetas) == 1
+    p = mid + h * (np.cos(thetas[0]) * u + np.sin(thetas[0]) * v)
+    assert abs(float(np.linalg.norm(p - c1)) - 1.5) < 1e-12
+    assert abs(float(np.linalg.norm(p - c2)) - 1.5) < 1e-12
+    assert float(np.dot((p - mid) / h, -u)) == pytest.approx(1.0, abs=1e-12)
 
 
-def test_unified_sites_overlap_topology_on_slab():
+def test_rolling_probe_matches_topology_sites_on_slab():
     slab = make_slab(nx=3, ny=3, n_layers=3)
-    grid = get_unified_sites(
+    rp = get_unified_sites(
         slab, material_type="slab", site_generator="rolling_probe", n_jobs=1
     )
-    assert len(grid) > 0
-    assert {s.site_source for s in grid} <= {"rolling_probe"}
-    assert all(s.slab_indices and s.env_fingerprint for s in grid)
-    assert all(s.clearance is not None and s.tangent_basis is not None for s in grid)
-    assert {s.site_type for s in grid} & {"hollow", "bridge", "atop"}
-    base = get_unified_sites(slab, material_type="slab", site_generator="topology")
-    assert max(len(base) // 8, 2) <= len(grid) <= max(4 * len(base), 250)
-    grid_xyz = np.asarray([s.xyz for s in grid], dtype=float)
-    base_xyz = np.asarray([s.xyz for s in base], dtype=float)
-    dists, _ = KDTree(grid_xyz).query(base_xyz, k=1)
-    assert float(np.mean(np.asarray(dists, dtype=float) <= 1.5)) >= 0.50
+    topo = get_unified_sites(
+        slab, material_type="slab", site_generator="topology", n_jobs=1
+    )
+    assert len(rp) == len(topo) > 0
+    assert {s.site_source for s in rp} == {"rolling_probe"}
+    dists, _ = KDTree(np.asarray([s.xyz for s in rp], dtype=float)).query(
+        np.asarray([s.xyz for s in topo], dtype=float), k=1
+    )
+    assert float(np.max(dists)) < 1e-5
 
 
 def test_side_policy_splits_slab_faces():
@@ -145,11 +170,20 @@ def test_rolling_probe_has_bridges_and_hollows_on_slab():
         slab, material_type="slab", site_generator="rolling_probe", n_jobs=1
     )
     types = {s.site_type for s in sites}
-    assert types & {"bridge", "hollow"}
-    adap = get_unified_sites(
-        slab, material_type="slab", site_generator="adaptive_grid", n_jobs=1
+    assert {"atop", "bridge", "hollow"} <= types
+    topo = get_unified_sites(
+        slab, material_type="slab", site_generator="topology", n_jobs=1
     )
-    assert max(len(adap) // 3, 8) <= len(sites) <= max(4 * len(adap), 200)
+    assert len(sites) == len(topo)
+
+    # Periodic translation across cell boundary preserves site count and types.
+    shifted = slab.copy()
+    shifted.positions += np.array([1.35, 1.35, 0.0], dtype=float)
+    shifted_sites = get_unified_sites(
+        shifted, material_type="slab", site_generator="rolling_probe", n_jobs=1
+    )
+    assert len(shifted_sites) == len(sites)
+    assert {s.site_type for s in shifted_sites} == types
 
 
 def test_porous_wall_near_not_pore_centres():
@@ -171,7 +205,7 @@ def test_porous_wall_near_not_pore_centres():
     pore_nn = [float(s.nn_distance or 0.0) for s in vor if s.site_type == "pore"]
     rp_nn = float(np.median([float(s.nn_distance or 0.0) for s in rp]))
     if pore_nn:
-        assert rp_nn < float(np.median(pore_nn)) + 0.5
+        assert rp_nn < float(np.median(pore_nn))
 
     ads = Atoms("CO2", positions=[[0.0, 0.0, 0.0], [1.16, 0.0, 0.0], [-1.16, 0.0, 0.0]])
     cfg = AdsorptionConfig(
@@ -227,11 +261,23 @@ def test_rolling_probe_placement_materialization_on_slab():
         specs, [ads], atoms, cfg, smiles="C=O", material_type="slab"
     )
     ok = [pair for pair, _reason in results if pair is not None]
-    assert ok
+    assert len(ok) >= 6, f"only {len(ok)}/{len(results)} CO placements succeeded"
+    from metalsurfer.placement.geometry import check_initial_placement_distance
+
+    z_top = float(np.max(atoms.get_positions()[:, 2]))
     for placed, _desc in ok:
         pos = np.asarray(placed.get_positions(), dtype=float)
         assert pos.shape == (len(ads), 3)
         assert np.all(np.isfinite(pos))
+        assert float(np.min(pos[:, 2])) > z_top
+        dist_ok, min_d, reason = check_initial_placement_distance(
+            placed,
+            atoms,
+            min_distance=cfg.min_initial_distance,
+            min_contact_ratio=cfg.min_contact_ratio,
+            material_type="slab",
+        )
+        assert dist_ok, f"CO slab clash: {reason} (min_d={min_d})"
 
 
 def test_rolling_probe_dissociative_hollows_on_slab():
@@ -285,3 +331,30 @@ def test_rolling_probe_site_context_uses_shared_symmetry_path():
     )
     assert ctx.use_sites and len(ctx.sites) > 0
     assert all(s.slab_indices for s in ctx.sites)
+
+
+def test_three_sphere_intersections_degenerate_h_zero_checks_y3():
+    """Degenerate h==0 branch accounts for y3**2 before accepting midpoint."""
+    from metalsurfer.placement.site_rolling_probe import _three_sphere_intersections
+
+    # Spheres 1 and 2 touch tangentially at mid=(1, 0, 0) (h=0); sphere 3 at (1, 3, 0)
+    # has distance 3 from mid, NOT 0, so r3=0.5 must return [] (not [mid]).
+    sols_miss = _three_sphere_intersections(
+        np.array([0.0, 0.0, 0.0]),
+        1.0,
+        np.array([2.0, 0.0, 0.0]),
+        1.0,
+        np.array([1.0, 3.0, 0.0]),
+        0.5,
+    )
+    assert sols_miss == []
+    sols_hit = _three_sphere_intersections(
+        np.array([0.0, 0.0, 0.0]),
+        1.0,
+        np.array([2.0, 0.0, 0.0]),
+        1.0,
+        np.array([1.0, 3.0, 0.0]),
+        3.0,
+    )
+    assert len(sols_hit) == 1
+    assert np.allclose(sols_hit[0], [1.0, 0.0, 0.0])

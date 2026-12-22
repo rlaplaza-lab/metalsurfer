@@ -1,6 +1,5 @@
 """Pose construction, validation, and finalization."""
 
-from .. import geometry as geom
 from .build import (
     _context_from_pose as _context_from_pose,
 )
@@ -62,9 +61,6 @@ from .height import (
     _contact_shell_indices as _contact_shell_indices,
 )
 from .height import (
-    _count_contact_atoms_at_com_height as _count_contact_atoms_at_com_height,
-)
-from .height import (
     _feasible_height_interval as _feasible_height_interval,
 )
 from .height import (
@@ -78,12 +74,6 @@ from .height import (
 )
 from .height import (
     _mol_positions_at_com_height as _mol_positions_at_com_height,
-)
-from .height import (
-    _pair_min_distance_at_com_height as _pair_min_distance_at_com_height,
-)
-from .height import (
-    _placement_normal_hat as _placement_normal_hat,
 )
 from .height import (
     _resolve_surface_ref as _resolve_surface_ref,
@@ -131,5 +121,4 @@ from .recovery import (
 __all__ = [
     "build_pose_batch_cache",
     "generate_placement_from_pose",
-    "geom",
 ]

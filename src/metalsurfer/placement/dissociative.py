@@ -3,45 +3,50 @@
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.geometry import find_mic
 from scipy.spatial import KDTree
 
+from .._geom_pbc import minimum_image_cartesian_delta
+from .._numeric_defaults import DEFAULT_SITE_VOID_MIN_CLEARANCE
 from ..config import AdsorptionConfig
 from ..models import PlacementDescriptor, PlacementPose, PlacementSpec
 from . import geometry as geom
 from ._cache_key import (
     BoundedFifoCache,
     pack_atoms_geometry_bytes,
-    pack_voronoi_site_config_bytes,
+    pack_site_config_bytes,
 )
 from ._constants import (
-    _ATOP_INJECTION_HEIGHT_FACTOR,
     _DISSOCIATIVE_MAX_ADJACENT_SEP_CAP_ANGSTROM,
     _DISSOCIATIVE_MAX_ADJACENT_SEP_FLOOR_ANGSTROM,
     _DISSOCIATIVE_MAX_ADJACENT_SEP_NN_SCALE,
     _DISSOCIATIVE_MIN_FRAGMENT_SEP_FLOOR_ANGSTROM,
+    _DISSOCIATIVE_MIN_FRAGMENT_SEP_NN_SCALE,
     _DISSOCIATIVE_MIN_FRAGMENT_SEP_RADIUS_SCALE,
+    _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM,
+    _SITE_NEIGHBOR_REL_TOL,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
     _VECTOR_NORM_EPS,
     _WALL_VDW_Z_FRACTION,
     _XYZ_HASH_DECIMALS,
 )
 from ._material import material_aware_pbc
+from .cutoffs import tabulated_radii
 from .occupancy import (
-    existing_adsorbate_cloud,
+    bound_existing_adsorbate_cloud,
     filter_sites_by_occupancy,
 )
 from .pose.checks import _validate_posed_adsorbate
-from .pose.finalize import _descriptor_from_placement
+from .pose.context import _PoseBatchCache
+from .pose.finalize import _descriptor_from_placement, _optional_slab_xy_frac
 from .pose.height import (
     _com_height_from_z_fraction,
     _com_hi_for_vdw_landing,
     _feasible_height_interval,
     _height_above_supports,
-    _placement_normal_hat,
     _resolve_surface_ref,
 )
 from .site_context import SiteContext
@@ -50,7 +55,6 @@ from .site_coords import (
     _pbc_pair_min_distances,
     _periodic_image_offsets,
     _slab_normal,
-    _wrapped_slab_fractional,
     mic_nn_distances,
     top_layer_mask_by_normal,
 )
@@ -93,15 +97,27 @@ def _site_outward_normal(
     slab_normal: np.ndarray,
 ) -> np.ndarray:
     """Return unit outward normal for dissociative fragment placement."""
-    normal = np.asarray(site.normal, dtype=float)
-    unit = geom._safe_normalize(normal)
+    unit = geom.unit_normal(site.normal, fallback=None)
     if np.linalg.norm(unit) > _VECTOR_NORM_EPS:
         return unit
-    if material_type == "nanoparticle":
+    if material_type == "nanoparticle" and len(reference_positions) > 0:
         com = np.mean(reference_positions, axis=0)
-        outward = geom._safe_normalize(np.asarray(site_xyz, dtype=float) - com)
+        outward = geom.unit_normal(
+            np.asarray(site_xyz, dtype=float) - com, fallback=None
+        )
         if np.linalg.norm(outward) > _VECTOR_NORM_EPS:
             return outward
+    if material_type == "porous" and len(reference_positions) > 0 and site.slab_indices:
+        valid_idx = [
+            int(i) for i in site.slab_indices if 0 <= int(i) < len(reference_positions)
+        ]
+        if valid_idx:
+            support_com = np.mean(reference_positions[valid_idx], axis=0)
+            outward = geom.unit_normal(
+                np.asarray(site_xyz, dtype=float) - support_com, fallback=None
+            )
+            if np.linalg.norm(outward) > _VECTOR_NORM_EPS:
+                return outward
     return np.asarray(slab_normal, dtype=float)
 
 
@@ -114,8 +130,23 @@ def _xyz_array_hash(positions: np.ndarray | None) -> str:
         return "none"
     if arr.ndim == 1:
         arr = arr.reshape(1, 3)
-    rounded = np.round(arr, _XYZ_HASH_DECIMALS)
+    rounded = np.ascontiguousarray(np.round(arr, _XYZ_HASH_DECIMALS) + 0.0, dtype="<f8")
     return hashlib.sha256(rounded.tobytes()).hexdigest()[:32]
+
+
+def _sites_signature_hash(sites: Sequence[Site]) -> str:
+    """Hash site xyz, normals, types, and support indices for pair-cache keying."""
+    hasher = hashlib.sha256()
+    for site in sites:
+        for vec in (site.xyz, site.normal):
+            arr = (
+                np.round(np.asarray(vec, dtype=float).reshape(3), _XYZ_HASH_DECIMALS)
+                + 0.0
+            )
+            hasher.update(np.ascontiguousarray(arr, dtype="<f8").tobytes())
+        hasher.update(str(site.site_type).encode("utf-8") + b"\x00")
+        hasher.update(np.asarray(site.slab_indices, dtype="<i4").tobytes() + b"\x01")
+    return hasher.hexdigest()[:32]
 
 
 def _dissociative_pair_cache_key(
@@ -123,24 +154,41 @@ def _dissociative_pair_cache_key(
     config: AdsorptionConfig,
     *,
     material_type: str,
+    cell: np.ndarray | None = None,
 ) -> str:
     geometry_bytes = pack_atoms_geometry_bytes(slab_for_sites, include_pbc=False)
-    cfg_bytes = pack_voronoi_site_config_bytes(
+    cell_bytes = (
+        np.ascontiguousarray(np.asarray(cell, dtype=float) + 0.0, dtype="<f8").tobytes()
+        if cell is not None
+        else b""
+    )
+    cfg_bytes = pack_site_config_bytes(
         config,
         material_type,
-        equivalence_tolerance_leading=True,
         append_min_adsorbate_separation=True,
     )
-    return hashlib.sha256(geometry_bytes + cfg_bytes).hexdigest()
+    return hashlib.sha256(geometry_bytes + cell_bytes + cfg_bytes).hexdigest()
 
 
-def _filter_hollow_pore_sites(sites: Sequence[Site]) -> list[Site]:
-    """Keep wall hollow/bridge sites for dissociative pairing.
+def _filter_hollow_pore_sites(
+    sites: Sequence[Site],
+    *,
+    n_substrate: int | None = None,
+) -> list[Site]:
+    """Keep substrate wall hollow/bridge sites for dissociative pairing.
 
-    Void sites are never dissociation anchors.
+    Void sites and ligand sites (support index outside ``[0, n_substrate)``)
+    are never dissociation anchors.
     """
     return [
-        s for s in sites if s.kind == "wall" and s.site_type in ("hollow", "bridge")
+        s
+        for s in sites
+        if s.kind == "wall"
+        and s.site_type in ("hollow", "bridge")
+        and (
+            n_substrate is None
+            or all(0 <= int(idx) < int(n_substrate) for idx in s.slab_indices)
+        )
     ]
 
 
@@ -160,6 +208,7 @@ def _resolve_dissociative_site_entries(
     ``clustered_sites`` is missing) are clustered with
     ``site_equivalence_tolerance`` before the wall hollow/bridge filter.
     """
+    n_sub = len(sites_slab)
     if raw_sites is not None:
         site_entries = _cluster_equivalent_sites(
             list(raw_sites),
@@ -178,40 +227,41 @@ def _resolve_dissociative_site_entries(
             )
         else:
             site_entries = list(site_context.sites or [])
-    elif material_type == "slab":
-        return get_hollow_sites_for_adatoms(
-            sites_slab,
-            top_layer_tolerance=config.top_layer_tolerance,
-            material_type=material_type,
-            probe_radius=config.voronoi_probe_radius,
-            max_site_distance=config.voronoi_max_site_distance,
-            enrich=config.voronoi_site_enrichment,
-            site_classification_method=config.site_classification_method,
-            site_generator=config.site_generator,
-            site_equivalence_tolerance=config.site_equivalence_tolerance,
-            auto_widen=config.voronoi_auto_widen,
-            planar_z_variance_threshold=config.planar_z_variance_threshold,
-        )
     else:
-        site_entries = get_unified_sites(
-            sites_slab,
-            top_layer_tolerance=config.top_layer_tolerance,
-            material_type=material_type,
-            probe_radius=config.voronoi_probe_radius,
-            max_site_distance=config.voronoi_max_site_distance,
-            enrich=config.voronoi_site_enrichment,
-            site_classification_method=config.site_classification_method,
-            site_generator=config.site_generator,
-            auto_widen=config.voronoi_auto_widen,
-            planar_z_variance_threshold=config.planar_z_variance_threshold,
-        )
-        site_entries = _cluster_equivalent_sites(
-            site_entries,
-            cell_arr,
-            tolerance=config.site_equivalence_tolerance,
-        )
+        site_kwargs: dict[str, Any] = {
+            "material_type": material_type,
+            "site_generator": config.site_generator,
+            "probe_radius": config.site_probe_radius,
+            "contact_tolerance": config.site_contact_tolerance,
+            "include_voids": config.site_include_voids,
+            "void_min_clearance": (
+                DEFAULT_SITE_VOID_MIN_CLEARANCE
+                if config.site_void_min_clearance is None
+                else float(config.site_void_min_clearance)
+            ),
+            "void_max_distance": config.binding_distance_threshold,
+            "top_layer_tolerance": config.top_layer_tolerance,
+            "side_policy": config.side_policy,
+            "n_jobs": config.n_jobs,
+        }
+        if material_type == "slab":
+            site_entries = get_hollow_sites_for_adatoms(
+                sites_slab,
+                site_equivalence_tolerance=config.site_equivalence_tolerance,
+                **site_kwargs,
+            )
+        else:
+            site_entries = _cluster_equivalent_sites(
+                get_unified_sites(
+                    sites_slab,
+                    equivalence_tolerance=config.site_equivalence_tolerance,
+                    **site_kwargs,
+                ),
+                cell_arr,
+                tolerance=config.site_equivalence_tolerance,
+            )
 
-    return _filter_hollow_pore_sites(site_entries)
+    return _filter_hollow_pore_sites(site_entries, n_substrate=n_sub)
 
 
 def _get_dissociative_site_pairs(
@@ -223,14 +273,16 @@ def _get_dissociative_site_pairs(
     material_type: str,
     raw_sites: list[Site] | None = None,
     site_context: SiteContext | None = None,
+    adsorbate_symbols: Sequence[str] | None = None,
 ) -> list[_DissociativeSitePair]:
     """Return outward-oriented site pairs for dissociative diatomic placement.
 
     Catalogs are cached in a process-local store keyed by substrate geometry,
     dissociative-relevant config, the hollow-site XYZ set actually used (so
-    ``site_context`` / ``raw_sites`` cannot poison the clean-slab entry), and
-    an occupancy-position hash when coverage is active. Occupancy uses
-    vertex-only clearance (no footprint radii).
+    ``site_context`` / ``raw_sites`` cannot poison the clean-slab entry), an
+    occupancy-position hash when coverage is active, and optional
+    *adsorbate_symbols* (used to floor fragment separation above the adsorbate's
+    own covalent fusion cutoff).
     """
     if material_type not in ("slab", "nanoparticle", "porous"):
         return []
@@ -238,9 +290,6 @@ def _get_dissociative_site_pairs(
     sites_slab = slab_for_sites if slab_for_sites is not None else slab
     cell_arr = np.asarray(slab.get_cell(), dtype=float)
 
-    # Clean-slab path keeps sites_tag="default" so we can look up before the
-    # expensive hollow-site discovery. Context/raw paths hash the resolved XYZ
-    # so they share a separate key and never overwrite the default entry.
     pre_resolved: list[Site] | None = None
     if raw_sites is not None or site_context is not None:
         pre_resolved = _resolve_dissociative_site_entries(
@@ -253,9 +302,7 @@ def _get_dissociative_site_pairs(
         )
         if len(pre_resolved) < 2:
             return []
-        sites_tag = _xyz_array_hash(
-            np.array([np.asarray(s.xyz, dtype=float) for s in pre_resolved])
-        )
+        sites_tag = _sites_signature_hash(pre_resolved)
     else:
         sites_tag = "default"
 
@@ -267,9 +314,17 @@ def _get_dissociative_site_pairs(
         _xyz_array_hash(existing_adsorbate_positions) if occupancy_active else "none"
     )
     foot_tag = "foot=vertex" if occupancy_active else "foot=off"
-    base = _dissociative_pair_cache_key(sites_slab, config, material_type=material_type)
+    ads_tag = (
+        f"ads={','.join(str(s) for s in adsorbate_symbols)}|"
+        f"cm={round(float(config.connectivity_multiplier), 4)}"
+        if adsorbate_symbols
+        else "ads=none"
+    )
+    base = _dissociative_pair_cache_key(
+        sites_slab, config, material_type=material_type, cell=cell_arr
+    )
     cache_key = hashlib.sha256(
-        f"{base}|sites={sites_tag}|occ={occ_tag}|{foot_tag}".encode()
+        f"{base}|sites={sites_tag}|occ={occ_tag}|{foot_tag}|{ads_tag}".encode()
     ).hexdigest()
 
     cached = _DISSOCIATIVE_PAIR_CACHE.get(cache_key)
@@ -285,6 +340,7 @@ def _get_dissociative_site_pairs(
         raw_sites=raw_sites,
         site_context=site_context,
         pre_resolved_sites=pre_resolved,
+        adsorbate_symbols=adsorbate_symbols,
     )
     return list(_DISSOCIATIVE_PAIR_CACHE.store(cache_key, list(pairs)))
 
@@ -299,6 +355,7 @@ def _compute_dissociative_site_pairs(
     raw_sites: list[Site] | None = None,
     site_context: SiteContext | None = None,
     pre_resolved_sites: list[Site] | None = None,
+    adsorbate_symbols: Sequence[str] | None = None,
 ) -> list[_DissociativeSitePair]:
     """Return outward-oriented site pairs for dissociative diatomic placement."""
     if material_type not in ("slab", "nanoparticle", "porous"):
@@ -347,7 +404,8 @@ def _compute_dissociative_site_pairs(
 
     symbols = sites_slab.get_chemical_symbols()
     top_positions = sites_slab.get_positions()
-    if not np.any(pbc):
+    is_2d_slab = bool(pbc[0]) and bool(pbc[1]) and not bool(pbc[2])
+    if not is_2d_slab:
         radius_indices = list(range(len(top_positions)))
     else:
         top_mask = top_layer_mask_by_normal(
@@ -370,18 +428,12 @@ def _compute_dissociative_site_pairs(
     if len(scale_entries) < 2:
         scale_entries = list(site_entries)
     scale_xyz = np.asarray([s.xyz for s in scale_entries], dtype=float)
-    if np.any(pbc):
-        mean_nn_sep = _mean_nn_separation_mic(scale_xyz, cell_arr, pbc)
-    else:
-        _site_query = np.asarray(scale_xyz, dtype=np.float64)
-        _nn_tree = KDTree(_site_query)
-        nn_d, _ = _nn_tree.query(_site_query.tolist(), k=2)
-        mean_nn_sep = float(np.mean(np.asarray(nn_d, dtype=float)[:, 1]))
+    mean_nn_sep = _mean_nn_separation_mic(scale_xyz, cell_arr, pbc)
 
     atomic_constraint = _DISSOCIATIVE_MIN_FRAGMENT_SEP_RADIUS_SCALE * (
         2.0 * mean_top_radius
     )
-    surface_constraint = _ATOP_INJECTION_HEIGHT_FACTOR * mean_nn_sep
+    surface_constraint = _DISSOCIATIVE_MIN_FRAGMENT_SEP_NN_SCALE * mean_nn_sep
     adaptive_min = min(atomic_constraint, surface_constraint)
     min_fragment_sep = max(_DISSOCIATIVE_MIN_FRAGMENT_SEP_FLOOR_ANGSTROM, adaptive_min)
     max_adjacent_sep = float(
@@ -391,10 +443,26 @@ def _compute_dissociative_site_pairs(
             _DISSOCIATIVE_MAX_ADJACENT_SEP_CAP_ANGSTROM,
         )
     )
+    # Ensure pair separation clears the adsorbate's own covalent fusion cutoff
+    # (critical for O2, Cl2, Br2, I2, S2 on dense FCC(111) metals where adjacent
+    # fcc-hcp hollows are closer than connectivity_multiplier * 2*r_ads).
+    if adsorbate_symbols is not None and len(adsorbate_symbols) >= 2:
+        frag_r = tabulated_radii(adsorbate_symbols[:2], kind="covalent")
+        frag_fuse = float(config.connectivity_multiplier) * float(frag_r[0] + frag_r[1])
+        min_fragment_sep = max(min_fragment_sep, frag_fuse + 1e-3)
+        if max_adjacent_sep < min_fragment_sep + 0.25:
+            max_adjacent_sep = min(
+                max(max_adjacent_sep, min_fragment_sep + 1.25),
+                _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM,
+            )
     # Hollow-only NP catalogs can have mean NN just above the global cap
     # (large-metal icosahedra). Keep nearest neighbors of the pairing set
     # eligible without widening beyond that local spacing.
-    max_adjacent_sep = max(max_adjacent_sep, mean_nn_sep)
+    if not np.any(pbc) and mean_nn_sep > _DISSOCIATIVE_MAX_ADJACENT_SEP_CAP_ANGSTROM:
+        max_adjacent_sep = min(
+            max(max_adjacent_sep, (1.0 + _SITE_NEIGHBOR_REL_TOL) * mean_nn_sep),
+            _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM,
+        )
 
     if np.any(pbc):
         pair_distances = _periodic_site_pair_candidates(
@@ -412,10 +480,7 @@ def _compute_dissociative_site_pairs(
     pairs: list[_DissociativeSitePair] = []
     # Sorting by the origin-index key keeps the catalog order deterministic:
     # ``spec.site_index`` indexes straight into the returned list.
-    n_hat = np.asarray(slab_normal, dtype=float)
-    n_norm = float(np.linalg.norm(n_hat))
-    if n_norm > _VECTOR_NORM_EPS:
-        n_hat = n_hat / n_norm
+    n_hat = geom.unit_normal(slab_normal, fallback=slab_normal)
     sorted_pairs = sorted(pair_distances.items())
     mic_deltas: np.ndarray | None = None
     slab_like = bool(pbc[0] or pbc[1]) and not bool(pbc[2])
@@ -424,8 +489,9 @@ def _compute_dissociative_site_pairs(
         raw_deltas = np.asarray(
             [site_3d[j] - site_3d[i] for (i, j), _ in sorted_pairs], dtype=float
         )
-        dvec_mic, _dists = find_mic(raw_deltas, cell_arr, pbc=pbc)
-        mic_deltas = np.asarray(dvec_mic, dtype=float)
+        mic_deltas = np.asarray(
+            minimum_image_cartesian_delta(raw_deltas, cell_arr, pbc), dtype=float
+        )
     for k, ((i, j), d) in enumerate(sorted_pairs):
         # Slab: gate on in-plane MIC (shared height later). Else: full MIC length.
         if mic_deltas is not None:
@@ -454,6 +520,8 @@ def _compute_dissociative_site_pairs(
             reference_positions=top_positions,
             slab_normal=slab_normal,
         )
+        if float(np.dot(normal_i, normal_j)) <= 0.0:
+            continue
         pairs.append(
             _DissociativeSitePair(
                 xyz1=site_3d[i].copy(),
@@ -517,6 +585,8 @@ def _place_dissociative_two_sites(
     height_override: float,
     slab: Atoms,
     slab_for_sites: Atoms | None,
+    slab_scratch: geom._SlabDistanceScratch | None = None,
+    shared_normal: np.ndarray | None = None,
 ) -> tuple[Atoms, PlacementDescriptor] | None:
     """Place a diatomic at two sites with a shared height offset.
 
@@ -530,32 +600,34 @@ def _place_dissociative_two_sites(
     site1, site2 = sites[0], sites[1]
     sites_slab = slab_for_sites if slab_for_sites is not None else slab
     cell_arr = np.asarray(slab.get_cell(), dtype=float)
-    slab_normal = _slab_normal(cell_arr)
     ref_pos = sites_slab.get_positions()
-    n1 = _site_outward_normal(
-        np.asarray(site1.xyz, dtype=float),
-        site1,
-        material_type=material_type,
-        reference_positions=ref_pos,
-        slab_normal=slab_normal,
-    )
-    n2 = _site_outward_normal(
-        np.asarray(site2.xyz, dtype=float),
-        site2,
-        material_type=material_type,
-        reference_positions=ref_pos,
-        slab_normal=slab_normal,
-    )
+    if shared_normal is not None:
+        n_hat = geom.unit_normal(shared_normal)
+    else:
+        slab_normal = _slab_normal(cell_arr)
+        n1 = _site_outward_normal(
+            np.asarray(site1.xyz, dtype=float),
+            site1,
+            material_type=material_type,
+            reference_positions=ref_pos,
+            slab_normal=slab_normal,
+        )
+        n2 = _site_outward_normal(
+            np.asarray(site2.xyz, dtype=float),
+            site2,
+            material_type=material_type,
+            reference_positions=ref_pos,
+            slab_normal=slab_normal,
+        )
+        n_hat = geom.unit_normal(
+            np.asarray(n1, dtype=float) + np.asarray(n2, dtype=float),
+            fallback=geom.unit_normal(n1),
+        )
 
     z_offset = float(height_override)
     base1 = np.asarray(site1.xyz, dtype=float)
     base2 = np.asarray(site2.xyz, dtype=float)
 
-    # Shared lift direction preserves the in-plane pair vector; local heights
-    # come from each site's support plane along that direction.
-    n_sum = np.asarray(n1, dtype=float) + np.asarray(n2, dtype=float)
-    n_norm = float(np.linalg.norm(n_sum))
-    n_hat = n_sum / n_norm if n_norm > _VECTOR_NORM_EPS else _placement_normal_hat(n1)
     surface_ref1, _ = _resolve_surface_ref(site1, sites_slab, material_type)
     surface_ref2, _ = _resolve_surface_ref(site2, sites_slab, material_type)
     site_reference_frame = "local_site"
@@ -580,6 +652,15 @@ def _place_dissociative_two_sites(
     h_surface = 0.5 * (h1 + h2)
 
     symbols = adsorbate.get_chemical_symbols()
+    frag_radii = tabulated_radii(symbols, kind="covalent")
+    frag_delta = pos2 - pos1
+    if any(pbc):
+        frag_delta = minimum_image_cartesian_delta(frag_delta, cell_arr, pbc)
+    min_frag_sep = float(config.connectivity_multiplier) * float(
+        frag_radii[0] + frag_radii[1]
+    )
+    if float(np.linalg.norm(frag_delta)) <= min_frag_sep:
+        return None
     result = Atoms(symbols=symbols, positions=[pos1, pos2])
     result.set_cell(slab.get_cell())
     result.set_pbc(pbc)
@@ -590,14 +671,15 @@ def _place_dissociative_two_sites(
         config,
         slab_for_sites=slab_for_sites,
         material_type=material_type,
+        slab_scratch=slab_scratch,
     )
     if fail_reason is not None:
         return None
 
     centroid = (pos1 + pos2) / 2.0
-    xy_frac = _wrapped_slab_fractional(centroid, cell_arr)[..., :2]
+    xy_frac_a, xy_frac_b = _optional_slab_xy_frac(centroid, cell_arr)
     pose = PlacementPose(
-        conformer_index=0,
+        conformer_index=int(spec.conformer_index),
         site_index=spec.site_index,
         site_type="hollow",
         placement_index=spec.placement_index,
@@ -624,8 +706,8 @@ def _place_dissociative_two_sites(
         slab_indices=None,
         site_source="dissociative_hollow_pair",
         site_reference_frame=site_reference_frame,
-        site_xy_frac_a=float(xy_frac[0]),
-        site_xy_frac_b=float(xy_frac[1]),
+        site_xy_frac_a=xy_frac_a,
+        site_xy_frac_b=xy_frac_b,
         z_abs=float(centroid[2]),
         placement_mode_resolved="sites",
         fragment_positions=(
@@ -644,6 +726,8 @@ def _generate_dissociative_placement_from_spec(
     slab_for_sites: Atoms | None = None,
     site_context: SiteContext | None = None,
     *,
+    slab_scratch: geom._SlabDistanceScratch | None = None,
+    pose_cache: _PoseBatchCache | None = None,
     material_type: str,
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
     """Place homonuclear-diatomic fragments at two surface sites."""
@@ -654,11 +738,20 @@ def _generate_dissociative_placement_from_spec(
         return None, "not_dissociable_diatomic"
 
     sites_slab = slab_for_sites if slab_for_sites is not None else slab
-    existing_ads_pos, _ = existing_adsorbate_cloud(
+    cell_arr = np.asarray(slab.get_cell(), dtype=float)
+    pbc = material_aware_pbc(material_type)
+
+    syms = adsorbate.get_chemical_symbols()
+    existing_ads_pos, _ = bound_existing_adsorbate_cloud(
         sites_slab,
         slab,
+        cell=cell_arr,
+        pbc=pbc,
+        connectivity_multiplier=float(config.connectivity_multiplier),
+        material_type=material_type,
     )
-
+    if existing_ads_pos is not None and existing_ads_pos.size == 0:
+        existing_ads_pos = None
     pairs = _get_dissociative_site_pairs(
         slab,
         config,
@@ -666,6 +759,7 @@ def _generate_dissociative_placement_from_spec(
         material_type=material_type,
         existing_adsorbate_positions=existing_ads_pos,
         site_context=site_context,
+        adsorbate_symbols=syms,
     )
     if not pairs:
         return None, "no_hollow_site_pairs"
@@ -684,7 +778,6 @@ def _generate_dissociative_placement_from_spec(
         site_source="dissociative_hollow_pair",
         env_fingerprint=((), (), 0),
     )
-    syms = adsorbate.get_chemical_symbols()
     site_b = Site(
         xyz=np.asarray(site_pair.xyz2, dtype=float),
         normal=np.asarray(site_pair.normal2, dtype=float),
@@ -694,22 +787,21 @@ def _generate_dissociative_placement_from_spec(
         site_source="dissociative_hollow_pair",
         env_fingerprint=((), (), 0),
     )
-    n_sum = np.asarray(site_a.normal, dtype=float) + np.asarray(
-        site_b.normal, dtype=float
-    )
-    n_norm = float(np.linalg.norm(n_sum))
-    n_hat = (
-        n_sum / n_norm
-        if n_norm > _VECTOR_NORM_EPS
-        else _placement_normal_hat(site_a.normal)
+    n_hat = geom.unit_normal(
+        np.asarray(site_a.normal, dtype=float) + np.asarray(site_b.normal, dtype=float),
+        fallback=geom.unit_normal(site_a.normal),
     )
     clear_pos = np.asarray(slab.get_positions(), dtype=float)
     clear_syms = list(slab.get_chemical_symbols())
-    cell_arr = np.asarray(slab.get_cell(), dtype=float)
-    pbc = material_aware_pbc(material_type)
-    # Shared gap is the more demanding fragment, so both clear.
+    n_sub = (
+        len(sites_slab)
+        if slab_for_sites is not None and len(slab) > len(sites_slab)
+        else None
+    )
+    # Shared gap is the more demanding fragment, bounded by both upper ceilings.
     contact_gaps: list[float] = []
     standoff_gaps: list[float] = []
+    upper_gaps: list[float] = []
     for site in (site_a, site_b):
         interval = _feasible_height_interval(
             np.zeros((1, 3), dtype=float),
@@ -721,6 +813,7 @@ def _generate_dissociative_placement_from_spec(
             cell=cell_arr,
             pbc=pbc,
             config=config,
+            n_substrate=n_sub,
         )
         if interval is None:
             return None, "infeasible_pose"
@@ -734,6 +827,7 @@ def _generate_dissociative_placement_from_spec(
             pbc=pbc,
         )
         contact_gaps.append(float(interval.com_nominal) - float(plane_h))
+        upper_gaps.append(float(interval.com_hi) - float(plane_h))
         standoff = _com_height_from_z_fraction(
             _WALL_VDW_Z_FRACTION,
             interval.com_lo,
@@ -742,7 +836,11 @@ def _generate_dissociative_placement_from_spec(
         )
         standoff_gaps.append(float(standoff) - float(plane_h))
     contact_gap = max(contact_gaps)
-    com_hi = _com_hi_for_vdw_landing(contact_gap, max(standoff_gaps))
+    max_allowed_gap = min(upper_gaps)
+    if contact_gap > max_allowed_gap + 1e-6:
+        return None, "infeasible_pose"
+    shared_standoff = max(contact_gap, min(min(standoff_gaps), max_allowed_gap))
+    com_hi = min(_com_hi_for_vdw_landing(contact_gap, shared_standoff), max_allowed_gap)
     z_offset = _com_height_from_z_fraction(
         float(spec.z_fraction),
         contact_gap,
@@ -758,6 +856,8 @@ def _generate_dissociative_placement_from_spec(
         height_override=float(z_offset),
         slab=slab,
         slab_for_sites=slab_for_sites,
+        slab_scratch=slab_scratch,
+        shared_normal=n_hat,
     )
     if placed is None:
         return None, "dissociative_validation_failed"

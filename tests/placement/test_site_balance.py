@@ -8,6 +8,7 @@ from ase.cluster import Icosahedron
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.models import PlacementSpec
 from metalsurfer.placement import enumerate_placement_specs, get_unified_sites
+from metalsurfer.placement.generators import _spec_grid_info
 from metalsurfer.placement.geometry import min_pair_clearance_angstrom
 from metalsurfer.placement.pose import _pose_from_spec
 from metalsurfer.placement.pose.height import _vdw_pair_clearance
@@ -85,6 +86,7 @@ def test_monatomic_step_adds_lower_terrace_atop_not_buried_atoms():
         if site.site_type == "atop" and len(site.slab_indices) == 1
     }
     assert atop_supports & set(range(n_lower))
+    assert all(np.allclose(site.normal, [0.0, 0.0, 1.0], atol=1e-9) for site in sites)
 
 
 def test_vacancy_floor_atom_is_a_site_support():
@@ -106,6 +108,7 @@ def test_vacancy_floor_atom_is_a_site_support():
     # Atoms still directly under a remaining top atom stay out.
     covered = n_top  # ix=0, iy=0 of the buried layer, aligned with a kept top atom
     assert covered not in _supports(sites)
+    assert all(np.allclose(site.normal, [0.0, 0.0, 1.0], atol=1e-9) for site in sites)
 
 
 def test_exposed_lower_band_empty_on_flat_stack():
@@ -115,7 +118,6 @@ def test_exposed_lower_band_empty_on_flat_stack():
     extra = exposed_lower_band_indices(
         positions,
         primary,
-        ["Cu"] * len(positions),
         cell,
         np.array([True, True, False]),
         2.7,
@@ -129,9 +131,44 @@ def _com_heights(atoms, material: str, *, full=None):
     ctx = site_context_for_sampling(
         atoms, config, full_slab=full, material_type=material
     )
-    wall = next(i for i, site in enumerate(ctx.sites) if site.kind != "void")
-    site = ctx.sites[wall]
     o_idx = list(mol.get_chemical_symbols()).index("O")
+    wall_indices = [i for i, site in enumerate(ctx.sites) if site.kind != "void"]
+    assert wall_indices
+    # Pick a feasible wall site (on rolling-probe sites every wall site shares
+    # clearance == probe_radius, so max(clearance) would pick float noise).
+    wall = None
+    for idx in sorted(
+        wall_indices,
+        key=lambda i: -float(ctx.sites[i].clearance or 0.0),
+    ):
+        probe_spec = PlacementSpec(
+            conformer_index=0,
+            orientation_type="EN-down",
+            face_flip=False,
+            en_atom_index=o_idx,
+            site_index=idx,
+            site_type=str(ctx.sites[idx].site_type),
+            tilt_deg=0.0,
+            azimuth_deg=0.0,
+            azimuth_in_plane_deg=0.0,
+            z_fraction=0.5,
+            placement_index=0,
+        )
+        posed_05, fail_05 = _pose_from_spec(
+            mol,
+            probe_spec,
+            full if full is not None else atoms,
+            config,
+            "O",
+            site_context=ctx,
+            slab_for_sites=atoms if full is not None else None,
+            material_type=material,
+        )
+        if fail_05 is None and posed_05 is not None:
+            wall = idx
+            break
+    assert wall is not None
+    site = ctx.sites[wall]
     heights = []
     for zf in (0.5, 0.7, 0.9):
         spec = PlacementSpec(
@@ -230,8 +267,9 @@ def test_wall_ends_match_covalent_and_vdw_gates():
 def test_ligand_sites_and_occupancy_and_clearance():
     top = _square_layer(4, 0.0)
     slab = _slab_from_positions(top)
-    # Ligand above a hollow-side metal, inside the neighbour window of a neighbour.
-    ligand_pos = np.array([1.3, 0.0, 2.3], dtype=float)
+    # Ligand O bound to the origin Cu (O-Cu ~2.39 A, inside the covalent
+    # connectivity cutoff), so the occupancy machinery prunes the covered column.
+    ligand_pos = np.array([1.3, 0.0, 2.0], dtype=float)
     full = slab.copy()
     ligand = Atoms("O", positions=[ligand_pos])
     covered = full + ligand
@@ -247,14 +285,19 @@ def test_ligand_sites_and_occupancy_and_clearance():
     assert any(site.site_type == "atop" for site in ligand_sites)
     assert any(site.site_type == "bridge" for site in ligand_sites)
     mol = make_water()
-    # The first type/height pass stays on the open terrace. Ligand sites are
-    # in the occupancy-count fill after that pass.
+    # The bound ligand puts the draw on the occupancy-count path: the opening
+    # contact poses stay on the open terrace, and ligand-supported sites enter
+    # in the count fill (first reached at a 32-pose budget).
+    info = _spec_grid_info(
+        [mol], slab, config, "O", ctx, full_slab=covered, material_type="slab"
+    )
+    assert info.occupied_neighbor_counts is not None
     specs = enumerate_placement_specs(
         [mol],
         slab,
         config,
         "O",
-        n_desired=16,
+        n_desired=32,
         site_context=ctx,
         full_slab=covered,
         material_type="slab",
@@ -274,7 +317,8 @@ def test_ligand_sites_and_occupancy_and_clearance():
         and site.slab_indices
         and int(site.slab_indices[0]) < len(slab)
     ]
-    # The enumerate path drops anchors within 1.5 Å in-plane. Index 0 is at the origin.
+    # The origin Cu atop sits within min_adsorbate_separation of the bound
+    # ligand, so it is removed from the candidate set (not merely undrawn).
     used = {spec.site_index for spec in specs}
     origin_atops = [
         i
@@ -282,6 +326,7 @@ def test_ligand_sites_and_occupancy_and_clearance():
         if site in substrate_atops and float(np.linalg.norm(site.xyz[:2])) < 1.0
     ]
     assert origin_atops
+    assert set(origin_atops).isdisjoint(info.site_indices)
     assert used.isdisjoint(origin_atops)
 
 

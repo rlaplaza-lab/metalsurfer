@@ -5,8 +5,10 @@ eagerly on purpose.
 """
 
 import importlib
+from typing import TYPE_CHECKING
 
 from ._logging import configure_logging
+from ._numeric_defaults import MIN_CALCULATOR_CELL_C_ANG
 from ._version import __version__
 from .config import (
     AdsorptionConfig,
@@ -34,6 +36,21 @@ from .models import (
     ScreeningResult,
     ScreeningRunResult,
 )
+
+if TYPE_CHECKING:
+    from .campaign_schema import CampaignDocument as CampaignDocument
+    from .campaign_schema import load_campaign_yaml as load_campaign_yaml
+    from .campaigns import run_adsorption as run_adsorption
+    from .campaigns import run_adsorption_bo as run_adsorption_bo
+    from .campaigns import run_campaign as run_campaign
+    from .campaigns import run_saturation as run_saturation
+    from .campaigns import run_saturation_bo as run_saturation_bo
+    from .placement import enumerate_placement_specs as enumerate_placement_specs
+    from .placement import generate_placement_from_spec as generate_placement_from_spec
+    from .result_paths import results_dir_for as results_dir_for
+    from .surface_prep import Substrate as Substrate
+    from .surface_prep import finalize_substrate as finalize_substrate
+    from .surface_prep import prepare_substrate as prepare_substrate
 
 __all__ = [
     "__version__",
@@ -67,6 +84,7 @@ __all__ = [
     "OptimizationError",
     "configure_logging",
     "results_dir_for",
+    "Substrate",
     "prepare_substrate",
     "finalize_substrate",
     "enumerate_placement_specs",
@@ -75,6 +93,7 @@ __all__ = [
 
 _LAZY_MODULES = {
     "surface_prep": {
+        "Substrate",
         "prepare_substrate",
         "finalize_substrate",
     },
@@ -96,17 +115,19 @@ _LAZY_MODULES = {
     "result_paths": {
         "results_dir_for",
     },
-    "_numeric_defaults": {
-        "MIN_CALCULATOR_CELL_C_ANG",
-    },
+}
+
+
+_LAZY_EXPORT_TO_MODULE: dict[str, str] = {
+    name: mod for mod, names in _LAZY_MODULES.items() for name in names
 }
 
 
 def __getattr__(name: str):
     # Intentional lazy import: heavy/optional submodules loaded on first access.
-    for mod, names in _LAZY_MODULES.items():
-        if name in names:
-            return getattr(importlib.import_module(f".{mod}", __name__), name)
+    mod = _LAZY_EXPORT_TO_MODULE.get(name)
+    if mod is not None:
+        return getattr(importlib.import_module(f".{mod}", __name__), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

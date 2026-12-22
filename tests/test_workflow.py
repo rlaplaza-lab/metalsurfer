@@ -34,6 +34,7 @@ from metalsurfer.reporting import (
     PlacementFailure,
     ReferenceFailure,
     ValidationFailure,
+    format_failure_summary_text,
 )
 from metalsurfer.surface_prep import Substrate, apply_surface_constraints
 from metalsurfer.workflow import (
@@ -534,7 +535,7 @@ class TestProcessMolecule:
                 mock_conformers,
             ),
             patch(
-                "metalsurfer.workflow.shared.estimate_placement_spec_capacity",
+                "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
                 mock_capacity,
             ),
             patch(
@@ -621,7 +622,7 @@ class TestProcessMolecule:
                 mock_conformers,
             ),
             patch(
-                "metalsurfer.workflow.shared.estimate_placement_spec_capacity",
+                "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
                 mock_capacity,
             ),
             patch(
@@ -720,7 +721,7 @@ class TestProcessMolecule:
                 MagicMock(return_value=([Atoms("H")], [0.0])),
             ),
             patch(
-                "metalsurfer.workflow.shared.estimate_placement_spec_capacity",
+                "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
                 MagicMock(return_value=2),
             ),
             patch(
@@ -826,7 +827,10 @@ def test_bo_batches_reuse_upfront_capacity_for_clamping(monkeypatch, clamp_enabl
         placement_ids = []
         descriptors = []
         for spec in specs:
-            combined.append(make_water().copy())
+            w = make_water().copy()
+            w.set_cell(slab.atoms.get_cell())
+            w.set_pbc(slab.atoms.get_pbc())
+            combined.append(w)
             placement_ids.append(spec.placement_index)
             descriptors.append(
                 make_placement_descriptor(placement_id=spec.placement_index)
@@ -861,7 +865,7 @@ def test_bo_batches_reuse_upfront_capacity_for_clamping(monkeypatch, clamp_enabl
         MagicMock(return_value=([Atoms("H")], [0.0])),
     )
     monkeypatch.setattr(
-        "metalsurfer.workflow.shared.estimate_placement_spec_capacity",
+        "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
         estimate_bo_capacity,
     )
     monkeypatch.setattr(
@@ -1017,7 +1021,7 @@ def test_fill_computes_spec_grid_info_once(monkeypatch):
 class TestFormatFailureSummary:
     def test_reference_stage(self):
         summary = ReferenceFailure(reason="missing reference energy for H2")
-        out = BindingCampaignResult.format_failure_summary(summary)
+        out = format_failure_summary_text(summary)
         assert_lines_contain(
             out,
             [
@@ -1031,7 +1035,7 @@ class TestFormatFailureSummary:
             n_placements_attempted=50,
             n_initial_placements=0,
         )
-        out = BindingCampaignResult.format_failure_summary(summary)
+        out = format_failure_summary_text(summary)
         assert_lines_contain(
             out,
             [
@@ -1052,7 +1056,7 @@ class TestFormatFailureSummary:
                 "E_ads too high: 1.50 eV": 5,
             },
         )
-        out = BindingCampaignResult.format_failure_summary(summary)
+        out = format_failure_summary_text(summary)
         assert_lines_contain(
             out,
             [
@@ -1072,7 +1076,7 @@ class TestFormatFailureSummary:
             n_candidate_specs=40,
             n_valid_pool=30,
         )
-        out = BindingCampaignResult.format_failure_summary(summary)
+        out = format_failure_summary_text(summary)
         assert_lines_contain(
             out,
             [
@@ -1092,7 +1096,7 @@ class TestFormatFailureSummary:
             n_before_filter=5,
             n_after_filter=0,
         )
-        out = BindingCampaignResult.format_failure_summary(summary)
+        out = format_failure_summary_text(summary)
         assert_lines_contain(
             out,
             [
@@ -1110,7 +1114,7 @@ class TestFormatFailureSummary:
             n_optimization_failed=10,
             validation_failures={"optimizer_crash": 10},
         )
-        out = BindingCampaignResult.format_failure_summary(failed)
+        out = format_failure_summary_text(failed)
         assert_lines_contain(
             out,
             [
@@ -1125,7 +1129,23 @@ class TestFormatFailureSummary:
             n_placements_attempted=20,
             n_initial_placements=20,
         )
-        assert "Optimized:" not in BindingCampaignResult.format_failure_summary(empty)
+        assert "Optimized:" not in format_failure_summary_text(empty)
+
+    def test_binding_campaign_instance_format_failure_summary(self):
+        campaign = BindingCampaignResult(
+            mode="non_bo",
+            surface_type="manual",
+            run_results=[],
+            molecule_summaries=[],
+            total_configurations=0,
+            n_molecules=1,
+            t_ref_s=0.0,
+            t_total_s=0.0,
+            failure_summary={"H2": ReferenceFailure(reason="missing ref")},
+        )
+        out = campaign.format_failure_summary()
+        assert "Failures for H2" in out
+        assert "missing ref" in out
 
 
 # ---------------------------------------------------------------------------
@@ -1541,3 +1561,424 @@ class TestSetupDirectories:
     def test_creates_vasp_directories_when_enabled(self, workdir):
         setup_directories(["test_surface"], write_vasp_inputs=True)
         assert os.path.isdir("results_test_surface/vasp_inputs")
+
+
+# ---------------------------------------------------------------------------
+# Hardening regressions: NaN gates, molecule normalization/skip, BO post-filter
+# ---------------------------------------------------------------------------
+
+
+def test_nan_validation_gates_reject_non_finite_positions_forces_distance_and_eads():
+    from metalsurfer.workflow.shared import _evaluate_optimized_candidate
+
+    slab = make_slab()
+    config = AdsorptionConfig()
+
+    # NaN position
+    bad_pos = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
+    pos = bad_pos.get_positions().copy()
+    pos[-1, 0] = float("nan")
+    bad_pos.set_positions(pos)
+    calc = MagicMock()
+    calc.get_potential_energy.return_value = -100.0
+    calc.get_forces.return_value = np.zeros((len(bad_pos), 3))
+    bad_pos.calc = calc
+    ok, reason = _validate_geometry(bad_pos, slab, config, material_type="slab")
+    assert not ok and "non-finite" in reason
+
+    # NaN adsorbate force
+    bad_force = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
+    f_arr = np.zeros((len(bad_force), 3))
+    f_arr[-1, 2] = float("nan")
+    calc_f = MagicMock()
+    calc_f.get_potential_energy.return_value = -100.0
+    calc_f.get_forces.return_value = f_arr
+    bad_force.calc = calc_f
+    ok, reason = _validate_geometry(bad_force, slab, config, material_type="slab")
+    assert not ok and "non-finite" in reason
+
+    # NaN distance in _validate_adsorption
+    ok, reason, dist = _validate_adsorption(bad_pos, slab, config, material_type="slab")
+    assert not ok and "non-finite" in reason and dist is None
+
+    # NaN E_ads in _evaluate_optimized_candidate
+    good = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
+    calc_ok = MagicMock()
+    calc_ok.get_potential_energy.return_value = -100.0
+    calc_ok.get_forces.return_value = np.zeros((len(good), 3))
+    good.calc = calc_ok
+    res, fail = _evaluate_optimized_candidate(
+        opt_atoms=good,
+        placement_id=0,
+        descriptor=make_placement_descriptor(placement_id=0),
+        molecule_name="water",
+        slab_atoms=slab,
+        config=config,
+        E_slab=float("nan"),
+        E_mol=-10.0,
+        material_type="slab",
+    )
+    assert res is None and fail is not None and "non-finite" in fail.reason
+
+
+def test_normalize_molecule_pairs_handles_tuple_of_pairs_and_validates():
+    from metalsurfer.workflow.shared import _normalize_molecule_pairs
+
+    assert _normalize_molecule_pairs((" O ", " water ")) == [("O", "water")]
+    assert _normalize_molecule_pairs((("O", "water"), ("C", "methane"))) == [
+        ("O", "water"),
+        ("C", "methane"),
+    ]
+    with pytest.raises(ValueError, match="non-empty string"):
+        _normalize_molecule_pairs(("   ", "water"))
+    with pytest.raises(ValueError, match="molecule_name"):
+        _normalize_molecule_pairs(("O", "../escape"))
+
+
+def test_select_molecules_skips_nan_avoids_zero_warning_and_checks_multi_mol_combo(
+    workdir, caplog
+):
+    import logging
+
+    from metalsurfer.workflow.shared import (
+        _normalize_molecules_input,
+        _select_molecules_for_processing,
+    )
+
+    results_dir = workdir / "results_sel_test"
+    results_dir.mkdir()
+    pd.DataFrame(
+        {"molecules": ["water_CO2", np.nan], "molecule": [np.nan, "other"]}
+    ).to_csv(results_dir / "saturation_summary.csv", index=False)
+
+    # No match → must NOT emit "Skipped 0" warning.
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.workflow.shared"):
+        mols, _, status = _select_molecules_for_processing(
+            all_molecules=["ethanol"],
+            all_smiles=["CCO"],
+            skip_existing=True,
+            skip_saturation_file=True,
+            results_dir=results_dir,
+        )
+    assert mols == ["ethanol"] and status == "ok"
+    assert not any("Skipped 0" in r.getMessage() for r in caplog.records)
+
+    # Multi-molecule combo label is skipped when present.
+    pairs, status, _ = _normalize_molecules_input(
+        [("O", "water"), ("O=C=O", "CO2")],
+        skip_existing=False,
+        surface_type="sel_test",
+        skip_saturation_file=True,
+        multi_molecule_saturation=True,
+    )
+    assert pairs == [] and status == "all_skipped"
+
+
+def test_bo_include_failure_negatives_false_removes_post_filter_rejects():
+    """Post-filter rejects must be removed from bo_memory when include_failure_negatives=False."""
+    slab = Substrate(make_slab(), material_type="slab")
+    refs = ReferenceEnergies(slab_energy=-200.0, molecule_energies={"water": -10.0})
+    config = AdsorptionConfig(
+        bo=BOConfig(
+            initial_random=2,
+            batch_size=2,
+            total_batches=1,
+            include_failure_negatives=False,
+        ),
+        num_placements=2,
+        num_conformers=1,
+        seed=7,
+    )
+    specs = [
+        PlacementSpec(
+            conformer_index=0,
+            orientation_type="round",
+            face_flip=False,
+            en_atom_index=None,
+            site_index=-1,
+            site_type=None,
+            tilt_deg=float(i * 15.0),
+            azimuth_deg=0.0,
+            azimuth_in_plane_deg=0.0,
+            z_fraction=0.5,
+            placement_index=i,
+        )
+        for i in range(2)
+    ]
+    kept = make_screening_result(placement_id=0, energy_adsorption=-0.5, distance=2.0)
+    rejected = make_screening_result(
+        placement_id=1,
+        energy_adsorption=-3.0,
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=1, tilt_deg=15.0),
+    )
+
+    with (
+        patch(
+            "metalsurfer.workflow.shared.create_conformers_from_smiles",
+            MagicMock(return_value=([Atoms("H")], [0.0])),
+        ),
+        patch(
+            "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
+            MagicMock(return_value=2),
+        ),
+        patch(
+            "metalsurfer.workflow.bayesian.enumerate_placement_specs",
+            MagicMock(return_value=specs),
+        ),
+        patch(
+            "metalsurfer.workflow.bayesian._evaluate_placement_batch",
+            MagicMock(return_value=([kept, rejected], [])),
+        ),
+        patch(
+            "metalsurfer.workflow.shared.filter_results",
+            side_effect=lambda results, **_: [results[0]],
+        ),
+        patch(
+            "metalsurfer.workflow.bayesian.build_spec_features_geometry_aware",
+            return_value=(
+                pd.DataFrame(
+                    [
+                        {"x": 0.0, "y": 0.0, "z": 7.0},
+                        {"x": 1.0, "y": 0.0, "z": 7.0},
+                    ]
+                ),
+                [0, 1],
+            ),
+        ),
+    ):
+        outcome = process_molecule_bayesian(
+            "O",
+            "water",
+            slab,
+            MagicMock(),
+            refs,
+            ts_model=MagicMock(),
+            config=config,
+        )
+
+    assert outcome.bo_memory is not None
+    assert outcome.bo_memory.observed_y == [-0.5]
+    assert outcome.bo_memory.best_energy == pytest.approx(-0.5)
+    assert len(outcome.bo_memory.observed_X_rows) == 1
+    assert outcome.bo_memory.molecule == "water"
+    assert outcome.bo_memory.smiles == "O"
+
+
+def test_load_molecules_rejects_path_traversal_name(workdir):
+    csv_path = workdir / "smiles.csv"
+    csv_path.write_text("O,../escape\n")
+    with pytest.raises(ValueError, match="molecule_name"):
+        load_molecules(str(csv_path), skip_existing=False)
+
+
+def test_compute_slab_energy_does_not_reuse_torchsim_cache_for_ase_calc():
+    from metalsurfer.optimization import TorchSimCalculator
+    from metalsurfer.workflow.shared import _compute_slab_energy
+
+    slab = make_slab()
+    ts_calc = MagicMock(spec=TorchSimCalculator)
+    ts_calc._model = None
+    ts_calc.results = {"energy": -999.0}
+    ts_calc.check_state.return_value = False
+    slab.calc = ts_calc
+
+    ase_calc = MagicMock()
+    ase_calc.get_potential_energy.return_value = -42.5
+    energy = _compute_slab_energy(slab, ase_calc, label="test")
+    assert energy == pytest.approx(-42.5)
+
+
+def test_validate_geometry_checks_unfrozen_substrate_and_prior_adsorbate_forces():
+    bare = make_slab()
+    covered = place_molecule_on_slab(bare, make_water(), z_offset=2.5, x_shift=2.5)
+    combined = place_molecule_on_slab(covered, make_water(), z_offset=2.5, x_shift=7.0)
+    forces = np.zeros((len(combined), 3))
+    # High force on earlier committed saturation adsorbate (index len(bare)).
+    forces[len(bare), 2] = 5.0
+    calc = MagicMock()
+    calc.get_potential_energy.return_value = -100.0
+    calc.get_forces.return_value = forces
+    combined.calc = calc
+    config = AdsorptionConfig(max_force_convergence=0.05)
+
+    ok, reason = _validate_geometry(
+        combined,
+        covered,
+        config,
+        material_type="slab",
+        frozen_indices=range(len(bare)),
+    )
+    assert not ok
+    assert "forces" in reason
+
+    # High force on a frozen bottom-layer atom is ignored.
+    forces_frozen = np.zeros((len(combined), 3))
+    forces_frozen[0, 2] = 50.0
+    calc.get_forces.return_value = forces_frozen
+    ok_frozen, reason_frozen = _validate_geometry(
+        combined,
+        covered,
+        config,
+        material_type="slab",
+        frozen_indices=range(len(bare)),
+    )
+    assert ok_frozen and reason_frozen == ""
+
+
+def test_broadcast_omega_shifts_rejects_bad_types_and_accepts_numpy_reals():
+    from metalsurfer.workflow.shared import _broadcast_omega_shifts
+
+    assert _broadcast_omega_shifts(["A", "B"], np.float32(0.25)) == {
+        "A": pytest.approx(0.25),
+        "B": pytest.approx(0.25),
+    }
+    assert _broadcast_omega_shifts(["A", "B"], [np.int64(1), np.float32(-0.5)]) == {
+        "A": pytest.approx(1.0),
+        "B": pytest.approx(-0.5),
+    }
+    for bad in (True, np.bool_(False), "0.5", b"0.5", [True, 0.0]):
+        with pytest.raises(ValueError, match="saturation_omega_shift"):
+            _broadcast_omega_shifts(["A", "B"], bad)
+
+
+def test_prepare_molecule_screening_empty_conformers_returns_conformer_failure():
+    from metalsurfer.reporting import ConformerFailure
+    from metalsurfer.workflow.shared import (
+        ScreeningPrepareRequest,
+        _prepare_molecule_screening,
+    )
+
+    slab = Substrate(make_slab(), material_type="slab")
+    refs = ReferenceEnergies(slab_energy=-200.0, molecule_energies={"water": -10.0})
+    ctx, failure, _ = _prepare_molecule_screening(
+        ScreeningPrepareRequest(
+            smiles="O",
+            molecule_name="water",
+            slab=slab,
+            calculator=MagicMock(),
+            reference_energies=refs,
+            ts_model=None,
+            config=AdsorptionConfig(num_placements=2),
+            conformers=[],
+        )
+    )
+    assert ctx is None
+    assert isinstance(failure, ConformerFailure)
+
+
+@pytest.mark.parametrize("include_negatives", [True, False])
+def test_bo_run_batch_penalizes_or_drops_decomposed_before_subsequent_batches(
+    include_negatives: bool,
+):
+    """Decomposed batch poses must not poison best_energy or observed_y before next batch."""
+    slab = Substrate(make_slab(), material_type="slab")
+    refs = ReferenceEnergies(slab_energy=-200.0, molecule_energies={"water": -10.0})
+    config = AdsorptionConfig(
+        bo=BOConfig(
+            initial_random=1,
+            batch_size=1,
+            total_batches=1,
+            include_failure_negatives=include_negatives,
+        ),
+        num_placements=2,
+        num_conformers=1,
+        seed=7,
+    )
+    specs = [
+        PlacementSpec(
+            conformer_index=0,
+            orientation_type="round",
+            face_flip=False,
+            en_atom_index=None,
+            site_index=-1,
+            site_type=None,
+            tilt_deg=float(i * 15.0),
+            azimuth_deg=0.0,
+            azimuth_in_plane_deg=0.0,
+            z_fraction=0.5,
+            placement_index=i,
+        )
+        for i in range(2)
+    ]
+    # Pose 0: decomposed water (H pulled 6 A away from O) with super-low bogus E_ads.
+    bare = make_slab()
+    broken_water = make_water().copy()
+    pos = broken_water.get_positions().copy()
+    pos[1, 0] += 6.0
+    broken_water.set_positions(pos)
+    decomposed = make_screening_result(
+        placement_id=0,
+        energy_adsorption=-9.9,
+        atoms=place_molecule_on_slab(bare, broken_water, z_offset=2.5),
+        slab_size=len(bare),
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=0),
+    )
+    intact = make_screening_result(
+        placement_id=1,
+        energy_adsorption=-0.8,
+        atoms=place_molecule_on_slab(bare, make_water(), z_offset=2.5, x_shift=6.0),
+        slab_size=len(bare),
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=1, tilt_deg=15.0),
+    )
+    by_pid = {0: decomposed, 1: intact}
+
+    def _fake_eval(batch_specs, *_a, **_k):
+        return [by_pid[s.placement_index] for s in batch_specs], []
+
+    with (
+        patch(
+            "metalsurfer.workflow.shared.create_conformers_from_smiles",
+            MagicMock(return_value=([make_water()], [0.0])),
+        ),
+        patch(
+            "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
+            MagicMock(return_value=2),
+        ),
+        patch(
+            "metalsurfer.workflow.bayesian.enumerate_placement_specs",
+            MagicMock(return_value=specs),
+        ),
+        patch(
+            "metalsurfer.workflow.bayesian._evaluate_placement_batch",
+            side_effect=_fake_eval,
+        ),
+        patch(
+            "metalsurfer.workflow.bayesian.build_spec_features_geometry_aware",
+            return_value=(
+                pd.DataFrame(
+                    [
+                        {"x": 0.0, "y": 0.0, "z": 7.0},
+                        {"x": 1.0, "y": 0.0, "z": 7.0},
+                    ]
+                ),
+                [0, 1],
+            ),
+        ),
+    ):
+        outcome = process_molecule_bayesian(
+            "O",
+            "water",
+            slab,
+            MagicMock(),
+            refs,
+            ts_model=MagicMock(),
+            config=config,
+        )
+
+    assert len(outcome.results) == 1
+    assert outcome.results[0].placement_id == 1
+    assert outcome.bo_memory is not None
+    assert outcome.bo_memory.best_energy == pytest.approx(-0.8)
+    assert -9.9 not in outcome.bo_memory.observed_y
+    assert outcome.bo_memory.molecule == "water"
+    assert outcome.bo_memory.smiles == "O"
+    filter_pen = float(config.bo.failure_penalty_overrides["filter"])
+    if include_negatives:
+        assert filter_pen in outcome.bo_memory.observed_y
+        assert outcome.bo_memory.observed_is_penalty is not None
+        assert any(outcome.bo_memory.observed_is_penalty)
+    else:
+        assert outcome.bo_memory.observed_y == [pytest.approx(-0.8)]

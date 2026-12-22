@@ -89,7 +89,7 @@ class TestLoadMoleculesCaching:
         )
         assert molecules == ["water"]
 
-    def test_corrupt_saturation_summary_does_not_crash(self, workdir, caplog):
+    def test_corrupt_saturation_summary_raises(self, workdir):
         csv_path = workdir / "smiles.csv"
         csv_path.write_text("O,water\n")
 
@@ -99,21 +99,13 @@ class TestLoadMoleculesCaching:
             'a,b\n"unterminated,water\n'
         )
 
-        with caplog.at_level(logging.WARNING):
-            molecules, smiles, status = load_molecules(
+        with pytest.raises(OSError, match="unreadable"):
+            load_molecules(
                 str(csv_path),
                 skip_existing=False,
                 skip_saturation_file=True,
                 surface_type="manual",
             )
-
-        assert molecules == ["water"]
-        assert smiles == ["O"]
-        assert status == "ok"
-        assert any(
-            "Could not read existing" in record.getMessage()
-            for record in caplog.records
-        )
 
     def test_no_summary_file_loads_all(self, workdir):
         csv_path = workdir / "smiles.csv"

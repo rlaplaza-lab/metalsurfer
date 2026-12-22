@@ -98,6 +98,8 @@ Fast structural modification
        bulk_id="mp-33",
        miller_indices=(0, 0, 1),
        results_dir="results_demo",
+       material_type="slab",
+       config=config,
    )
 
    slab = substitute_alloy(
@@ -105,12 +107,14 @@ Fast structural modification
        host_symbol="Ru",
        guest_symbol="Cu",
        guest_fraction=0.25,
+       config=config,
    )
 
    slab = deposit_adatoms(
        slab,
        adatom_symbol="Sn",
        coverage_fraction=0.20,
+       config=config,
    )
 
    substrate = finalize_substrate(slab, config, material_type="slab")
@@ -146,6 +150,8 @@ Energy-ranked variant selection
        bulk_id="mp-33",
        miller_indices=(0, 0, 1),
        results_dir="results_demo",
+       material_type="slab",
+       config=config,
    )
    calculator, _ = setup_single_model(config.model_name, config.device)
 
@@ -180,8 +186,10 @@ Relaxation presets for slab preparation
 
 - ``"none"``: no slab relaxation.
 - ``"ionic_only"``: relax atomic positions with fixed cell (default).
-- ``"cell_only"``: relax cell with ionic coordinates constrained (requires stress).
-- ``"full"``: relax both ionic coordinates and cell (requires stress).
+- ``"cell_only"``: relax cell with ionic coordinates constrained (requires stress;
+  masks out-of-plane vacuum/shear on 2D slabs and is rejected on 0D nanoparticles).
+- ``"full"``: relax both ionic coordinates and cell (requires stress; masks
+  out-of-plane vacuum/shear on 2D slabs and is rejected on 0D nanoparticles).
 
 Default UMA ``oc25`` does not expose stress; use ``"ionic_only"`` (or
 ``"none"``) unless you switch to a stress-capable model.
@@ -206,7 +214,10 @@ The ``calculator`` argument is **optional** for both
 - Without a calculator: a valid modified slab is created (fast structural
   modification).
 - With a calculator: random variants are energy-scored and the
-  lowest-energy variant is selected.
+  lowest-energy variant is selected (for :class:`~metalsurfer.optimization.TorchSimCalculator`,
+  :func:`~metalsurfer.surface_prep.deposit_adatoms` relaxes all candidate variants
+  in a single batched ``ts.optimize()`` call and reuses the converged energies
+  directly).
 
 :func:`~metalsurfer.surface_prep.prepare_substrate` loads a calculator
 automatically when any relaxation stage needs it.
@@ -307,7 +318,9 @@ Slab freeze during adsorption and saturation
 Prep equilibration and adsorption freeze are **separate stages**:
 
 1. **Prep** (:func:`~metalsurfer.surface_prep.prepare_substrate`): ``slab_relaxation_mode`` (default
-   ``"ionic_only"``) equilibrates substrate **ionic positions** with ASE/MLIP.
+   ``"ionic_only"``) equilibrates substrate **ionic positions** via TorchSim
+   ``ts.optimize()`` (with automatic ASE fallback for plain ASE calculators,
+   non-``FixAtoms`` constraints, or 2D masked slab cell relaxation).
    The returned structure is the optimized reference for ``E(slab)``.
 2. **Prep (finalize):** ``relax_top_layer``, ``freeze_symbols``, and
    ``top_layer_tolerance`` prep kwargs are written to ASE ``FixAtoms`` via
@@ -366,10 +379,38 @@ Symbol-specific freeze
 (``freeze_symbols=[...]``): only listed elements are
 frozen; layer policy is ignored.
 
-Saturation stores ``base_slab`` once after ``prepare_substrate``; indices on that
-reference stay fixed as adsorbates accumulate. Earlier adsorbate units may relax
-in later steps. After adatom deposition, compare structures to the post-adatom
-reference (e.g. ``clean_slab_Au20``), not ``clean_slab`` from before deposition.
+Saturation stores the prepared covered slab once as the growing start and the
+default freeze reference; ``FixAtoms`` indices on that structure stay fixed as
+later saturation adsorbates accumulate. Earlier committed saturation units may
+relax in later steps. After adatom deposition, compare structures to the
+post-adatom reference (e.g. ``clean_slab_Au20``), not ``clean_slab`` from before
+deposition.
+
+Site cut vs freeze (pre-covered substrates)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Site/occupancy/topology use a **site-base prefix**; freeze uses the prepared
+substrate by default. These are separate:
+
+.. code-block:: python
+
+   covered = prepare_substrate(
+       slab=covered_atoms,
+       material_type="slab",
+       config=config,
+       slab_relaxation_mode="none",
+   )
+   # Prep already attached FixAtoms on the full covered slab.
+   run_saturation(
+       substrate=covered,
+       molecules=[("HH", "H2")],
+       config=config,
+       process_kwargs={"base_slab_for_sites_n": n_terrace},  # or base_slab_for_sites=prefix
+   )
+
+``base_slab_for_sites_n`` / ``base_slab_for_sites`` set only the site cut
+(index-explicit; no element heuristics). Optional ``base_slab_for_frozen``
+overrides freeze constraints; when it is the only key, its length is also the
+site cut (adsorption-style dual use).
 
 See :ref:`large-adsorbates-in-plane-sizing` for when and how to expand the
 in-plane cell for wide adsorbates.

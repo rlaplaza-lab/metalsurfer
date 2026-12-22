@@ -1,14 +1,14 @@
 """Acquisition scoring and candidate selection for Bayesian optimisation."""
 
 import logging
+import math
 
 import numpy as np
 import pandas as pd
 from ase import Atoms
-from scipy import stats
+from scipy import special, stats
 from scipy.spatial.distance import cdist
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 
 from ..._numeric_defaults import (
     ACQUISITION_SIGMA_FLOOR,
@@ -23,10 +23,14 @@ from ...config import (
 from ...models import PlacementDescriptor, PlacementSpec
 from ...placement import generators as placement_generators
 from ...placement.site_context import SiteContext
-from ..features import FEATURE_ABS_COLUMNS, extract_features
-from ..schema import PlacementRecord
+from ..features import FEATURE_ABS_COLUMNS, FEATURE_NAMES, extract_descriptor_features
+from ..regression import _PoseMetricScaler
 from .surrogate import _median_nn_lengthscale, predict_with_uncertainty
 from .types import AcquisitionType, InitialSamplingType
+
+# Below this z, EI uses the asymptotic Mills-ratio expansion instead of
+# imp*Phi(z) + sigma*phi(z), which cancels catastrophically in float64.
+_EI_MILLS_TAIL_Z: float = -20.0
 
 logger = logging.getLogger(__name__)
 
@@ -42,27 +46,42 @@ def _as_scaled_matrix(
     features: pd.DataFrame | np.ndarray,
     scaled_features: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(raw_matrix, scaled_matrix)``, fitting a scaler when needed."""
+    """Return ``(raw_matrix, scaled_matrix)``, fitting ``_PoseMetricScaler`` when needed."""
     matrix = _as_feature_matrix(features)
     n_pool = matrix.shape[0]
     if scaled_features is not None:
         scaled = np.asarray(scaled_features, dtype=float)
-        if scaled.shape[0] != n_pool:
+        if (
+            scaled.ndim != 2
+            or scaled.shape[0] != n_pool
+            or (n_pool > 0 and scaled.shape[1] == 0)
+        ):
             raise ValueError(
-                f"scaled_features rows ({scaled.shape[0]}) must match pool ({n_pool})"
+                f"scaled_features shape {scaled.shape} incompatible with pool size {n_pool}"
             )
         return matrix, scaled
-    return matrix, StandardScaler().fit_transform(matrix)
+    if n_pool == 0:
+        return matrix, np.empty((0, matrix.shape[1]), dtype=float)
+    return matrix, _PoseMetricScaler().fit_transform(features)
 
 
-def _finite_sigma_z(numer: np.ndarray, sigma: np.ndarray) -> np.ndarray:
-    """``numer / sigma`` where sigma is above the acquisition floor; else 0."""
+def _finite_sigma_z(
+    numer: np.ndarray, sigma: np.ndarray, mask: np.ndarray
+) -> np.ndarray:
+    """``numer / sigma`` where *mask* is True; else 0."""
     return np.divide(
         numer,
         sigma,
         out=np.zeros_like(numer, dtype=float),
-        where=sigma > ACQUISITION_SIGMA_FLOOR,
+        where=mask,
     )
+
+
+def _require_finite_scalar(value: float, name: str) -> float:
+    """Validate that a scalar hyperparameter is a finite non-boolean float."""
+    if isinstance(value, (bool, np.bool_)) or not math.isfinite(float(value)):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return float(value)
 
 
 def lcb_scores(
@@ -72,7 +91,8 @@ def lcb_scores(
 ) -> np.ndarray:
     """Lower confidence bound for minimisation: mu - kappa * sigma.
 
-    Lower scores are better (more promising candidates).
+    Lower scores are better (more promising candidates). Non-finite ``mu`` /
+    ``sigma`` or negative ``sigma`` entries map to ``NaN``.
 
     Parameters
     ----------
@@ -83,7 +103,153 @@ def lcb_scores(
     kappa
         Exploration-exploitation trade-off parameter.
     """
-    return mu - kappa * sigma
+    kappa_val = _require_finite_scalar(kappa, "kappa")
+    mu_raw = np.asarray(mu, dtype=float)
+    sigma_raw = np.asarray(sigma, dtype=float)
+    if mu_raw.shape != sigma_raw.shape:
+        raise ValueError(
+            f"mu shape {mu_raw.shape} must match sigma shape {sigma_raw.shape}"
+        )
+    mu_arr = mu_raw.ravel()
+    sigma_arr = sigma_raw.ravel()
+    valid = np.isfinite(mu_arr) & np.isfinite(sigma_arr) & (sigma_arr >= 0.0)
+    safe_mu = np.where(valid, mu_arr, 0.0)
+    safe_sigma = np.where(valid, sigma_arr, 0.0)
+    return np.where(valid, safe_mu - kappa_val * safe_sigma, np.nan)
+
+
+def _apply_log_tail_fallback(
+    scores: np.ndarray,
+    log_underflow: np.ndarray,
+    underflow_mask: np.ndarray,
+    zero_sigma_zero_mask: np.ndarray,
+) -> np.ndarray:
+    """Replace underflowed finite-sigma zeros with strictly ordered negative log scores.
+
+    Positive linear scores (> 0) keep their values; underflowed finite-sigma
+    candidates are mapped into (-inf, -1.0] preserving log-space order; any
+    ``-inf`` log-tail rows stay strictly below finite log-tail rows yet above
+    zero-sigma non-improving candidates so zero-sigma rows never outrank them.
+    """
+    out = scores.copy()
+    finite_logs = log_underflow[np.isfinite(log_underflow)]
+    if finite_logs.size == 0:
+        out[underflow_mask] = -1.0
+        if np.any(zero_sigma_zero_mask):
+            out[zero_sigma_zero_mask] = -2.0
+        return out
+    max_log = float(np.max(finite_logs))
+    min_log = float(np.min(finite_logs))
+    span = max_log - min_log
+    if not math.isfinite(span) or span > 1e150:
+        scale = max(abs(max_log), abs(min_log), 1.0)
+        u_max = max_log / scale
+        shifted = np.where(
+            np.isfinite(log_underflow),
+            -1.0 + ((log_underflow / scale) - u_max) * 1e6,
+            -np.inf,
+        )
+    else:
+        shifted = log_underflow - max_log - 1.0
+    finite_shifted = shifted[np.isfinite(shifted)]
+    min_finite = float(np.min(finite_shifted))
+    step = max(1.0, abs(min_finite) * 1e-6)
+    neg_inf_mask = np.isneginf(shifted)
+    if np.any(neg_inf_mask):
+        inf_floor = min_finite - step
+        shifted = np.where(neg_inf_mask, inf_floor, shifted)
+        zero_floor = inf_floor - max(1.0, abs(inf_floor) * 1e-6)
+    else:
+        zero_floor = min_finite - step
+    out[underflow_mask] = shifted
+    if np.any(zero_sigma_zero_mask):
+        out[zero_sigma_zero_mask] = zero_floor
+    return out
+
+
+def _prepare_improvement_inputs(
+    mu: np.ndarray,
+    sigma: np.ndarray,
+    f_best: float,
+    xi: float,
+) -> tuple[np.ndarray, np.ndarray, float, float, np.ndarray, np.ndarray, np.ndarray]:
+    """Validate EI/PI inputs and build ``(valid, pos_sigma, zero_sigma)`` masks."""
+    f_best_val = _require_finite_scalar(f_best, "f_best")
+    xi_val = _require_finite_scalar(xi, "xi")
+    mu_raw = np.asarray(mu, dtype=float)
+    sigma_raw = np.asarray(sigma, dtype=float)
+    if mu_raw.shape != sigma_raw.shape:
+        raise ValueError(
+            f"mu shape {mu_raw.shape} must match sigma shape {sigma_raw.shape}"
+        )
+    mu_arr = mu_raw.ravel()
+    sigma_arr = sigma_raw.ravel()
+    valid = np.isfinite(mu_arr) & np.isfinite(sigma_arr) & (sigma_arr >= 0.0)
+    pos_sigma = valid & (sigma_arr > ACQUISITION_SIGMA_FLOOR)
+    return mu_arr, sigma_arr, f_best_val, xi_val, valid, pos_sigma, valid & ~pos_sigma
+
+
+def _improvement_scores(
+    kind: str,
+    mu: np.ndarray,
+    sigma: np.ndarray,
+    f_best: float,
+    xi: float,
+) -> tuple[np.ndarray, bool]:
+    """Compute EI or PI scores plus a flag indicating whether log-tail fallback ran."""
+    mu, sigma, f_best_val, xi_val, valid, pos_sigma, zero_sigma = (
+        _prepare_improvement_inputs(mu, sigma, f_best, xi)
+    )
+    if mu.size == 0:
+        return np.array([], dtype=float), False
+    if not np.any(pos_sigma):
+        return np.where(valid, -mu, np.nan), False
+    imp = f_best_val - mu - xi_val
+    z = _finite_sigma_z(imp, sigma, pos_sigma)
+    if kind == "ei":
+        linear = np.empty_like(mu)
+        deep_tail = pos_sigma & (z < _EI_MILLS_TAIL_Z)
+        regular = pos_sigma & ~deep_tail
+        if np.any(regular):
+            zr = z[regular]
+            linear[regular] = np.maximum(
+                imp[regular] * special.ndtr(zr) + sigma[regular] * stats.norm.pdf(zr),
+                0.0,
+            )
+        if np.any(deep_tail):
+            zd = z[deep_tail]
+            inv_z = 1.0 / zd
+            inv_z2 = inv_z * inv_z
+            mills = inv_z2 * (1.0 - 3.0 * inv_z2 + 15.0 * inv_z2 * inv_z2)
+            pdf_zd = np.where(zd > -40.0, stats.norm.pdf(np.maximum(zd, -40.0)), 0.0)
+            linear[deep_tail] = np.maximum(sigma[deep_tail] * pdf_zd * mills, 0.0)
+        deg = np.maximum(imp, 0.0)
+    else:
+        linear = special.ndtr(z)
+        deg = np.where(mu < f_best_val - xi_val, 1.0, 0.0)
+    scores = np.where(pos_sigma, linear, np.where(zero_sigma, deg, np.nan))
+    underflow = pos_sigma & (scores == 0.0)
+    if not np.any(underflow):
+        return scores, False
+    zu = z[underflow]
+    if kind == "ei":
+        neg_z = np.maximum(-zu, 1.0)
+        inv_nz = 1.0 / neg_z
+        inv_nz2 = inv_nz * inv_nz
+        log_u = (
+            np.log(sigma[underflow])
+            + special.log_ndtr(zu)
+            - np.log(neg_z)
+            + np.log1p(-2.0 * inv_nz2 / (1.0 + 3.0 * inv_nz2))
+        )
+    else:
+        log_u = special.log_ndtr(zu)
+    return (
+        _apply_log_tail_fallback(
+            scores, log_u, underflow, zero_sigma & (scores == 0.0)
+        ),
+        True,
+    )
 
 
 def ei_scores(
@@ -97,8 +263,10 @@ def ei_scores(
     EI = E[max(0, f_best - Y)] under Gaussian Y ~ N(mu, sigma^2). Higher EI is better.
     When *every* ``sigma`` is (near) zero, ranks by ``-mu`` so the pool does not
     collapse to an arbitrary tied ordering of zeros. In a mixed-``sigma`` pool,
-    zero-``sigma`` rows use the analytic limit ``max(f_best - mu - xi, 0)`` so
-    they stay on the same scale as finite-``sigma`` EI.
+    zero-``sigma`` rows use the analytic limit ``max(f_best - mu - xi, 0)``.
+    When linear EI underflows to ``0.0`` across all candidates in the extreme
+    lower tail, falls back to shifted asymptotic log-EI via
+    :func:`scipy.special.log_ndtr` so candidates remain strictly ordered.
 
     Parameters
     ----------
@@ -107,19 +275,11 @@ def ei_scores(
     sigma
         Predicted standard deviations.
     f_best
-        Best observed function value so far.
+        Best observed function value so far (must be finite).
     xi
         Small jitter to encourage exploration.
     """
-    mu = np.asarray(mu, dtype=float).ravel()
-    sigma = np.asarray(sigma, dtype=float).ravel()
-    imp = f_best - mu - xi
-    finite = sigma > ACQUISITION_SIGMA_FLOOR
-    if not np.any(finite):
-        return -mu
-    z = _finite_sigma_z(imp, sigma)
-    ei = imp * stats.norm.cdf(z) + sigma * stats.norm.pdf(z)
-    return np.where(finite, ei, np.maximum(imp, 0.0))
+    return _improvement_scores("ei", mu, sigma, f_best=f_best, xi=xi)[0]
 
 
 def pi_scores(
@@ -132,7 +292,10 @@ def pi_scores(
 
     Higher PI is better. When every ``sigma`` is zero, ranks by ``-mu`` (same
     rationale as EI). In a mixed-``sigma`` pool, zero-``sigma`` rows use the
-    analytic step ``1`` if ``mu < f_best - xi`` else ``0``.
+    analytic step ``1`` if ``mu < f_best - xi`` else ``0``. When linear PI
+    underflows to ``0.0`` everywhere while ``sigma > 0``, falls back to shifted
+    log-space :func:`scipy.special.log_ndtr` scores so deep-tail candidates
+    remain strictly ordered without ties.
 
     Parameters
     ----------
@@ -141,19 +304,58 @@ def pi_scores(
     sigma
         Predicted standard deviations.
     f_best
-        Best observed function value so far.
+        Best observed function value so far (must be finite).
     xi
         Small jitter to encourage exploration.
     """
-    mu = np.asarray(mu, dtype=float).ravel()
-    sigma = np.asarray(sigma, dtype=float).ravel()
-    finite = sigma > ACQUISITION_SIGMA_FLOOR
-    if not np.any(finite):
-        return -mu
-    z = _finite_sigma_z(f_best - xi - mu, sigma)
-    pi = stats.norm.cdf(z)
-    degenerate = np.where(mu < f_best - xi, 1.0, 0.0)
-    return np.where(finite, pi, degenerate)
+    return _improvement_scores("pi", mu, sigma, f_best=f_best, xi=xi)[0]
+
+
+def _greedy_farthest_fill(
+    scaled: np.ndarray,
+    chosen: list[int],
+    n_pick: int,
+    rng: np.random.RandomState,
+) -> list[int]:
+    """Extend *chosen* up to *n_pick* indices via greedy farthest-point sampling."""
+    n_pool = scaled.shape[0]
+    target = min(n_pick, n_pool)
+    if len(chosen) >= target:
+        return chosen
+    finite_rows = np.all(np.isfinite(scaled), axis=1)
+    min_dists = np.where(finite_rows, np.inf, -1.0)
+    finite_chosen = [idx for idx in chosen if bool(finite_rows[idx])]
+    if len(finite_chosen) == 1:
+        d0 = np.linalg.norm(scaled - scaled[finite_chosen[0]], axis=1)
+        min_dists = np.where(finite_rows & np.isfinite(d0), d0, -1.0)
+    elif len(finite_chosen) > 1:
+        d0 = cdist(scaled, scaled[finite_chosen]).min(axis=1)
+        min_dists = np.where(finite_rows & np.isfinite(d0), d0, -1.0)
+    min_dists[chosen] = -1.0
+    chosen_set = set(chosen)
+    while len(chosen) < target:
+        finite_avail_dists = min_dists[min_dists >= 0.0]
+        if finite_avail_dists.size == 0 or bool(np.all(np.isinf(finite_avail_dists))):
+            avail = [
+                idx
+                for idx in range(n_pool)
+                if idx not in chosen_set and bool(finite_rows[idx])
+            ]
+            if not avail:
+                avail = [idx for idx in range(n_pool) if idx not in chosen_set]
+            if not avail:
+                break
+            nxt = int(avail[int(rng.randint(len(avail)))])
+        else:
+            nxt = int(np.argmax(min_dists))
+        chosen.append(nxt)
+        chosen_set.add(nxt)
+        min_dists[nxt] = -1.0
+        if len(chosen) < target and bool(finite_rows[nxt]):
+            d_new = np.linalg.norm(scaled - scaled[nxt], axis=1)
+            valid_d = finite_rows & np.isfinite(d_new) & (min_dists >= 0.0)
+            min_dists = np.where(valid_d, np.minimum(min_dists, d_new), min_dists)
+    return chosen
 
 
 def _farthest_point_indices(
@@ -163,61 +365,42 @@ def _farthest_point_indices(
     *,
     scaled_features: np.ndarray | None = None,
 ) -> list[int]:
-    """Greedy farthest-point sampling in standardized feature space."""
+    """Greedy farthest-point sampling in pose-metric feature space."""
     matrix, scaled = _as_scaled_matrix(features, scaled_features)
     n_pool = matrix.shape[0]
     if n_pick >= n_pool:
         return list(range(n_pool))
-    first = int(rng.randint(n_pool))
-    chosen = [first]
-    min_dists = np.linalg.norm(scaled - scaled[first], axis=1)
-    for _ in range(n_pick - 1):
-        min_dists[chosen] = -1.0
-        nxt = int(np.argmax(min_dists))
-        chosen.append(nxt)
-        min_dists = np.minimum(min_dists, np.linalg.norm(scaled - scaled[nxt], axis=1))
-    return chosen
+    return _greedy_farthest_fill(scaled, [int(rng.randint(n_pool))], n_pick, rng)
 
 
 def _stratified_conformer_indices(
     features: pd.DataFrame,
     n_pick: int,
     rng: np.random.RandomState,
+    *,
+    scaled_features: np.ndarray | None = None,
 ) -> list[int]:
-    """Round-robin across conformer_index groups, then spread-fill remainder."""
+    """Pick one seed per conformer stratum, then farthest-point spread-fill remainder."""
     if "conformer_index" not in features.columns:
-        return _farthest_point_indices(features, n_pick, rng)
+        return _farthest_point_indices(
+            features, n_pick, rng, scaled_features=scaled_features
+        )
 
     groups: dict[int, list[int]] = {}
     for i, value in enumerate(features["conformer_index"].astype(int)):
         groups.setdefault(int(value), []).append(i)
-    for members in groups.values():
-        rng.shuffle(members)
     keys = list(groups.keys())
     rng.shuffle(keys)
 
     chosen: list[int] = []
-    while len(chosen) < n_pick:
-        progressed = False
-        for key in keys:
-            if groups[key]:
-                chosen.append(groups[key].pop())
-                progressed = True
-                if len(chosen) >= n_pick:
-                    break
-        if not progressed:
-            break
+    for key in keys[:n_pick]:
+        members = groups[key]
+        pick = members[int(rng.randint(len(members)))]
+        chosen.append(int(pick))
 
-    if len(chosen) < n_pick:
-        chosen_set = set(chosen)
-        remaining = [i for i in range(len(features)) if i not in chosen_set]
-        if remaining:
-            local = _farthest_point_indices(
-                features.iloc[remaining],
-                min(n_pick - len(chosen), len(remaining)),
-                rng,
-            )
-            chosen.extend(remaining[i] for i in local)
+    if len(chosen) < n_pick and len(chosen) < len(features):
+        _, scaled = _as_scaled_matrix(features, scaled_features)
+        return _greedy_farthest_fill(scaled, chosen, n_pick, rng)
     return chosen
 
 
@@ -236,7 +419,7 @@ def select_initial_bo_indices(
     - ``spread``: farthest-point on all geometry-aware features
     - ``spread_xyz``: farthest-point on Cartesian COM columns (``x``, ``y``,
       ``z`` from ``x_abs``/``y_abs``/``z_abs``) only
-    - ``stratified``: round-robin across conformer_index, then spread-fill
+    - ``stratified``: one pick per conformer_index stratum, then spread-fill
 
     Parameters
     ----------
@@ -250,8 +433,8 @@ def select_initial_bo_indices(
         Random seed for reproducibility.
     scaled_features
         Optional pre-standardized full-feature pool matrix. Used for
-        ``spread`` (and ignored for ``spread_xyz``, which re-scales the
-        position subset).
+        ``spread`` and ``stratified`` (ignored for ``spread_xyz``, which uses
+        raw isotropic Cartesian coordinates).
     """
     if sampling not in BO_INITIAL_SAMPLING_OPTIONS:
         allowed = ", ".join(repr(item) for item in BO_INITIAL_SAMPLING_OPTIONS)
@@ -276,11 +459,23 @@ def select_initial_bo_indices(
         position_cols = [
             c for c in FEATURE_ABS_COLUMNS if c in candidate_features.columns
         ]
-        subset = (
-            candidate_features[position_cols] if position_cols else candidate_features
+        if position_cols:
+            raw_xyz = candidate_features[position_cols].to_numpy(dtype=float)
+            return _greedy_farthest_fill(
+                raw_xyz, [int(rng.randint(n_pool))], n_pick, rng
+            )
+        return _farthest_point_indices(
+            candidate_features,
+            n_pick,
+            rng,
+            scaled_features=scaled_features,
         )
-        return _farthest_point_indices(subset, n_pick, rng)
-    return _stratified_conformer_indices(candidate_features, n_pick, rng)
+    return _stratified_conformer_indices(
+        candidate_features,
+        n_pick,
+        rng,
+        scaled_features=scaled_features,
+    )
 
 
 def select_candidates(
@@ -294,7 +489,8 @@ def select_candidates(
 
     For minimisation objectives (default), ranks by ascending *scores*.
     For *higher_is_better* (e.g. EI, PI), ranks by descending *scores*.
-    Indices in *evaluated_indices* are excluded.
+    ``NaN`` scores are always ranked last. Indices in *evaluated_indices*
+    are excluded.
 
     Parameters
     ----------
@@ -307,8 +503,15 @@ def select_candidates(
     higher_is_better
         If True, rank by descending scores.
     """
+    if batch_size <= 0:
+        return []
     s = np.asarray(scores, dtype=float).ravel()
-    order = np.argsort(-s) if higher_is_better else np.argsort(s)
+    if higher_is_better:
+        safe = np.where(np.isnan(s), -np.inf, s)
+        order = np.argsort(-safe, kind="mergesort")
+    else:
+        safe = np.where(np.isnan(s), np.inf, s)
+        order = np.argsort(safe, kind="mergesort")
     selected: list[int] = []
     for idx in order:
         if evaluated_indices is not None and int(idx) in evaluated_indices:
@@ -319,6 +522,33 @@ def select_candidates(
     return selected
 
 
+def _safe_penalty_strength(
+    values: np.ndarray,
+    *,
+    positive_fallback: bool = False,
+) -> float:
+    """Overflow-safe standard deviation for local penalization strength.
+
+    Uses max-abs scaling so extreme ranges (>1e154) cannot overflow ``np.std``
+    to ``inf``, and avoids hardcoded floors that would swamp tiny EI/PI scores.
+    """
+    if values.size == 0:
+        return 1.0
+    max_abs = float(np.max(np.abs(values)))
+    if not math.isfinite(max_abs) or max_abs == 0.0:
+        return 1.0
+    if values.size > 1:
+        normed = values / max_abs
+        std_val = float(np.std(normed)) * max_abs
+        if math.isfinite(std_val) and std_val > 0.0:
+            return std_val
+    if positive_fallback:
+        mean_val = float(np.mean(values))
+        if math.isfinite(mean_val) and mean_val > 0.0:
+            return 0.5 * mean_val
+    return 1.0
+
+
 def select_candidates_batch_diverse(
     scores: np.ndarray,
     features: pd.DataFrame | np.ndarray,
@@ -327,12 +557,14 @@ def select_candidates_batch_diverse(
     *,
     higher_is_better: bool = False,
     scaled_features: np.ndarray | None = None,
+    mixed_log_tail: bool = False,
 ) -> list[int]:
     """Greedy batch selection with soft local penalization in feature space.
 
     Picks the best remaining score, then down-weights (or up-penalizes for
     minimisation) candidates near the chosen point so a single batch does not
-    collapse onto a tight cluster of near-duplicates.
+    collapse onto a tight cluster of near-duplicates. ``NaN`` scores are
+    ranked last behind all finite candidates.
 
     Parameters
     ----------
@@ -348,19 +580,26 @@ def select_candidates_batch_diverse(
         If True, rank by descending scores.
     scaled_features
         Optional pre-standardized feature matrix (same row order as *features*).
-        When provided, skips re-fitting ``StandardScaler`` every acquisition round.
+        When provided, skips re-fitting ``_PoseMetricScaler`` every round.
+    mixed_log_tail
+        Explicit contract set by callers when *scores* mixes linear positive
+        EI/PI values with shifted negative log-tail fallback entries. Keeps
+        positive and negative regimes scaled separately without guessing from
+        score magnitudes (preventing discontinuous cliffs on ``-mu`` fallbacks).
     """
     s = np.asarray(scores, dtype=float).ravel()
-    matrix, scaled = _as_scaled_matrix(features, scaled_features)
     n = len(s)
-    if matrix.shape[0] != n:
-        raise ValueError(
-            f"features rows ({matrix.shape[0]}) must match scores length ({n})"
-        )
+    n_rows = len(features)
+    if n_rows != n:
+        raise ValueError(f"features rows ({n_rows}) must match scores length ({n})")
     blocked: set[int] = set(evaluated_indices or ())
     available = [i for i in range(n) if i not in blocked]
     if not available or batch_size <= 0:
         return []
+    if scaled_features is not None:
+        _, scaled = _as_scaled_matrix(features, scaled_features)
+    else:
+        scaled = None
     if batch_size == 1 or len(available) == 1:
         return select_candidates(
             s,
@@ -369,32 +608,65 @@ def select_candidates_batch_diverse(
             higher_is_better=higher_is_better,
         )
 
-    lengthscale = _median_nn_lengthscale(scaled[available], use_kdtree=True)
-    finite = s[np.isfinite(s)]
-    strength = float(np.std(finite)) if finite.size > 1 else 1.0
-    strength = max(strength, 1e-3)
+    if scaled is None:
+        _, scaled = _as_scaled_matrix(features, None)
+    lengthscale = _median_nn_lengthscale(scaled[available])
+    s_avail = s[available]
+    finite_avail = s_avail[np.isfinite(s_avail)]
+    pos_vals = finite_avail[finite_avail > 0.0]
+    neg_vals = finite_avail[finite_avail < 0.0]
+    is_mixed_log_tail = (
+        bool(mixed_log_tail)
+        and higher_is_better
+        and pos_vals.size > 0
+        and neg_vals.size > 0
+    )
+    if is_mixed_log_tail:
+        pos_strength = _safe_penalty_strength(pos_vals, positive_fallback=True)
+        neg_strength = _safe_penalty_strength(neg_vals, positive_fallback=False)
+        strength = pos_strength
+    else:
+        strength = _safe_penalty_strength(
+            finite_avail,
+            positive_fallback=bool(
+                higher_is_better
+                and finite_avail.size > 0
+                and np.all(finite_avail > 0.0)
+            ),
+        )
+        pos_strength = strength
+        neg_strength = strength
+    pos_floor = float(np.nextafter(0.0, 1.0))
 
     chosen: list[int] = []
-    remaining: list[int] = sorted(available)
-    working = s.copy()
+    rem = np.asarray(available, dtype=np.intp)
+    nan_sentinel = -np.inf if higher_is_better else np.inf
+    working = np.where(np.isnan(s), nan_sentinel, s).copy()
+    inv_ls_sq = 0.5 / (lengthscale * lengthscale)
     for _ in range(min(batch_size, len(available))):
-        if not remaining:
+        if rem.size == 0:
             break
-        rem = np.asarray(remaining, dtype=int)
         vals = working[rem]
-        pick_local = int(np.argmax(vals) if higher_is_better else np.argmin(vals))
-        pick = int(rem[pick_local])
+        best_pos = int(np.argmax(vals) if higher_is_better else np.argmin(vals))
+        pick = int(rem[best_pos])
         chosen.append(pick)
-        remaining.pop(pick_local)
-        if not remaining:
+        rem = np.delete(rem, best_pos)
+        if rem.size == 0:
             break
-        rem = np.asarray(remaining, dtype=int)
-        dists = cdist(scaled[pick : pick + 1], scaled[rem])[0]
-        near = np.exp(-0.5 * np.square(dists / lengthscale))
+        diff = scaled[rem] - scaled[pick]
+        dist_sq = np.einsum("ij,ij->i", diff, diff)
+        near = np.where(np.isfinite(dist_sq), np.exp(-dist_sq * inv_ls_sq), 0.0)
         if higher_is_better:
-            working[rem] = working[rem] - strength * near
+            if is_mixed_log_tail:
+                working[rem] = np.where(
+                    working[rem] > 0.0,
+                    np.maximum(working[rem] - pos_strength * near, pos_floor),
+                    working[rem] - neg_strength * near,
+                )
+            else:
+                working[rem] -= strength * near
         else:
-            working[rem] = working[rem] + strength * near
+            working[rem] += strength * near
     return chosen
 
 
@@ -406,8 +678,6 @@ def build_spec_features_geometry_aware(
     *,
     material_type: str,
     smiles: str | None = None,
-    molecule: str = "",
-    surface_id: str = "",
     site_context: SiteContext | None = None,
     slab_for_sites: Atoms | None = None,
     materialization_cache: dict[int, tuple[Atoms, PlacementDescriptor]] | None = None,
@@ -437,10 +707,6 @@ def build_spec_features_geometry_aware(
         ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
     smiles
         Optional SMILES string for the molecule.
-    molecule
-        Molecule name.
-    surface_id
-        Surface identifier.
     site_context
         Optional site context for placement.
     slab_for_sites
@@ -454,6 +720,8 @@ def build_spec_features_geometry_aware(
         raise ValueError(
             "build_spec_features_geometry_aware requires at least one conformer"
         )
+    if not specs:
+        return pd.DataFrame(rows, columns=FEATURE_NAMES), valid_indices
 
     generated = placement_generators.generate_placements_from_specs(
         specs,
@@ -476,20 +744,15 @@ def build_spec_features_geometry_aware(
             )
             continue
         adsorbate, descriptor = result
-        if materialization_cache is not None:
+        if (
+            materialization_cache is not None
+            and int(descriptor.placement_index) not in materialization_cache
+        ):
             materialization_cache[int(descriptor.placement_index)] = (
                 adsorbate.copy(),
                 descriptor,
             )
-        record = PlacementRecord.from_descriptor(
-            descriptor,
-            molecule=molecule,
-            smiles=smiles or "",
-            surface_id=surface_id,
-            config=config,
-            material_type=material_type,
-        )
-        rows.append(extract_features(record))
+        rows.append(extract_descriptor_features(descriptor))
         valid_indices.append(i)
 
     n_skip = len(specs) - len(rows)
@@ -499,7 +762,7 @@ def build_spec_features_geometry_aware(
             n_skip,
             len(specs),
         )
-    return pd.DataFrame(rows), valid_indices
+    return pd.DataFrame(rows, columns=FEATURE_NAMES), valid_indices
 
 
 def score_and_select(
@@ -513,6 +776,7 @@ def score_and_select(
     scaled_features: np.ndarray | None = None,
     n_jobs: int | None = None,
     sigma_scale: np.ndarray | None = None,
+    xi: float = ACQUISITION_XI_DEFAULT,
 ) -> list[int]:
     """Score candidates with the given acquisition and select the top batch.
 
@@ -549,48 +813,56 @@ def score_and_select(
     sigma_scale
         Optional per-candidate multiplier on predictive ``sigma`` (e.g.
         occupancy inflation near committed adsorbates). Must match the number
-        of candidate rows when set.
+        of candidate rows and be finite and non-negative when set.
+    xi
+        Exploration jitter forwarded to :func:`ei_scores` and :func:`pi_scores`.
     """
     n_pool = len(candidate_features)
+    sigma_scale_arr: np.ndarray | None = None
+    if sigma_scale is not None:
+        sigma_scale_arr = np.asarray(sigma_scale, dtype=float).ravel()
+        if sigma_scale_arr.shape[0] != n_pool:
+            raise ValueError(
+                f"sigma_scale length ({sigma_scale_arr.shape[0]}) must "
+                f"match candidate_features rows ({n_pool})"
+            )
+        if not np.all(np.isfinite(sigma_scale_arr)) or np.any(sigma_scale_arr < 0.0):
+            raise ValueError("sigma_scale must contain non-negative finite values")
+
+    scaled_arr: np.ndarray | None = None
+    if scaled_features is not None:
+        _, scaled_arr = _as_scaled_matrix(candidate_features, scaled_features)
+
     evaluated = set(evaluated_indices or ())
     unevaluated = [i for i in range(n_pool) if i not in evaluated]
     if not unevaluated or batch_size <= 0:
         return []
 
     uneval_features = candidate_features.iloc[unevaluated]
-    uneval_scaled = (
-        None
-        if scaled_features is None
-        else np.asarray(scaled_features, dtype=float)[unevaluated]
-    )
+    uneval_scaled = None if scaled_arr is None else scaled_arr[unevaluated]
     uneval_sigma_scale = (
-        None
-        if sigma_scale is None
-        else np.asarray(sigma_scale, dtype=float).ravel()[unevaluated]
+        None if sigma_scale_arr is None else sigma_scale_arr[unevaluated]
     )
 
     mu, sigma = predict_with_uncertainty(model, uneval_features, n_jobs=n_jobs)
     if uneval_sigma_scale is not None:
-        if uneval_sigma_scale.shape[0] != sigma.shape[0]:
-            raise ValueError(
-                f"sigma_scale length ({uneval_sigma_scale.shape[0]}) must "
-                f"match unevaluated candidates ({sigma.shape[0]})"
-            )
         sigma = sigma * uneval_sigma_scale
+    used_log_tail = False
     if acquisition == "lcb":
         scores = lcb_scores(mu, sigma, kappa=kappa)
         higher_is_better = False
     elif acquisition in ("ei", "pi"):
         if f_best is None:
             raise ValueError("f_best is required for EI and PI acquisition")
-        scores = (
-            ei_scores(mu, sigma, f_best=f_best)
-            if acquisition == "ei"
-            else pi_scores(mu, sigma, f_best=f_best)
+        scores, used_log_tail = _improvement_scores(
+            acquisition, mu, sigma, f_best=f_best, xi=xi
         )
         higher_is_better = True
     else:
         raise ValueError(f"Unknown acquisition: {acquisition!r}")
+    mixed_log_tail = used_log_tail and bool(
+        np.any(np.isfinite(scores) & (scores > 0.0))
+    )
     local_picks = select_candidates_batch_diverse(
         scores,
         uneval_features,
@@ -598,6 +870,7 @@ def score_and_select(
         evaluated_indices=None,
         higher_is_better=higher_is_better,
         scaled_features=uneval_scaled,
+        mixed_log_tail=mixed_log_tail,
     )
     return [unevaluated[i] for i in local_picks]
 
@@ -620,7 +893,7 @@ def splice_exploration_picks(
 
     Returns a new list; *chosen* is not modified.
     """
-    frac = float(exploration_fraction)
+    frac = _require_finite_scalar(exploration_fraction, "exploration_fraction")
     if frac <= 0.0 or not chosen:
         return list(chosen)
     blocked = set(evaluated_indices or ())

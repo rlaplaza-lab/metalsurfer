@@ -1,5 +1,6 @@
 """Surrogate training, uncertainty-aware prediction, and acquisition scoring for BO."""
 
+from ..regression import clamp_tree_min_samples_leaf
 from .acquisition import (
     build_spec_features_geometry_aware,
     ei_scores,
@@ -26,7 +27,6 @@ from .transfer import (
     prior_recency_weights,
     prior_similarity_to_current,
 )
-from .transfer import _capped_prior_weights as _capped_prior_weights
 from .types import (
     DEFAULT_ENSEMBLE_MEMBERS,
     AcquisitionType,
@@ -46,6 +46,7 @@ __all__ = [
     "build_cumulative_refit_surrogate",
     "build_spec_features_geometry_aware",
     "build_transfer_surrogate",
+    "clamp_tree_min_samples_leaf",
     "cumulative_refit_training_set",
     "ei_scores",
     "lcb_scores",

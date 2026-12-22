@@ -6,6 +6,7 @@ import pytest
 
 from metalsurfer.models import (
     BindingCampaignResult,
+    BOStepMemory,
     MoleculeCampaignSummary,
     MoleculeSummary,
     PlacementDescriptor,
@@ -16,6 +17,8 @@ from metalsurfer.models import (
     ScreeningResult,
     ScreeningRunResult,
     build_molecule_summary,
+    merge_bo_step_memories,
+    windowed_bo_step_memories,
 )
 from metalsurfer.reporting import ConformerFailure
 
@@ -141,6 +144,7 @@ def test_build_molecule_summary():
 
 def test_screening_run_result():
     atoms = make_h2()
+    atoms.set_cell([10.0, 10.0, 10.0])
     sr = ScreeningResult(
         molecule="water",
         placement_id=0,
@@ -495,7 +499,7 @@ def test_binding_campaign_format_summary_includes_failures():
         n_molecules=1,
         t_ref_s=0.0,
         t_total_s=0.0,
-        failure_summaries={
+        failure_summary={
             "bad": ConformerFailure(reason="could not generate conformers")
         },
     )
@@ -506,6 +510,7 @@ def test_binding_campaign_format_summary_includes_failures():
     assert "(no unique relaxed structures)" in summary
     assert "Failures for bad" in summary
     assert "conformers" in summary
+    assert "Failures for bad" in campaign.format_failure_summary()
 
 
 def test_binding_campaign_format_summary_empty_run():
@@ -630,3 +635,140 @@ class TestPlacementDescriptorRow:
         assert restored.site_xy_frac_b is None
         assert restored.slab_indices is None
         assert restored.fragment_positions is None
+
+    def test_from_row_pandas_float_coercion_and_tuple_slab_indices(self):
+        import io
+
+        import pandas as pd
+
+        row_a = make_placement_descriptor(
+            placement_id=0,
+            en_atom_index=2,
+            site_index=4,
+            slab_indices=(5,),
+        ).to_row(include_provenance=True)
+        row_b = make_placement_descriptor(
+            placement_id=1,
+            en_atom_index=None,
+            site_index=-1,
+            slab_indices=None,
+        ).to_row(include_provenance=True)
+        csv_text = pd.DataFrame([row_a, row_b]).to_csv(index=False)
+        df = pd.read_csv(io.StringIO(csv_text))
+        restored_a = PlacementDescriptor.from_row(
+            df.iloc[0].to_dict(), placement_index=0
+        )
+        restored_b = PlacementDescriptor.from_row(
+            df.iloc[1].to_dict(), placement_index=1
+        )
+        assert restored_a.en_atom_index == 2
+        assert restored_a.site_index == 4
+        assert restored_a.slab_indices == (5,)
+        assert restored_b.en_atom_index is None
+        assert restored_b.site_index == -1
+        assert restored_b.slab_indices is None
+
+        row_tuple = dict(row_a)
+        row_tuple["initial_slab_indices"] = (3, 7)
+        assert PlacementDescriptor.from_row(
+            row_tuple, placement_index=0
+        ).slab_indices == (3, 7)
+
+
+def test_windowed_and_merge_bo_step_memories_preserve_raw_step_ages():
+    row1 = {"x": 1.0, "y": 2.0}
+    row3 = {"x": 3.0, "y": 4.0}
+    mem1 = BOStepMemory(
+        observed_X_rows=[row1],
+        observed_y=[-1.2],
+        best_X_row=row1,
+        best_energy=-1.2,
+        molecule="CO",
+        smiles="[C-]#[O+]",
+    )
+    mem3 = BOStepMemory(
+        observed_X_rows=[row3],
+        observed_y=[-1.8],
+        best_X_row=row3,
+        best_energy=-1.8,
+        molecule="CO",
+        smiles="[C-]#[O+]",
+    )
+    empty = BOStepMemory(observed_X_rows=[], observed_y=[])
+    history = [mem1, None, empty, mem3]
+
+    # Raw offsets from end of history: mem1 is 3 steps older than mem3 (age 0).
+    windowed = windowed_bo_step_memories(history, window=2)
+    assert windowed is not None
+    assert len(windowed.observed_X_rows) == 1
+    assert windowed.step_ages == [0]
+
+    merged = merge_bo_step_memories(history)
+    assert merged is not None
+    assert merged.step_ages == [3, 0]
+    assert merged.best_energy == pytest.approx(-1.8)
+    assert merged.best_X_row == row3
+    assert merged.molecule == "CO"
+
+    bad = BOStepMemory(observed_X_rows=[row1], observed_y=[-1.0, -2.0])
+    with pytest.raises(ValueError, match="length mismatch"):
+        merge_bo_step_memories([bad])
+
+    mixed_kind = [
+        BOStepMemory(observed_X_rows=[row1], observed_y=[-1.0], label_kind="e_ads"),
+        BOStepMemory(
+            observed_X_rows=[row3], observed_y=[-1.5], label_kind="omega_per_mol"
+        ),
+    ]
+    with pytest.raises(ValueError, match="mixed label_kind"):
+        merge_bo_step_memories(mixed_kind)
+
+    bad_pen = BOStepMemory(
+        observed_X_rows=[row1], observed_y=[-1.0], observed_is_penalty=[True, False]
+    )
+    with pytest.raises(ValueError, match="observed_is_penalty"):
+        merge_bo_step_memories([bad_pen])
+
+
+def test_models_hardening_nonfinite_summary_lean_merged_row_and_poscar_cell():
+    """Reject non-finite summary energies, parse merged lean rows, gate poscar_path on cell."""
+    import numpy as np
+
+    zero_cell = make_h2()
+    lh_cell = make_h2()
+    lh_cell.set_cell(np.diag([5.0, 5.0, -5.0]))
+    sr_nan = ScreeningResult(
+        molecule="water",
+        placement_id=0,
+        energy_adslab=-110.0,
+        energy_slab=-100.0,
+        energy_adsorbate=-10.0,
+        energy_adsorption=float("nan"),
+        atoms=zero_cell,
+        slab_size=0,
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=0),
+    )
+    with pytest.raises(ValueError, match="finite"):
+        build_molecule_summary("water", [sr_nan])
+
+    # Zero-volume and left-handed cells omit poscar_path even when write_vasp_inputs=True.
+    for bad_atoms in (zero_cell, lh_cell):
+        sr_bad = dataclasses.replace(sr_nan, energy_adsorption=-0.5, atoms=bad_atoms)
+        rr = ScreeningRunResult(molecule="water", results=[sr_bad])
+        rows = rr.to_rows(results_dir="results_test", write_vasp_inputs=True)
+        assert "poscar_path" not in rows[0]
+
+    # Lean row inside a merged lean+rich CSV (all initial_* columns NaN/empty).
+    lean = make_placement_descriptor(placement_id=2).to_row(include_provenance=False)
+    lean["initial_orientation_type"] = float("nan")
+    lean["initial_x"] = ""
+    restored = PlacementDescriptor.from_row(lean, placement_index=2)
+    assert restored.placement_index == 2
+    assert restored.conformer_index == 0
+
+    # MoleculeCampaignSummary.from_results counts only finite adsorption energies.
+    sr_ok = dataclasses.replace(sr_nan, energy_adsorption=-0.8)
+    mcs = MoleculeCampaignSummary.from_results("water", [sr_nan, sr_ok])
+    assert mcs.n_valid_placements == 1
+    assert mcs.best_adsorption_energy == pytest.approx(-0.8)

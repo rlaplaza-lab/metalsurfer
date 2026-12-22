@@ -1,12 +1,13 @@
 """Internal utilities shared across metalsurfer sub-packages."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from math import isfinite
+from typing import Any
 
 import numpy as np
 
-# |det| below this → no usable volume (PBC distances disabled). Not the
-# Volume gate for MIC/PBC; surface-prep geometry uses SURFACE_CELL_GEOM_DET_EPS.
+# |det| at or below this → no usable 3D volume (MIC/PBC disabled).
+# Distinct from surface-prep geometry checks, which use SURFACE_CELL_GEOM_DET_EPS.
 CELL_DET_EPS: float = 1e-12
 
 
@@ -57,27 +58,76 @@ def is_finite_number(value: object) -> bool:
         return False
 
 
-def cell_has_volume(cell, *, eps: float = CELL_DET_EPS) -> bool:
+def require_finite_float(value: Any, field_name: str) -> float:
+    """Validate that *value* is a finite non-boolean real number."""
+    if value is None or isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field_name} must be finite, got {value!r}") from exc
+    if not isfinite(parsed):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    return parsed
+
+
+def deduplicate_sorted_by_energy_window[T](
+    items: Sequence[T],
+    *,
+    energy_fn: Callable[[T], float],
+    energy_threshold: float,
+    is_duplicate_fn: Callable[[T, T], bool],
+) -> tuple[list[T], list[T]]:
+    """Deduplicate energy-sorted *items* within a rolling energy window."""
+    unique: list[T] = []
+    unique_energies: list[float] = []
+    duplicates: list[T] = []
+    for item in items:
+        energy = float(energy_fn(item))
+        is_dup = False
+        for idx in range(len(unique_energies) - 1, -1, -1):
+            if energy - unique_energies[idx] >= energy_threshold:
+                break
+            if is_duplicate_fn(item, unique[idx]):
+                is_dup = True
+                break
+        if not is_dup:
+            unique.append(item)
+            unique_energies.append(energy)
+        else:
+            duplicates.append(item)
+    return unique, duplicates
+
+
+def cell_has_volume(
+    cell, *, eps: float = CELL_DET_EPS, positive_only: bool = False
+) -> bool:
     """Return True when *cell* spans a non-degenerate volume.
 
-    Uses ``abs(det)`` deliberately. A left-handed cell (negative determinant,
+    Uses ``abs(det)`` by default. A left-handed cell (negative determinant,
     e.g. from a loaded POSCAR with a flipped axis) is perfectly valid and
     periodic; testing ``det > 0`` silently classifies it as degenerate, which
-    drops PBC from distance checks and site enumeration. Keep every
-    "is this cell usable?" test routed through here so the convention and the
-    tolerance stay in one place.
+    drops PBC from distance checks and site enumeration. Pass
+    ``positive_only=True`` when a right-handed cell is specifically required
+    (e.g. VASP POSCAR export). Keep every "is this cell usable?" test routed
+    through here so the convention and the tolerance stay in one place.
 
     Parameters
     ----------
     cell
         3x3 cell matrix.
     eps
-        Absolute determinant tolerance.
+        Determinant tolerance.
+    positive_only
+        When True, require ``det > eps`` (right-handed positive volume).
     """
     arr = np.asarray(cell, dtype=float)
-    if arr.shape != (3, 3):
+    if arr.shape != (3, 3) or not np.all(np.isfinite(arr)):
         return False
-    return abs(float(np.linalg.det(arr))) > eps
+    det = float(np.linalg.det(arr))
+    if not isfinite(det):
+        return False
+    return bool(det > eps if positive_only else abs(det) > eps)
 
 
 def union_find_cluster(

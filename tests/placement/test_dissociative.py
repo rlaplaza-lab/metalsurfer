@@ -37,34 +37,26 @@ from ._helpers import dissoc_placement_spec
 
 
 def test_dissociative_heights_are_evenly_spaced_contact_to_vdw():
-    """Fragments use the wall interval, not placement_z_range or a hollow offset."""
+    """Fragments use the contact-to-vdW wall interval, not a hollow offset."""
     slab = make_slab()
     h2 = make_h2()
-
-    def _offsets(z_range: tuple[float, float]) -> list[float]:
-        config = AdsorptionConfig(
-            skip_topology_check=True,
-            placement_z_range=z_range,
+    config = AdsorptionConfig(skip_topology_check=True)
+    offsets = []
+    for zf in (0.5, 0.7, 0.9):
+        result, reason = generate_placement_from_spec_with_reason(
+            dissoc_placement_spec(z_fraction=zf),
+            [h2],
+            slab,
+            config,
+            smiles="[H][H]",
+            material_type="slab",
         )
-        out = []
-        for zf in (0.5, 0.7, 0.9):
-            result, reason = generate_placement_from_spec_with_reason(
-                dissoc_placement_spec(z_fraction=zf),
-                [h2],
-                slab,
-                config,
-                smiles="[H][H]",
-                material_type="slab",
-            )
-            assert result is not None, f"dissociative H2 failed at z={zf}: {reason}"
-            out.append(float(result[1].z_offset))
-        return out
+        assert result is not None, f"dissociative H2 failed at z={zf}: {reason}"
+        offsets.append(float(result[1].z_offset))
 
-    offsets = _offsets((1.0, 1.5))
     step = offsets[1] - offsets[0]
     assert step == pytest.approx(offsets[2] - offsets[1], abs=1e-6)
     assert step > 0.3
-    assert _offsets((2.0, 4.0)) == pytest.approx(offsets, abs=1e-6)
 
 
 def test_hollow_site_pairs_found_for_slab():
@@ -522,10 +514,18 @@ def test_dissociative_placement_on_slab_separates_and_clears_surface():
     assert assigned_distinct, (
         "each H must map to a distinct hollow column at surface_ref + z_offset"
     )
-    # Lower floor is gated by the contact gate; only the slack upper tail is checked.
-    assert float(min_d) <= descriptor.z_offset + 0.8, (
+    from metalsurfer.placement.site_coords import top_layer_mask_by_normal
+
+    slab_pos = np.asarray(slab.get_positions(), dtype=float)
+    top_pos = slab_pos[top_layer_mask_by_normal(slab_pos, cell, 0.5)]
+    min_r_lat = min(
+        float(np.min(find_mic(top_pos - site_pt, cell)[1]))
+        for site_pt in (site_a, site_b)
+    )
+    assert 1.5 - 1e-6 <= float(min_d) <= 2.25, (
         f"dissociative H–surface distance should be chemisorption-like, got {min_d:.3f}"
     )
+    assert float(min_d) == pytest.approx(float(np.hypot(min_r_lat, z_off)), abs=1e-5)
 
 
 def test_dissociative_site_context_does_not_reenumerate(monkeypatch):
@@ -747,20 +747,18 @@ def test_dissociative_com_features_and_record_replay():
             assert len(set(z_to_feat.values())) == len(z_to_feat)
 
 
-def test_fcc_catalog_has_atop_bridge_hollow_and_topology_majority():
+def test_fcc_catalog_has_atop_bridge_hollow():
     slab = make_slab(nx=4, ny=4, n_layers=3)
-    sites = get_unified_sites(slab, material_type="slab", enrich=True)
+    sites = get_unified_sites(slab, material_type="slab")
     types = {s.site_type for s in sites}
     assert {"atop", "bridge", "hollow"} <= types
-    topo = sum(1 for s in sites if str(s.site_source).startswith("topology"))
-    assert topo >= len(sites) // 3
 
 
-def test_dissociative_pair_cache_key_includes_voronoi_params():
+def test_dissociative_pair_cache_key_includes_site_params():
     slab = make_slab()
     base = AdsorptionConfig()
     alt = AdsorptionConfig(
-        voronoi_probe_radius=(base.voronoi_probe_radius or 1.0) + 0.5,
+        site_probe_radius=base.site_probe_radius + 0.5,
     )
     assert _dissociative_pair_cache_key(
         slab, base, material_type="slab"
@@ -927,3 +925,167 @@ def test_dissociative_uses_clustered_not_raw_near_duplicates():
         )
     )
     assert n_legacy == n_clustered
+
+
+def test_dissociative_rejects_opposite_face_and_ligand_sites():
+    """Opposite-face pairs and ligand sites are excluded; zero-cell NP does not crash."""
+    from metalsurfer.models import PlacementSpec
+    from metalsurfer.placement.dissociative import (
+        _filter_hollow_pore_sites,
+        _place_dissociative_two_sites,
+    )
+    from metalsurfer.placement.site_context import SiteContext
+
+    np_atoms = Atoms(
+        "Pt4", positions=[[0, 0, 0], [2.7, 0, 0], [0, 2.7, 0], [2.7, 2.7, 0]]
+    )
+    s_top = Site(
+        xyz=np.array([1.35, 1.35, 0.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="hollow",
+        kind="wall",
+        slab_indices=(0, 1, 2),
+        material_type="nanoparticle",
+        site_source="test",
+        env_fingerprint=((), (), 0),
+    )
+    s_bot = Site(
+        xyz=np.array([1.35, 1.35, -1.5]),
+        normal=np.array([0.0, 0.0, -1.0]),
+        site_type="hollow",
+        kind="wall",
+        slab_indices=(0, 1, 2),
+        material_type="nanoparticle",
+        site_source="test",
+        env_fingerprint=((), (), 0),
+    )
+    s_lig = Site(
+        xyz=np.array([2.0, 2.0, 1.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="bridge",
+        kind="wall",
+        slab_indices=(0, 4),
+        material_type="nanoparticle",
+        site_source="ligand_bridge",
+        env_fingerprint=((), (), 0),
+    )
+    assert _filter_hollow_pore_sites([s_top, s_lig], n_substrate=4) == [s_top]
+    ctx = SiteContext(
+        sites=[s_top, s_bot],
+        use_sites=True,
+        source="test",
+        clustered_sites=[s_top, s_bot],
+    )
+    assert (
+        _get_dissociative_site_pairs(
+            np_atoms, AdsorptionConfig(), site_context=ctx, material_type="nanoparticle"
+        )
+        == []
+    )
+
+    s_top2 = Site(
+        xyz=np.array([3.35, 1.35, 0.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="hollow",
+        kind="wall",
+        slab_indices=(1, 2, 3),
+        material_type="nanoparticle",
+        site_source="test",
+        env_fingerprint=((), (), 0),
+    )
+    spec = PlacementSpec(
+        conformer_index=2,
+        orientation_type="dissociative",
+        face_flip=False,
+        en_atom_index=None,
+        site_index=0,
+        site_type="hollow",
+        tilt_deg=0.0,
+        azimuth_deg=0.0,
+        azimuth_in_plane_deg=0.0,
+        z_fraction=0.5,
+        placement_index=0,
+    )
+    placed = _place_dissociative_two_sites(
+        make_h2(),
+        [s_top, s_top2],
+        config=AdsorptionConfig(),
+        material_type="nanoparticle",
+        spec=spec,
+        height_override=2.0,
+        slab=np_atoms,
+        slab_for_sites=None,
+    )
+    assert placed is not None
+    _, desc = placed
+    assert desc.site_xy_frac_a is None and desc.site_xy_frac_b is None
+    assert desc.conformer_index == 2
+
+
+def test_dissociative_pose_cache_isolation_and_sparse_np_cap():
+    """pose_cache skips covered slabs and sparse NPs cap max_adjacent_sep."""
+    from metalsurfer.models import PlacementSpec
+    from metalsurfer.placement.dissociative import (
+        _compute_dissociative_site_pairs,
+        _generate_dissociative_placement_from_spec,
+    )
+    from metalsurfer.placement.pose.context import _PoseBatchCache
+
+    slab = make_slab(nx=2, ny=2)
+    cache = _PoseBatchCache()
+    cov_a = slab.copy() + Atoms(
+        "O", positions=[[1.0, 1.0, float(slab.positions[:, 2].max()) + 2.0]]
+    )
+    spec = PlacementSpec(
+        0, "dissociative", False, None, 0, "hollow", 0.0, 0.0, 0.0, 0.5, 0
+    )
+    _generate_dissociative_placement_from_spec(
+        make_h2(),
+        spec,
+        cov_a,
+        AdsorptionConfig(enable_dissociative_placement=True),
+        slab_for_sites=slab,
+        pose_cache=cache,
+        material_type="slab",
+    )
+    # Covered slab must not populate pose_cache.dissociative_pairs.
+    assert cache.dissociative_pairs == {}
+
+    # Sparse NP with opposite-face hollows 12 A apart must not pair across the NP.
+    sparse_np = Atoms(
+        "Au4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 12.0],
+            [2.5, 0.0, 0.0],
+            [2.5, 0.0, 12.0],
+        ],
+        pbc=False,
+    )
+    h1 = Site(
+        np.array([1.25, 0.0, 0.0]),
+        np.array([0.0, 0.0, -1.0]),
+        "hollow",
+        (0, 2),
+        "nanoparticle",
+        "test",
+        ((), (), 0),
+    )
+    h2 = Site(
+        np.array([1.25, 0.0, 12.0]),
+        np.array([0.0, 0.0, 1.0]),
+        "hollow",
+        (1, 3),
+        "nanoparticle",
+        "test",
+        ((), (), 0),
+    )
+    assert (
+        _compute_dissociative_site_pairs(
+            sparse_np,
+            AdsorptionConfig(enable_dissociative_placement=True),
+            material_type="nanoparticle",
+            pre_resolved_sites=[h1, h2],
+        )
+        == []
+    )

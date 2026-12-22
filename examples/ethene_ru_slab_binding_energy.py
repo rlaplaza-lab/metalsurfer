@@ -82,7 +82,7 @@ def main() -> int:
 
     config = AdsorptionConfig(
         num_conformers=3,
-        num_placements=5,
+        num_placements=12,
     )
 
     slab = prepare_substrate(

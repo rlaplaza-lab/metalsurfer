@@ -24,11 +24,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import email.utils
 import json
 import logging
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -162,7 +165,7 @@ def ensure_zenodo_reference_data() -> Path:
         return dest
 
     print(f"Downloading reference data from {ZENODO_RECORD_URL} ...")
-    urllib.request.urlretrieve(ZENODO_RECORD_URL, dest)
+    _download_file(ZENODO_RECORD_URL, dest)
     print(f"Saved to {dest}")
     return dest
 
@@ -231,9 +234,6 @@ def build_config(*, device: str) -> AdsorptionConfig:
     return AdsorptionConfig(
         num_conformers=1,
         device=device,
-        # Clearance-aware height: nearest adsorbate atom sits in this window.
-        placement_z_range=(2.0, 3.5),
-        placement_z_scale_by_covalent_radius=False,
         # Bulky physisorption can sit slightly past the default 4 Å chemisorption gate.
         binding_distance_threshold=5.0,
         slab_relaxation_mode="none",
@@ -256,19 +256,79 @@ def resolve_bo_budget(config: AdsorptionConfig) -> ResolvedBoBudget | None:
     )
 
 
+HTTP_USER_AGENT = "metalsurfer/0.12 (+https://github.com/rlaplaza-lab/metalsurfer)"
+HTTP_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+HTTP_MAX_ATTEMPTS = 6
+HTTP_BACKOFF_BASE_S = 2.0
+HTTP_BACKOFF_CAP_S = 60.0
+NOMAD_DOWNLOAD_PAUSE_S = 0.25
+
+
+def _retry_delay_seconds(exc: urllib.error.HTTPError, attempt: int) -> float:
+    """Return backoff delay honoring ``Retry-After`` when present."""
+    header = exc.headers.get("Retry-After") if exc.headers is not None else None
+    if header:
+        try:
+            return min(max(float(header.strip()), 0.5), HTTP_BACKOFF_CAP_S)
+        except ValueError:
+            try:
+                retry_dt = email.utils.parsedate_to_datetime(header)
+                delta = retry_dt.timestamp() - time.time()
+                return min(max(delta, 0.5), HTTP_BACKOFF_CAP_S)
+            except (TypeError, ValueError):
+                pass
+    return min(HTTP_BACKOFF_BASE_S * (2 ** (attempt - 1)), HTTP_BACKOFF_CAP_S)
+
+
+def _urlopen_bytes(
+    url: str,
+    *,
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 120.0,
+) -> bytes:
+    """Fetch *url* with a polite User-Agent and retry/backoff on 429/5xx."""
+    req_headers = {"User-Agent": HTTP_USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers)
+    for attempt in range(1, HTTP_MAX_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in HTTP_RETRYABLE_STATUSES or attempt == HTTP_MAX_ATTEMPTS:
+                raise
+            delay = _retry_delay_seconds(exc, attempt)
+            print(
+                f"HTTP {exc.code} from {url} (attempt {attempt}/{HTTP_MAX_ATTEMPTS}); "
+                f"retrying in {delay:.1f}s ...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+        except urllib.error.URLError:
+            if attempt == HTTP_MAX_ATTEMPTS:
+                raise
+            delay = min(HTTP_BACKOFF_BASE_S * (2 ** (attempt - 1)), HTTP_BACKOFF_CAP_S)
+            time.sleep(delay)
+    raise RuntimeError(f"Unreachable retry exhaustion for {url}")
+
+
 def _nomad_post_json(url: str, body: dict) -> dict:
-    req = urllib.request.Request(
+    raw = _urlopen_bytes(
         url,
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        return json.loads(resp.read())
+    return json.loads(raw)
 
 
 def _download_file(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    urllib.request.urlretrieve(url, dest)
+    raw = _urlopen_bytes(url)
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(dest)
 
 
 def fetch_nomad_index() -> list[NomadCalculation]:
@@ -278,11 +338,13 @@ def fetch_nomad_index() -> list[NomadCalculation]:
         raw = json.loads(index_path.read_text())
         return [NomadCalculation(**row) for row in raw]
 
-    api = f"{NOMAD_API}/entries/archive/query"
+    # Use the lightweight metadata endpoint (1 request for all 609 entries)
+    # rather than paging 7x through /entries/archive/query.
+    api = f"{NOMAD_API}/entries/query"
     query = {
         "query": {"datasets.doi": NOMAD_DATASET_DOI},
-        "pagination": {"page_size": 100},
-        "required": {"metadata": {"mainfile": "*", "entry_id": "*"}},
+        "pagination": {"page_size": 1000},
+        "required": {"include": ["entry_id", "mainfile"]},
     }
     calculations: list[NomadCalculation] = []
     page_after: str | None = None
@@ -292,7 +354,9 @@ def fetch_nomad_index() -> list[NomadCalculation]:
             body["pagination"] = {**query["pagination"], "page_after_value": page_after}
         payload = _nomad_post_json(api, body)
         for row in payload["data"]:
-            mainfile = row["archive"]["metadata"]["mainfile"]
+            mainfile = row.get("mainfile") or row.get("archive", {}).get(
+                "metadata", {}
+            ).get("mainfile", "")
             match = re.search(r"/(\d{3})_(-?\d+\.\d+)/output$", mainfile)
             if not match:
                 continue
@@ -354,6 +418,7 @@ def ensure_nomad_reference_structures() -> list[ReferenceMinimum]:
             url = _nomad_geometry_url(calc.mainfile)
             print(f"Downloading NOMAD {label} (calc {calc.calc_id}) ...")
             _download_file(url, dest)
+            time.sleep(NOMAD_DOWNLOAD_PAUSE_S)
         references.append(
             ReferenceMinimum(
                 label=label,

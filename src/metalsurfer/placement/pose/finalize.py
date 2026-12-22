@@ -5,6 +5,7 @@ import logging
 import numpy as np
 from ase import Atoms
 
+from ..._utils import cell_has_volume
 from ..._utils import is_finite_number as _is_finite_number
 from ...config import AdsorptionConfig
 from ...models import PlacementDescriptor, PlacementPose
@@ -22,6 +23,7 @@ from .context import (
     _PlacementContext,
     _PoseBatchCache,
     _require_pose_z_abs,
+    canonical_frame_for_conformer,
     pose_cache_cell,
 )
 from .recovery import (
@@ -33,6 +35,17 @@ from .recovery import (
 logger = logging.getLogger(__name__)
 
 
+def _optional_slab_xy_frac(
+    xyz: np.ndarray,
+    cell: np.ndarray,
+) -> tuple[float | None, float | None]:
+    """Return wrapped slab fractional ``(a, b)``, or ``(None, None)`` for degenerate cells."""
+    if not cell_has_volume(cell):
+        return None, None
+    xy_frac = _wrapped_slab_fractional(xyz, cell)[..., :2]
+    return float(xy_frac[0]), float(xy_frac[1])
+
+
 def _descriptor_from_placement(
     pose: PlacementPose,
     *,
@@ -42,8 +55,8 @@ def _descriptor_from_placement(
     slab_indices: tuple[int, ...] | None,
     site_source: str,
     site_reference_frame: str,
-    site_xy_frac_a: float,
-    site_xy_frac_b: float,
+    site_xy_frac_a: float | None,
+    site_xy_frac_b: float | None,
     z_abs: float,
     placement_mode_resolved: str = "no_sites",
     fragment_positions: tuple[tuple[float, float, float], ...] | None = None,
@@ -96,6 +109,7 @@ def _finalize_placement(
     slab_for_sites: Atoms | None = None,
     allow_distance_recovery: bool = False,
     pose_cache: _PoseBatchCache | None = None,
+    slab_scratch: geom._SlabDistanceScratch | None = None,
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
     """Translate the pre-rotated positions, validate, and build a descriptor."""
     pose = ctx.pose
@@ -111,8 +125,9 @@ def _finalize_placement(
     )
 
     # Share slab scratch across first validation and any recovery attempts.
-    exclude_n = _saturation_exclude_count(slab, slab_for_sites)
-    slab_scratch = _build_slab_distance_scratch(slab, exclude_n, ctx.mat_type)
+    if slab_scratch is None:
+        exclude_n = _saturation_exclude_count(slab, slab_for_sites)
+        slab_scratch = _build_slab_distance_scratch(slab, exclude_n, ctx.mat_type)
 
     fail_reason = _validate_posed_adsorbate(
         adsorbate,
@@ -153,7 +168,7 @@ def _finalize_placement(
         slab_indices = ctx.site.slab_indices
     cell = pose_cache_cell(pose_cache, slab)
     placement_xyz = np.array([pose.x_abs, pose.y_abs, z_abs], dtype=float)
-    xy_frac = _wrapped_slab_fractional(placement_xyz, cell)[..., :2]
+    xy_frac_a, xy_frac_b = _optional_slab_xy_frac(placement_xyz, cell)
 
     site_source = ctx.source if ctx.use_sites else "no_sites"
     descriptor = _descriptor_from_placement(
@@ -166,8 +181,8 @@ def _finalize_placement(
         site_reference_frame=(
             "local_site" if ctx.site is not None else "global_top_layer"
         ),
-        site_xy_frac_a=float(xy_frac[0]),
-        site_xy_frac_b=float(xy_frac[1]),
+        site_xy_frac_a=xy_frac_a,
+        site_xy_frac_b=xy_frac_b,
         z_abs=z_abs,
         placement_mode_resolved="sites" if ctx.use_sites else "no_sites",
     )
@@ -223,18 +238,9 @@ def generate_placement_from_pose(
         return None
 
     adsorbate = conformers[pose.conformer_index].copy()
-    symbols = adsorbate.get_chemical_symbols()
-    cached_frame = (
-        pose_cache.frames.get(int(pose.conformer_index))
-        if pose_cache is not None
-        else None
+    canonical_pos, _shape = canonical_frame_for_conformer(
+        adsorbate, int(pose.conformer_index), pose_cache
     )
-    if cached_frame is not None:
-        canonical_pos, _shape = cached_frame
-    else:
-        canonical_pos = geom.compute_canonical_molecular_frame(
-            adsorbate.get_positions(), symbols=symbols
-        )
 
     ctx = _context_from_pose(
         pose,

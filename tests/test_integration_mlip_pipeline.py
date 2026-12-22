@@ -126,8 +126,7 @@ def _run_mlip_pipeline(case_id: str) -> tuple[list[ScreeningResult], int]:
             # MOF pores: UMA often leaves residual forces ~0.06–0.1 eV/Å after
             # the default stage budget; allow that window for this e2e gate.
             max_force_convergence=0.15,
-            stage1_steps=75,
-            stage2_steps=250,
+            relaxation_steps=325,
             **GPU_AUTOBATCH,
         )
         assert config.skip_topology_check is False
@@ -150,11 +149,9 @@ def _run_mlip_pipeline(case_id: str) -> tuple[list[ScreeningResult], int]:
         raise ValueError(f"unknown case_id: {case_id}")
 
     if case_id != "co2_mof":
-        assert config.stage1_steps == 50
-        assert config.stage2_steps == 150
+        assert config.relaxation_steps == 200
     else:
-        assert config.stage1_steps >= 50
-        assert config.stage2_steps >= 150
+        assert config.relaxation_steps >= 200
 
     calculator, ts_model = load_uma(config.model_name, config.device, config.task_name)
     ref = calculate_reference_energies(
@@ -340,29 +337,30 @@ def _co_bond_lengths(atoms, slab_size: int) -> tuple[float, float]:
 
 
 def _assert_co2_mof(results: list[ScreeningResult], num_placements: int) -> None:
-    min_ok = max(4, int(math.ceil(0.8 * num_placements)))
-    assert len(results) >= min_ok, (
-        f"Expected >= {min_ok}/{num_placements} valid placements, got {len(results)}"
+    # Every start must survive relaxation and dedup as its own structure.
+    assert len(results) == num_placements, (
+        f"Expected {num_placements}/{num_placements} unique placements, "
+        f"got {len(results)}"
     )
 
     e_ads = np.array([r.energy_adsorption for r in results])
-    # QC (uma-s-1p2 + oc25): physisorbed CO2. These five starts relax to a
-    # best of about −0.24 eV near 3.0 Å (distances ~2.5–3.3 Å). An earlier
-    # calibration of the same poses quoted −0.301 eV; the current stack
-    # stops near −0.24 eV. The floor rejects collapse.
+    # QC (uma-s-1p2 + oc25): physisorbed CO2. The five starts relax to distinct
+    # pore/wall minima in about [-0.30, -0.27] eV near 2.5-3.3 A (reference
+    # minimum ~-0.301 eV). Uniqueness is enforced above and by distinct sites
+    # below, so the spread floor only guards against numerical collapse.
     assert np.all(e_ads < 0.05), (
         f"E_ads should stay in a physisorption window (< 0.05 eV), got {e_ads}"
     )
     assert np.all(e_ads >= -0.35), (
         f"E_ads should be >= -0.35 eV for CO2 in MOF, got min {e_ads.min():.3f}"
     )
-    assert float(e_ads.min()) < -0.22, (
-        f"Best E_ads regression lock (< -0.22 eV) failed for CO2 in MOF, got {e_ads}"
+    assert float(e_ads.min()) < -0.27, (
+        f"Best E_ads regression lock (< -0.27 eV) failed for CO2 in MOF, got {e_ads}"
     )
 
     spread = float(e_ads.max() - e_ads.min())
-    assert spread >= 0.02, (
-        f"Expected distribution of E_ads (spread >= 0.02 eV), got spread {spread:.4f}"
+    assert spread >= 0.01, (
+        f"Expected distribution of E_ads (spread >= 0.01 eV), got spread {spread:.4f}"
     )
 
     site_ids = set()
@@ -374,8 +372,8 @@ def _assert_co2_mof(results: list[ScreeningResult], num_placements: int) -> None
         )
         assert r.placement_descriptor is not None
         assert r.placement_descriptor.surface_ref_z_abs is not None
-        if r.placement_descriptor.site_index is not None:
-            site_ids.add(int(r.placement_descriptor.site_index))
+        assert r.placement_descriptor.site_index is not None
+        site_ids.add(int(r.placement_descriptor.site_index))
         co1, co2 = _co_bond_lengths(r.atoms, slab_size)
         assert 1.08 <= co1 <= 1.30, (
             f"C–O bond length should be ~1.16 Å (1.08–1.30), got {co1:.3f}"
@@ -399,10 +397,9 @@ def _assert_co2_mof(results: list[ScreeningResult], num_placements: int) -> None
         assert 172.0 <= angle <= 180.0, (
             f"O–C–O angle should be ~180° (172–180), got {angle:.1f}"
         )
-    assert len(results) >= 2, (
-        f"Expected multi-site coverage, got {len(results)} results"
+    assert len(site_ids) == len(results), (
+        f"Expected one distinct site per structure, got {sorted(site_ids)}"
     )
-    assert len(site_ids) >= 2, f"Expected multi-site coverage, got {site_ids}"
 
 
 @pytest.mark.parametrize("case_id", _MLIP_CASE_IDS)

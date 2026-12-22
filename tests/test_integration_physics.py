@@ -91,7 +91,6 @@ class TestPlacementPhysicsGates:
             seed=42,
             num_conformers=1,
             num_placements=4,
-            placement_z_range=(2.0, 3.0),
             placement_distance_recovery=False,
         )
         ctx = _get_unique_sites_for_specs(slab, config, material_type="slab")
@@ -339,7 +338,6 @@ class TestProcessMoleculePhysicsSurvival:
             _ts_model,
             config=None,
             base_slab_for_frozen=None,
-            saturation_reuse=False,
         ):
             slab_size = len(slab.atoms)
             out: list[Atoms | None] = []
@@ -372,10 +370,6 @@ class TestProcessMoleculePhysicsSurvival:
         monkeypatch.setattr(
             "metalsurfer.workflow.shared.optimize_adsorbate_slab_batched",
             _fake_optimize,
-        )
-        monkeypatch.setattr(
-            "metalsurfer.workflow.shared.clear_autobatcher_cache",
-            lambda *a, **k: None,
         )
         monkeypatch.setattr(
             "metalsurfer.workflow.shared.create_conformers_from_smiles",

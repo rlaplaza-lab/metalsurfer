@@ -193,9 +193,12 @@ def test_porous_freeze_empty_pore_uses_mic_neighbor(monkeypatch):
 
 def test_relaxable_surface_porous_pore_boundary():
     porous = make_porous_framework()
+    # At pore_threshold=3.2 A, only the main zeolite channel pores qualify, so
+    # channel-wall atoms stay free while interior framework atoms remain frozen.
     free = identify_relaxable_surface_indices(
         porous,
         tolerance=0.5,
+        pore_threshold=3.2,
         material_type="porous",
     )
     assert free
@@ -204,6 +207,7 @@ def test_relaxable_surface_porous_pore_boundary():
         porous,
         relax_top_layer=True,
         top_layer_tolerance=0.5,
+        pore_threshold=3.2,
         material_type="porous",
     )
     assert len(frozen) + len(free) == len(porous)
@@ -211,9 +215,73 @@ def test_relaxable_surface_porous_pore_boundary():
         porous,
         relax_top_layer=True,
         top_layer_tolerance=0.5,
+        pore_threshold=3.2,
         material_type="porous",
     )
     assert frozen_indices_from_constraints(constrained) == frozen
+
+    # A stricter centre-to-centre pore_threshold frees no more atoms than 3.2 Å.
+    strict_free = identify_relaxable_surface_indices(
+        porous,
+        tolerance=0.5,
+        pore_threshold=3.8,
+        material_type="porous",
+    )
+    assert strict_free
+    assert len(strict_free) <= len(free)
+
+
+def test_porous_freeze_selects_all_equidistant_pore_wall_atoms(monkeypatch):
+    """Symmetric pore cavity must free all equidistant wall atoms, not just k=1."""
+    from metalsurfer.placement.site_types import Site
+    from metalsurfer.surface_prep import freeze as freeze_mod
+
+    a = 3.0
+    coords = []
+    for ix in range(3):
+        for iy in range(3):
+            for iz in range(3):
+                if (ix, iy, iz) == (1, 1, 1):
+                    continue  # central pore cavity at (3.0, 3.0, 3.0)
+                coords.append([ix * a, iy * a, iz * a])
+    framework = Atoms(
+        "C" * len(coords),
+        positions=coords,
+        cell=np.diag([3 * a, 3 * a, 3 * a]),
+        pbc=[True, True, True],
+    )
+    pore = Site(
+        xyz=np.array([a, a, a]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="pore",
+        slab_indices=(),
+        material_type="porous",
+        site_source="test",
+        env_fingerprint=((), (), 0),
+    )
+    monkeypatch.setattr(freeze_mod, "get_unified_sites", lambda *_a, **_k: [pore])
+    free = identify_relaxable_surface_indices(
+        framework, material_type="porous", tolerance=0.2
+    )
+    # Exactly the 6 face-sharing neighbors at distance a=3.0 (not 12 edge at 4.24 A).
+    assert len(free) == 6
+
+
+def test_max_frozen_substrate_displacement_ignores_negative_indices():
+    slab = make_slab(nx=2, ny=2, n_layers=2, spacing=2.0)
+    combined = slab.copy()
+    combined += Atoms("H", positions=[[0.0, 0.0, 8.0]])
+    moved = combined.copy()
+    pos = moved.get_positions()
+    pos[-1, 0] += 3.0  # move only the adsorbate atom at index -1
+    moved.set_positions(pos, apply_constraint=False)
+    disp = max_frozen_substrate_displacement(
+        moved,
+        slab,
+        slab_size=len(slab),
+        frozen_indices=[-1, 0, 1],
+    )
+    assert disp == pytest.approx(0.0)
 
 
 def test_check_frozen_substrate_displacement_detects_drift():

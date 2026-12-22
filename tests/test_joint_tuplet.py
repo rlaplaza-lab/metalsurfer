@@ -578,6 +578,32 @@ def test_homogeneous_missing_molecule_energy_raises_before_multi(monkeypatch):
         "metalsurfer.workflow.joint_tuplet.screen_joint_tuplet_multi",
         _fake_multi,
     )
+    out = screen_joint_tuplet_homogeneous(
+        smiles="O",
+        molecule_name="water",
+        current_slab=Substrate(slab, material_type="slab"),
+        calculator=None,
+        ref_step=ref,
+        ts_model=None,
+        config=config,
+        base_slab=slab,
+        E_slab=0.0,
+        symmetry_broken=False,
+        conformers=[make_water()],
+        conformer_energies=None,
+        site_context=None,
+    )
+    assert out.valid_configs == []
+    assert out.flat_results == []
+    assert out.failure_summary is not None
+    assert out.failure_summary.stage == "reference"
+    assert called["multi"] is False
+
+    hard_cfg = AdsorptionConfig(
+        num_placements=2,
+        saturation_molecules_per_step=2,
+        fail_on_missing_reference=True,
+    )
     with pytest.raises(ValueError, match="missing reference energy"):
         screen_joint_tuplet_homogeneous(
             smiles="O",
@@ -586,7 +612,7 @@ def test_homogeneous_missing_molecule_energy_raises_before_multi(monkeypatch):
             calculator=None,
             ref_step=ref,
             ts_model=None,
-            config=config,
+            config=hard_cfg,
             base_slab=slab,
             E_slab=0.0,
             symmetry_broken=False,
@@ -594,7 +620,6 @@ def test_homogeneous_missing_molecule_energy_raises_before_multi(monkeypatch):
             conformer_energies=None,
             site_context=None,
         )
-    assert called["multi"] is False
 
 
 def test_bo_assemble_releases_incomplete_companions(monkeypatch):
@@ -770,7 +795,7 @@ def test_process_joint_tuplet_bayesian_uses_ctx_conformer_energies(monkeypatch):
         lambda request: (ctx, None, getattr(request, "smiles", "O")),
     )
     monkeypatch.setattr(
-        "metalsurfer.workflow.shared.estimate_placement_spec_capacity",
+        "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
         lambda *_a, **_k: 4,
     )
 
@@ -846,3 +871,580 @@ def test_commit_best_joint_config_missing_activity_names_the_molecule():
             temperature=298.15,
             pressure=1.0,
         )
+
+
+def test_joint_bo_uses_site_ref_sets_omega_label_and_records_failure_penalties(
+    monkeypatch,
+):
+    """Joint BO passes len(site_ref), sets omega_per_mol, and logs/penalizes failures."""
+    import pandas as pd
+
+    from metalsurfer.reporting import BOValidationFailure
+    from metalsurfer.workflow.composite import CompositeBatchResult
+
+    bare = make_slab(nx=6)
+    covered = place_molecule_on_slab(bare, make_water(), x_shift=1.5, y_shift=1.5)
+    config = AdsorptionConfig(
+        num_placements=2,
+        saturation_molecules_per_step=2,
+        bo=BOConfig(
+            initial_random=1,
+            batch_size=1,
+            total_batches=1,
+            include_failure_negatives=True,
+        ),
+    )
+    ctx = MoleculeScreeningContext(
+        slab=Substrate(covered, material_type="slab"),
+        slab_for_sites=bare,
+        effective_base_slab_for_frozen=covered,
+        conformers=[make_water()],
+        site_context=MagicMock(sites=[]),
+        config=config,
+        E_slab=-100.0,
+        E_mol=-14.0,
+        t_conformers=0.0,
+        conformer_energies=[0.0],
+    )
+    d0 = make_placement_descriptor(placement_id=0, site_index=0)
+    d1 = make_placement_descriptor(placement_id=1, site_index=1)
+    w0 = place_molecule_on_slab(covered, make_water(), x_shift=4.0)[len(covered) :]
+    w1 = place_molecule_on_slab(covered, make_water(), x_shift=8.0)[len(covered) :]
+    specs = [
+        MagicMock(placement_index=0, site_index=0),
+        MagicMock(placement_index=1, site_index=1),
+    ]
+    cache = {0: (w0, d0), 1: (w1, d1)}
+    pool = MagicMock(
+        all_specs=specs,
+        candidate_features=pd.DataFrame([{"x": 4.0}, {"x": 8.0}]),
+        valid_spec_indices=[0, 1],
+        scaled_candidate_features=np.array([[0.0], [1.0]]),
+        materialization_cache=cache,
+        sigma_scale=np.ones(2),
+    )
+    captured_n_sub: list[int] = []
+    real_assemble = joint_tuplet_mod._assemble_bo_joint_groups_from_specs
+
+    def _spy_assemble(*args, **kwargs):
+        captured_n_sub.append(kwargs["n_substrate"])
+        return real_assemble(*args, **kwargs)
+
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "_prepare_molecule_screening",
+        lambda req: (ctx, None, getattr(req, "smiles", "O")),
+    )
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "_prepare_bo_pool_stage",
+        lambda **_k: MagicMock(
+            pool=pool,
+            max_enumerated_specs=2,
+            n_candidate_specs=2,
+            grid_info=None,
+            failure=None,
+        ),
+    )
+    # Must read materialization_cache directly without invoking materialize_specs.
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "materialize_specs",
+        lambda **_k: (_ for _ in ()).throw(AssertionError("cache miss")),
+    )
+    monkeypatch.setattr(
+        joint_tuplet_mod, "_assemble_bo_joint_groups_from_specs", _spy_assemble
+    )
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "evaluate_composite_batch",
+        lambda groups, **_k: CompositeBatchResult(
+            valid=[],
+            failures=["desorbed: unit 0 (water) (6.00 A)"],
+            failed_groups=[(list(groups[0]), "desorbed: unit 0 (water) (6.00 A)")],
+        ),
+    )
+
+    out = process_joint_tuplet_bayesian(
+        "O",
+        "water",
+        Substrate(covered, material_type="slab"),
+        calculator=None,
+        reference_energies=ReferenceEnergies(
+            slab_energy=-100.0, molecule_energies={"water": -14.0}
+        ),
+        config=config,
+        base_slab_for_frozen=covered,
+        base_slab_for_sites=bare,
+    )
+    assert captured_n_sub == [len(bare)]
+    assert isinstance(out.failure_summary, BOValidationFailure)
+    assert out.bo_memory is not None
+    assert out.bo_memory.label_kind == "omega_per_mol"
+    assert len(out.bo_memory.observed_y) == 2
+    assert out.bo_memory.observed_is_penalty == [True, True]
+
+
+def test_relax_groups_populates_placement_and_validation_failures(monkeypatch):
+    """Empty groups yield PlacementFailure; all-failed relaxation yields ValidationFailure."""
+    from metalsurfer.reporting import ValidationFailure
+    from metalsurfer.workflow.composite import CompositeBatchResult
+    from metalsurfer.workflow.joint_tuplet import _relax_groups
+
+    slab = make_slab()
+    config = AdsorptionConfig(num_placements=3, saturation_molecules_per_step=2)
+
+    empty_out = _relax_groups(
+        [],
+        slab_atoms=slab,
+        base_slab=slab,
+        ts_model=None,
+        config=config,
+        material_type="slab",
+        E_slab=-100.0,
+        topology_check=None,
+        log_prefix="",
+    )
+    assert isinstance(empty_out.failure_summary, PlacementFailure)
+
+    row = make_screening_result(
+        molecule="water",
+        placement_id=0,
+        energy_adsorption=-1.0,
+        atoms=place_molecule_on_slab(slab, make_water()),
+        slab_size=len(slab),
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=0),
+    )
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "evaluate_composite_batch",
+        lambda *_a, **_k: CompositeBatchResult(
+            valid=[],
+            failures=["desorbed: unit 0 (water) (6.00 A)"],
+            failed_groups=[([row], "desorbed: unit 0 (water) (6.00 A)")],
+        ),
+    )
+    fail_out = _relax_groups(
+        [[row]],
+        slab_atoms=slab,
+        base_slab=slab,
+        ts_model=None,
+        config=config,
+        material_type="slab",
+        E_slab=-100.0,
+        topology_check=None,
+        log_prefix="",
+    )
+    assert isinstance(fail_out.failure_summary, ValidationFailure)
+    assert fail_out.failure_summary.validation_failures == {
+        "desorbed: unit 0 (water) (6.00 A)": 1
+    }
+
+
+def test_commit_best_joint_config_tiebreaks_deterministically():
+    slab = make_slab()
+    r1 = make_screening_result(
+        molecule="B",
+        placement_id=5,
+        energy_adsorption=-1.0,
+        atoms=slab,
+        slab_size=len(slab),
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=5),
+    )
+    r2 = make_screening_result(
+        molecule="A",
+        placement_id=2,
+        energy_adsorption=-1.0,
+        atoms=slab,
+        slab_size=len(slab),
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=2),
+    )
+    _best, committed, _ranked = commit_best_joint_config(
+        [[r1], [r2]],
+        activity_by_molecule={"A": 1.0, "B": 1.0},
+        temperature=298.15,
+        pressure=1.0,
+    )
+    assert committed == [r2]
+
+
+def test_bo_assemble_protects_pending_anchors_from_earlier_steal(monkeypatch):
+    """Earlier anchors prefer non-anchor companions over stealing pending anchors."""
+    slab = make_slab(nx=8)
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    config = AdsorptionConfig(
+        placement_clash_descent=False,
+        saturation_molecules_per_step=2,
+    )
+    y_shift = float(cell[1, 1]) / 2.0
+    stubs = {
+        i: make_screening_result(
+            molecule="h2",
+            placement_id=i,
+            energy_adsorption=0.0,
+            atoms=place_molecule_on_slab(
+                slab, make_h2(), x_shift=2.0 + i * 3.0, y_shift=y_shift
+            ),
+            slab_size=len(slab),
+            distance=2.5,
+            placement_descriptor=make_placement_descriptor(placement_id=i),
+        )
+        for i in range(4)
+    }
+
+    def _fake_materialize(*, specs, **_k):
+        pid = int(specs[0].placement_index)
+        stub = stubs[pid]
+        return MagicMock(
+            combined=[stub.atoms],
+            placement_ids=[pid],
+            descriptors=[stub.placement_descriptor],
+        )
+
+    monkeypatch.setattr(
+        "metalsurfer.workflow.joint_tuplet.materialize_specs",
+        _fake_materialize,
+    )
+    specs = [MagicMock(placement_index=i) for i in range(4)]
+    groups, _sets = _assemble_bo_joint_groups_from_specs(
+        [0, 1],
+        all_specs=specs,
+        valid_spec_indices=[0, 1, 2, 3],
+        materialization_cache={},
+        conformers=[make_water()],
+        slab=Substrate(slab, material_type="slab"),
+        calculator=None,
+        config=config,
+        smiles="O",
+        molecule_name="h2",
+        site_context=None,
+        slab_for_sites=slab,
+        E_slab=0.0,
+        E_mol=-1.0,
+        n_per_config=2,
+        n_substrate=len(slab),
+    )
+    assert len(groups) == 2
+    assert [g[0].placement_id for g in groups] == [0, 1]
+
+
+def test_joint_bo_failure_penalty_uses_omega_ranking_shift_and_sets_mol_smiles(
+    monkeypatch,
+):
+    """Joint BO failure penalties shift by -k_B T ln(a * p / p°) like valid Ω/n labels."""
+    import pandas as pd
+
+    from metalsurfer.workflow.composite import CompositeBatchResult
+    from metalsurfer.workflow.shared import adsorption_ranking_energy
+
+    bare = make_slab(nx=6)
+    config = AdsorptionConfig(
+        num_placements=2,
+        saturation_molecules_per_step=2,
+        saturation_temperature=500.0,
+        saturation_pressure=1e-3,
+        bo=BOConfig(
+            initial_random=1,
+            batch_size=1,
+            total_batches=1,
+            include_failure_negatives=True,
+        ),
+    )
+    ctx = MoleculeScreeningContext(
+        slab=Substrate(bare, material_type="slab"),
+        slab_for_sites=bare,
+        effective_base_slab_for_frozen=bare,
+        conformers=[make_water()],
+        site_context=MagicMock(sites=[]),
+        config=config,
+        E_slab=-100.0,
+        E_mol=-14.0,
+        t_conformers=0.0,
+        conformer_energies=[0.0],
+    )
+    d0 = make_placement_descriptor(placement_id=0, site_index=0)
+    d1 = make_placement_descriptor(placement_id=1, site_index=1)
+    w0 = place_molecule_on_slab(bare, make_water(), x_shift=3.0)[len(bare) :]
+    w1 = place_molecule_on_slab(bare, make_water(), x_shift=7.0)[len(bare) :]
+    specs = [
+        MagicMock(placement_index=0, site_index=0),
+        MagicMock(placement_index=1, site_index=1),
+    ]
+    pool = MagicMock(
+        all_specs=specs,
+        candidate_features=pd.DataFrame([{"x": 3.0}, {"x": 7.0}]),
+        valid_spec_indices=[0, 1],
+        scaled_candidate_features=np.array([[0.0], [1.0]]),
+        materialization_cache={0: (w0, d0), 1: (w1, d1)},
+        sigma_scale=np.ones(2),
+    )
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "_prepare_molecule_screening",
+        lambda req: (ctx, None, getattr(req, "smiles", "O")),
+    )
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "_prepare_bo_pool_stage",
+        lambda **_k: MagicMock(
+            pool=pool,
+            max_enumerated_specs=2,
+            n_candidate_specs=2,
+            grid_info=None,
+            failure=None,
+        ),
+    )
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "evaluate_composite_batch",
+        lambda groups, **_k: CompositeBatchResult(
+            valid=[],
+            failures=["desorbed: unit 0 (water) (6.00 A)"],
+            failed_groups=[(list(groups[0]), "desorbed: unit 0 (water) (6.00 A)")],
+        ),
+    )
+    out = process_joint_tuplet_bayesian(
+        "O",
+        "water",
+        Substrate(bare, material_type="slab"),
+        calculator=None,
+        reference_energies=ReferenceEnergies(
+            slab_energy=-100.0, molecule_energies={"water": -14.0}
+        ),
+        config=config,
+        activity_by_molecule={"water": 0.1},
+    )
+    expected_pen = adsorption_ranking_energy(
+        float(config.bo.failure_penalty_overrides["validation"]),
+        0.1,
+        500.0,
+        1e-3,
+    )
+    assert out.bo_memory is not None
+    assert out.bo_memory.molecule == "water"
+    assert out.bo_memory.smiles == "O"
+    assert out.bo_memory.observed_y == [
+        pytest.approx(expected_pen),
+        pytest.approx(expected_pen),
+    ]
+
+
+def test_screen_joint_tuplet_multi_redistributes_unspent_budget_on_empty_pool(
+    monkeypatch,
+):
+    """When one species has an empty pose pool, its unspent budget moves to viable packs."""
+    from metalsurfer.workflow.joint_tuplet import screen_joint_tuplet_multi
+
+    slab = make_slab(nx=8)
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    y_shift = float(cell[1, 1]) / 2.0
+    poses_a = [
+        make_screening_result(
+            molecule="A",
+            placement_id=i,
+            energy_adsorption=-1.0,
+            atoms=place_molecule_on_slab(
+                slab, make_h2(), x_shift=1.5 + i * 2.5, y_shift=y_shift
+            ),
+            slab_size=len(slab),
+            distance=2.5,
+            placement_descriptor=make_placement_descriptor(placement_id=i),
+        )
+        for i in range(12)
+    ]
+    seen_groups: list[list] = []
+
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "site_context_for_sampling",
+        lambda *_a, **_k: MagicMock(sites=[]),
+    )
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "_materialize_pose_pool",
+        lambda *, molecule_name, **_k: list(poses_a) if molecule_name == "A" else [],
+    )
+
+    captured_slots: list[dict[str, int] | None] = []
+    captured_per_mol: list[dict] = []
+
+    def _fake_relax(groups, **kwargs):
+        seen_groups.extend(groups)
+        captured_slots.append(kwargs.get("slots_by_molecule"))
+        captured_per_mol.append(dict(kwargs.get("per_molecule_failures") or {}))
+        return JointTupletScreenOutcome(
+            valid_configs=list(groups),
+            flat_results=[],
+            slots_by_molecule=kwargs.get("slots_by_molecule"),
+            per_molecule_failures=dict(kwargs.get("per_molecule_failures") or {}),
+        )
+
+    monkeypatch.setattr(joint_tuplet_mod, "_relax_groups", _fake_relax)
+
+    config = AdsorptionConfig(
+        num_placements=6,
+        saturation_molecules_per_step=2,
+        placement_clash_descent=False,
+    )
+    out = screen_joint_tuplet_multi(
+        active_molecules=["A", "B"],
+        active_smiles={"A": "[H][H]", "B": "O"},
+        conformer_cache={"A": ([make_h2()], [0.0]), "B": ([make_water()], [0.0])},
+        current_slab=Substrate(slab, material_type="slab"),
+        calculator=None,
+        ref_step=ReferenceEnergies(
+            slab_energy=0.0, molecule_energies={"A": -1.0, "B": -1.0}
+        ),
+        ts_model=None,
+        config=config,
+        base_slab=slab,
+        E_slab=0.0,
+        site_context=None,
+    )
+    # Without redistribution A2 only gets 2 configs; with redistribution all 6 go to A2.
+    assert len(seen_groups) == 6
+    assert all(all(r.molecule == "A" for r in g) for g in seen_groups)
+    # slots_by_molecule reflects post-redistribution budgets (12 for A, 0 for B).
+    assert captured_slots == [{"A": 12, "B": 0}]
+    assert "B" in captured_per_mol[0] and "A" not in captured_per_mol[0]
+    assert out.slots_by_molecule == {"A": 12, "B": 0}
+
+
+def test_bo_joint_packing_state_persists_count_phase_across_batch_size_one(monkeypatch):
+    """Joint BO with batch_size=1 advances count_phase across batches instead of resetting."""
+    from metalsurfer.workflow.joint_tuplet import _JointBOPackingState
+
+    slab = make_slab(nx=8)
+    config = AdsorptionConfig(saturation_molecules_per_step=2)
+    stubs = {
+        i: make_screening_result(
+            molecule="h2",
+            placement_id=i,
+            energy_adsorption=0.0,
+            atoms=place_molecule_on_slab(
+                slab, make_h2(), x_shift=1.5 + 3.0 * i, y_shift=2.0
+            ),
+            slab_size=len(slab),
+            distance=2.5,
+            placement_descriptor=make_placement_descriptor(
+                placement_id=i, site_index=i
+            ),
+        )
+        for i in range(4)
+    }
+    monkeypatch.setattr(
+        "metalsurfer.workflow.composite.pack_exact_tuplet",
+        lambda winners, *_a, **_k: list(winners),
+    )
+    specs = [MagicMock(placement_index=i, site_index=i) for i in range(4)]
+    p_state = _JointBOPackingState()
+    g1, s1 = _assemble_bo_joint_groups_from_specs(
+        [0],
+        all_specs=specs,
+        valid_spec_indices=list(range(4)),
+        materialization_cache={},
+        conformers=[make_h2()],
+        slab=Substrate(slab, material_type="slab"),
+        calculator=None,
+        config=config,
+        smiles="[H][H]",
+        molecule_name="h2",
+        site_context=None,
+        slab_for_sites=slab,
+        E_slab=0.0,
+        E_mol=-1.0,
+        n_per_config=2,
+        n_substrate=len(slab),
+        stubs=dict(stubs),
+        packing_state=p_state,
+    )
+    assert len(g1) == 1
+    assert p_state.count_phase >= 1
+    phase_after_1 = p_state.count_phase
+    g2, _ = _assemble_bo_joint_groups_from_specs(
+        [2],
+        all_specs=specs,
+        valid_spec_indices=list(range(4)),
+        materialization_cache={},
+        conformers=[make_h2()],
+        slab=Substrate(slab, material_type="slab"),
+        calculator=None,
+        config=config,
+        smiles="[H][H]",
+        molecule_name="h2",
+        site_context=None,
+        slab_for_sites=slab,
+        E_slab=0.0,
+        E_mol=-1.0,
+        n_per_config=2,
+        n_substrate=len(slab),
+        blocked=s1[0],
+        stubs=dict(stubs),
+        packing_state=p_state,
+    )
+    assert len(g2) == 1
+    assert p_state.count_phase > phase_after_1
+
+
+def test_resolve_joint_tuplet_step_preserves_failure_for_failed_species(monkeypatch):
+    """Multi-mol joint step clears failures only for species present in valid_configs."""
+    from types import SimpleNamespace
+
+    from metalsurfer.reporting import PlacementFailure
+    from metalsurfer.workflow import saturation as sat_mod
+
+    slab = make_slab(nx=2, ny=2)
+    row_a = make_screening_result(
+        molecule="A",
+        placement_id=0,
+        energy_adsorption=-1.0,
+        atoms=slab.copy(),
+        slab_size=len(slab),
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=0),
+    )
+    fail_b = PlacementFailure(n_placements_attempted=4, n_initial_placements=0)
+    monkeypatch.setattr(
+        sat_mod,
+        "screen_joint_tuplet_multi",
+        lambda **_k: JointTupletScreenOutcome(
+            valid_configs=[[row_a, row_a]],
+            flat_results=[row_a, row_a],
+            failure_summary=None,
+            per_molecule_failures={"B": fail_b},
+        ),
+    )
+    failures_out = {
+        "A": PlacementFailure(n_placements_attempted=1, n_initial_placements=0)
+    }
+    ctx = SimpleNamespace(
+        initial_slab=slab,
+        calculator=None,
+        ts_model=None,
+        freeze_ref=slab,
+        site_base=slab,
+        surface_type="slab",
+        failure_summary_out=failures_out,
+        activity_by_molecule={"A": 1.0, "B": 1.0},
+        bo_enabled=False,
+    )
+    preamble = SimpleNamespace(ref_step=None, E_slab=0.0, symmetry_broken=False)
+    res = sat_mod._resolve_joint_tuplet_step(
+        ctx,  # type: ignore[arg-type]
+        step=1,
+        slab=Substrate(slab, material_type="slab"),
+        preamble=preamble,  # type: ignore[arg-type]
+        config=AdsorptionConfig(saturation_molecules_per_step=2),
+        step_site_context=MagicMock(),
+        active_molecules=["A", "B"],
+        active_smiles={"A": "[H][H]", "B": "O"},
+        conformer_cache={"A": ([make_h2()], [0.0]), "B": ([make_water()], [0.0])},
+        reference_unit_smiles=[],
+        multi=True,
+    )
+    assert res is not None
+    assert "A" not in failures_out
+    assert failures_out.get("B") == fail_b

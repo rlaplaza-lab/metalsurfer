@@ -10,6 +10,7 @@ from typing import Literal
 import numpy as np
 from ase import Atoms
 
+from .._numeric_defaults import CELL_C_PERP_TOL_ANG, MIN_CALCULATOR_CELL_C_ANG
 from ..exceptions import GeometryValidationError
 from .site_types import Site
 
@@ -110,6 +111,35 @@ def calculator_pbc_for_atoms(atoms: Atoms) -> list[bool]:
     return [False, False, False]
 
 
+def prepare_atoms_for_calculator(
+    atoms: Atoms,
+    *,
+    context: str,
+    error_cls: type[Exception] = GeometryValidationError,
+    copy: bool = True,
+) -> Atoms:
+    """Promote *atoms* to calculator-legal PBC and verify perpendicular c-spacing."""
+    work = atoms.copy() if copy else atoms
+    work.set_pbc(calculator_pbc_for_atoms(work))
+    if bool(np.all(work.get_pbc())):
+        cell = np.asarray(work.get_cell(), dtype=float)
+        ab_cross = np.cross(cell[0], cell[1])
+        ab_area = float(np.linalg.norm(ab_cross))
+        c_perp = (
+            abs(float(np.dot(cell[2], ab_cross))) / ab_area
+            if ab_area > 1e-12
+            else float(np.linalg.norm(cell[2]))
+        )
+        if c_perp + CELL_C_PERP_TOL_ANG < MIN_CALCULATOR_CELL_C_ANG:
+            raise error_cls(
+                f"{context}: periodic perpendicular c-spacing too small "
+                f"({c_perp:.3f} A). Increase vacuum to at least "
+                f"{MIN_CALCULATOR_CELL_C_ANG:.1f} A to avoid self-interaction "
+                "between periodic images."
+            )
+    return work
+
+
 def material_type_for_placement(
     site: Site | None,
     *,
@@ -127,4 +157,4 @@ def material_type_for_placement(
     """
     if site is None:
         return validate_material_type(when_no_site)
-    return str(site.material_type)
+    return validate_material_type(str(site.material_type))

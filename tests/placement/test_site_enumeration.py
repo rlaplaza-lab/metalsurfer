@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc100, fcc111, hcp0001
-from scipy.spatial import KDTree
 
 from metalsurfer.placement import (
     check_initial_placement_distance,
@@ -60,13 +59,12 @@ def test_get_unified_sites_slab_nanoparticle_porous_have_expected_metadata():
     ):
         for site in sites:
             assert site.material_type == mat
-            # Updated to accept both old "voronoi" and new topology-based sources
             assert site.site_source in (
-                "voronoi",
+                "rolling_probe",
+                "voronoi_void",
                 "topology_atop",
                 "topology_bridge",
                 "topology_hollow",
-                "atop_injected",
             )
             assert site.nn_distance is not None
             assert np.asarray(site.xyz).shape == (3,)
@@ -83,7 +81,7 @@ def test_slab_catalog_xyz_is_support_plane_anchor():
     apply_material_pbc(slab, "slab")
     cell = np.asarray(slab.get_cell(), dtype=float)
     pbc = np.asarray(slab.get_pbc(), dtype=bool)
-    for plugin in ("topology", "voronoi", "adaptive_grid", "rolling_probe"):
+    for plugin in ("auto", "rolling_probe", "topology"):
         sites = get_unified_sites(
             slab, material_type="slab", site_generator=plugin, n_jobs=1
         )
@@ -111,68 +109,6 @@ def test_porous_pore_xyz_stays_in_free_volume():
     assert pores
     for s in pores:
         assert s.nn_distance is not None and float(s.nn_distance) > 1.0
-
-
-def test_site_enumeration_exports_wrap_cartesian_for_atop_injection():
-    """Atop injection under PBC uses _wrap_cartesian from site_coords."""
-    from metalsurfer.placement.site_coords import _wrap_cartesian as wrap_ref
-    from metalsurfer.placement.site_plugins import helpers as helpers_mod
-
-    assert helpers_mod._wrap_cartesian is wrap_ref
-    slab = make_slab()
-    cell = np.asarray(slab.get_cell(), dtype=float)
-    pbc = np.asarray(slab.get_pbc(), dtype=bool)
-    pts = slab.get_positions()[:1] + np.array([[0.1, 0.1, 0.5]])
-    wrapped = helpers_mod._wrap_cartesian(pts, cell, pbc)
-    assert wrapped.shape == pts.shape
-    assert len(get_unified_sites(slab, material_type="slab")) > 0
-
-
-def test_get_unified_sites_slab_atop_injection_wraps_under_pbc(monkeypatch):
-    """Atop injection must call _wrap_cartesian and emit atop_injected sites."""
-    from metalsurfer.placement.site_plugins import helpers as helpers_mod
-    from metalsurfer.placement.site_plugins import topology_slab as topo_mod
-    from metalsurfer.placement.site_voronoi import _generate_slab_topology_sites
-
-    real_topo = _generate_slab_topology_sites
-    real_wrap = helpers_mod._wrap_cartesian
-    wrap_calls: list[int] = []
-
-    def _topo_without_atop(*args, **kwargs):
-        result = real_topo(*args, **kwargs)
-        # Topology returns (verts, dists, sources, atom_indices, tri, exp...).
-        verts, dists, sources, atoms = result[0], result[1], result[2], result[3]
-        rest = result[4:]
-        keep = [i for i, src in enumerate(sources) if src != "topology_atop"]
-        if not keep:
-            empty = (
-                np.zeros((0, 3), dtype=float),
-                np.zeros(0, dtype=float),
-                [],
-                [],
-            )
-            return (*empty, *rest) if rest else empty
-        idx = np.asarray(keep, dtype=int)
-        trimmed = (
-            verts[idx],
-            dists[idx],
-            [sources[i] for i in keep],
-            [atoms[i] for i in keep],
-        )
-        return (*trimmed, *rest) if rest else trimmed
-
-    def _counting_wrap(points, cell, pbc):
-        wrap_calls.append(len(np.asarray(points)))
-        return real_wrap(points, cell, pbc)
-
-    monkeypatch.setattr(topo_mod, "_generate_slab_topology_sites", _topo_without_atop)
-    monkeypatch.setattr(helpers_mod, "_wrap_cartesian", _counting_wrap)
-    slab = make_slab()
-    assert bool(np.any(slab.get_pbc()))
-    sites = get_unified_sites(slab, material_type="slab")
-    assert len(sites) > 0
-    assert wrap_calls, "_wrap_cartesian must run on the atop-injection path"
-    assert any(str(s.site_source) == "atop_injected" for s in sites)
 
 
 def test_cluster_equivalent_sites_reduces_or_keeps_sites_per_material():
@@ -257,8 +193,6 @@ def test_slab_enumeration_and_generation_have_high_success_and_site_coverage():
     slab = make_slab()
     config = adsorption_config_factory(
         num_placements=50,
-        # Scaled covalent z puts (1.5, 2.0) in the physical contact band (~3–4 Å).
-        placement_z_range=(1.5, 2.0),
         reject_vdw_overlaps=True,
     )
     results = _generate_placements(
@@ -290,27 +224,6 @@ def test_slab_enumeration_and_generation_have_high_success_and_site_coverage():
         )
         overlaps, _ = detect_vdw_overlaps(adsorbate, slab, material_type="slab")
         assert len(overlaps) == 0, "Successful placement must not have VDW clashes"
-
-
-def test_top_layer_is_planar_from_arrays_true_for_three_coplanar_atoms():
-    from metalsurfer.placement.site_plugins.helpers import (
-        top_layer_is_planar_from_arrays,
-    )
-
-    atoms = Atoms(
-        "Cu3",
-        positions=[[0.0, 0.0, 5.0], [2.5, 0.0, 5.0], [1.25, 2.2, 5.0]],
-        cell=[5.0, 5.0, 20.0],
-        pbc=[True, True, False],
-    )
-    assert (
-        top_layer_is_planar_from_arrays(
-            atoms.get_positions(),
-            np.asarray(atoms.get_cell(), dtype=float),
-            0.5,
-        )
-        is True
-    )
 
 
 def test_get_unified_sites_rejects_slab_with_ttt_pbc():
@@ -359,7 +272,7 @@ def test_get_symmetry_aware_sites_mode_follows_material_type(
 
 def test_topology_bridges_keep_distinct_pbc_midpoints():
     """Same atom-pair interior vs boundary bridges must both survive generation."""
-    from metalsurfer.placement.site_voronoi import _generate_slab_topology_sites
+    from metalsurfer.placement.site_topology import _generate_slab_topology_sites
 
     positions = np.array(
         [
@@ -378,19 +291,19 @@ def test_topology_bridges_keep_distinct_pbc_midpoints():
     )
 
     access_tree = _periodic_accessibility_tree(positions, cell, pbc, max_distance=5.0)
-    verts, _dists, sources, _tri, *_rest = _generate_slab_topology_sites(
+    res = _generate_slab_topology_sites(
         positions,
         cell,
         pbc,
         top_idx,
         access_tree,
-        site_height=0.5,
+        symbols=["Cu"] * len(positions),
         probe_radius=1.0,
-        max_distance=5.0,
+        face_sign=1.0,
     )
     bridge_xy = [
         (round(float(v[0]), 3), round(float(v[1]), 3))
-        for v, src in zip(verts, sources, strict=True)
+        for v, src in zip(res.vertices, res.sources, strict=True)
         if src == "topology_bridge"
     ]
     # Interior midpoints and the distinct PBC midpoints on each boundary.
@@ -490,32 +403,6 @@ def test_top_layer_mask_unchanged_for_bulk_slab():
     legacy = heights >= (float(np.max(heights)) - tol)
     layered = top_layer_mask_by_normal(positions, cell, tol)
     assert np.array_equal(legacy, layered)
-
-
-def test_top_layer_mask_derived_tol_excludes_subsurface_fcc():
-    """Derived tol must not mask an entire multi-layer FCC-like slab."""
-    from metalsurfer.placement.site_coords import (
-        _derive_top_layer_tolerance,
-        _height_along_slab_normal,
-        top_layer_mask_by_normal,
-    )
-
-    positions = []
-    for iz in range(4):
-        for ix in range(4):
-            for iy in range(4):
-                positions.append([ix * 2.55, iy * 2.55, iz * 2.1])
-    positions = np.asarray(positions, dtype=float)
-    cell = np.array([[10.2, 0.0, 0.0], [0.0, 10.2, 0.0], [0.0, 0.0, 25.0]])
-    symbols = ["Cu"] * len(positions)
-    tol = _derive_top_layer_tolerance(symbols)
-    assert tol <= 1.2
-    mask = top_layer_mask_by_normal(positions, cell, tol)
-    heights = _height_along_slab_normal(positions, cell)
-    h_max = float(np.max(heights))
-    assert mask.sum() == 16
-    assert np.all(heights[mask] >= h_max - tol - 1e-9)
-    assert not np.any(heights[mask] < h_max - 1.5)
 
 
 def test_top_layer_mask_includes_step_terrace_for_reconstructed_surface():
@@ -634,7 +521,7 @@ def test_hollow_count_is_twice_the_top_layer_on_fcc111(size):
     assert n_top == size * size
 
     sites = get_unified_sites(slab, material_type="slab")
-    n_hollow = sum(1 for s in sites if s.site_source == "topology_hollow")
+    n_hollow = sum(1 for s in sites if s.site_type == "hollow")
     assert n_hollow == 2 * n_top
 
 
@@ -671,13 +558,11 @@ def test_fcc111_site_type_ratios_and_coordination_numbers():
 
 @pytest.mark.parametrize("size", [3, 4, 5])
 def test_fcc100_site_type_ratios_and_coordination_numbers(size):
-    """fcc100 keeps atop/bridge/hollow with CN 1/2/3.
+    """fcc100 merges cocircular right-triangle pairs into 4-fold hollows (CN 1/2/4).
 
-    The library reports fcc100 hollows as 3-fold (``hollow_order == 3``), not
-    4-fold: each square is two Delaunay triangles, so hollow count is
-    ``4 * n_top`` under topology-owned typing (two triangles × two
-    periodic images of the square lattice). We assert the count ratios and
-    the per-type coordination numbers exposed via ``slab_indices``.
+    Each square of the (100) top layer yields one 4-fold hollow
+    (``hollow_order == 4``), while suppressing the shared diagonal pseudo-bridge
+    so bridges are ``2 * n_top`` and hollows are ``n_top``.
     """
     slab = fcc100("Cu", (size, size, 4), vacuum=10.0)
     positions = np.asarray(slab.get_positions(), dtype=float)
@@ -689,8 +574,8 @@ def test_fcc100_site_type_ratios_and_coordination_numbers(size):
         t: [s for s in sites if s.site_type == t] for t in ("atop", "bridge", "hollow")
     }
     assert len(by_type["atop"]) == n_top
-    assert len(by_type["bridge"]) == 3 * n_top
-    assert len(by_type["hollow"]) == 4 * n_top
+    assert len(by_type["bridge"]) == 2 * n_top
+    assert len(by_type["hollow"]) == n_top
 
     for s in sites:
         if s.site_type == "atop":
@@ -698,44 +583,32 @@ def test_fcc100_site_type_ratios_and_coordination_numbers(size):
         elif s.site_type == "bridge":
             assert len(s.slab_indices) == 2
         elif s.site_type == "hollow":
-            assert len(s.slab_indices) == 3
+            assert len(s.slab_indices) == 4
+            assert s.hollow_order == 4
 
 
-def test_atop_injection_runs_when_voronoi_empty_nanoparticle(monkeypatch):
-    """NP path does not need Voronoi; topology alone yields atops."""
-    import metalsurfer.placement.site_voronoi as voronoi_mod
+@pytest.mark.parametrize("nx,ny", [(1, 1), (1, 2)])
+def test_primitive_periodic_fcc111_slabs_enumerate_bridges_and_hollows(
+    nx: int, ny: int
+) -> None:
+    """1×1 and 1×2 periodic slabs expand images before Delaunay/Voronoi guards."""
+    slab = fcc111("Pt", (nx, ny, 3), vacuum=10.0, periodic=True)
+    slab.set_pbc([True, True, False])
+    n_top = nx * ny
+    sites = get_unified_sites(slab, material_type="slab")
+    by_type = {
+        t: [s for s in sites if s.site_type == t] for t in ("atop", "bridge", "hollow")
+    }
+    assert len(by_type["atop"]) == n_top
+    assert len(by_type["bridge"]) == 3 * n_top
+    assert len(by_type["hollow"]) == 2 * n_top
 
-    def _fail(*_a, **_k):
-        raise AssertionError("Voronoi must not run for nanoparticles")
 
-    monkeypatch.setattr(voronoi_mod, "_voronoi_sites", _fail)
-    struct = make_nanoparticle()
-    sites = get_unified_sites(struct, material_type="nanoparticle", enrich=False)
-    assert len(sites) > 0
-    assert any(s.site_type == "atop" for s in sites)
-    assert any(s.site_source == "topology_atop" for s in sites)
-
-
-def test_atop_injection_safety_net_when_np_topology_empty(monkeypatch):
-    """When hull topology fails, metal–metal atop injection still runs."""
-    from metalsurfer.placement.site_np import _NPTopologyResult
-    from metalsurfer.placement.site_plugins import topology_np as np_mod
-
-    monkeypatch.setattr(
-        np_mod,
-        "_generate_nanoparticle_topology_sites",
-        lambda *a, **k: _NPTopologyResult(
-            np.empty((0, 3), dtype=float),
-            np.empty(0, dtype=float),
-            [],
-            [],
-        ),
-    )
-    struct = make_nanoparticle()
-    sites = get_unified_sites(struct, material_type="nanoparticle", enrich=False)
-    assert len(sites) > 0
-    assert any(s.site_source == "atop_injected" for s in sites)
-    assert any(s.site_type == "atop" for s in sites)
+def test_unified_sites_rejects_invalid_side_policy() -> None:
+    slab = fcc111("Pt", (2, 2, 3), vacuum=10.0, periodic=True)
+    slab.set_pbc([True, True, False])
+    with pytest.raises(ValueError, match="side_policy"):
+        get_unified_sites(slab, material_type="slab", side_policy="bogus")
 
 
 def test_issue6_ni55_and_ni13_expose_atop_bridge_hollow():
@@ -745,17 +618,7 @@ def test_issue6_ni55_and_ni13_expose_atop_bridge_hollow():
     from ase.cluster import Icosahedron, Octahedron
     from scipy.spatial import ConvexHull
 
-    from metalsurfer.placement._constants import (
-        _ATOP_INJECTION_HEIGHT_FACTOR,
-        _VORONOI_PROBE_RADIUS_COVALENT_SCALE,
-    )
-    from metalsurfer.placement.site_coords import (
-        _mean_covalent_radius,
-    )
-    from metalsurfer.placement.site_coords import (
-        median_nn_or_fallback as _median_nn_or_fallback,
-    )
-    from metalsurfer.placement.site_np import _hull_signed_distances
+    from metalsurfer.placement.site_topology import _hull_signed_distances
 
     for name, atoms in (
         ("Ni55", Octahedron("Ni", 5, 2)),
@@ -766,68 +629,26 @@ def test_issue6_ni55_and_ni13_expose_atop_bridge_hollow():
         assert counts.get("atop", 0) > 0, name
         assert counts.get("bridge", 0) > 0, name
         assert counts.get("hollow", 0) > 0, name
-        assert any(s.site_source == "topology_atop" for s in sites), name
 
         pos = np.asarray(atoms.get_positions(), dtype=float)
         hull = ConvexHull(pos)
         com = np.mean(pos, axis=0)
 
-        metal_nn = _median_nn_or_fallback(
-            np.empty(0, dtype=float),
-            reference_positions=pos,
-            cell=np.asarray(atoms.get_cell(), dtype=float),
-            pbc=np.array([False, False, False], dtype=bool),
-        )
-        height = _ATOP_INJECTION_HEIGHT_FACTOR * metal_nn
-        probe = _VORONOI_PROBE_RADIUS_COVALENT_SCALE * _mean_covalent_radius(
-            list(atoms.get_chemical_symbols())
-        )
-        assert height >= probe, f"{name}: height={height:.3f} probe={probe:.3f}"
-
-        # Clearance metadata records the accessibility lift; catalog xyz is
-        # the support-plane anchor so nn_distance to that plane can be ~0.
-        atop_clear = [
-            float(s.clearance)
-            for s in sites
-            if s.site_type == "atop" and s.clearance is not None
-        ]
-        assert atop_clear, name
-        assert all(c == pytest.approx(height, abs=1e-6) for c in atop_clear), name
-
-        # Catalog xyz is the support-plane anchor; probe along normal exits hull.
         for s in sites:
             idx = [int(i) for i in s.slab_indices if 0 <= int(i) < len(pos)]
             assert idx, name
             n_hat = np.asarray(s.normal, dtype=float)
             n_hat = n_hat / float(np.linalg.norm(n_hat))
             assert float(np.linalg.norm(n_hat)) == pytest.approx(1.0, abs=1e-6)
-            # Outward: normal points away from the particle COM.
             assert float(np.dot(n_hat, np.asarray(s.xyz, dtype=float) - com)) > 0.0, (
                 name
             )
-            eps = float(s.clearance) if s.clearance is not None else height
+            eps = float(s.clearance) if s.clearance is not None else 0.5
             probe_xyz = np.asarray(s.xyz, dtype=float) + max(eps, 0.1) * n_hat
             assert (
                 float(np.max(_hull_signed_distances(probe_xyz.reshape(1, 3), hull)))
                 > 0.0
             ), name
-
-
-def test_issue6_nonempty_voronoi_must_not_zero_out_np_atops(monkeypatch):
-    """NP enumeration must not call Voronoi (topology-only path)."""
-    from ase.cluster import Octahedron
-
-    import metalsurfer.placement.site_voronoi as voronoi_mod
-
-    def _fail(*_a, **_k):
-        raise AssertionError("Voronoi must not run for nanoparticles")
-
-    monkeypatch.setattr(voronoi_mod, "_voronoi_sites", _fail)
-    sites = get_unified_sites(Octahedron("Ni", 5, 2), material_type="nanoparticle")
-    assert any(
-        s.site_type == "atop" and s.site_source == "topology_atop" for s in sites
-    )
-    assert not any(s.site_source == "atop_injected" for s in sites)
 
 
 def test_nanoparticle_asymmetric_cluster_still_has_typed_sites():
@@ -837,7 +658,7 @@ def test_nanoparticle_asymmetric_cluster_still_has_typed_sites():
     from ase.cluster import Octahedron
     from scipy.spatial import ConvexHull
 
-    from metalsurfer.placement.site_np import _hull_signed_distances
+    from metalsurfer.placement.site_topology import _hull_signed_distances
 
     atoms = Octahedron("Ni", 5, 2)
     pos = atoms.get_positions()
@@ -879,38 +700,6 @@ def test_issue6_ni111_slab_counts_unchanged():
     assert counts.get("hollow", 0) == 32
 
 
-def test_atop_injection_runs_when_voronoi_and_topology_empty_slab(monkeypatch):
-    """1.1: planar slab with no Voronoi vertices and no topology still gets atop."""
-    from metalsurfer.placement.site_plugins import topology_slab as topo_mod
-
-    monkeypatch.setattr(
-        topo_mod,
-        "_voronoi_sites",
-        lambda *a, **k: (
-            np.empty((0, 3), dtype=float),
-            np.empty((0,), dtype=float),
-        ),
-    )
-    monkeypatch.setattr(
-        topo_mod,
-        "_generate_slab_topology_sites",
-        lambda *a, **k: (
-            np.empty((0, 3), dtype=float),
-            np.empty((0,), dtype=float),
-            [],
-            [],
-            None,
-            None,
-            None,
-            None,
-        ),
-    )
-    slab = make_slab()
-    sites = get_unified_sites(slab, material_type="slab", enrich=False)
-    assert len(sites) > 0
-    assert any(s.site_source == "atop_injected" for s in sites)
-
-
 def test_cluster_equivalent_sites_orders_by_slab_normal_height():
     """1.2: representative ordering follows slab-normal height, never Cartesian z.
 
@@ -945,11 +734,6 @@ def test_median_nn_or_fallback_elongated_cell_avoids_self_image():
     """k=len(offsets)+1 must recover true NN; naive k=2 leaks self-images."""
     from ase.geometry import find_mic
 
-    from metalsurfer.placement._constants import (
-        _ATOP_INJECTION_HEIGHT_FACTOR,
-        _SURFACE_COVALENT_RADIUS_FALLBACK,
-        _VORONOI_MAX_DISTANCE_COVALENT_SCALE,
-    )
     from metalsurfer.placement.site_coords import (
         median_nn_or_fallback as _median_nn_or_fallback,
     )
@@ -975,9 +759,6 @@ def test_median_nn_or_fallback_elongated_cell_avoids_self_image():
     expected = reference_median_nn(elong_points, elong_cell, pbc)
     assert abs(got - expected) < 1e-9
     assert abs(got - 10.0) < 1e-9, f"self-image leaked into median NN: {got}"
-    fallback = _VORONOI_MAX_DISTANCE_COVALENT_SCALE * _SURFACE_COVALENT_RADIUS_FALLBACK
-    assert abs(got - fallback) > 1.0
-    assert abs(_ATOP_INJECTION_HEIGHT_FACTOR * got - 8.0) < 1e-9
 
 
 def test_cluster_equivalent_sites_merges_mic_neighbors_on_skewed_slab():
@@ -1055,158 +836,85 @@ def test_cluster_equivalent_sites_anisotropic_slab_metric_bound():
     assert len(unique_far) == 2
 
 
-def test_inject_atop_pbc_boundary_duplicate_merged_by_final_dedup():
-    """PBC-aware merge alone collapses boundary-duplicate atop injections."""
-    from metalsurfer.placement._constants import _ATOP_INJECTION_HEIGHT_FACTOR
-    from metalsurfer.placement.site_coords import (
-        periodic_accessibility_tree as _periodic_accessibility_tree,
-    )
-    from metalsurfer.placement.site_plugins.helpers import (
-        inject_atop_sites,
-    )
+def test_symmetry_aware_sites_disables_planar_for_non_positive_side_policy():
+    """Two-sided slab sites keep both faces distinct under side_policy='all'."""
+    from metalsurfer.placement.site_enumeration import get_symmetry_aware_sites
 
-    positions = np.array(
-        [
-            [0.05, 1.0, 0.0],
-            [2.0, 1.0, 0.0],
-            [0.05, 3.0, 0.0],
-            [2.0, 3.0, 0.0],
-        ],
-        dtype=float,
-    )
-    cell = np.diag([4.0, 4.0, 20.0])
-    pbc = np.array([True, True, False], dtype=bool)
-    median_nn = 2.0
-    site_z = _ATOP_INJECTION_HEIGHT_FACTOR * median_nn
-    # Catalog anchors are unlifted; the PBC image sits on the same atom plane.
-    existing = np.array([[3.98, 1.0, 0.0]], dtype=float)
-    existing_dists = np.array([site_z], dtype=float)
-    existing_sources = ["voronoi"]
-    access = _periodic_accessibility_tree(positions, cell, pbc, max_distance=5.0)
-    verts, _dists, _sources, _atoms, _normals, _clearances = inject_atop_sites(
-        existing,
-        existing_dists,
-        existing_sources,
-        positions=positions,
-        cell=cell,
-        pbc=pbc,
-        local_tree=KDTree(positions),
-        accessibility_tree=access,
-        median_nn=median_nn,
-        slab_top_atom_indices=np.arange(4, dtype=int),
-        has_topology_atop=False,
-        probe_radius=0.5,
-        max_site_distance=5.0,
+    slab = fcc111("Pt", (2, 2, 3), vacuum=10.0)
+    raw = get_unified_sites(
+        slab,
         material_type="slab",
+        site_generator="rolling_probe",
+        side_policy="all",
+        n_jobs=1,
     )
-    near_atom0 = [
-        v
-        for v in verts
-        if abs(float(v[1]) - 1.0) < 0.05
-        and (abs(float(v[0]) % 4.0) < 0.15 or abs(float(v[0]) % 4.0 - 4.0) < 0.15)
-    ]
-    assert len(near_atom0) == 1
+    assert any(float(s.normal[2]) > 0.5 for s in raw)
+    assert any(float(s.normal[2]) < -0.5 for s in raw)
+    reduced = get_symmetry_aware_sites(
+        slab,
+        material_type="slab",
+        raw_sites=raw,
+        side_policy="all",
+    )
+    assert any(float(s.normal[2]) > 0.5 for s in reduced)
+    assert any(float(s.normal[2]) < -0.5 for s in reduced)
 
 
-def test_merge_dedup_freezes_existing_unique_sites():
-    """An injected midpoint near two old sites must not collapse them.
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"probe_radius": 0.0}, "probe_radius"),
+        ({"probe_radius": -0.5}, "probe_radius"),
+        ({"contact_tolerance": -0.01}, "contact_tolerance"),
+        ({"void_min_clearance": 0.0}, "void_min_clearance"),
+        ({"void_max_distance": 0.0}, "void_max_distance"),
+    ],
+)
+@pytest.mark.parametrize("site_generator", ["rolling_probe", "topology"])
+def test_get_unified_sites_validates_numeric_knobs_up_front(
+    site_generator, kwargs, match
+):
+    slab = fcc111("Pt", (2, 2, 3), vacuum=10.0, periodic=True)
+    slab.set_pbc([True, True, False])
+    with pytest.raises(ValueError, match=match):
+        get_unified_sites(
+            slab,
+            material_type="slab",
+            site_generator=site_generator,
+            **kwargs,
+        )
 
-    Global union-find on the combined set would transitively merge A≈M≈B into
-    one representative; freeze-existing merge keeps both A and B and drops M.
-    """
-    from metalsurfer.placement._constants import _VORONOI_DEDUP_TOLERANCE
-    from metalsurfer.placement.site_plugins.helpers import (
-        merge_dedup_site_arrays as _merge_dedup_site_arrays,
+
+def test_void_max_distance_forwarded_through_adatom_and_symmetry_helpers():
+    from metalsurfer.placement.site_enumeration import (
+        get_hollow_sites_for_adatoms,
+        get_symmetry_aware_sites,
     )
 
-    tol = _VORONOI_DEDUP_TOLERANCE
-    # A and B farther than tol; M within tol of both.
-    existing = np.array(
-        [
-            [0.0, 0.0, 1.0],
-            [1.5 * tol, 0.0, 1.0],
-        ],
-        dtype=float,
+    porous = make_porous_framework()
+    capped = get_hollow_sites_for_adatoms(
+        porous,
+        material_type="porous",
+        site_generator="voronoi",
+        void_max_distance=3.0,
+        n_jobs=1,
     )
-    assert float(np.linalg.norm(existing[1] - existing[0])) > tol
-    midpoint = 0.5 * (existing[0] + existing[1])
-    assert float(np.linalg.norm(midpoint - existing[0])) < tol
-    assert float(np.linalg.norm(midpoint - existing[1])) < tol
-
-    cell = np.diag([10.0, 10.0, 20.0])
-    pbc = np.array([True, True, False], dtype=bool)
-    verts, dists, sources, atoms, _normals, _clearances = _merge_dedup_site_arrays(
-        existing,
-        np.array([1.0, 1.0], dtype=float),
-        ["voronoi", "voronoi"],
-        midpoint.reshape(1, 3),
-        np.array([1.0], dtype=float),
-        ["atop_injected"],
-        cell=cell,
-        pbc=pbc,
-        atom_indices=[(0,), (1,)],
-        new_atom_indices=[(2,)],
+    uncapped = get_hollow_sites_for_adatoms(
+        porous,
+        material_type="porous",
+        site_generator="voronoi",
+        void_max_distance=None,
+        n_jobs=1,
     )
-    assert len(verts) == 2
-    np.testing.assert_allclose(verts, existing)
-    assert sources == ["voronoi", "voronoi"]
-    assert atoms == [(0,), (1,)]
-    assert len(dists) == 2
+    assert capped and len(capped) < len(uncapped)
+    assert all(float(s.nn_distance or 0.0) <= 3.0 + 1e-6 for s in capped)
 
-
-def test_topology_boundary_candidate_retained_with_accessibility_tree():
-    """PBC-aware accessibility_tree keeps a boundary candidate a plain tree drops."""
-    from metalsurfer.placement.site_coords import (
-        periodic_accessibility_tree as _periodic_accessibility_tree,
+    sym_capped = get_symmetry_aware_sites(
+        porous,
+        material_type="porous",
+        site_generator="voronoi",
+        void_max_distance=3.0,
+        n_jobs=1,
     )
-    from metalsurfer.placement.site_voronoi import _generate_slab_topology_sites
-
-    positions = np.array(
-        [
-            [0.0, 0.0, 0.0],
-            [2.0, 2.0, 0.0],
-        ],
-        dtype=float,
-    )
-    cell = np.diag([4.0, 4.0, 20.0])
-    pbc = np.array([True, True, False], dtype=bool)
-    top_idx = np.arange(2, dtype=int)
-    site_height = 0.5
-    probe_radius = 0.3
-    max_distance = 1.0
-
-    plain = KDTree(positions)
-    access = _periodic_accessibility_tree(positions, cell, pbc, max_distance)
-
-    boundary_pt = np.array([[3.95, 0.0, site_height]], dtype=float)
-    d_plain = float(np.asarray(plain.query(boundary_pt, k=1)[0]).ravel()[0])
-    d_access = float(np.asarray(access.query(boundary_pt, k=1)[0]).ravel()[0])
-    assert d_plain > max_distance
-    assert probe_radius <= d_access <= max_distance
-
-    verts_plain, _, sources_plain, *_ = _generate_slab_topology_sites(
-        positions,
-        cell,
-        pbc,
-        top_idx,
-        plain,
-        site_height=site_height,
-        probe_radius=probe_radius,
-        max_distance=max_distance,
-    )
-    verts_access, _, sources_access, *_ = _generate_slab_topology_sites(
-        positions,
-        cell,
-        pbc,
-        top_idx,
-        access,
-        site_height=site_height,
-        probe_radius=probe_radius,
-        max_distance=max_distance,
-    )
-    assert len(verts_access) >= len(verts_plain)
-    assert sum(s == "topology_atop" for s in sources_access) >= sum(
-        s == "topology_atop" for s in sources_plain
-    )
-    access_xy = {(round(float(v[0]), 6), round(float(v[1]), 6)) for v in verts_access}
-    assert {(0.0, 0.0), (2.0, 2.0)} <= access_xy
+    assert sym_capped
+    assert all(float(s.nn_distance or 0.0) <= 3.0 + 1e-6 for s in sym_capped)

@@ -6,7 +6,7 @@ import pytest
 from ase import Atoms
 
 from metalsurfer.config import AdsorptionConfig, BOConfig
-from metalsurfer.optimization._cache import ParallelCapacity
+from metalsurfer.optimization._optimize import ParallelCapacity
 from metalsurfer.workflow import shared as shared_mod
 from metalsurfer.workflow.shared import (
     needs_workload_autotune,
@@ -144,7 +144,7 @@ def test_resolve_saturation_step_workload_config_resolves_before_split(monkeypat
         symmetry_broken=False,
         full_slab=None,
     ):
-        del material_type
+        del material_type, full_slab
         recorded["symmetry_broken"] = symmetry_broken
         return sentinel_site_context
 

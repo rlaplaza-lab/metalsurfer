@@ -13,8 +13,8 @@ Pass any ASE `Atoms` structure after optional prep with `prepare_substrate`, sup
 ## Features
 
 - **Substrate-agnostic** — slabs, nanoparticles, and porous frameworks
-- **MLIP relaxation** — TorchSim / FairChem UMA (default `uma-s-1p2` / `oc25`, dispersion off)
-- **Automatic sites** — topology on metals, Voronoi in pores; optional near-atom generators
+- **MLIP relaxation** — TorchSim 0.7+ / FairChem UMA (default `uma-s-1p2` / `oc25`, dispersion off)
+- **Automatic sites** — exact rolling-probe wall sites across slabs, nanoparticles, and porous walls plus 3D Voronoi voids in pores; optional fast `topology` / `voronoi` plugins
 - **Four campaign modes** — screening, Bayesian screening, saturation, and BO saturation
 - **Surface prep** — equilibration, alloys, adatoms, and freeze constraints
 - **Reproducible output** — seeded sampling; CSV and XYZ results
@@ -118,6 +118,7 @@ pip install -e ".[mlip,dev]"
 ./scripts/run_all_tests.sh             # quick + cpu + gpu
 METALSURFER_GPU_MODE=smoke ./scripts/run_gpu_tests.sh  # short GPU subset
 ruff check . && ruff format --check . && mypy src/metalsurfer
+vulture --min-confidence 80 src/metalsurfer tests/
 python -m pytest tests/ -m quick \
   --cov=src/metalsurfer --cov-report=term-missing --tb=short -v
 ```

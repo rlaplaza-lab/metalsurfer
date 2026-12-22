@@ -1,0 +1,29 @@
+name: Quality checks
+description: Run ruff, mypy (cleaning broken rdkit-stubs), and vulture.
+
+runs:
+  using: composite
+  steps:
+    - name: Ruff lint and format
+      shell: bash
+      run: ruff check . && ruff format --check .
+
+    - name: Mypy typecheck
+      shell: bash
+      run: |
+        # rdkit wheels bundle a broken rdkit-stubs/ tree (not a separate pip package).
+        python - <<'PY'
+        import pathlib
+        import shutil
+        import site
+
+        for root in site.getsitepackages():
+            stubs = pathlib.Path(root) / "rdkit-stubs"
+            if stubs.is_dir():
+                shutil.rmtree(stubs)
+        PY
+        mypy src/metalsurfer
+
+    - name: Vulture dead-code check
+      shell: bash
+      run: vulture --min-confidence 80 src/metalsurfer tests/

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
@@ -21,20 +22,24 @@ from ._csv_coerce import (
     is_missing as _row_is_missing,
 )
 from ._csv_coerce import (
-    parse_bool as _row_parse_bool,
+    parse_bool_strict as _row_parse_bool_strict,
+)
+from ._csv_coerce import (
+    parse_float_strict as _row_parse_float_strict,
 )
 from ._csv_coerce import (
     parse_fragment_positions as _row_parse_fragment_positions,
 )
 from ._csv_coerce import (
+    parse_int_strict as _row_parse_int_strict,
+)
+from ._csv_coerce import (
     require_key,
 )
 from ._messages import missing_required_column
+from ._utils import cell_has_volume
 from .reporting import (
     FailureSummary,
-)
-from .reporting import (
-    format_failure_summary_text as _format_failure_summary_text,
 )
 from .reporting import (
     format_failures_by_molecule as _format_failures_by_molecule,
@@ -53,6 +58,7 @@ from .result_paths import (
     saturation_vasp_dir,
     saturation_xyz_dir,
     step_placements_dirname,
+    validate_safe_path_label,
 )
 
 OrientationType = Literal["parallel", "EN-down", "vertical", "round", "dissociative"]
@@ -188,7 +194,10 @@ def _require_row_value(row: Mapping[str, Any], key: str) -> Any:
 
 
 def _row_has_initial_columns(row: Mapping[str, Any]) -> bool:
-    return any(isinstance(key, str) and key.startswith("initial_") for key in row)
+    return any(
+        isinstance(key, str) and key.startswith("initial_") and not _row_is_missing(val)
+        for key, val in row.items()
+    )
 
 
 def _initial_cell(row: Mapping[str, Any], attr: str) -> Any:
@@ -200,9 +209,16 @@ def _require_initial(row: Mapping[str, Any], attr: str) -> Any:
 
 
 def _coerce_slab_indices(value: Any) -> tuple[int, ...] | None:
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return tuple(_row_parse_int_strict(x) for x in value)
     if _row_is_missing(value):
         return None
-    return tuple(int(x) for x in str(value).split(","))
+    if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
+        value, (bool, np.bool_)
+    ):
+        return (_row_parse_int_strict(value),)
+    text = str(value).strip()
+    return tuple(_row_parse_int_strict(x) for x in text.split(","))
 
 
 def _coerce_site_type(value: Any) -> str | None:
@@ -210,15 +226,15 @@ def _coerce_site_type(value: Any) -> str | None:
 
 
 _LEAN_POSE_COLUMNS: tuple[tuple[str, Callable[[Any], Any]], ...] = (
-    ("conformer_index", int),
-    ("x_abs", float),
-    ("y_abs", float),
-    ("z_abs", float),
-    ("surface_ref_z_abs", float),
-    ("quat_w", float),
-    ("quat_x", float),
-    ("quat_y", float),
-    ("quat_z", float),
+    ("conformer_index", _row_parse_int_strict),
+    ("x_abs", _row_parse_float_strict),
+    ("y_abs", _row_parse_float_strict),
+    ("z_abs", _row_parse_float_strict),
+    ("surface_ref_z_abs", _row_parse_float_strict),
+    ("quat_w", _row_parse_float_strict),
+    ("quat_x", _row_parse_float_strict),
+    ("quat_y", _row_parse_float_strict),
+    ("quat_z", _row_parse_float_strict),
 )
 
 # Lean-row placeholders for fields without a dataclass default (or whose lean
@@ -246,22 +262,28 @@ _RICH_FIELD_COERCERS: dict[str, Callable[[Mapping[str, Any]], Any]] = {
         OrientationType,
         str(_require_initial(row, "orientation_type")),
     ),
-    "face_flip": lambda row: _row_parse_bool(
-        _require_initial(row, "face_flip"), default=False
-    ),
+    "face_flip": lambda row: _row_parse_bool_strict(_require_initial(row, "face_flip")),
     "en_atom_index": lambda row: _row_int_or_none(_initial_cell(row, "en_atom_index")),
-    "site_index": lambda row: int(_require_initial(row, "site_index")),
+    "site_index": lambda row: _row_parse_int_strict(
+        _require_initial(row, "site_index")
+    ),
     "site_type": lambda row: _coerce_site_type(_initial_cell(row, "site_type")),
-    "tilt_deg": lambda row: float(_require_initial(row, "tilt_deg")),
-    "azimuth_deg": lambda row: float(_require_initial(row, "azimuth_deg")),
-    "azimuth_in_plane_deg": lambda row: float(
+    "tilt_deg": lambda row: _row_parse_float_strict(_require_initial(row, "tilt_deg")),
+    "azimuth_deg": lambda row: _row_parse_float_strict(
+        _require_initial(row, "azimuth_deg")
+    ),
+    "azimuth_in_plane_deg": lambda row: _row_parse_float_strict(
         _require_initial(row, "azimuth_in_plane_deg")
     ),
-    "z_fraction": lambda row: float(_require_initial(row, "z_fraction")),
-    "x": lambda row: float(_require_initial(row, "x")),
-    "y": lambda row: float(_require_initial(row, "y")),
-    "z_offset": lambda row: float(_require_initial(row, "z_offset")),
-    "surface_ref_z_abs": lambda row: float(_require_initial(row, "surface_ref_z_abs")),
+    "z_fraction": lambda row: _row_parse_float_strict(
+        _require_initial(row, "z_fraction")
+    ),
+    "x": lambda row: _row_parse_float_strict(_require_initial(row, "x")),
+    "y": lambda row: _row_parse_float_strict(_require_initial(row, "y")),
+    "z_offset": lambda row: _row_parse_float_strict(_require_initial(row, "z_offset")),
+    "surface_ref_z_abs": lambda row: _row_parse_float_strict(
+        _require_initial(row, "surface_ref_z_abs")
+    ),
     "shape": lambda row: str(_require_initial(row, "shape")),
     "slab_indices": lambda row: _coerce_slab_indices(
         _initial_cell(row, "slab_indices")
@@ -285,14 +307,20 @@ _RICH_FIELD_COERCERS: dict[str, Callable[[Mapping[str, Any]], Any]] = {
 }
 
 
+_RESOLVED_LEAN_PLACEHOLDERS: dict[str, Any] = {}
+
+
 def _lean_placeholder_values() -> dict[str, Any]:
-    values = {
-        f.name: f.default
-        for f in fields(PlacementDescriptor)
-        if f.default is not MISSING
-    }
-    values.update(_LEAN_PLACEHOLDER_DEFAULTS)
-    return values
+    if not _RESOLVED_LEAN_PLACEHOLDERS:
+        _RESOLVED_LEAN_PLACEHOLDERS.update(
+            {
+                f.name: f.default
+                for f in fields(PlacementDescriptor)
+                if f.default is not MISSING
+            }
+        )
+        _RESOLVED_LEAN_PLACEHOLDERS.update(_LEAN_PLACEHOLDER_DEFAULTS)
+    return dict(_RESOLVED_LEAN_PLACEHOLDERS)
 
 
 @dataclass
@@ -408,11 +436,11 @@ class PlacementDescriptor:
             for name, coerce in _LEAN_POSE_COLUMNS
         }
         if placement_index is not None:
-            pid = int(placement_index)
+            pid = _row_parse_int_strict(placement_index)
         elif "placement_id" in row and not _row_is_missing(row["placement_id"]):
-            pid = int(row["placement_id"])
+            pid = _row_parse_int_strict(row["placement_id"])
         elif "placement_index" in row and not _row_is_missing(row["placement_index"]):
-            pid = int(row["placement_index"])
+            pid = _row_parse_int_strict(row["placement_index"])
         else:
             raise ValueError(
                 "PlacementDescriptor.from_row requires placement_index=... "
@@ -529,6 +557,13 @@ class MoleculeSummary:
     e_ads_best: float
 
 
+def _has_valid_poscar_cell(atoms: Atoms) -> bool:
+    """Return True when *atoms* has a positive-volume, right-handed cell."""
+    return cell_has_volume(
+        np.asarray(atoms.get_cell(), dtype=float), positive_only=True
+    )
+
+
 def build_molecule_summary(
     molecule_name: str,
     results: list[ScreeningResult],
@@ -544,8 +579,12 @@ def build_molecule_summary(
     """
     if not results:
         raise ValueError("Cannot build molecule summary from empty results")
-    energies = [r.energy_adsorption for r in results]
-    arr = np.array(energies)
+    arr = np.asarray([r.energy_adsorption for r in results], dtype=float)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(
+            f"Cannot build molecule summary for {molecule_name!r}: "
+            "energy_adsorption values must all be finite"
+        )
     best_idx = int(np.argmin(arr))
     return MoleculeSummary(
         molecule=molecule_name,
@@ -617,7 +656,7 @@ class ScreeningRunResult:
             xyz_path = str(xyz_dir / conformer_xyz_name(pid)) if xyz_dir else None
             poscar_path = (
                 str(vasp_dir / conformer_poscar_relpath(pid))
-                if vasp_dir is not None
+                if vasp_dir is not None and _has_valid_poscar_cell(sr.atoms)
                 else None
             )
             row = sr.to_row(
@@ -756,9 +795,11 @@ def _placement_rows_for_results(
     return [
         r.to_row(
             xyz_path=str(step_xyz / conformer_xyz_name(r.placement_id)),
-            poscar_path=str(step_vasp / conformer_poscar_relpath(r.placement_id))
-            if step_vasp is not None
-            else None,
+            poscar_path=(
+                str(step_vasp / conformer_poscar_relpath(r.placement_id))
+                if step_vasp is not None and _has_valid_poscar_cell(r.atoms)
+                else None
+            ),
             context_row=context_row,
             include_provenance=include_provenance,
         )
@@ -964,6 +1005,10 @@ class BOStepMemory:
     best_energy: float | None = None
     best_X_row: dict[str, float] | None = None
     step_ages: list[int] | None = None
+    molecule: str | None = None
+    smiles: str | None = None
+    label_kind: str = "e_ads"
+    observed_is_penalty: list[bool] | None = None
 
 
 def windowed_bo_step_memories(
@@ -984,8 +1029,7 @@ def windowed_bo_step_memories(
         return merge_bo_step_memories(memories)
     if window <= 0:
         return None
-    recent = [mem for mem in memories[-window:] if mem is not None]
-    return merge_bo_step_memories(recent)
+    return merge_bo_step_memories(memories[-window:])
 
 
 def merge_bo_step_memories(
@@ -1001,27 +1045,76 @@ def merge_bo_step_memories(
     rows: list[dict[str, float]] = []
     ys: list[float] = []
     ages: list[int] = []
+    penalties: list[bool] = []
+    has_penalties = False
     best: float | None = None
-    eligible = [mem for mem in memories if mem is not None and mem.observed_X_rows]
-    n_eligible = len(eligible)
-    for index, mem in enumerate(eligible):
-        step_age = n_eligible - 1 - index
+    best_row: dict[str, float] | None = None
+    mol: str | None = None
+    smi: str | None = None
+    label_kind: str | None = None
+    n_total = len(memories)
+    for index, mem in enumerate(memories):
+        if mem is None:
+            continue
+        if len(mem.observed_X_rows) != len(mem.observed_y):
+            raise ValueError(
+                f"BOStepMemory X/y length mismatch at step index {index}: "
+                f"{len(mem.observed_X_rows)} vs {len(mem.observed_y)}"
+            )
+        if not mem.observed_X_rows:
+            continue
+        if label_kind is None:
+            label_kind = mem.label_kind
+        elif mem.label_kind != label_kind:
+            raise ValueError(
+                f"Cannot merge BOStepMemory with mixed label_kind: "
+                f"{label_kind!r} vs {mem.label_kind!r} at step index {index}"
+            )
+        step_age = n_total - 1 - index
         rows.extend(mem.observed_X_rows)
         ys.extend(float(v) for v in mem.observed_y)
-        ages.extend([step_age] * len(mem.observed_X_rows))
+        n_obs = len(mem.observed_y)
+        if mem.observed_is_penalty is not None:
+            if len(mem.observed_is_penalty) != n_obs:
+                raise ValueError(
+                    f"BOStepMemory observed_is_penalty length mismatch at step index "
+                    f"{index}: {len(mem.observed_is_penalty)} vs {n_obs}"
+                )
+            penalties.extend(bool(p) for p in mem.observed_is_penalty)
+            has_penalties = True
+        else:
+            penalties.extend([False] * n_obs)
+        if mem.step_ages is not None:
+            if len(mem.step_ages) != n_obs:
+                raise ValueError(
+                    f"BOStepMemory step_ages length mismatch at step index "
+                    f"{index}: {len(mem.step_ages)} vs {n_obs}"
+                )
+            # Already-merged memory: keep its internal ages, shifted by distance.
+            ages.extend(int(a) + step_age for a in mem.step_ages)
+        else:
+            ages.extend([step_age] * n_obs)
         if mem.best_energy is not None:
-            best = (
-                float(mem.best_energy)
-                if best is None
-                else min(best, float(mem.best_energy))
-            )
+            mem_best = float(mem.best_energy)
+            if math.isfinite(mem_best) and (best is None or mem_best < best):
+                best = mem_best
+                best_row = dict(mem.best_X_row) if mem.best_X_row is not None else None
+        if mem.molecule is not None:
+            mol = mem.molecule
+        if mem.smiles is not None:
+            smi = mem.smiles
     if not rows:
         return None
     return BOStepMemory(
         observed_X_rows=rows,
         observed_y=ys,
         best_energy=best,
+        best_X_row=best_row,
         step_ages=ages,
+        molecule=mol,
+        smiles=smi,
+        label_kind=label_kind or "e_ads",
+        observed_is_penalty=penalties if has_penalties else None,
     )
 
 
@@ -1128,6 +1221,7 @@ class MultiMolSaturationStepResult:
         )
         rows: list[dict[str, Any]] = []
         for pmol, res_list in self.per_molecule_results.items():
+            safe_pmol = validate_safe_path_label(pmol, field_name="molecule_name")
             info = _require_step_transfer(
                 self.bo_transfer_enabled,
                 self.transfer_by_molecule.get(pmol),
@@ -1137,8 +1231,8 @@ class MultiMolSaturationStepResult:
                 _placement_rows_for_results(
                     res_list,
                     step=self.step,
-                    step_xyz=base_xyz / pmol,
-                    step_vasp=base_vasp / pmol if base_vasp is not None else None,
+                    step_xyz=base_xyz / safe_pmol,
+                    step_vasp=base_vasp / safe_pmol if base_vasp is not None else None,
                     context_row=context_row,
                     include_provenance=include_provenance,
                     extra={
@@ -1290,6 +1384,22 @@ class MoleculeCampaignSummary:
     n_valid_placements: int
     best_adsorption_energy: float | None
 
+    @classmethod
+    def from_results(
+        cls, molecule: str, results: Sequence[ScreeningResult]
+    ) -> MoleculeCampaignSummary:
+        """Build a campaign summary from a molecule's screening results."""
+        finite_e = [
+            float(r.energy_adsorption)
+            for r in results
+            if math.isfinite(float(r.energy_adsorption))
+        ]
+        return cls(
+            molecule=molecule,
+            n_valid_placements=len(finite_e),
+            best_adsorption_energy=min(finite_e) if finite_e else None,
+        )
+
 
 @dataclass
 class BindingCampaignResult:
@@ -1303,7 +1413,7 @@ class BindingCampaignResult:
     n_molecules: int
     t_ref_s: float
     t_total_s: float
-    failure_summaries: dict[str, FailureSummary] = field(default_factory=dict)
+    failure_summary: dict[str, FailureSummary] = field(default_factory=dict)
 
     def format_results_saved_line(
         self,
@@ -1357,19 +1467,10 @@ class BindingCampaignResult:
             lines.append("")
         summaries = list(self.molecule_summaries)
         if not summaries and self.run_results:
-            for run_result in self.run_results:
-                best = (
-                    min(r.energy_adsorption for r in run_result.results)
-                    if run_result.results
-                    else None
-                )
-                summaries.append(
-                    MoleculeCampaignSummary(
-                        molecule=run_result.molecule,
-                        n_valid_placements=len(run_result.results),
-                        best_adsorption_energy=best,
-                    )
-                )
+            summaries = [
+                MoleculeCampaignSummary.from_results(rr.molecule, rr.results)
+                for rr in self.run_results
+            ]
         for item in summaries:
             if item.best_adsorption_energy is None:
                 lines.append(f"  {item.molecule:12s}: (no unique relaxed structures)")
@@ -1378,9 +1479,9 @@ class BindingCampaignResult:
                 f"  {item.molecule:12s}: {item.best_adsorption_energy:+.4f} eV  "
                 f"({item.n_valid_placements} unique relaxed structures)"
             )
-        if self.failure_summaries:
+        if self.failure_summary:
             lines.append("")
-            lines.append(_format_failures_by_molecule(self.failure_summaries))
+            lines.append(self.format_failure_summary())
         lines.append("")
         lines.append(
             self.format_results_saved_line(
@@ -1390,13 +1491,6 @@ class BindingCampaignResult:
         )
         return "\n".join(lines)
 
-    @staticmethod
-    def format_failure_summary(failure_summary: FailureSummary) -> str:
-        """Return a canonical human-readable failure summary.
-
-        Parameters
-        ----------
-        failure_summary
-            Stage-typed failure summary.
-        """
-        return _format_failure_summary_text(failure_summary)
+    def format_failure_summary(self) -> str:
+        """Return a canonical human-readable failure summary for all molecules."""
+        return _format_failures_by_molecule(self.failure_summary)

@@ -4,7 +4,12 @@ import numpy as np
 import pytest
 from ase import Atoms
 
-from metalsurfer._geom_pbc import cart_to_frac, slab_normal, slab_plane_projectors
+from metalsurfer._geom_pbc import (
+    cart_to_frac,
+    slab_normal,
+    slab_outward_normal,
+    slab_plane_projectors,
+)
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.ml.features import (
     FEATURE_NAMES,
@@ -20,7 +25,6 @@ from metalsurfer.placement import (
 )
 from metalsurfer.placement._constants import (
     _FRAME_REF_ALIGNMENT_DOT_THRESHOLD,
-    _LATERAL_OFFSET_REF_SWITCH_DOT,
 )
 from metalsurfer.placement._material import material_aware_pbc
 from metalsurfer.placement.geometry import (
@@ -35,7 +39,11 @@ from metalsurfer.placement.pose import (
     _contact_frame,
     _contact_shell_indices,
     _feasible_height_interval,
+    _height_interval_family_key,
+    _HeightInterval,
     _PlacementContext,
+    _pose_from_spec,
+    _PoseBatchCache,
     _validate_posed_adsorbate,
     _z_fraction_from_com_height,
     generate_placement_from_pose,
@@ -234,32 +242,30 @@ def test_saturation_finalize_rejects_adsorbate_overlap():
     assert reason_far != "adsorbate_overlap"
 
 
-def test_validate_posed_adsorbate_uses_material_pbc(monkeypatch):
-    """Disconnect check uses the substrate cell for MIC under coverage."""
-    captured = {}
-
-    def _fake_disconnected(ads, pre, multiplier, *, material_type="slab", cell=None):
-        captured["material_type"] = material_type
-        captured["cell"] = cell
-        return True
-
-    monkeypatch.setattr(
-        "metalsurfer.filters.adsorbates_mutually_disconnected",
-        _fake_disconnected,
-    )
-
+def test_validate_posed_adsorbate_uses_material_pbc():
+    """Disconnect check uses material-aware PBC and the substrate cell under coverage."""
     slab = make_slab()
+    cell = np.asarray(slab.get_cell(), dtype=float)
     water = place_adsorbate_above_slab(
-        slab, make_water(), z_offset=2.2, x_shift=2.0, y_shift=2.0
+        slab, make_water(), z_offset=2.2, x_shift=0.2, y_shift=0.2
     )
+    # Place a second water across the +a periodic boundary (~0.4 A MIC overlap, far in Cartesian).
+    shifted = water.copy()
+    shifted.positions[:, 0] += float(cell[0, 0]) - 0.4
     covered = slab + water
     config = AdsorptionConfig()
-    _validate_posed_adsorbate(
-        water, covered, config, slab_for_sites=slab, material_type="slab"
+    assert (
+        _validate_posed_adsorbate(
+            shifted, covered, config, slab_for_sites=slab, material_type="slab"
+        )
+        == "adsorbate_overlap"
     )
-    assert captured["material_type"] == "slab"
-    assert captured["cell"] is not None
-    np.testing.assert_allclose(captured["cell"], slab.get_cell())
+    assert (
+        _validate_posed_adsorbate(
+            shifted, covered, config, slab_for_sites=slab, material_type="nanoparticle"
+        )
+        != "adsorbate_overlap"
+    )
 
 
 def test_strict_initial_placement_e2e_reason():
@@ -311,7 +317,7 @@ def test_rotated_slab_pose_round_trip():
     )
     cell[:3] = rot @ cell[:3]
     slab.set_cell(cell)
-    config = adsorption_config_factory(num_placements=20, placement_z_range=(2.0, 3.0))
+    config = adsorption_config_factory(num_placements=20)
     spec, result = _first_successful_placement(
         water_conformers(), slab, config, "O", n_desired=20
     )
@@ -325,7 +331,7 @@ def test_rotated_slab_pose_round_trip():
 def test_tilted_slab_pose_round_trip():
     """Slab tilted so the surface normal is not Cartesian +z."""
     slab = _tilted_make_slab()
-    config = adsorption_config_factory(num_placements=20, placement_z_range=(2.0, 3.0))
+    config = adsorption_config_factory(num_placements=20)
     spec, result = _first_successful_placement(
         water_conformers(), slab, config, "O", n_desired=20
     )
@@ -363,7 +369,7 @@ def test_generate_placement_from_spec_invalid_conformer_index():
 @pytest.mark.parametrize(
     "mol_factory, smiles, n_desired, extra_cfg",
     [
-        (make_ethanol, "CCO", 20, {"placement_z_range": (2.0, 3.0)}),
+        (make_ethanol, "CCO", 20, {}),
         (make_water, "O", 24, {}),
     ],
 )
@@ -626,16 +632,8 @@ def test_resolve_surface_ref_no_site_nanoparticle_uses_radial_com(caplog):
 
 
 def test_apply_lateral_offset_near_x_normal_stays_finite():
-    """Lateral recovery uses a looser (0.9) ref-switch than site-frame (0.95).
-
-    A normal nearly aligned with +x must still produce a finite in-plane offset
-    rather than a near-zero cross product / NaN basis.
-    """
-    assert _LATERAL_OFFSET_REF_SWITCH_DOT < _FRAME_REF_ALIGNMENT_DOT_THRESHOLD
-
-    # Dot with [1,0,0] ≈ 0.92: between the two thresholds.
+    """A normal nearly aligned with +x still produces a finite in-plane offset."""
     n_hat = np.array([0.92, 0.0, np.sqrt(1.0 - 0.92**2)], dtype=float)
-    assert abs(float(np.dot(n_hat, [1.0, 0.0, 0.0]))) > _LATERAL_OFFSET_REF_SWITCH_DOT
     assert (
         abs(float(np.dot(n_hat, [1.0, 0.0, 0.0]))) < _FRAME_REF_ALIGNMENT_DOT_THRESHOLD
     )
@@ -659,9 +657,7 @@ def test_apply_lateral_offset_near_x_normal_stays_finite():
         site=None,
         mat_type="nanoparticle",
         surface_ref=0.0,
-        is_local_ref=False,
         source="test",
-        canonical_pos=np.zeros((1, 3)),
         use_sites=False,
         rotated_pos=np.zeros((1, 3)),
         normal=n_hat,
@@ -705,9 +701,7 @@ def test_lateral_offset_on_triclinic_slab_preserves_slab_normal_height():
         site=None,
         mat_type="slab",
         surface_ref=0.0,
-        is_local_ref=False,
         source="test",
-        canonical_pos=np.zeros((1, 3)),
         use_sites=False,
         rotated_pos=np.zeros((1, 3)),
         normal=n_hat,
@@ -854,7 +848,7 @@ def test_pairwise_contact_raises_com_when_non_binder_is_closest():
 def test_void_clashing_interval_stays_inside_window(monkeypatch):
     """A gate nothing can meet collapses the void interval to one height."""
     monkeypatch.setattr(
-        "metalsurfer.placement.pose.geom.min_pair_clearance_angstrom",
+        "metalsurfer.placement.geometry.min_pair_clearance_angstrom",
         lambda *_args, **_kwargs: 1.0e6,
     )
     site = Site(
@@ -886,7 +880,7 @@ def test_void_clashing_interval_stays_inside_window(monkeypatch):
 def test_void_clear_centre_stays_at_centre(monkeypatch):
     """A void centre that already clears keeps nominal at the void vertex."""
     monkeypatch.setattr(
-        "metalsurfer.placement.pose.geom.min_pair_clearance_angstrom",
+        "metalsurfer.placement.geometry.min_pair_clearance_angstrom",
         lambda *_args, **_kwargs: 0.5,
     )
     site = Site(
@@ -1030,9 +1024,7 @@ def test_analytic_height_recovery_z_fraction_replays_nudged_com(monkeypatch):
         ),
         mat_type="slab",
         surface_ref=4.0,
-        is_local_ref=True,
         source="test",
-        canonical_pos=np.zeros((1, 3)),
         use_sites=True,
         rotated_pos=np.zeros((1, 3)),
         normal=n_hat,
@@ -1055,7 +1047,7 @@ def test_analytic_height_recovery_z_fraction_replays_nudged_com(monkeypatch):
         max_closest_approach = 2.0
 
     monkeypatch.setattr(
-        recovery_mod, "_contact_penetration", lambda *_a, **_k: (0.5, 0.3)
+        recovery_mod, "_contact_penetration_detail", lambda *_a, **_k: (0.5, 0.3, -1.0)
     )
     out = _analytic_height_recovery(
         ctx,
@@ -1119,10 +1111,8 @@ def test_z_fraction_offsets_com_around_pairwise_contact():
     "source",
     [
         "topology_hollow",
-        "voronoi",
-        "adaptive_grid",
+        "voronoi_void",
         "rolling_probe",
-        "injected_atop",
     ],
 )
 def test_contact_height_uses_support_atoms_not_lifted_site_vertex(source):
@@ -1155,9 +1145,8 @@ def test_contact_height_uses_support_atoms_not_lifted_site_vertex(source):
     slab = apply_surface_constraints(slab, material_type="slab")
     config = AdsorptionConfig(
         seed=0,
-        # Include both Ti and O in the top-layer window → non-planar local ref.
+        # Include both Ti and O in the top-layer window.
         top_layer_tolerance=1.5,
-        planar_z_variance_threshold=0.01,
     )
     ctx_sites = _get_unique_sites_for_specs(slab, config, material_type="slab")
     assert ctx_sites.use_sites and ctx_sites.sites
@@ -1199,7 +1188,6 @@ def test_contact_height_uses_support_atoms_not_lifted_site_vertex(source):
     site_h = float(np.dot(np.asarray(site.xyz, dtype=float), n_hat))
     assert site_h == pytest.approx(support_h, abs=1e-6)
     # Local surface_ref and contact share the framework plane (never a lift).
-    assert ctx.is_local_ref
     assert float(ctx.surface_ref) == pytest.approx(support_h, abs=1e-9)
     surface_symbol = slab.get_chemical_symbols()[int(site.slab_indices[0])]
     gate = min_pair_clearance_angstrom(
@@ -1539,3 +1527,561 @@ def test_contact_shell_ignores_far_atoms_and_uses_near_ones():
         )
 
     assert abs(_h(closer) - _h(near)) > 1e-4
+
+
+def test_height_interval_cache_bypassed_with_ligand_suffix():
+    """Ligand-bearing slabs must not reuse substrate-only height intervals."""
+    slab = make_slab()
+    water = make_water()
+    config = AdsorptionConfig(seed=0)
+    ctx_sites = _get_unique_sites_for_specs(slab, config, material_type="slab")
+    site_index = next(
+        (i for i, s in enumerate(ctx_sites.sites) if s.site_type == "atop"),
+        0,
+    )
+    site = ctx_sites.sites[site_index]
+    spec = PlacementSpec(
+        conformer_index=0,
+        orientation_type="flat",
+        face_flip=False,
+        en_atom_index=None,
+        site_index=site_index,
+        site_type=str(site.site_type),
+        tilt_deg=0.0,
+        azimuth_deg=0.0,
+        azimuth_in_plane_deg=0.0,
+        z_fraction=0.5,
+        placement_index=0,
+    )
+    pose_cache = _PoseBatchCache()
+    stale = _HeightInterval(
+        com_lo=-999.0,
+        com_nominal=-998.0,
+        com_hi=-997.0,
+        contact_fail_reason=None,
+    )
+    pose_cache.height_intervals[_height_interval_family_key(spec)] = stale
+    grown = slab + Atoms("C", positions=[[0.0, 0.0, 8.0]])
+    ctx, fail = _pose_from_spec(
+        water,
+        spec,
+        grown,
+        config,
+        "O",
+        site_context=ctx_sites,
+        material_type="slab",
+        pose_cache=pose_cache,
+        slab_for_sites=slab,
+    )
+    assert fail is None and ctx is not None
+    assert float(ctx.pose.z_abs) != pytest.approx(stale.com_nominal, abs=1.0)
+
+
+def test_degenerate_site_normal_uses_slab_outward_for_orientation():
+    """Degenerate site.normal must orient and lift along the same slab axis."""
+    slab = make_slab()
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    cell[2] = np.array([0.5, 0.0, cell[2, 2]], dtype=float)
+    slab.set_cell(cell, scale_atoms=False)
+    water = make_water()
+    config = AdsorptionConfig(seed=0)
+    ctx_sites = _get_unique_sites_for_specs(slab, config, material_type="slab")
+    assert ctx_sites.sites
+    site0 = ctx_sites.sites[0]
+    object.__setattr__(site0, "normal", np.zeros(3, dtype=float))
+    pose_cache = _PoseBatchCache()
+    n_hat = slab_outward_normal(
+        slab.get_positions(), np.asarray(slab.get_cell(), dtype=float)
+    )
+    pose_cache.n_hat = n_hat / np.linalg.norm(n_hat)
+    spec = PlacementSpec(
+        conformer_index=0,
+        orientation_type="flat",
+        face_flip=False,
+        en_atom_index=None,
+        site_index=0,
+        site_type=str(site0.site_type),
+        tilt_deg=0.0,
+        azimuth_deg=0.0,
+        azimuth_in_plane_deg=0.0,
+        z_fraction=0.5,
+        placement_index=0,
+    )
+    ctx, fail = _pose_from_spec(
+        water,
+        spec,
+        slab,
+        config,
+        "O",
+        site_context=ctx_sites,
+        material_type="slab",
+        pose_cache=pose_cache,
+    )
+    assert fail is None and ctx is not None
+    assert np.allclose(ctx.normal, pose_cache.n_hat, atol=1e-6)
+
+
+def test_zero_cell_np_and_nonfinite_quat_do_not_crash():
+    """Zero-volume NP cells emit None xy_frac and non-finite quaternions return None."""
+    from metalsurfer.placement.pose.build import _context_from_pose
+    from metalsurfer.placement.pose.finalize import _optional_slab_xy_frac
+    from metalsurfer.placement.pose.height import _contact_shell_indices
+
+    assert _optional_slab_xy_frac(np.array([1.0, 2.0, 3.0]), np.zeros((3, 3))) == (
+        None,
+        None,
+    )
+    slab = make_slab()
+    pose = PlacementPose(
+        conformer_index=0,
+        site_index=0,
+        site_type="atop",
+        placement_index=0,
+        quat_w=float("nan"),
+        quat_x=0.0,
+        quat_y=0.0,
+        quat_z=0.0,
+        x_abs=0.0,
+        y_abs=0.0,
+        z_fraction=0.5,
+        z_abs=5.0,
+    )
+    assert (
+        _context_from_pose(
+            pose,
+            np.zeros((1, 3)),
+            slab,
+            AdsorptionConfig(seed=0),
+            None,
+            material_type="slab",
+        )
+        is None
+    )
+    idx = _contact_shell_indices(
+        np.zeros(3),
+        rotated_pos=np.empty((0, 3)),
+        symbols=[],
+        slab_positions=slab.get_positions(),
+        slab_symbols=slab.get_chemical_symbols(),
+        config=AdsorptionConfig(seed=0),
+        cell=np.zeros((3, 3)),
+        pbc=[True, True, False],
+        place_normal=np.array([0.0, 0.0, 1.0]),
+    )
+    assert idx.ndim == 1
+
+
+def test_vdw_overlap_recovery_and_thresholds():
+    """vdw_overlap recovery uses VdW penetration and max(cov_floor, vdw) thresholds."""
+    from metalsurfer.placement.cutoffs import (
+        substrate_floor_thresholds,
+        tabulated_radii,
+    )
+    from metalsurfer.placement.pose.recovery import (
+        _contact_penetration_detail,
+        _recovery_thresholds,
+    )
+
+    slab = Atoms(
+        "Pt",
+        positions=[[0.0, 0.0, 0.0]],
+        cell=np.eye(3) * 15.0,
+        pbc=[True, True, False],
+    )
+    ads = Atoms("O", positions=[[0.0, 0.0, 2.5]])
+    cfg = AdsorptionConfig(
+        min_initial_distance=1.2,
+        min_contact_ratio=0.8,
+        reject_vdw_overlaps=True,
+        vdw_overlap_scale=1.0,
+    )
+    _, pen_cov, _ = _contact_penetration_detail(
+        ads,
+        slab,
+        cfg,
+        material_type="slab",
+        slab_scratch=None,
+        slab_for_sites=None,
+        normal=np.array([0.0, 0.0, 1.0]),
+        use_vdw=False,
+    )
+    _, pen_vdw, _ = _contact_penetration_detail(
+        ads,
+        slab,
+        cfg,
+        material_type="slab",
+        slab_scratch=None,
+        slab_for_sites=None,
+        normal=np.array([0.0, 0.0, 1.0]),
+        use_vdw=True,
+    )
+    assert pen_cov == 0.0 and pen_vdw > 0.0
+
+    cov_m = tabulated_radii(["O"], kind="covalent")
+    cov_s = tabulated_radii(["Pt"], kind="covalent")
+    vdw_s = tabulated_radii(["Pt"], kind="vdw")
+    thresh = _recovery_thresholds(
+        ads,
+        cov_m,
+        cov_s,
+        n_substrate=1,
+        use_vdw=False,
+        config=cfg,
+        fixed_sub_vdw_radii=vdw_s,
+    )
+    cov_floor = substrate_floor_thresholds(cov_m, cov_s, scale=0.8, absolute_floor=1.2)
+    assert float(thresh[0, 0]) >= float(cov_floor[0, 0])
+    assert float(thresh[0, 0]) > 2.5
+
+
+def test_wall_height_stops_before_opposite_pore_wall_and_porous_occupancy_keeps_guests():
+    """Wall heights stop in the open pore interval instead of jumping through Wall B."""
+    from metalsurfer.placement.occupancy import bound_adsorbate_cloud
+    from metalsurfer.placement.pose.height import _feasible_height_interval
+
+    # Two parallel walls at z=0 and z=8 in a 3D periodic cell.
+    slab_pos = np.array([[5.0, 5.0, 0.0], [5.0, 5.0, 8.0]], dtype=float)
+    site = Site(
+        xyz=np.array([5.0, 5.0, 0.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="atop",
+        slab_indices=(0,),
+        site_source="test",
+        env_fingerprint="test",
+        material_type="porous",
+        kind="wall",
+    )
+    iv = _feasible_height_interval(
+        np.zeros((1, 3), dtype=float),
+        ["O"],
+        site=site,
+        place_normal=np.array([0.0, 0.0, 1.0]),
+        slab_positions=slab_pos,
+        slab_symbols=["Cu", "Cu"],
+        cell=np.diag([10.0, 10.0, 16.0]),
+        pbc=[True, True, True],
+        config=AdsorptionConfig(),
+    )
+    assert iv is not None
+    assert 1.0 < iv.com_nominal < 4.0
+    assert iv.com_hi < 7.0
+
+    # Porous occupancy retains pore-centered physisorbed guests.
+    framework = Atoms(
+        "Cu2", positions=slab_pos, cell=np.diag([10.0, 10.0, 16.0]), pbc=True
+    )
+    guest_pos = np.array([[5.0, 5.0, 4.0]], dtype=float)
+    guest_r = np.array([0.66], dtype=float)
+    kept_pos, kept_r = bound_adsorbate_cloud(
+        guest_pos,
+        guest_r,
+        framework,
+        cell=np.asarray(framework.cell),
+        pbc=[True, True, True],
+        connectivity_multiplier=1.25,
+        material_type="porous",
+    )
+    assert len(kept_pos) == 1
+    assert len(kept_r) == 1
+
+
+def test_recovery_thresholds_rejects_missing_vdw_and_singleton_occupancy_counts():
+    from metalsurfer.placement.cutoffs import tabulated_radii
+    from metalsurfer.placement.geometry import (
+        occupied_neighbor_counts,
+        rotation_matrix_to_quaternion,
+    )
+    from metalsurfer.placement.pose.recovery import _recovery_thresholds
+
+    ads = Atoms("O", positions=[[0.0, 0.0, 2.0]])
+    cov_m = tabulated_radii(["O"], kind="covalent")
+    cov_s = tabulated_radii(["Pt"], kind="covalent")
+    with pytest.raises(ValueError, match="fixed_sub_vdw_radii"):
+        _recovery_thresholds(
+            ads,
+            cov_m,
+            cov_s,
+            n_substrate=1,
+            use_vdw=True,
+            config=AdsorptionConfig(),
+            fixed_sub_vdw_radii=None,
+        )
+
+    # Singleton atop site next to an occupied hollow gets cross-type count 1.
+    positions = {
+        0: np.array([0.0, 0.0, 0.0]),
+        1: np.array([2.5, 0.0, 0.0]),
+        2: np.array([0.8, 0.0, 0.0]),
+    }
+    site_types = {0: "hollow", 1: "hollow", 2: "atop"}
+    counts = occupied_neighbor_counts(
+        positions,
+        {0},
+        np.diag([10.0, 10.0, 15.0]),
+        [True, True, False],
+        site_types=site_types,
+    )
+    assert counts[2] == 1
+
+    # Singleton atop site at 5.0 A uses non-pore median spacing (2.5 A), not inflated by 8 A pores.
+    positions_pore = {
+        0: np.array([0.0, 0.0, 0.0]),
+        1: np.array([2.5, 0.0, 0.0]),
+        2: np.array([5.0, 0.0, 0.0]),
+        3: np.array([0.0, 0.0, 10.0]),
+        4: np.array([8.0, 0.0, 10.0]),
+    }
+    site_types_pore = {0: "hollow", 1: "hollow", 2: "atop", 3: "pore", 4: "pore"}
+    counts_pore = occupied_neighbor_counts(
+        positions_pore,
+        {0},
+        np.diag([20.0, 20.0, 20.0]),
+        [True, True, True],
+        site_types=site_types_pore,
+    )
+    assert counts_pore[2] == 0
+
+    # Near-180-degree rotation round-trips cleanly through quaternion conversion.
+    from metalsurfer.placement.geometry import quaternion_to_rotation_matrix
+
+    r_180 = np.diag([-1.0, -1.0, 1.0])
+    q = rotation_matrix_to_quaternion(r_180)
+    assert np.all(np.isfinite(q))
+    assert float(np.linalg.norm(q)) == pytest.approx(1.0)
+    np.testing.assert_allclose(quaternion_to_rotation_matrix(q), r_180, atol=1e-12)
+
+
+def test_3d_pbc_occluded_wall_site_returns_none():
+    """An occluded 3D-PBC wall site returns None instead of wrapping past L/2."""
+    from metalsurfer.placement.pose.height import _feasible_height_interval
+
+    # Dense column of framework atoms every 1.5 A along z inside a 12 A periodic cell.
+    slab_pos = np.array([[6.0, 6.0, 1.5 * k] for k in range(8)], dtype=float)
+    site = Site(
+        xyz=np.array([6.0, 6.0, 0.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="atop",
+        slab_indices=(0,),
+        site_source="test",
+        env_fingerprint="test",
+        material_type="porous",
+        kind="wall",
+    )
+    iv = _feasible_height_interval(
+        np.zeros((1, 3), dtype=float),
+        ["O"],
+        site=site,
+        place_normal=np.array([0.0, 0.0, 1.0]),
+        slab_positions=slab_pos,
+        slab_symbols=["Zr"] * len(slab_pos),
+        cell=np.diag([12.0, 12.0, 12.0]),
+        pbc=[True, True, True],
+        config=AdsorptionConfig(),
+    )
+    assert iv is None
+
+
+def test_3d_pbc_wall_does_not_tunnel_through_thin_blocking_wall():
+    """An overhead wall blocking a tight gap returns None rather than jumping behind it."""
+    from metalsurfer.placement.pose.height import _feasible_height_interval
+
+    # Support atom at z=0 and thin blocking atom at z=3.0; z in [5, 18] is wide open.
+    slab_pos = np.array([[6.0, 6.0, 0.0], [6.0, 6.0, 3.0]], dtype=float)
+    site = Site(
+        xyz=np.array([6.0, 6.0, 0.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="atop",
+        slab_indices=(0,),
+        site_source="test",
+        env_fingerprint="test",
+        material_type="porous",
+        kind="wall",
+    )
+    iv = _feasible_height_interval(
+        np.zeros((1, 3), dtype=float),
+        ["O"],
+        site=site,
+        place_normal=np.array([0.0, 0.0, 1.0]),
+        slab_positions=slab_pos,
+        slab_symbols=["Zr", "Zr"],
+        cell=np.diag([12.0, 12.0, 20.0]),
+        pbc=[True, True, True],
+        config=AdsorptionConfig(),
+    )
+    assert iv is None
+
+    # Multi-atom upright CO (H = 1.13 A) must also return None rather than tunneling.
+    co_upright = np.array([[0.0, 0.0, -0.565], [0.0, 0.0, 0.565]], dtype=float)
+    iv_co = _feasible_height_interval(
+        co_upright,
+        ["C", "O"],
+        site=site,
+        place_normal=np.array([0.0, 0.0, 1.0]),
+        slab_positions=slab_pos,
+        slab_symbols=["Zr", "Zr"],
+        cell=np.diag([12.0, 12.0, 20.0]),
+        pbc=[True, True, True],
+        config=AdsorptionConfig(),
+    )
+    assert iv_co is None
+
+
+def test_valid_wall_includes_floor_d_above_protruding_support():
+    """Multi-atom adsorbate must not land in a pocket below protruding support atoms."""
+    from metalsurfer.placement.pose.height import (
+        _contact_frame,
+        _wall_cleared_bounds_from_frame,
+    )
+
+    # Support plane protrudes to z = 2.0 above site_xyz (z = 0), with a blocking
+    # atom at z = 2.8; upright diatom (floor_d = 0.6) has d_support = 2.6.
+    rot = np.array([[0.0, 0.0, -0.6], [0.0, 0.0, 0.6]], dtype=float)
+    frame = _contact_frame(
+        rot,
+        site_xyz=np.array([0.0, 0.0, 0.0]),
+        place_normal=np.array([0.0, 0.0, 1.0]),
+        slab_positions=np.array([[0.0, 0.0, 2.8]], dtype=float),
+        cell=np.eye(3),
+        pbc=[False, False, False],
+    )
+    bounds = _wall_cleared_bounds_from_frame(
+        frame,
+        np.full((2, 1), 1.0, dtype=float),
+        apply_anchor_floor=True,
+        support_plane_h=2.0,
+    )
+    assert bounds is not None
+    # Lowest atom (contact_h - 0.6) must clear the protruding support plane.
+    assert bounds[0] - 0.6 > 2.0
+
+
+def test_3d_pbc_anisotropic_channel_large_upright_adsorbate():
+    """Large upright adsorbate in a narrow anisotropic 3D channel solves via multi-image MIC."""
+    from metalsurfer.placement.pose.height import _feasible_height_interval
+
+    # Narrow 8x8 A cross-section (0.5*min_spacing = 4.0 A), long 24 A pore along z.
+    slab_pos = np.array([[4.0, 4.0, 0.0], [4.0, 4.0, 16.0]], dtype=float)
+    site = Site(
+        xyz=np.array([4.0, 4.0, 0.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="atop",
+        slab_indices=(0,),
+        site_source="test",
+        env_fingerprint="test",
+        material_type="porous",
+        kind="wall",
+    )
+    # 5 A upright chain along z: lowest atom at rel_z = -2.5 -> contact COM > 4.0 A.
+    rot = np.array([[0.0, 0.0, -2.5], [0.0, 0.0, 0.0], [0.0, 0.0, 2.5]], dtype=float)
+    iv = _feasible_height_interval(
+        rot,
+        ["C", "C", "C"],
+        site=site,
+        place_normal=np.array([0.0, 0.0, 1.0]),
+        slab_positions=slab_pos,
+        slab_symbols=["Cu", "Cu"],
+        cell=np.diag([8.0, 8.0, 24.0]),
+        pbc=[True, True, True],
+        config=AdsorptionConfig(),
+    )
+    assert iv is not None
+    assert iv.com_nominal > 4.0
+    assert iv.com_hi < 13.5
+
+
+def test_3d_pbc_curved_wall_grazing_neighbor_not_treated_as_ceiling():
+    """A curved-wall neighbor within one contact radius of support_plane_h is not a ceiling."""
+    from metalsurfer.placement.pose.height import _feasible_height_interval
+
+    # Support atom at z=0, grazing curved-wall neighbor at z=0.72 A and lateral=1.45 A
+    # (within the 1.50 A clearance radius), and open pore up to opposite wall at z=10 A.
+    slab_pos = np.array(
+        [[6.0, 6.0, 0.0], [7.45, 6.0, 0.72], [6.0, 6.0, 10.0]], dtype=float
+    )
+    site = Site(
+        xyz=np.array([6.0, 6.0, 0.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="atop",
+        slab_indices=(0,),
+        site_source="test",
+        env_fingerprint="test",
+        material_type="porous",
+        kind="wall",
+    )
+    iv = _feasible_height_interval(
+        np.zeros((1, 3), dtype=float),
+        ["O"],
+        site=site,
+        place_normal=np.array([0.0, 0.0, 1.0]),
+        slab_positions=slab_pos,
+        slab_symbols=["O", "O", "O"],
+        cell=np.diag([12.0, 12.0, 20.0]),
+        pbc=[True, True, True],
+        config=AdsorptionConfig(),
+    )
+    assert iv is not None
+    assert 1.4 < iv.com_nominal < 3.0
+    assert iv.com_hi < 9.0
+
+
+def test_principal_axis_rotation_prefers_identity_on_planar_tie():
+    """Planar non-binder molecules already normal-aligned must not pick spurious spins from 1e-16 ties."""
+    from metalsurfer.placement.geometry import (
+        _principal_axis_rotation,
+        compute_canonical_molecular_frame,
+    )
+
+    # Planar ethene with tiny 1e-7 A out-of-plane numerical jitter (as from RDKit/MLIP relax).
+    raw = np.array(
+        [
+            [0.6679, 0.0, -9e-7],
+            [-0.6679, 0.0, 9e-7],
+            [1.2278, 0.9300, -5e-7],
+            [1.2278, -0.9300, 5e-7],
+            [-1.2278, 0.9300, 4e-7],
+            [-1.2278, -0.9300, -4e-7],
+        ],
+        dtype=float,
+    )
+    syms = ["C", "C", "H", "H", "H", "H"]
+    canon = compute_canonical_molecular_frame(raw, symbols=syms)
+    rotated, _score, best_R = _principal_axis_rotation(
+        canon, np.array([0.0, 0.0, 1.0], dtype=float)
+    )
+    np.testing.assert_allclose(best_R, np.eye(3), atol=1e-12)
+    np.testing.assert_allclose(rotated, canon, atol=1e-12)
+
+    # Circular angle tie-breaker: -10° beats 180° when rotated to tie at -10°.
+    from metalsurfer.placement.geometry import _rotation_around_axis
+
+    tilted = (_rotation_around_axis(np.array([1.0, 0.0, 0.0]), 10.0) @ canon.T).T
+    _, _, r_back = _principal_axis_rotation(
+        tilted, np.array([0.0, 0.0, 1.0], dtype=float)
+    )
+    # Trace of a 10° rotation is 1 + 2*cos(10°) ≈ 2.97 (far above 180° trace = -1).
+    assert float(np.trace(r_back)) > 2.5
+
+    # Relaxed-slab normal jitter (~1e-6 to 1e-3 rad) must NOT trigger spurious
+    # in-plane azimuthal spins; only the tiny geodesic tilt onto normal is applied.
+    for raw_n in (
+        np.array([1e-6, -2e-6, 1.0], dtype=float),
+        np.array([-3e-6, 1e-6, 1.0], dtype=float),
+        np.array([1e-3, -1e-3, 1.0], dtype=float),
+    ):
+        n_hat = raw_n / float(np.linalg.norm(raw_n))
+        rot_j, _, r_j = _principal_axis_rotation(canon, n_hat)
+        # No azimuthal spin: C-C vector stays aligned along +x (within normal tilt).
+        cc = rot_j[0] - rot_j[1]
+        cc_unit = cc / float(np.linalg.norm(cc))
+        assert abs(float(cc_unit[0])) > 0.9999
+        assert abs(float(cc_unit[1])) < 1e-3
+        # Molecular plane aligns tightly with n_hat.
+        assert float(np.ptp(rot_j @ n_hat)) < 1e-5
+        # Rotation stays close to identity (no 10°+ spin).
+        assert float(np.trace(r_j)) > 2.999
+
+    # Arbitrary 3D facet normal: planar molecule lies parallel to the facet.
+    n_facet = np.array([0.2, 0.3, 0.9327], dtype=float)
+    n_facet /= float(np.linalg.norm(n_facet))
+    rot_f, _, _ = _principal_axis_rotation(canon, n_facet)
+    assert float(np.ptp(rot_f @ n_facet)) < 1e-5

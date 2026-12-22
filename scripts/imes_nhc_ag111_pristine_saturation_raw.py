@@ -30,7 +30,7 @@ def main():
     config = AdsorptionConfig(
         num_conformers=20,
         num_placements=1000,
-        stage1_steps=80,
+        relaxation_steps=230,
         slab_relaxation_steps=250,
         save_benchmark_dataset=True,
     )

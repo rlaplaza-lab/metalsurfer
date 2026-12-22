@@ -94,8 +94,7 @@ def _tiny_config(**overrides: Any) -> AdsorptionConfig:
         "num_conformers": 1,
         "num_placements": 8,
         "device": "cpu",
-        "stage1_steps": 2,
-        "stage2_steps": 2,
+        "relaxation_steps": 4,
         "max_force_convergence": 1.0,
     }
     defaults.update(overrides)
@@ -190,7 +189,6 @@ class _StubHarness:
         _ts_model,
         config=None,
         base_slab_for_frozen=None,
-        saturation_reuse=False,
     ):
         self.optimize_calls += 1
         e_ads = self.e_ads_for_call()
@@ -259,10 +257,6 @@ class _StubHarness:
             self.fake_optimize,
         )
         monkeypatch.setattr(
-            "metalsurfer.workflow.shared.clear_autobatcher_cache",
-            lambda *a, **k: None,
-        )
-        monkeypatch.setattr(
             "metalsurfer.workflow.shared.create_conformers_from_smiles",
             lambda smiles, *_a, **_k: _conformers_for_smiles(smiles),
         )
@@ -296,10 +290,13 @@ def _assert_dissociative_h2_geometry(ads: Atoms, slab: Atoms) -> None:
         cell=np.asarray(slab.get_cell(), dtype=float),
         pbc=list(slab.get_pbc()),
     )
-    # Stubbed hollow-pair placements for the fixture slab (vs molecular ~0.74 Å).
+    # Stubbed dissociative placements on the 2.70 Å (100) square-lattice fixture
+    # slab (vs molecular ~0.74 Å): adjacent orthogonal bridges (a/√2), adjacent
+    # 4-fold hollows / parallel bridges (a), or bridge-to-4-fold-hollow (a√5/2).
     assert hh in (
-        pytest.approx(1.35, abs=1e-6),
-        pytest.approx(1.0062305898749064, abs=1e-6),
+        pytest.approx(2.7 / math.sqrt(2.0), abs=1e-6),
+        pytest.approx(2.7, abs=1e-6),
+        pytest.approx(1.35 * math.sqrt(5.0), abs=1e-6),
     )
 
 
@@ -625,7 +622,10 @@ def test_run_saturation_substrate_matrix(workdir, monkeypatch, material_type):
         E_ADS_BINDING, abs=1e-6
     )
     assert run.steps[-1].best_result.energy_adsorption >= 0.0
-    assert run.steps[-1].best_result.slab_size >= run.steps[0].best_result.slab_size
+    if len(run.steps) > 1:
+        assert run.steps[-1].best_result.slab_size > run.steps[0].best_result.slab_size
+    else:
+        assert run.steps[-1].best_result.slab_size == run.steps[0].best_result.slab_size
     _assert_saturation_artifacts(workdir / f"results_{surface_type}")
 
 
@@ -707,7 +707,7 @@ def test_run_adsorption_rejects_crushed_geometries(workdir, monkeypatch):
     assert campaign.run_results == []
     assert campaign.molecule_summaries
     assert campaign.molecule_summaries[0].n_valid_placements == 0
-    assert "water" in campaign.failure_summaries
+    assert "water" in campaign.failure_summary
 
 
 # ---------------------------------------------------------------------------
@@ -958,7 +958,12 @@ def test_process_molecule_bayesian_nondefault_bo_branches(
 # YAML API e2e — load_campaign_yaml → run_campaign → real run_* (stubbed MLIP)
 # ---------------------------------------------------------------------------
 
-_YAML_CASES = (("smoke_adsorption.yaml", "smoke_adsorption", "adsorption"),)
+_YAML_CASES = (
+    ("smoke_adsorption.yaml", "smoke_adsorption", "adsorption"),
+    ("smoke_adsorption_bo.yaml", "smoke_adsorption_bo", "adsorption_bo"),
+    ("smoke_saturation.yaml", "smoke_saturation", "saturation"),
+    ("smoke_saturation_bo.yaml", "smoke_saturation_bo", "saturation_bo"),
+)
 
 
 @pytest.mark.parametrize(

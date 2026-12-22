@@ -7,14 +7,19 @@ import sys
 from pathlib import Path
 
 _SCRIPTS = Path(__file__).resolve().parents[1] / ".github" / "scripts"
-if str(_SCRIPTS) not in sys.path:
+_inserted_scripts_path = str(_SCRIPTS) not in sys.path
+if _inserted_scripts_path:
     sys.path.insert(0, str(_SCRIPTS))
-_SPEC = importlib.util.spec_from_file_location(
-    "kaggle_run_kernel", _SCRIPTS / "kaggle_run_kernel.py"
-)
-assert _SPEC is not None and _SPEC.loader is not None
-_MODULE = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(_MODULE)
+try:
+    _SPEC = importlib.util.spec_from_file_location(
+        "kaggle_run_kernel", _SCRIPTS / "kaggle_run_kernel.py"
+    )
+    assert _SPEC is not None and _SPEC.loader is not None
+    _MODULE = importlib.util.module_from_spec(_SPEC)
+    _SPEC.loader.exec_module(_MODULE)
+finally:
+    if _inserted_scripts_path and str(_SCRIPTS) in sys.path:
+        sys.path.remove(str(_SCRIPTS))
 advance_kernel_wait = _MODULE.advance_kernel_wait
 push_was_rejected = _MODULE.push_was_rejected
 
@@ -91,3 +96,50 @@ def test_kernel_error_and_cancel_stop_the_wait() -> None:
         fetch_seconds=15,
     )
     assert cancelled == "cancel"
+
+
+def test_wait_for_kernel_retries_transient_http_500_status_errors(monkeypatch) -> None:
+    import subprocess
+
+    polls = iter(
+        [
+            subprocess.CompletedProcess(["kaggle"], 0, stdout=_RUNNING, stderr=""),
+            subprocess.CompletedProcess(
+                ["kaggle"],
+                1,
+                stdout="",
+                stderr="500 Server Error: Internal Server Error for url: GetKernelSessionStatus",
+            ),
+            subprocess.CompletedProcess(["kaggle"], 0, stdout=_COMPLETE, stderr=""),
+        ]
+    )
+    monkeypatch.setattr(_MODULE, "run_cmd", lambda *_a, **_k: next(polls))
+    monkeypatch.setattr(_MODULE.time, "sleep", lambda _s: None)
+    assert (
+        _MODULE.wait_for_kernel("metalsurfergpuci-examples", fetch_seconds=1)
+        == "complete"
+    )
+
+
+def test_wait_for_kernel_stops_after_repeated_poll_failures(monkeypatch) -> None:
+    import subprocess
+
+    failed = subprocess.CompletedProcess(
+        ["kaggle"], 1, stdout="", stderr="500 Server Error: Internal Server Error"
+    )
+    calls = 0
+
+    def _always_fail(*_a, **_k):
+        nonlocal calls
+        calls += 1
+        return failed
+
+    monkeypatch.setattr(_MODULE, "run_cmd", _always_fail)
+    monkeypatch.setattr(_MODULE.time, "sleep", lambda _s: None)
+    assert (
+        _MODULE.wait_for_kernel(
+            "metalsurfergpuci-examples", fetch_seconds=1, max_poll_failures=3
+        )
+        == "error"
+    )
+    assert calls == 3

@@ -6,9 +6,7 @@ import time
 from ase import Atoms
 
 from .._logging import log_context
-from .._messages import NO_VALID_PLACEMENTS, NO_VALID_PLACEMENTS_AFTER_VALIDATION
 from ..config import AdsorptionConfig
-from ..io_results import _write_clean_xyz
 from ..models import (
     ReferenceEnergies,
     ScreeningResult,
@@ -20,7 +18,6 @@ from ..reporting import (
     PlacementFailure,
     ValidationFailure,
 )
-from ..result_paths import molecule_all_xyz_dir, results_dir_for
 from ..surface_prep import Substrate
 from .placement_fill import (
     fill_materialized_placements,
@@ -30,6 +27,7 @@ from .shared import (
     ScreeningPrepareRequest,
     _failure_reason_counts,
     _finalize_screen_results,
+    _maybe_write_initial_placements,
     _optimize_and_evaluate_placements,
     _prepare_molecule_screening,
     _summarize_failure_events,
@@ -51,14 +49,16 @@ def process_molecule(
     surface_type: str = "manual",
     reference_smiles: str | None = None,
     base_slab_for_frozen: Atoms | None = None,
+    base_slab_for_sites: Atoms | None = None,
     slab_energy_override: float | None = None,
-    saturation_reuse: bool = False,
     symmetry_broken: bool = False,
     conformers: list[Atoms] | None = None,
     conformer_energies: list[float] | None = None,
     skip_workload_autotune: bool = False,
     site_context: SiteContext | None = None,
     debug_sites_step: int | None = None,
+    expected_adsorbate_units: int | None = None,
+    permanent_slab_len: int | None = None,
 ) -> MoleculeScreenOutcome:
     """Run the full placement-optimise-validate pipeline for one molecule.
 
@@ -75,7 +75,7 @@ def process_molecule(
     reference_energies
         Reference energies for slab and molecules.
     ts_model
-        Transition-state model (optional).
+        TorchSim model (optional).
     config
         Adsorption configuration (required).
     surface_type
@@ -84,10 +84,11 @@ def process_molecule(
         SMILES used for reference energy lookup.
     base_slab_for_frozen
         Base slab for freeze constraints.
+    base_slab_for_sites
+        Optional site/occupancy prefix (length defines the cut). When omitted,
+        *base_slab_for_frozen* keeps the dual site+freeze role.
     slab_energy_override
         Override slab reference energy.
-    saturation_reuse
-        Whether to reuse saturation-optimized substrate.
     symmetry_broken
         Whether symmetry is broken.
     conformers
@@ -100,6 +101,12 @@ def process_molecule(
         Pre-resolved site catalog (optional).
     debug_sites_step
         Saturation step index for ``debug_write_sites`` filenames (optional).
+    expected_adsorbate_units
+        Expected connected adsorbate component count for saturation topology
+        filtering (optional).
+    permanent_slab_len
+        Atom count of the permanent substrate prefix when counting adsorbate
+        components (optional; defaults to ``len(slab.atoms)``).
     """
 
     def _outcome(
@@ -125,6 +132,7 @@ def process_molecule(
                 ts_model=ts_model,
                 config=config,
                 base_slab_for_frozen=base_slab_for_frozen,
+                base_slab_for_sites=base_slab_for_sites,
                 slab_energy_override=slab_energy_override,
                 symmetry_broken=symmetry_broken,
                 bo_enabled=False,
@@ -140,96 +148,77 @@ def process_molecule(
         if ctx is None:
             return _outcome([], early_failure)
 
-        slab = ctx.slab
-        slab_for_sites = ctx.slab_for_sites
-        effective_base_slab_for_frozen = ctx.effective_base_slab_for_frozen
-        conformers = ctx.conformers
-        site_context = ctx.site_context
-        config = ctx.config
-        E_mol = ctx.E_mol
-        t_conformers = ctx.t_conformers
-        E_slab = ctx.E_slab
-        conformer_energies = ctx.conformer_energies
-
         t0 = time.perf_counter()
         fill = fill_materialized_placements(
-            conformers=conformers,
-            slab_for_sites=slab_for_sites,
-            config=config,
+            conformers=ctx.conformers,
+            slab_for_sites=ctx.slab_for_sites,
+            config=ctx.config,
             smiles=smiles,
-            site_context=site_context,
-            slab_atoms=slab.atoms,
+            site_context=ctx.site_context,
+            slab_atoms=ctx.slab.atoms,
             calculator=calculator,
-            material_type=slab.material_type,
-            conformer_energies=conformer_energies,
+            material_type=ctx.slab.material_type,
+            conformer_energies=ctx.conformer_energies,
         )
         all_combined = fill.combined
         placement_ids = fill.placement_ids
-        placement_descriptors = fill.descriptors
-        placement_failure_events = fill.failures
-        n_placement_attempts = fill.n_attempts
         t_placement = time.perf_counter() - t0
 
-        if config.placement_retry_enabled and n_placement_attempts > 1:
+        if ctx.config.placement_retry_enabled and fill.n_attempts > 1:
             logger.info(
                 "Placement generation: %d attempts, %d/%d valid placements (%.2fs)",
-                n_placement_attempts,
+                fill.n_attempts,
                 len(all_combined),
-                config.num_placements,
+                ctx.config.num_placements,
                 t_placement,
             )
         else:
             logger.info(
                 "Generated %d/%d valid initial placements (%.2fs)",
                 len(all_combined),
-                config.num_placements,
+                ctx.config.num_placements,
                 t_placement,
             )
         _summarize_failure_events(
-            placement_failure_events,
+            fill.failures,
             label=f"{molecule_name} placement generation",
         )
 
-        if config.debug_write_initial_placements and all_combined:
-            xyz_dir = molecule_all_xyz_dir(results_dir_for(surface_type), molecule_name)
-            for combined, pid in zip(all_combined, placement_ids, strict=True):
-                path = xyz_dir / f"initial_{pid:03d}.xyz"
-                _write_clean_xyz(combined, str(path))
-            logger.info(
-                "Wrote %d initial placement XYZ files to %s",
-                len(all_combined),
-                xyz_dir,
-            )
+        _maybe_write_initial_placements(
+            all_combined,
+            placement_ids,
+            config=ctx.config,
+            surface_type=surface_type,
+            molecule_name=molecule_name,
+        )
 
         if not all_combined:
-            logger.warning("%s", NO_VALID_PLACEMENTS)
+            logger.warning("No valid placements")
             return _outcome(
                 [],
                 PlacementFailure(
-                    n_placements_attempted=(
-                        0 if config.num_placements is None else config.num_placements
-                    ),
+                    n_placements_attempted=fill.n_specs_attempted,
                     n_initial_placements=0,
                     generation_failures=_failure_reason_counts(
-                        placement_failure_events, stage="generation"
+                        fill.failures, stage="generation"
                     ),
                     n_retry_attempts=(
-                        n_placement_attempts if config.placement_retry_enabled else None
+                        fill.n_attempts if ctx.config.placement_retry_enabled else None
                     ),
                 ),
             )
 
-        surface_prefix_atoms = len(slab_for_sites)
+        surface_prefix_atoms = len(ctx.slab_for_sites)
         if base_slab_for_frozen is not None:
             logger.info(
                 "Saturation surface reference: full_slab_atoms=%d, "
                 "surface_ref_atoms=%d, freeze_ref_atoms=%d",
-                len(slab.atoms),
-                len(slab_for_sites),
+                len(ctx.slab.atoms),
+                surface_prefix_atoms,
                 len(
-                    effective_base_slab_for_frozen
-                    if effective_base_slab_for_frozen is not None
-                    else slab.atoms
+                    ctx.effective_base_slab_for_frozen
+                    if ctx.effective_base_slab_for_frozen is not None
+                    else ctx.slab.atoms
                 ),
             )
 
@@ -238,15 +227,14 @@ def process_molecule(
             _optimize_and_evaluate_placements(
                 all_combined,
                 placement_ids,
-                placement_descriptors,
-                slab=slab.atoms,
+                fill.descriptors,
+                slab=ctx.slab.atoms,
                 ts_model=ts_model,
-                config=config,
-                material_type=slab.material_type,
-                energies=(E_slab, E_mol),
+                config=ctx.config,
+                material_type=ctx.slab.material_type,
+                energies=(ctx.E_slab, ctx.E_mol),
                 molecule_name=molecule_name,
-                base_slab_for_frozen=effective_base_slab_for_frozen,
-                saturation_reuse=saturation_reuse,
+                base_slab_for_frozen=ctx.effective_base_slab_for_frozen,
                 surface_prefix_atoms=surface_prefix_atoms,
             )
         )
@@ -266,10 +254,10 @@ def process_molecule(
         )
 
         if not results:
-            logger.warning("%s", NO_VALID_PLACEMENTS_AFTER_VALIDATION)
+            logger.warning("No valid placements after validation")
             n_optimized = len(all_combined) - n_optimization_failed
             failure: FailureSummary
-            if n_optimization_failed == len(all_combined) and len(all_combined) > 0:
+            if n_optimization_failed == len(all_combined):
                 failure = OptimizationFailure(
                     n_placements_attempted=len(placement_ids),
                     n_initial_placements=len(all_combined),
@@ -288,11 +276,13 @@ def process_molecule(
 
         results, t_filtering, filter_failure, duplicates = _finalize_screen_results(
             results,
-            slab_atoms=slab.atoms,
+            slab_atoms=ctx.slab.atoms,
             reference_smiles=reference_smiles,
-            config=config,
-            material_type=slab.material_type,
+            config=ctx.config,
+            material_type=ctx.slab.material_type,
             surface_prefix_atoms=surface_prefix_atoms,
+            expected_adsorbate_units=expected_adsorbate_units,
+            permanent_slab_len=permanent_slab_len,
         )
 
         t_mol_total = time.perf_counter() - t_mol_start
@@ -310,7 +300,7 @@ def process_molecule(
             "filter=%.2fs total=%.2fs",
             len(all_combined),
             uniqueness,
-            t_conformers,
+            ctx.t_conformers,
             t_placement,
             t_optimization,
             t_filtering,

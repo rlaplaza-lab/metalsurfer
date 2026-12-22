@@ -6,7 +6,6 @@ substrate:
   material_type: porous
   slab_file: examples/mof_structures/RUBTAK01.cif
   align: false
-  slab_relaxation_mode: none
 molecules:
   - smiles: O=C=O
     name: CO2
@@ -14,3 +13,5 @@ config:
   slab_relaxation_mode: none
   num_conformers: 1
   num_placements: 4
+  relaxation_steps: 325
+  max_force_convergence: 0.15

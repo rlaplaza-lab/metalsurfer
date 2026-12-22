@@ -4,19 +4,20 @@ import numpy as np
 import pytest
 from scipy.spatial import KDTree
 
-from metalsurfer.placement.site_classify import _build_site_records
+from metalsurfer.placement.site_classify import build_site_records
 from metalsurfer.placement.site_coords import (
     _deduplicate_points,
+    _pbc_merge_pair_set,
+    _pbc_pair_min_distances,
+    _periodic_image_offsets,
+    mic_nn_distances,
     mic_support_positions,
+    periodic_accessibility_tree_with_shifts,
     project_anchor_to_support_plane,
     project_supported_anchor,
-    project_vertices_to_support_plane,
+    top_layer_mask_by_normal,
 )
-from metalsurfer.placement.site_plugins.wall_near import wall_near_batch_to_plugin
-from metalsurfer.placement.site_wall_near_common import (
-    AdaptiveGridResult,
-    AdaptiveGridSpacing,
-)
+from metalsurfer.placement.site_types import SiteCandidateBatch
 
 
 def test_deduplicate_points_returns_expected_keep_mask():
@@ -70,19 +71,6 @@ def _porous_wall_boundary_fixture():
     return cell, pbc, positions, normal, support, anchor
 
 
-def test_project_vertices_to_support_plane_uses_mic_on_porous_wall():
-    """Primary-cell supports must not yank a face site across the cell."""
-    cell, pbc, positions, normal, support, anchor = _porous_wall_boundary_fixture()
-    verts = anchor.reshape(1, 3)
-    norms = normal.reshape(1, 3)
-    primary = project_vertices_to_support_plane(verts, norms, [support], positions)[0]
-    mic = project_vertices_to_support_plane(
-        verts, norms, [support], positions, cell=cell, pbc=pbc
-    )[0]
-    assert float(np.linalg.norm(primary - anchor)) == pytest.approx(9.0, abs=1e-9)
-    np.testing.assert_allclose(mic, anchor, atol=1e-9)
-
-
 def test_project_supported_anchor_is_mic_stable():
     cell = np.diag([8.0, 8.0, 8.0])
     pbc = np.array([True, True, True], dtype=bool)
@@ -105,37 +93,118 @@ def test_project_supported_anchor_is_mic_stable():
 def test_wall_near_and_classify_keep_mic_anchor_on_porous_wall():
     """Plugin pack + classify stay on a MIC support, not the far primary image."""
     cell, pbc, positions, normal, support, anchor = _porous_wall_boundary_fixture()
-    result = AdaptiveGridResult(
+    batch = SiteCandidateBatch(
         vertices=np.array([anchor], dtype=float),
-        nn_dists=np.array([0.5], dtype=float),
+        source_hints=["rolling_probe"],
         clearances=np.array([0.5], dtype=float),
         atom_indices=[support],
         normals=np.array([normal], dtype=float),
-        spacing=AdaptiveGridSpacing(1.0, 1.0, 0.5, 0, 0.5),
         accessibility_tree=KDTree(positions),
     )
-    batch = wall_near_batch_to_plugin(
-        result, positions=positions, cell=cell, pbc=pbc, source_hint="adaptive_grid"
-    )
     np.testing.assert_allclose(batch.vertices[0], anchor, atol=1e-9)
-    sites = _build_site_records(
+    sites = build_site_records(
         batch.vertices,
         positions,
         ["C", "C"],
         KDTree(positions),
         "porous",
-        pore_threshold=2.0,
         cell=cell,
         pbc=pbc,
         source_hints=list(batch.source_hints),
         atom_indices=list(batch.atom_indices),
         normals=batch.normals,
         clearances=batch.clearances,
-        probe_radius=0.5,
     )
     assert len(sites) == 1
     xyz = np.asarray(sites[0].xyz, dtype=float)
-    # Bridge snaps to the MIC bond midpoint (x≈0), not a primary-image yank to 9.5.
     assert abs(float(xyz[0])) == pytest.approx(0.0, abs=1e-6)
     assert abs(float(xyz[0]) - 9.5) > 1.0
     assert str(sites[0].site_type) == "bridge"
+
+
+def test_mic_nn_distances_matches_find_mic_across_small_and_large_n():
+    """mic_nn_distances handles n=1 periodic, direct MIC (n<=128), and KDTree (n>128)."""
+    from ase.geometry import find_mic
+
+    pbc = np.array([True, True, False], dtype=bool)
+    cell_1x1 = np.array([[2.77, 0.0, 0.0], [1.385, 2.39889, 0.0], [0.0, 0.0, 20.0]])
+    nn_1 = mic_nn_distances(np.array([[0.0, 0.0, 5.0]]), cell_1x1, pbc)
+    assert nn_1 == pytest.approx([2.77], abs=1e-5)
+
+    rng = np.random.default_rng(7)
+    cell_large = np.diag([6.0, 18.0, 25.0])
+    pts_large = rng.uniform([0.0, 0.0, 4.0], [6.0, 18.0, 8.0], size=(140, 3))
+    got_large = mic_nn_distances(pts_large, cell_large, pbc)
+    expected_large = []
+    for i in range(len(pts_large)):
+        _, d = find_mic(pts_large - pts_large[i], cell_large, pbc=pbc)
+        d = np.asarray(d, dtype=float)
+        d[i] = np.inf
+        expected_large.append(float(np.min(d)))
+    np.testing.assert_allclose(got_large, expected_large, rtol=0.0, atol=1e-9)
+
+
+def test_top_layer_mask_terrace_gap_measured_from_primary_bottom():
+    """Terrace expansion stays reachable on rough bands but caps total bulk depth."""
+    cell = np.diag([10.0, 10.0, 20.0])
+    # Primary band spans z=5.4..4.4 (tol=1.2); step terrace at z=3.8 is 0.6 below
+    # primary bottom (<= 1.0) and bulk at z=2.5 (depth 2.9 > tol+1.0=2.2) is excluded.
+    positions = np.array(
+        [
+            [0.0, 0.0, 5.4],
+            [2.5, 0.0, 4.4],
+            [5.0, 0.0, 3.8],
+            [7.5, 0.0, 2.5],
+            [0.0, 0.0, 1.5],
+        ],
+        dtype=float,
+    )
+    mask = top_layer_mask_by_normal(positions, cell, 1.2)
+    assert mask.tolist() == [True, True, True, False, False]
+
+
+def test_directional_mic_half_span_wigner_seitz_hex_shear_and_tilted_slab():
+    """Exact Wigner-Seitz half-span on 60° hex, unimodular shear, and tilted 2D slab."""
+    from metalsurfer.placement.site_coords import _directional_mic_half_span
+
+    a = 10.0
+    hex_cell = np.array(
+        [[a, 0.0, 0.0], [0.5 * a, 0.5 * np.sqrt(3.0) * a, 0.0], [0.0, 0.0, 12.0]]
+    )
+    u_ab = hex_cell[0] + hex_cell[1]
+    u_ab /= np.linalg.norm(u_ab)
+    span_hex = float(_directional_mic_half_span(u_ab, hex_cell, [True, True, True])[0])
+    assert span_hex == pytest.approx(a / np.sqrt(3.0), abs=1e-9)
+
+    # Basis invariance under unimodular shear b' = b + 2a.
+    sheared = hex_cell.copy()
+    sheared[1] = sheared[1] + 2.0 * sheared[0]
+    span_shear = float(_directional_mic_half_span(u_ab, sheared, [True, True, True])[0])
+    assert span_shear == pytest.approx(span_hex, abs=1e-9)
+
+    # 2D slab with tilted non-periodic c returns inf along z.
+    tilted_slab = np.array([[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [5.0, 0.0, 15.0]])
+    span_z = float(
+        _directional_mic_half_span(
+            np.array([0.0, 0.0, 1.0]), tilted_slab, [True, True, False]
+        )[0]
+    )
+    assert np.isinf(span_z)
+
+
+def test_pbc_pair_helpers_and_tree_shifts_match_periodic_geometry():
+    cell = np.diag([5.0, 5.0, 5.0])
+    pbc = np.array([True, True, True], dtype=bool)
+    pts = np.array([[0.1, 0.1, 0.1], [4.9, 0.1, 0.1], [2.5, 2.5, 2.5]], dtype=float)
+    offsets = _periodic_image_offsets(cell, pbc, 0.5)
+    pair_d = _pbc_pair_min_distances(pts, 0.5, image_offsets=offsets)
+    pair_s = _pbc_merge_pair_set(pts, 0.5, image_offsets=offsets)
+    assert pair_s == {(0, 1)}
+    assert pair_d[(0, 1)] == pytest.approx(0.2, abs=1e-9)
+
+    tree, shifts = periodic_accessibility_tree_with_shifts(pts, cell, pbc, 1.0)
+    data = np.asarray(tree.data, dtype=float)
+    assert len(data) == len(pts) * len(shifts)
+    for idx in (0, len(pts) + 1, len(data) - 1):
+        expected = pts[idx % len(pts)] + shifts[idx // len(pts)] @ cell
+        np.testing.assert_allclose(data[idx], expected, atol=1e-12)

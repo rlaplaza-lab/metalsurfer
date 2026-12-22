@@ -1,6 +1,7 @@
 """Tests for metalsurfer.ml features, schema, and surrogate builders."""
 
 from dataclasses import fields as dataclass_fields
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -10,6 +11,7 @@ from numpy.testing import assert_allclose
 from scipy import stats
 
 from metalsurfer import _numeric_defaults as numeric_defaults
+from metalsurfer import ml as ml_package
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.ml import (
     ComputationContext as PublicComputationContext,
@@ -25,20 +27,22 @@ from metalsurfer.ml.features import (
     FEATURE_NAMES,
     extract_features,
     extract_features_from_dataset,
+    placement_pose_from_features,
 )
-from metalsurfer.ml.regression import _build_estimator
+from metalsurfer.ml.regression import _build_estimator, _PoseMetricScaler
 from metalsurfer.ml.schema import (
     _CONTEXT_FIELDS,
     SCHEMA_VERSION,
     ComputationContext,
     PlacementRecord,
+    config_to_context_row,
 )
-from metalsurfer.models import PlacementDescriptor, ScreeningResult
+from metalsurfer.models import PlacementDescriptor, PlacementSpec, ScreeningResult
 from tests.factories import make_placement_record, make_random_placement_records
 
 
-def test_schema_version_is_3_2():
-    assert SCHEMA_VERSION == "3.2"
+def test_schema_version_is_4_0():
+    assert SCHEMA_VERSION == "4.0"
 
 
 def test_ml_package_exports_expanded_surface():
@@ -46,6 +50,7 @@ def test_ml_package_exports_expanded_surface():
     assert PublicComputationContext is ComputationContext
     assert PublicPlacementRecord is PlacementRecord
     assert public_extract_features is extract_features
+    assert ml_package.__getattr__("regression") is not None
 
 
 def _records_dataframe(records: list[PlacementRecord]) -> pd.DataFrame:
@@ -65,10 +70,11 @@ def test_computation_context_defaults_match_numeric_defaults():
         ctx.site_equivalence_tolerance
         == numeric_defaults.DEFAULT_SITE_EQUIVALENCE_TOLERANCE
     )
-    assert (
-        ctx.planar_z_variance_threshold
-        == numeric_defaults.DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD
-    )
+    assert ctx.relaxation_steps == numeric_defaults.DEFAULT_RELAXATION_STEPS
+    assert ctx.top_layer_tolerance == numeric_defaults.DEFAULT_TOP_LAYER_TOLERANCE
+    lean_ctx_row = config_to_context_row(AdsorptionConfig(), material_type="slab")
+    assert lean_ctx_row["context_hash"] == ctx.settings_hash()
+    assert lean_ctx_row["schema_version"] == SCHEMA_VERSION
 
 
 # ── Schema tests ──
@@ -82,7 +88,7 @@ class TestComputationContext:
 
     def test_default_settings_hash_pinned(self):
         assert (
-            ComputationContext(material_type="slab").settings_hash() == "80193d9cd8af"
+            ComputationContext(material_type="slab").settings_hash() == "847460d02151"
         )
 
     def test_from_config(self):
@@ -130,15 +136,13 @@ class TestComputationContext:
         d = ctx.to_dict()
         assert d["fmax"] == 0.02
         assert d["seed"] == 99
-        assert isinstance(d["placement_z_range"], list)
+        assert d["relaxation_steps"] == 200
 
     def test_nondefault_rich_csv_context_roundtrip(self):
         ctx = ComputationContext(
             model_name="other",
             fmax=0.02,
-            stage1_steps=7,
-            placement_z_range=(0.4, 1.1),
-            placement_z_scale_by_covalent_radius=False,
+            relaxation_steps=7,
             material_type="slab",
         )
         r = make_placement_record(0)
@@ -148,9 +152,7 @@ class TestComputationContext:
         assert r2.context.settings_hash() == ctx.settings_hash()
         assert r2.context.model_name == "other"
         assert r2.context.fmax == 0.02
-        assert r2.context.stage1_steps == 7
-        assert r2.context.placement_z_range == (0.4, 1.1)
-        assert r2.context.placement_z_scale_by_covalent_radius is False
+        assert r2.context.relaxation_steps == 7
 
 
 class TestPlacementRecord:
@@ -256,12 +258,9 @@ class TestPlacementRecord:
             model_name="m",
             task_name="oc20",
             fmax=0.02,
-            stage1_steps=12,
-            stage2_steps=34,
+            relaxation_steps=46,
             device="cpu",
             seed=9,
-            placement_z_range=(1.8, 2.9),
-            placement_z_scale_by_covalent_radius=False,
             min_initial_distance=1.2,
             min_contact_ratio=0.7,
             top_layer_tolerance=0.4,
@@ -269,8 +268,7 @@ class TestPlacementRecord:
         )
         r2 = PlacementRecord.from_flat_dict(r.to_flat_dict(include_provenance=True))
         assert r2.context.device == "cpu"
-        assert r2.context.placement_z_range == (1.8, 2.9)
-        assert r2.context.placement_z_scale_by_covalent_radius is False
+        assert r2.context.relaxation_steps == 46
         assert r2.context.model_name == "m"
         assert r2.context.task_name == "oc20"
 
@@ -471,6 +469,8 @@ class TestFeatureExtraction:
         f0 = extract_features(r0)
 
         r1 = make_placement_record()
+        assert r1.descriptor.x_abs is not None
+        assert r1.descriptor.y_abs is not None
         r1.descriptor.x_abs += 2.0
         r1.descriptor.y_abs += 1.0
         f1 = extract_features(r1)
@@ -480,6 +480,8 @@ class TestFeatureExtraction:
         assert f1["quat_w"] == f0["quat_w"]
 
         r2 = make_placement_record()
+        assert r0.descriptor.x_abs is not None
+        assert r0.descriptor.y_abs is not None
         x, y = float(r0.descriptor.x_abs), float(r0.descriptor.y_abs)
         r2.descriptor.x_abs = -y
         r2.descriptor.y_abs = x
@@ -500,6 +502,16 @@ class TestFeatureExtraction:
         assert "z" in X.columns
         assert "face_flip" not in X.columns
         assert "z_fraction" not in X.columns
+
+    def test_extract_from_dataset_preserves_dataframe_index(self):
+        records = make_random_placement_records(5, variant="ml")
+        df = _records_dataframe(records)
+        df.index = [10, 20, 30, 40, 50]
+        X, y = extract_features_from_dataset(df)
+        assert X.index.equals(y.index)
+        assert X.index.equals(df.index)
+        assigned = X.assign(target=y)["target"]
+        assert assigned.tolist() == y.tolist()
 
     def test_extract_features_uses_absolute_geometry_only(self):
         r = make_placement_record()
@@ -562,7 +574,7 @@ class TestFeatureExtraction:
 class TestBuildEstimator:
     def test_invalid_model_type(self):
         with pytest.raises(ValueError, match="Unknown model_type"):
-            _build_estimator("invalid")
+            _build_estimator(cast(Any, "invalid"))
 
 
 # ── Record replay tests ──
@@ -613,7 +625,6 @@ class TestRecordReplay:
         cfg = AdsorptionConfig(
             symmetry_tolerance=0.2,
             site_equivalence_tolerance=0.06,
-            planar_z_variance_threshold=0.04,
         )
         r.context = ComputationContext.from_config(cfg, material_type="slab")
         config = r.to_config()
@@ -622,9 +633,6 @@ class TestRecordReplay:
         assert config.seed == r.context.seed
         assert config.symmetry_tolerance == r.context.symmetry_tolerance
         assert config.site_equivalence_tolerance == r.context.site_equivalence_tolerance
-        assert (
-            config.planar_z_variance_threshold == r.context.planar_z_variance_threshold
-        )
 
     def test_record_to_descriptor_requires_finite_geometry(self):
         r = make_placement_record()
@@ -639,10 +647,12 @@ class TestAcquisitionMinimization:
     """LCB / EI / PI for minimisation (lower binding energy is better)."""
 
     def test_lcb_scores(self):
+        from metalsurfer._numeric_defaults import DEFAULT_UCB_KAPPA
+
         mu = np.array([0.0, 1.0])
         sig = np.array([1.0, 2.0])
-        out = lcb_scores(mu, sig, kappa=1.0)
-        assert_allclose(out, mu - sig)
+        out = lcb_scores(mu, sig)
+        assert_allclose(out, mu - DEFAULT_UCB_KAPPA * sig)
 
     def test_ei_scores_sigma_zero_no_improvement(self):
         mu = np.array([-1.0])
@@ -750,17 +760,360 @@ def test_from_flat_dict_rejects_incomplete_ctx_columns():
         PlacementRecord.from_flat_dict(flat)
 
 
-def test_from_flat_dict_rejects_malformed_ctx_float_pair():
+def test_from_flat_dict_rejects_malformed_ctx_int_and_bool():
     r = make_placement_record(0)
     flat = r.to_flat_dict(include_provenance=True)
-    flat["ctx_placement_z_range"] = "not-a-pair"
-    with pytest.raises(ValueError, match="malformed float pair"):
+    flat["ctx_relaxation_steps"] = "not-an-int"
+    with pytest.raises(ValueError, match="invalid integer"):
         PlacementRecord.from_flat_dict(flat)
 
-
-def test_from_flat_dict_rejects_malformed_ctx_bool():
-    r = make_placement_record(0)
-    flat = r.to_flat_dict(include_provenance=True)
-    flat["ctx_placement_z_scale_by_covalent_radius"] = "maybe"
+    bad_bool = r.to_flat_dict(include_provenance=True)
+    bad_bool["initial_face_flip"] = "maybe"
     with pytest.raises(ValueError, match="unrecognised boolean"):
-        PlacementRecord.from_flat_dict(flat)
+        PlacementRecord.from_flat_dict(bad_bool)
+
+
+def test_record_hash_invariant_across_negative_zero_and_near_zero_quat_w():
+    base = make_placement_record(0)
+    d_pos = PlacementDescriptor(
+        **{
+            **base.descriptor.__dict__,
+            "x_abs": 0.0,
+            "y_abs": 0.0,
+            "tilt_deg": 0.0,
+            "quat_w": 1e-9,
+            "quat_x": 1.0,
+            "quat_y": 0.0,
+            "quat_z": 0.0,
+            "fragment_positions": ((0.0, 1.0, 2.0),),
+        }
+    )
+    d_neg = PlacementDescriptor(
+        **{
+            **base.descriptor.__dict__,
+            "x_abs": -0.0,
+            "y_abs": -0.0,
+            "tilt_deg": -0.0,
+            "quat_w": 1e-9,
+            "quat_x": -1.0,
+            "quat_y": -0.0,
+            "quat_z": -0.0,
+            "fragment_positions": ((-0.0, 1.0, 2.0),),
+        }
+    )
+    r_pos = PlacementRecord(
+        molecule=base.molecule,
+        smiles=base.smiles,
+        surface_id=base.surface_id,
+        placement_id=0,
+        descriptor=d_pos,
+        context=base.context,
+    )
+    r_neg = PlacementRecord(
+        molecule=base.molecule,
+        smiles=base.smiles,
+        surface_id=base.surface_id,
+        placement_id=0,
+        descriptor=d_neg,
+        context=base.context,
+    )
+    assert r_pos.record_hash() == r_neg.record_hash()
+
+
+def test_spec_placeholder_rejected_by_extract_features_and_replay():
+    spec = PlacementSpec(
+        conformer_index=0,
+        orientation_type="round",
+        face_flip=False,
+        en_atom_index=None,
+        site_index=0,
+        site_type="atop",
+        tilt_deg=0.0,
+        azimuth_deg=0.0,
+        azimuth_in_plane_deg=0.0,
+        z_fraction=0.5,
+        placement_index=0,
+    )
+    rec = PlacementRecord.from_spec(
+        spec, material_type="slab", molecule="water", smiles="O"
+    )
+    with pytest.raises(ValueError, match="spec_placeholder"):
+        extract_features(rec)
+    with pytest.raises(ValueError, match="spec_placeholder"):
+        rec.to_placement_descriptor()
+
+
+def test_zero_norm_quaternion_and_invalid_conformer_index_rejected():
+    base = make_placement_record(0)
+    zero_q_desc = PlacementDescriptor(
+        **{
+            **base.descriptor.__dict__,
+            "quat_w": 0.0,
+            "quat_x": 0.0,
+            "quat_y": 0.0,
+            "quat_z": 0.0,
+        }
+    )
+    with pytest.raises(ValueError, match="non-zero norm"):
+        PlacementRecord(
+            molecule=base.molecule,
+            smiles=base.smiles,
+            surface_id=base.surface_id,
+            placement_id=0,
+            descriptor=zero_q_desc,
+            context=base.context,
+        )
+
+    for bad_conf in (-1, 1.5, True):
+        bad_desc = PlacementDescriptor(
+            **{**base.descriptor.__dict__, "conformer_index": cast(Any, bad_conf)}
+        )
+        with pytest.raises(ValueError, match="conformer_index|integer|bool"):
+            PlacementRecord(
+                molecule=base.molecule,
+                smiles=base.smiles,
+                surface_id=base.surface_id,
+                placement_id=0,
+                descriptor=bad_desc,
+                context=base.context,
+            )
+
+    row = extract_features(base)
+    with pytest.raises(ValueError, match="non-zero"):
+        placement_pose_from_features(
+            {**row, "quat_w": 0.0, "quat_x": 0.0, "quat_y": 0.0, "quat_z": 0.0}
+        )
+    with pytest.raises(ValueError, match="conformer_index"):
+        placement_pose_from_features({**row, "conformer_index": -2})
+
+
+def test_from_flat_dict_strict_bools_failure_stage_and_all_lean_materials():
+    for mat in ("slab", "nanoparticle", "porous"):
+        r = make_placement_record(0)
+        r.context = ComputationContext(material_type=mat)
+        lean = r.to_flat_dict(include_provenance=False)
+        restored = PlacementRecord.from_flat_dict(lean)
+        assert restored.context.material_type == mat
+
+    base_flat = make_placement_record(0).to_flat_dict(include_provenance=False)
+    bad_conv = {**base_flat, "converged": "maybe"}
+    with pytest.raises(ValueError, match="unrecognised boolean"):
+        PlacementRecord.from_flat_dict(bad_conv)
+
+    bad_pen = {**base_flat, "is_penalty_label": "not_a_bool"}
+    with pytest.raises(ValueError, match="unrecognised boolean"):
+        PlacementRecord.from_flat_dict(bad_pen)
+
+    bad_stage = {**base_flat, "failure_stage": "bogus_stage"}
+    with pytest.raises(ValueError, match="Invalid failure_stage"):
+        PlacementRecord.from_flat_dict(bad_stage)
+
+    # Absent optional boolean flags fall back to defaults cleanly.
+    omitted = dict(base_flat)
+    omitted.pop("converged")
+    omitted.pop("is_penalty_label")
+    restored_omitted = PlacementRecord.from_flat_dict(omitted)
+    assert restored_omitted.converged is True
+    assert restored_omitted.is_penalty_label is False
+
+
+def test_extract_features_from_dataset_excludes_penalty_labels_by_default():
+    records = make_random_placement_records(6, variant="ml")
+    records[1].is_penalty_label = True
+    records[4].is_penalty_label = True
+    df = _records_dataframe(records)
+
+    X_clean, y_clean = extract_features_from_dataset(df)
+    assert len(X_clean) == 4
+    assert list(X_clean.index) == [0, 2, 3, 5]
+    assert list(y_clean.index) == [0, 2, 3, 5]
+
+    X_all, y_all = extract_features_from_dataset(df, exclude_penalty_labels=False)
+    assert len(X_all) == 6
+    assert len(y_all) == 6
+
+
+def test_pose_metric_scaler_antipodal_invariance_chordal_norm_and_noise_floor():
+    thetas = [0.0, np.pi / 6.0, np.pi / 2.0, 2.0 * np.pi / 3.0, np.pi]
+    rows = []
+    for i, th in enumerate(thetas):
+        rows.append(
+            {
+                "x": float(i),
+                "y": float(-i),
+                "z": 2.5,  # flat z column exercises variance floor
+                "conformer_index": 0.0,
+                "quat_w": float(np.cos(th / 2.0)),
+                "quat_x": 1e-17 * ((-1.0) ** i),  # 1e-17 roundoff noise
+                "quat_y": 1e-17 * i,
+                "quat_z": float(np.sin(th / 2.0)),
+            }
+        )
+    X_q = pd.DataFrame(rows, columns=FEATURE_NAMES)
+    X_neg_q = X_q.copy()
+    for col in ("quat_w", "quat_x", "quat_y", "quat_z"):
+        X_neg_q[col] = -X_neg_q[col]
+
+    scaler = _PoseMetricScaler().fit(X_q)
+    Z_pos = scaler.transform(X_q)
+    Z_neg = scaler.transform(X_neg_q)
+    assert Z_pos.shape == (len(thetas), 13)
+    assert np.all(np.isfinite(Z_pos))
+    assert_allclose(Z_pos, Z_neg, atol=1e-15, rtol=0.0)
+
+    # Identical leading coordinates isolate SO(3) chordal norm sqrt(2)*sin(theta/2).
+    X_same_xyz = X_q.copy()
+    X_same_xyz["x"] = 0.0
+    X_same_xyz["y"] = 0.0
+    X_same_xyz["quat_x"] = 0.0
+    X_same_xyz["quat_y"] = 0.0
+    Z_rot = scaler.transform(X_same_xyz)
+    for idx, th in enumerate(thetas):
+        chord = float(np.linalg.norm(Z_rot[idx] - Z_rot[0]))
+        assert chord == pytest.approx(np.sqrt(2.0) * np.sin(th / 2.0), abs=1e-14)
+
+    # Non-pose 3-column input falls back to variance-floored standardization.
+    X_3d = pd.DataFrame(
+        {"x": [0.0, 1.0, 2.0], "y": [5.0, 5.0, 5.0], "z": [1.0, 2.0, 3.0]}
+    )
+    Z_3d = _PoseMetricScaler().fit_transform(X_3d)
+    assert Z_3d.shape == (3, 3)
+    assert_allclose(Z_3d[:, 1], 0.0, atol=1e-15)
+
+
+def test_pi_and_ei_deep_tail_strict_ordering_and_nonfinite_f_best():
+    # z around -40 where linear norm.cdf(-40) and norm.pdf(-40) underflow to 0.0.
+    f_best = -5.0
+    mu = np.array([-0.8, -1.0, -0.9, -1.1])
+    sigma = np.full_like(mu, 0.1)
+
+    pi = pi_scores(mu, sigma, f_best=f_best, xi=0.0)
+    ei = ei_scores(mu, sigma, f_best=f_best, xi=0.0)
+    assert np.all(np.isfinite(pi))
+    assert np.all(np.isfinite(ei))
+    # Best (most negative) mu = -1.1 (index 3) > -1.0 (1) > -0.9 (2) > -0.8 (0).
+    assert list(np.argsort(-pi)) == [3, 1, 2, 0]
+    assert list(np.argsort(-ei)) == [3, 1, 2, 0]
+    assert len(set(pi.tolist())) == 4
+    assert len(set(ei.tolist())) == 4
+
+    for bad_f_best in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="f_best must be finite"):
+            pi_scores(mu, sigma, f_best=bad_f_best)
+        with pytest.raises(ValueError, match="f_best must be finite"):
+            ei_scores(mu, sigma, f_best=bad_f_best)
+
+
+def test_pi_and_ei_mixed_plausible_and_deep_tail_no_tie():
+    mu = np.array([100.0, 0.5, 60.0])
+    sigma = np.array([0.01, 0.5, 0.01])
+    ei = ei_scores(mu, sigma, f_best=0.0, xi=0.0)
+    pi = pi_scores(mu, sigma, f_best=0.0, xi=0.0)
+    assert list(np.argsort(-ei)) == [1, 2, 0]
+    assert list(np.argsort(-pi)) == [1, 2, 0]
+    assert ei[2] > ei[0]
+    assert pi[2] > pi[0]
+
+
+def test_from_flat_dict_optional_identity_cells_preserve_sodium_and_clear_na():
+    rec = make_placement_record(0)
+    flat = rec.to_flat_dict(include_provenance=False)
+
+    # Empty CSV identity cells loaded as None / float("nan") / pd.NA become "".
+    for missing_val in (None, float("nan"), pd.NA):
+        row = {
+            **flat,
+            "molecule": missing_val,
+            "smiles": missing_val,
+            "surface_id": missing_val,
+        }
+        restored = PlacementRecord.from_flat_dict(row)
+        assert restored.molecule == ""
+        assert restored.smiles == ""
+        assert restored.surface_id == ""
+
+    # Chemical symbol "Na" (Sodium) must NOT be coerced to "".
+    sodium_row = {**flat, "molecule": "Na", "smiles": "[Na]", "surface_id": "Na"}
+    restored_na = PlacementRecord.from_flat_dict(sodium_row)
+    assert restored_na.molecule == "Na"
+    assert restored_na.smiles == "[Na]"
+    assert restored_na.surface_id == "Na"
+
+
+def test_extract_features_from_dataset_nullable_boolean_penalty_column():
+    records = make_random_placement_records(4, variant="ml")
+    df = _records_dataframe(records)
+    df["is_penalty_label"] = pd.Series(
+        [False, pd.NA, True, False], dtype="boolean", index=df.index
+    )
+    X_clean, y_clean = extract_features_from_dataset(df)
+    assert list(X_clean.index) == [0, 1, 3]
+    assert list(y_clean.index) == [0, 1, 3]
+
+
+def test_pose_metric_scaler_flat_noise_uses_unit_scale_and_tree_kind_validated():
+    from metalsurfer.ml.regression import tree_regressor_for_bayesian_surrogate
+
+    # Machine-epsilon jitter on a constant coordinate must substitute scale 1.0 (not 0.01).
+    X = pd.DataFrame(
+        {
+            "x": [0.0, 1.0, 2.0, 3.0],
+            "y": [2.5, 2.5 + 1e-16, 2.5 - 1e-16, 2.5],
+            "z": [0.0, 0.0, 0.0, 0.0],
+        }
+    )
+    scaler = _PoseMetricScaler().fit(X)
+    assert scaler.scale_[1] == pytest.approx(1.0)
+    assert scaler.scale_[2] == pytest.approx(1.0)
+
+    with pytest.raises(ValueError, match="Unknown tree surrogate kind"):
+        tree_regressor_for_bayesian_surrogate(
+            "bogus",  # type: ignore[arg-type]
+            n_estimators=5,
+            random_state=0,
+        )
+
+
+def test_context_dispersion_rejects_na_tokens_and_accepts_none():
+    r = make_placement_record(0)
+    flat = r.to_flat_dict(include_provenance=True)
+    assert PlacementRecord.from_flat_dict(flat).context.dispersion == "none"
+
+    for bad_disp in (None, "", "   ", float("nan"), pd.NA, "NaN", "NULL"):
+        bad_row = {**flat, "ctx_dispersion": bad_disp}
+        with pytest.raises(ValueError, match="ctx_dispersion"):
+            PlacementRecord.from_flat_dict(bad_row)
+
+
+def test_require_unit_quaternion_and_pose_scaler_column_alignment_and_weights():
+    from metalsurfer.ml.regression import _sanitize_sample_weight
+    from metalsurfer.ml.schema import require_unit_quaternion
+
+    q = require_unit_quaternion(-2.0, 0.0, 0.0, 0.0)
+    assert_allclose(q, [1.0, 0.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="non-zero norm"):
+        require_unit_quaternion(0.0, 0.0, 0.0, 0.0)
+    with pytest.raises(ValueError, match="quat_w must be finite"):
+        require_unit_quaternion(None, 0.0, 0.0, 0.0)
+
+    X = pd.DataFrame(
+        {
+            "x": [0.0, 1.0, 2.0],
+            "y": [10.0, 20.0, 30.0],
+            "z": [2.0, 2.5, 3.0],
+        }
+    )
+    scaler = _PoseMetricScaler().fit(X)
+    assert list(scaler.feature_names_in_) == ["x", "y", "z"]
+    # Permuted DataFrame columns align automatically to fitted column order.
+    assert_allclose(scaler.transform(X[["z", "x", "y"]]), scaler.transform(X))
+    with pytest.raises(ValueError, match="Missing required feature columns"):
+        scaler.transform(X[["x", "y"]])
+    with pytest.raises(ValueError, match="Expected 3 feature columns"):
+        scaler.transform(X.assign(extra=1.0))
+
+    with pytest.raises(ValueError, match="finite values"):
+        _PoseMetricScaler().fit(X, sample_weight=np.array([1.0, float("nan"), 1.0]))
+    with pytest.raises(ValueError, match="length"):
+        _sanitize_sample_weight(np.array([1.0, 2.0]), 3)
+    assert _sanitize_sample_weight(np.array([0.0, -1.0, 0.0]), 3) is None

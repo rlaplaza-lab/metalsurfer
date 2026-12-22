@@ -115,11 +115,16 @@ def test_documented_defaults_match_simple_scalars():
         if field.default is MISSING:
             continue
         val = field.default
-        if not isinstance(val, (bool, int, float, str)):
+        if val is None:
+            ok = doc_val == "None"
+        elif isinstance(val, (bool, int, float, str)):
+            ok = doc_val in {str(val), repr(val)}
+            if isinstance(val, str):
+                ok = ok or doc_val.strip("\"'") == val
+        elif isinstance(val, tuple):
+            ok = doc_val.replace(" ", "") == repr(val).replace(" ", "")
+        else:
             continue
-        ok = doc_val in {str(val), repr(val)}
-        if isinstance(val, str):
-            ok = ok or doc_val.strip("\"'") == val
         if not ok:
             bad.append((name, val, tick_vals))
     assert not bad, f"Documented defaults disagree with code: {bad[:10]}"

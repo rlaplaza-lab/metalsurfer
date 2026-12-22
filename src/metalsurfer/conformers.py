@@ -1,6 +1,9 @@
 """Conformer generation from SMILES via RDKit and deduplication."""
 
 import logging
+import math
+from collections.abc import Callable, Sequence
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -10,15 +13,169 @@ from ._numeric_defaults import (
     ENERGY_DEDUP_THRESHOLD_DEFAULT_EV,
     RMSD_DEDUP_THRESHOLD_DEFAULT_ANGSTROM,
 )
-from ._rdkit import require_rdkit_allchem, require_rdkit_chem
+from ._rdkit import (
+    parse_smiles_preserving_mapped_hs,
+    require_rdkit_allchem,
+    require_rdkit_chem,
+)
+from ._utils import deduplicate_sorted_by_energy_window
 from .config import AdsorptionConfig
+from .placement._parallel import resolve_materialize_workers
 
 logger = logging.getLogger(__name__)
+
+_RDKIT_SEED_MODULUS = 2**31 - 1
+_MAX_SYMMETRY_DEDUP_ATOMS = 80
+_MAX_SYMMETRY_AUTOMORPHISMS = 2048
 
 
 def is_single_atom_pack(conformers: list[Atoms]) -> bool:
     """Return whether the pack is non-empty and the first conformer is a single atom."""
     return bool(conformers) and len(conformers[0]) == 1
+
+
+def _estimate_spin_multiplicity(mol: Any) -> int:
+    """Return ``2S + 1`` estimated from RDKit radical-electron counts (triplet for O2)."""
+    atoms = list(mol.GetAtoms())
+    total_radicals = sum(int(atom.GetNumRadicalElectrons()) for atom in atoms)
+    if (
+        total_radicals == 0
+        and len(atoms) == 2
+        and [int(a.GetAtomicNum()) for a in atoms] == [8, 8]
+        and sum(int(a.GetFormalCharge()) for a in atoms) == 0
+    ):
+        return 3
+    return 1 + total_radicals
+
+
+def _rdkit_automorphism_maps(
+    mol: Any,
+    Chem: Any,
+) -> list[list[tuple[int, int]]] | None:
+    """Return atom-index automorphism maps for ``GetBestRMS``, or ``None`` if too large."""
+    n_atoms = int(mol.GetNumAtoms())
+    if n_atoms <= 1 or n_atoms > _MAX_SYMMETRY_DEDUP_ATOMS:
+        return None
+
+    matches = mol.GetSubstructMatches(
+        mol,
+        uniquify=False,
+        maxMatches=_MAX_SYMMETRY_AUTOMORPHISMS + 1,
+    )
+    if 1 <= len(matches) <= _MAX_SYMMETRY_AUTOMORPHISMS:
+        return [list(enumerate(int(idx) for idx in match)) for match in matches]
+
+    heavy = Chem.Mol(mol)
+    for atom in heavy.GetAtoms():
+        atom.SetIntProp("_ms_orig_idx", int(atom.GetIdx()))
+    heavy = Chem.RemoveHs(heavy)
+    if int(heavy.GetNumAtoms()) < 2:
+        return None
+    orig_indices = [int(atom.GetIntProp("_ms_orig_idx")) for atom in heavy.GetAtoms()]
+    heavy_matches = heavy.GetSubstructMatches(
+        heavy,
+        uniquify=False,
+        maxMatches=_MAX_SYMMETRY_AUTOMORPHISMS + 1,
+    )
+    if 1 <= len(heavy_matches) <= _MAX_SYMMETRY_AUTOMORPHISMS:
+        return [
+            [
+                (orig_indices[i], orig_indices[int(mapped)])
+                for i, mapped in enumerate(match)
+            ]
+            for match in heavy_matches
+        ]
+    return None
+
+
+def _deduplicate_conformer_records[T](
+    conformers: Sequence[Atoms],
+    energies: Sequence[float],
+    *,
+    energy_threshold: float,
+    key_fn: Callable[[int, Atoms, np.ndarray], T],
+    is_duplicate_fn: Callable[[T, T], bool],
+) -> tuple[list[Atoms], list[float]]:
+    """Filter finite conformers, sort by energy, deduplicate in energy window, and log."""
+    valid: list[tuple[Atoms, float, T]] = []
+    for idx, (conf, raw_e) in enumerate(zip(conformers, energies, strict=True)):
+        e = float(raw_e)
+        if not math.isfinite(e):
+            continue
+        pos = np.asarray(conf.get_positions(), dtype=float)
+        if pos.ndim != 2 or pos.shape[1] != 3 or not np.all(np.isfinite(pos)):
+            continue
+        valid.append((conf, e, key_fn(idx, conf, pos)))
+    if len(valid) <= 1 or energy_threshold <= 0.0:
+        valid.sort(key=lambda rec: rec[1])
+        return [rec[0] for rec in valid], [rec[1] for rec in valid]
+    valid.sort(key=lambda rec: rec[1])
+    unique_records, _ = deduplicate_sorted_by_energy_window(
+        valid,
+        energy_fn=lambda rec: rec[1],
+        energy_threshold=energy_threshold,
+        is_duplicate_fn=lambda cand, kept: is_duplicate_fn(cand[2], kept[2]),
+    )
+    unique_conformers = [rec[0] for rec in unique_records]
+    unique_energies = [rec[1] for rec in unique_records]
+    logger.info(
+        "Removed %d duplicate conformers (%d/%d remaining)",
+        len(conformers) - len(unique_conformers),
+        len(unique_conformers),
+        len(conformers),
+    )
+    return unique_conformers, unique_energies
+
+
+def _deduplicate_rdkit_conformers(
+    mol: Any,
+    conf_ids: list[int],
+    conformers: list[Atoms],
+    energies: list[float],
+    *,
+    Chem: Any,
+    distance_threshold: float,
+    energy_threshold: float,
+) -> tuple[list[Atoms], list[float]]:
+    """Deduplicate conformers via RDKit symmetry-aware ``GetBestRMS`` when feasible."""
+    if distance_threshold <= 0.0 or energy_threshold <= 0.0:
+        return _deduplicate_conformer_records(
+            conformers,
+            energies,
+            energy_threshold=0.0,
+            key_fn=lambda idx, _conf, _pos: idx,
+            is_duplicate_fn=lambda _a, _b: False,
+        )
+    automorphism_maps = _rdkit_automorphism_maps(mol, Chem)
+    if automorphism_maps is None:
+        return remove_duplicate_conformers(
+            conformers,
+            energies,
+            distance_threshold=distance_threshold,
+            energy_threshold=energy_threshold,
+        )
+
+    from rdkit.Chem import rdMolAlign
+
+    prb_mol = Chem.Mol(mol)
+    return _deduplicate_conformer_records(
+        conformers,
+        energies,
+        energy_threshold=energy_threshold,
+        key_fn=lambda idx, _conf, _pos: int(conf_ids[idx]),
+        is_duplicate_fn=lambda cand_id, kept_id: (
+            float(
+                rdMolAlign.GetBestRMS(
+                    prb_mol,
+                    mol,
+                    prbId=cand_id,
+                    refId=kept_id,
+                    map=automorphism_maps,
+                )
+            )
+            < distance_threshold
+        ),
+    )
 
 
 def create_conformers_from_smiles(
@@ -51,54 +208,106 @@ def create_conformers_from_smiles(
     Chem = require_rdkit_chem("create_conformers_from_smiles")
     AllChem = require_rdkit_allchem("create_conformers_from_smiles")
 
-    mol = Chem.MolFromSmiles(smiles)
+    mol = parse_smiles_preserving_mapped_hs(
+        smiles, feature="create_conformers_from_smiles"
+    )
     if mol is None:
         logger.warning("Could not parse SMILES: %s", smiles)
         return None
+    if mol.GetNumAtoms() == 0:
+        logger.warning("Empty SMILES contains no atoms: %s", smiles)
+        return None
+    if len(Chem.GetMolFrags(mol)) > 1:
+        logger.warning(
+            "Disconnected multi-fragment SMILES is not supported: %s", smiles
+        )
+        return None
 
     mol = Chem.AddHs(mol)
+    rdkit_seed = int(config.seed) % _RDKIT_SEED_MODULUS
 
-    conf_ids = AllChem.EmbedMultipleConfs(
-        mol, numConfs=config.num_conformers, randomSeed=config.seed
-    )
+    conf_ids = [
+        int(cid)
+        for cid in AllChem.EmbedMultipleConfs(
+            mol, numConfs=config.num_conformers, randomSeed=rdkit_seed
+        )
+    ]
+    if len(conf_ids) == 0 and config.num_conformers > 1:
+        conf_ids = [
+            int(cid)
+            for cid in AllChem.EmbedMultipleConfs(
+                mol,
+                numConfs=config.num_conformers,
+                randomSeed=rdkit_seed,
+                useRandomCoords=True,
+            )
+        ]
     if len(conf_ids) == 0:
         logger.warning(
             "Could not generate conformers for %s, trying single conformer", smiles
         )
-        AllChem.EmbedMolecule(mol, randomSeed=config.seed)
+        AllChem.EmbedMolecule(mol, randomSeed=rdkit_seed, useRandomCoords=True)
         if mol.GetNumConformers() == 0:
             logger.warning("Failed to generate any conformer for %s", smiles)
             return None
-        conf_ids = [0]
+        conf_ids = [int(conf.GetId()) for conf in mol.GetConformers()]
 
-    mmff_unsupported: list[int] = []
-    for conf_id in conf_ids:
-        mmff_result = AllChem.MMFFOptimizeMolecule(mol, confId=conf_id)
-        if mmff_result == -1:
-            mmff_unsupported.append(int(conf_id))
-        elif mmff_result == 1:
-            logger.debug(
-                "MMFF did not converge for conformer %d of %s", conf_id, smiles
-            )
-    if mmff_unsupported:
+    ff_threads = resolve_materialize_workers(config.n_jobs, n_tasks=len(conf_ids))
+    mmff_props = AllChem.MMFFGetMoleculeProperties(mol)
+    if mmff_props is not None:
+        ff_results = list(AllChem.MMFFOptimizeMoleculeConfs(mol, numThreads=ff_threads))
+        for conf_id, (status, _ff_energy) in zip(conf_ids, ff_results, strict=False):
+            if status == 1:
+                logger.debug(
+                    "MMFF did not converge for conformer %d of %s", conf_id, smiles
+                )
+    else:
         warn_once(
             logger,
-            "mmff_unsupported",
-            "MMFF optimization failed for %d conformer(s) of %s "
-            "(unsupported atom types; conf_ids=%s)",
-            len(mmff_unsupported),
+            f"mmff_unsupported:{smiles}",
+            "MMFF parameters unavailable for %s; falling back to UFF conformer optimization",
             smiles,
-            mmff_unsupported,
         )
+        try:
+            ff_results = list(
+                AllChem.UFFOptimizeMoleculeConfs(mol, numThreads=ff_threads)
+            )
+        except Exception:
+            logger.debug(
+                "UFF conformer optimization failed for %s", smiles, exc_info=True
+            )
+            ff_results = [(-1, float("nan"))] * len(conf_ids)
 
-    symbols = [atom.GetSymbol() for atom in mol.GetAtoms()]
-    conformers: list[Atoms] = []
-    for conf_id in conf_ids:
+    finite_coords: list[tuple[int, np.ndarray]] = []
+    valid_ff_coords: list[tuple[int, np.ndarray]] = []
+    for idx, conf_id in enumerate(conf_ids):
         conf = mol.GetConformer(conf_id)
         positions = np.asarray(conf.GetPositions(), dtype=float)
+        if not np.all(np.isfinite(positions)):
+            continue
+        finite_coords.append((conf_id, positions))
+        if idx < len(ff_results):
+            status, ff_energy = ff_results[idx]
+            if int(status) != -1 and math.isfinite(float(ff_energy)):
+                valid_ff_coords.append((conf_id, positions))
+
+    selected_coords = valid_ff_coords if valid_ff_coords else finite_coords
+    if not selected_coords:
+        logger.warning("No conformers with finite coordinates for %s", smiles)
+        return None
+
+    charge = int(Chem.GetFormalCharge(mol))
+    spin = _estimate_spin_multiplicity(mol)
+    symbols = [atom.GetSymbol() for atom in mol.GetAtoms()]
+    kept_conf_ids: list[int] = []
+    conformers: list[Atoms] = []
+    for conf_id, positions in selected_coords:
         atoms = Atoms(symbols=symbols, positions=positions)
         atoms.cell = [config.vacuum_box_size] * 3
         atoms.set_pbc([False, False, False])
+        atoms.info["charge"] = charge
+        atoms.info["spin"] = spin
+        kept_conf_ids.append(conf_id)
         conformers.append(atoms)
 
     score_model = ts_model
@@ -111,22 +320,31 @@ def create_conformers_from_smiles(
         # Lazy: importing metalsurfer.optimization pulls torch via _deps.
         from .optimization import batch_static
 
-        results = batch_static(conformers, score_model)
+        results = batch_static(conformers, score_model, require_finite_energy=False)
         energies = [e for e, _f in results]
     elif calculator is not None and not score_single_atom:
         energies = []
         for atoms in conformers:
             atoms.calc = calculator
-            energies.append(atoms.get_potential_energy())
+            try:
+                energies.append(atoms.get_potential_energy())
+            finally:
+                atoms.calc = None
     else:
         energies = [0.0] * len(conformers)
 
-    conformers, energies = remove_duplicate_conformers(
+    conformers, energies = _deduplicate_rdkit_conformers(
+        mol,
+        kept_conf_ids,
         conformers,
         energies,
+        Chem=Chem,
         distance_threshold=config.rmsd_dedup_threshold,
         energy_threshold=config.energy_dedup_threshold,
     )
+    if not conformers:
+        logger.warning("All conformers for %s had non-finite energies", smiles)
+        return None
     logger.info("Created %d conformers for %s", len(conformers), smiles)
     if (calculator is not None or ts_model is not None) and energies:
         logger.info("Energies range: %.4f to %.4f eV", min(energies), max(energies))
@@ -152,43 +370,35 @@ def remove_duplicate_conformers(
     energy_threshold
         Energy difference threshold for duplicates.
     """
-    if len(conformers) <= 1:
-        return conformers, energies
+    if len(conformers) != len(energies):
+        raise ValueError(
+            f"conformers and energies must have the same length, "
+            f"got {len(conformers)} and {len(energies)}"
+        )
+    if not conformers:
+        return [], []
+    if distance_threshold <= 0.0 or energy_threshold <= 0.0:
+        return _deduplicate_conformer_records(
+            conformers,
+            energies,
+            energy_threshold=0.0,
+            key_fn=lambda idx, _conf, _pos: idx,
+            is_duplicate_fn=lambda _a, _b: False,
+        )
 
-    sorted_indices = np.argsort(energies)
-    sorted_conformers = [conformers[i] for i in sorted_indices]
-    sorted_energies = [energies[i] for i in sorted_indices]
-    centered = []
-    for c in sorted_conformers:
-        pos = np.asarray(c.get_positions(), dtype=float)
-        centered.append(pos - pos.mean(axis=0))
-
-    unique_conformers: list[Atoms] = []
-    unique_energies: list[float] = []
-    unique_centered: list[np.ndarray] = []
-
-    for conformer, energy, centered_pos in zip(
-        sorted_conformers, sorted_energies, centered, strict=True
-    ):
-        is_duplicate = False
-        for uc_centered, ue in zip(unique_centered, unique_energies, strict=True):
-            if abs(energy - ue) < energy_threshold:
-                rmsd = _kabsch_rmsd(centered_pos, uc_centered, centered=True)
-                if rmsd < distance_threshold:
-                    is_duplicate = True
-                    break
-        if not is_duplicate:
-            unique_conformers.append(conformer)
-            unique_energies.append(energy)
-            unique_centered.append(centered_pos)
-
-    logger.info(
-        "Removed %d duplicate conformers (%d/%d remaining)",
-        len(conformers) - len(unique_conformers),
-        len(unique_conformers),
-        len(conformers),
+    return _deduplicate_conformer_records(
+        conformers,
+        energies,
+        energy_threshold=energy_threshold,
+        key_fn=lambda _idx, conf, pos: (
+            pos - pos.mean(axis=0) if len(pos) > 0 else pos,
+            tuple(conf.get_chemical_symbols()),
+        ),
+        is_duplicate_fn=lambda cand, kept: (
+            cand[1] == kept[1]
+            and _kabsch_rmsd(cand[0], kept[0], centered=True) < distance_threshold
+        ),
     )
-    return unique_conformers, unique_energies
 
 
 def _kabsch_rmsd(
@@ -203,11 +413,15 @@ def _kabsch_rmsd(
     """
     a = np.asarray(pos_a, dtype=float)
     b = np.asarray(pos_b, dtype=float)
-    if a.shape != b.shape:
+    if a.shape != b.shape or a.ndim != 2 or a.shape[1] != 3:
         return float("inf")
+    if len(a) == 0:
+        return 0.0
     if not centered:
         a = a - np.mean(a, axis=0)
         b = b - np.mean(b, axis=0)
+    if len(a) == 1:
+        return float(np.linalg.norm(a[0] - b[0]))
     H = a.T @ b
     U, _S, Vt = np.linalg.svd(H)
     d = 1.0 if float(np.linalg.det(Vt.T @ U.T)) >= 0.0 else -1.0

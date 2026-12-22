@@ -3,6 +3,7 @@
 import csv
 import logging
 import math
+import numbers
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -17,15 +18,12 @@ from ase.neighborlist import primitive_neighbor_list
 
 from .._logging import log_context, log_prefix_context
 from .._messages import (
-    MISSING_REFERENCE_ENERGY_FMT,
     could_not_generate_conformers,
-    missing_reference_energy,
-    num_placements_must_be_set,
     warn_skip_desorption_check,
 )
 from .._numeric_defaults import (
     K_B_EV_PER_K,
-    MIN_CALCULATOR_CELL_C_ANG,
+    MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
     STANDARD_PRESSURE_BAR,
     STANDARD_TEMPERATURE_K,
 )
@@ -33,34 +31,38 @@ from .._utils import require_unique_molecule_names
 from ..config import AdsorptionConfig, resolved_bo_eval_budget
 from ..conformers import create_conformers_from_smiles
 from ..exceptions import OptimizationError
-from ..filters import _adsorbate_surface_min_distance, filter_results
-from ..io_results import _read_csv_or_none, _write_debug_site_overlays
+from ..filters import (
+    _adsorbate_surface_min_distance,
+    count_adsorbate_connected_components,
+    filter_results,
+)
+from ..io_results import _read_csv_or_none, _write_clean_xyz, _write_debug_site_overlays
 from ..models import (
     BOStepMemory,
     BOTransferInfo,
     PlacementDescriptor,
-    PlacementSpec,
     ReferenceEnergies,
     ScreeningResult,
+    saturation_molecule_label,
 )
 from ..optimization import (
     TorchSimCalculator,
-    clear_autobatcher_cache,
     estimate_parallel_relaxation_capacity,
     optimize_adsorbate_slab_batched,
     setup_single_model,
 )
-from ..placement._material import calculator_pbc_for_atoms, material_aware_pbc
+from ..placement._material import (
+    calculator_pbc_for_atoms,
+    material_aware_pbc,
+    prepare_atoms_for_calculator,
+)
 from ..placement.generators import (
-    _spec_grid_info,
     enumerate_placement_specs,
-    estimate_placement_spec_capacity,
     generate_placement_from_spec_with_reason,
     generate_placements_from_specs,
 )
 from ..placement.pose.context import _PoseBatchCache
 from ..placement.site_context import SiteContext, site_context_for_sampling
-from ..placement.site_enumeration import _compute_site_z_base
 from ..reporting import (
     ConformerFailure,
     FailureSummary,
@@ -70,8 +72,10 @@ from ..reporting import (
 from ..result_paths import (
     ADSORPTION_ENERGIES_DETAILED_CSV,
     SATURATION_SUMMARY_CSV,
+    molecule_all_xyz_dir,
     results_dir_for,
     results_dir_or_manual,
+    validate_safe_path_label,
 )
 from ..surface_prep import Substrate, accept_substrate_for_api, apply_material_pbc
 from ..surface_prep._surfaces import validate_substrate_conformer_sizing
@@ -129,10 +133,8 @@ def adsorption_ranking_energy(
     pressure: float,
 ) -> float:
     """Ω = E_ads − k_B T ln(a · p / p°) used for saturation ranking/stop."""
-    return float(e_ads) - (
-        K_B_EV_PER_K
-        * float(temperature)
-        * math.log(float(activity) * float(pressure) / STANDARD_PRESSURE_BAR)
+    return float(e_ads) - K_B_EV_PER_K * float(temperature) * (
+        math.log(float(activity)) + math.log(float(pressure) / STANDARD_PRESSURE_BAR)
     )
 
 
@@ -143,24 +145,40 @@ def _broadcast_omega_shifts(
     """Map a scalar or per-species Ω shift (eV) onto molecule names."""
     if omega_shifts is None:
         return {name: 0.0 for name in molecule_names}
-    if isinstance(omega_shifts, bool):
+    if isinstance(omega_shifts, (bool, np.bool_, str, bytes)):
         raise ValueError(
             "saturation_omega_shift must be a finite number or sequence, "
             f"got {omega_shifts!r}"
         )
-    if isinstance(omega_shifts, (int, float)):
+    if isinstance(omega_shifts, numbers.Real):
         value = float(omega_shifts)
         return {name: value for name in molecule_names}
+    if isinstance(omega_shifts, np.ndarray):
+        if omega_shifts.ndim != 1:
+            raise ValueError(
+                "saturation_omega_shift must be a finite number or 1D sequence, "
+                f"got array with shape {omega_shifts.shape}"
+            )
+    elif not isinstance(omega_shifts, Sequence):
+        raise ValueError(
+            "saturation_omega_shift must be a finite number or sequence, "
+            f"got {omega_shifts!r}"
+        )
     if len(omega_shifts) != len(molecule_names):
         raise ValueError(
             "saturation_omega_shift length "
             f"{len(omega_shifts)} does not match molecule count "
             f"{len(molecule_names)} ({list(molecule_names)})"
         )
-    return {
-        name: float(shift)
-        for name, shift in zip(molecule_names, omega_shifts, strict=True)
-    }
+    shifts: dict[str, float] = {}
+    for name, shift in zip(molecule_names, omega_shifts, strict=True):
+        if isinstance(shift, (bool, np.bool_)) or not isinstance(shift, numbers.Real):
+            raise ValueError(
+                f"saturation_omega_shift for {name!r} must be a finite number, "
+                f"got {shift!r}"
+            )
+        shifts[name] = float(shift)
+    return shifts
 
 
 def resolve_saturation_activities(
@@ -183,22 +201,52 @@ def resolve_saturation_activities(
             f"{len(molecule_names)} ({list(molecule_names)})"
         )
     else:
-        resolved = {
-            name: float(activity)
-            for name, activity in zip(molecule_names, activities, strict=True)
-        }
+        resolved = {}
+        for name, activity in zip(molecule_names, activities, strict=True):
+            val = float("nan") if isinstance(activity, bool) else float(activity)
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(
+                    f"saturation_activities for {name!r} must be finite and > 0, "
+                    f"got {activity!r}"
+                )
+            resolved[name] = val
     if omega_shifts is None:
         return resolved
     shifts = _broadcast_omega_shifts(molecule_names, omega_shifts)
     if not any(shifts.values()):
         return resolved
+    for name, shift in shifts.items():
+        if not math.isfinite(shift):
+            raise ValueError(
+                f"saturation_omega_shift for {name!r} must be finite, got {shift!r}"
+            )
     kT = K_B_EV_PER_K * float(
         STANDARD_TEMPERATURE_K if temperature is None else temperature
     )
-    return {
-        name: activity * math.exp(shifts[name] / kT)
-        for name, activity in resolved.items()
-    }
+    if kT <= 0.0 or not math.isfinite(kT):
+        raise ValueError(
+            f"saturation temperature must be finite and > 0, got {temperature!r}"
+        )
+    effective: dict[str, float] = {}
+    for name, activity in resolved.items():
+        shift = shifts[name]
+        if shift == 0.0:
+            effective[name] = activity
+            continue
+        try:
+            a_eff = math.exp(math.log(activity) + shift / kT)
+        except OverflowError as exc:
+            raise ValueError(
+                f"effective saturation activity for {name!r} overflows float64 "
+                f"(activity={activity!r}, omega_shift={shift!r}, T={temperature!r})"
+            ) from exc
+        if not math.isfinite(a_eff) or a_eff <= 0.0:
+            raise ValueError(
+                f"effective saturation activity for {name!r} underflows or is non-finite "
+                f"(activity={activity!r}, omega_shift={shift!r}, T={temperature!r})"
+            )
+        effective[name] = a_eff
+    return effective
 
 
 def require_saturation_activity(
@@ -222,10 +270,11 @@ def tuplet_ranking_energy(
     pressure: float,
 ) -> float:
     """Ω_tuplet = E_ads_tuplet − k_B T Σ ln(a_i p / p°)."""
-    shift = 0.0
-    for name in molecule_names:
-        activity = require_saturation_activity(name, activity_by_molecule)
-        shift += math.log(activity * float(pressure) / STANDARD_PRESSURE_BAR)
+    log_p_ratio = math.log(float(pressure) / STANDARD_PRESSURE_BAR)
+    shift = sum(
+        math.log(require_saturation_activity(name, activity_by_molecule)) + log_p_ratio
+        for name in molecule_names
+    )
     return float(e_ads_tuplet) - K_B_EV_PER_K * float(temperature) * shift
 
 
@@ -311,17 +360,10 @@ def _prepare_atoms_for_calculator(
     *,
     label: str,
 ) -> None:
-    """Normalize PBC for UMA and enforce minimum c-vector size."""
-    atoms.set_pbc(calculator_pbc_for_atoms(atoms))
-    pbc = np.array(atoms.get_pbc(), dtype=bool)
-    if bool(pbc.all()):
-        c_len = float(np.linalg.norm(np.asarray(atoms.get_cell())[2]))
-        if c_len < MIN_CALCULATOR_CELL_C_ANG:
-            raise OptimizationError(
-                f"{label}: periodic z-cell too small ({c_len:.3f} A). "
-                f"Increase vacuum to at least {MIN_CALCULATOR_CELL_C_ANG:.1f} A "
-                "to avoid self-interaction between periodic images."
-            )
+    """Normalize PBC for UMA and enforce minimum perpendicular c-vector height."""
+    prepare_atoms_for_calculator(
+        atoms, context=label, error_cls=OptimizationError, copy=False
+    )
 
 
 def _compute_slab_energy(
@@ -330,11 +372,69 @@ def _compute_slab_energy(
     *,
     label: str,
 ) -> float:
-    """Compute slab reference energy with consistent calculator prep."""
+    """Compute slab reference energy, reusing precomputed relaxation energy when valid."""
     slab_copy = slab_atoms.copy()
     _prepare_atoms_for_calculator(slab_copy, label=label)
+    prev_calc = slab_atoms.calc
+    if (
+        isinstance(prev_calc, TorchSimCalculator)
+        and "energy" in prev_calc.results
+        and (
+            calculator is None
+            or (
+                isinstance(calculator, TorchSimCalculator)
+                and prev_calc._model is not None
+                and prev_calc._model is calculator._model
+            )
+        )
+        and not prev_calc.check_state(slab_copy)
+    ):
+        return float(prev_calc.results["energy"])
     slab_copy.calc = calculator
     return float(slab_copy.get_potential_energy())
+
+
+def _propagate_charge_and_spin(
+    target: Atoms,
+    slab: Atoms,
+    *adsorbates: Atoms,
+) -> None:
+    """Propagate ``charge`` / ``spin`` when *slab* explicitly opts into them.
+
+    FairChem UMA defaults missing ``charge``/``spin`` to ``0`` (periodic
+    OC25/OMAT/ODAC spin-unpolarized convention), whereas RDKit conformers carry
+    molecular ``charge`` and ``spin >= 1`` for isolated gas-phase references.
+    Copying ``spin=1`` from a closed-shell adsorbate onto an un-annotated metal
+    slab would evaluate ``slab + adsorbate`` in a different spin state from the
+    clean ``slab`` reference. Only combine ``charge`` or ``spin`` when *slab*
+    itself explicitly specifies that key in ``slab.info``.
+    """
+    sources = (slab, *adsorbates)
+    if "charge" in slab.info and slab.info["charge"] is not None:
+        charges = [
+            float(src.info["charge"])
+            for src in sources
+            if "charge" in src.info and src.info["charge"] is not None
+        ]
+        target.info["charge"] = (
+            int(round(sum(charges)))
+            if all(c == int(c) for c in charges)
+            else float(sum(charges))
+        )
+    if (
+        "spin" in slab.info
+        and slab.info["spin"] is not None
+        and int(slab.info["spin"]) > 0
+    ):
+        spins = [
+            int(src.info["spin"])
+            for src in sources
+            if "spin" in src.info
+            and src.info["spin"] is not None
+            and int(src.info["spin"]) > 0
+        ]
+        # Combine spin multiplicities 2S+1 additively in unpaired electrons (2S = mult - 1).
+        target.info["spin"] = 1 + sum(s - 1 for s in spins)
 
 
 def _combine_slab_adsorbate(
@@ -344,6 +444,7 @@ def _combine_slab_adsorbate(
 ) -> Atoms:
     """Append *adsorbate* to a copy of *slab_atoms* at the calculator boundary."""
     combined = slab_atoms + adsorbate
+    _propagate_charge_and_spin(combined, slab_atoms, adsorbate)
     combined.set_pbc(calculator_pbc_for_atoms(combined))
     if calculator is not None:
         combined.calc = calculator
@@ -394,13 +495,14 @@ def _materialize_spec_placements(
     )
     for spec, (result, fail_reason) in zip(specs, generated, strict=True):
         if result is None:
-            if fail_reason is None:
-                fail_reason = "unknown_generation_failure"
+            reason = (
+                fail_reason if fail_reason is not None else "unknown_generation_failure"
+            )
             failures.append(
                 PlacementFailureEvent(
                     placement_id=spec.placement_index,
                     stage="generation",
-                    reason=fail_reason,
+                    reason=reason,
                     descriptor=None,
                 )
             )
@@ -420,6 +522,7 @@ def _validate_geometry(
     config: AdsorptionConfig,
     *,
     material_type: str,
+    frozen_indices: Sequence[int] | None = None,
 ) -> tuple[bool, str]:
     """Quick sanity checks on the optimised structure."""
     energy = atoms.get_potential_energy()
@@ -427,6 +530,8 @@ def _validate_geometry(
         return False, f"non-finite energy: {energy}"
 
     positions = atoms.get_positions()
+    if not np.all(np.isfinite(positions)):
+        return False, "non-finite atomic positions"
     if len(positions) >= 2:
         cell = np.asarray(atoms.get_cell(), dtype=float)
         pbc = material_aware_pbc(material_type)
@@ -442,15 +547,78 @@ def _validate_geometry(
             min_dist = float(np.min(np.asarray(dists, dtype=float).ravel()))
             return False, f"atoms too close: {min_dist:.3f} A"
 
-    forces = atoms.get_forces()
-    slab_size = len(slab)
-    ads_forces = forces[slab_size:]
-    if len(ads_forces) > 0:
-        max_f = float(np.max(np.linalg.norm(ads_forces, axis=1)))
-        if max_f > config.max_force_convergence:
-            return False, f"high adsorbate forces: {max_f:.3f} eV/A"
+    forces = np.asarray(atoms.get_forces(), dtype=float)
+    n_atoms = len(forces)
+    if frozen_indices is not None:
+        frozen_set = {int(i) for i in frozen_indices if 0 <= int(i) < n_atoms}
+        check_indices = [i for i in range(n_atoms) if i not in frozen_set]
+    elif atoms.constraints:
+        frozen_set = {
+            int(i)
+            for i in frozen_indices_from_constraints(atoms)
+            if 0 <= int(i) < n_atoms
+        }
+        check_indices = [i for i in range(n_atoms) if i not in frozen_set]
+    else:
+        # No FixAtoms constraints: every atom is free and must satisfy max_force_convergence.
+        check_indices = list(range(n_atoms))
+
+    if check_indices:
+        checked_forces = forces[check_indices]
+        if not np.all(np.isfinite(checked_forces)):
+            return False, "non-finite unfrozen forces"
+        max_f = float(np.max(np.linalg.norm(checked_forces, axis=1)))
+        if not np.isfinite(max_f) or max_f > config.max_force_convergence:
+            return False, f"high unfrozen forces: {max_f:.3f} eV/A"
 
     return True, ""
+
+
+def _validate_relaxed_structure_common(
+    opt_atoms: Atoms,
+    slab_atoms: Atoms,
+    frozen_reference: Atoms,
+    config: AdsorptionConfig,
+    material_type: str,
+) -> tuple[bool, str, str]:
+    """Run shared frozen-drift and geometry checks on a relaxed structure.
+
+    Also emits the one-time ``skip_desorption_check`` warning when enabled.
+    Returns ``(ok, failure_kind, reason)`` where *failure_kind* is ``""``,
+    ``"frozen_drift"``, or ``"geometry"``.
+    """
+    ok, reason = check_frozen_substrate_displacement(
+        opt_atoms,
+        frozen_reference,
+        slab_size=len(frozen_reference),
+    )
+    if not ok:
+        logger.warning("frozen substrate drift: %s", reason)
+        return False, "frozen_drift", reason
+
+    frozen_idx: Sequence[int] | None
+    if frozen_reference.constraints:
+        frozen_idx = frozen_indices_from_constraints(frozen_reference)
+    elif opt_atoms.constraints:
+        frozen_idx = frozen_indices_from_constraints(opt_atoms)
+    else:
+        frozen_idx = None
+
+    ok, reason = _validate_geometry(
+        opt_atoms,
+        slab_atoms,
+        config,
+        material_type=material_type,
+        frozen_indices=frozen_idx,
+    )
+    if not ok:
+        logger.debug("geometry fail: %s", reason)
+        return False, "geometry", reason
+
+    if config.skip_desorption_check:
+        warn_skip_desorption_check(logger)
+
+    return True, "", ""
 
 
 def _validate_adsorption(
@@ -469,6 +637,8 @@ def _validate_adsorption(
     )
     if min_d is None:
         return False, "no adsorbate atoms", None
+    if not np.isfinite(min_d):
+        return False, f"non-finite adsorption distance: {min_d}", None
 
     if config.skip_desorption_check:
         warn_skip_desorption_check(logger)
@@ -502,25 +672,10 @@ def _evaluate_optimized_candidate(
     frozen_reference = (
         base_slab_for_frozen if base_slab_for_frozen is not None else slab_atoms
     )
-    ok, reason = check_frozen_substrate_displacement(
-        opt_atoms,
-        frozen_reference,
-        slab_size=len(frozen_reference),
+    ok, _kind, reason = _validate_relaxed_structure_common(
+        opt_atoms, slab_atoms, frozen_reference, config, material_type
     )
     if not ok:
-        logger.warning("frozen substrate drift: %s", reason)
-        return None, PlacementFailureEvent(
-            placement_id=placement_id,
-            stage="validation",
-            reason=reason,
-            descriptor=descriptor,
-        )
-
-    ok, reason = _validate_geometry(
-        opt_atoms, slab_atoms, config, material_type=material_type
-    )
-    if not ok:
-        logger.debug("geometry fail: %s", reason)
         return None, PlacementFailureEvent(
             placement_id=placement_id,
             stage="validation",
@@ -546,6 +701,13 @@ def _evaluate_optimized_candidate(
 
     e_adslab = opt_atoms.get_potential_energy()
     e_ads = e_adslab - E_slab - E_mol
+    if not np.isfinite(e_ads):
+        return None, PlacementFailureEvent(
+            placement_id=placement_id,
+            stage="validation",
+            reason=f"non-finite E_ads: {e_ads}",
+            descriptor=descriptor,
+        )
     if e_ads > config.max_adsorption_energy:
         reason = f"E_ads too high: {e_ads:.4f} eV"
         logger.debug("%s", reason)
@@ -587,7 +749,6 @@ def _optimize_and_evaluate_placements(
     energies: tuple[float, float],
     molecule_name: str,
     base_slab_for_frozen: Atoms | None = None,
-    saturation_reuse: bool = False,
     log_prefix: str = "",
     surface_prefix_atoms: int | None = None,
 ) -> tuple[list[ScreeningResult], list[PlacementFailureEvent], int]:
@@ -600,16 +761,12 @@ def _optimize_and_evaluate_placements(
     """
     e_slab, e_mol = energies
     with log_prefix_context(log_prefix):
-        if not (saturation_reuse and config.saturation_autobatcher_reuse):
-            max_n = max((len(a) for a in all_combined), default=0)
-            clear_autobatcher_cache(max_n_atoms_threshold=max_n)
         optimized = optimize_adsorbate_slab_batched(
             all_combined,
             slab,
             ts_model,
             config=config,
             base_slab_for_frozen=base_slab_for_frozen,
-            saturation_reuse=saturation_reuse,
         )
 
         results: list[ScreeningResult] = []
@@ -640,35 +797,6 @@ def _optimize_and_evaluate_placements(
         return results, validation_failure_events, n_optimization_failed
 
 
-def _filter_and_label_duplicates(
-    results: list[ScreeningResult],
-    *,
-    slab_atoms: Atoms,
-    reference_smiles: str | None,
-    config: AdsorptionConfig,
-    material_type: str,
-    surface_prefix_atoms: int | None = None,
-) -> tuple[list[ScreeningResult], list[ScreeningResult], float]:
-    """Filter results and return the duplicate list separately.
-
-    Returns ``(filtered, duplicates, t_filtering)``.
-    """
-    t0 = time.perf_counter()
-    duplicates: list[ScreeningResult] = []
-    filtered = filter_results(
-        results,
-        slab=slab_atoms,
-        reference_smiles=reference_smiles,
-        config=config,
-        material_type=material_type,
-        duplicate_results_out=duplicates,
-        surface_prefix_atoms=surface_prefix_atoms,
-    )
-    t_filtering = time.perf_counter() - t0
-
-    return filtered, duplicates, t_filtering
-
-
 def _unique_relaxed_message(*, n_unique: int, n_collapsed: int) -> str:
     """Collapse line for structures that reached dedup."""
     n_relaxed = n_unique + n_collapsed
@@ -686,20 +814,42 @@ def _finalize_screen_results(
     config: AdsorptionConfig,
     material_type: str,
     surface_prefix_atoms: int | None = None,
+    expected_adsorbate_units: int | None = None,
+    permanent_slab_len: int | None = None,
 ) -> tuple[list[ScreeningResult], float, FilterFailure | None, list[ScreeningResult]]:
     """Filter results and set filter-stage failure summary.
 
     Returns ``(filtered_results, t_filtering, filter_failure_or_None, duplicates)``.
     """
     n_before_filter = len(results)
-    filtered, duplicates, t_filtering = _filter_and_label_duplicates(
-        results,
-        slab_atoms=slab_atoms,
+    candidates = results
+    if expected_adsorbate_units is not None and not config.skip_topology_check:
+        base_len = (
+            len(slab_atoms) if permanent_slab_len is None else int(permanent_slab_len)
+        )
+        candidates = [
+            entry
+            for entry in results
+            if count_adsorbate_connected_components(
+                entry.atoms,
+                base_len,
+                config.connectivity_multiplier,
+                material_type=material_type,
+            )
+            == expected_adsorbate_units
+        ]
+    t0 = time.perf_counter()
+    duplicates: list[ScreeningResult] = []
+    filtered = filter_results(
+        candidates,
+        slab=slab_atoms,
         reference_smiles=reference_smiles,
         config=config,
         material_type=material_type,
+        duplicate_results_out=duplicates,
         surface_prefix_atoms=surface_prefix_atoms,
     )
+    t_filtering = time.perf_counter() - t0
 
     filter_failure: FilterFailure | None = None
     if not filtered:
@@ -709,102 +859,6 @@ def _finalize_screen_results(
         )
 
     return filtered, t_filtering, filter_failure, duplicates
-
-
-@dataclass(frozen=True)
-class _PreparedBOPool:
-    """Shared BO candidate pool after enumeration and geometry-aware features."""
-
-    all_specs: list[PlacementSpec]
-    candidate_features: pd.DataFrame
-    valid_spec_indices: list[int]
-    scaled_candidate_features: np.ndarray
-    materialization_cache: dict[int, tuple[Atoms, PlacementDescriptor]]
-    pid_to_pool_position: dict[int, int]
-    sigma_scale: np.ndarray
-
-
-@dataclass(frozen=True)
-class BOPoolStage:
-    """Prepared BO candidate pool plus enumeration diagnostics."""
-
-    pool: _PreparedBOPool | None
-    max_enumerated_specs: int
-    n_candidate_specs: int
-    grid_info: Any | None
-    capacity_exhausted: bool
-
-
-def _prepare_bo_pool_stage(
-    *,
-    conformers: list[Atoms],
-    slab: Substrate,
-    slab_for_sites: Atoms,
-    config: AdsorptionConfig,
-    smiles: str,
-    molecule_name: str,
-    surface_type: str,
-    site_context: SiteContext | None,
-    conformer_energies: list[float] | None,
-    pool_prep_fn,
-) -> BOPoolStage:
-    """Resolve the BO grid, capacity, pool size, and candidate pool in one place."""
-    grid_info = (
-        _spec_grid_info(
-            conformers,
-            slab_for_sites,
-            config,
-            smiles,
-            site_context,
-            full_slab=slab.atoms,
-            material_type=slab.material_type,
-        )
-        if conformers
-        else None
-    )
-    max_enumerated_specs = estimate_placement_spec_capacity(
-        conformers,
-        slab_for_sites,
-        config,
-        smiles,
-        site_context=site_context,
-        full_slab=slab.atoms,
-        grid_info=grid_info,
-        material_type=slab.material_type,
-    )
-    pool_size = (
-        config.bo.candidate_pool_size
-        if config.bo.candidate_pool_size is not None
-        else max_enumerated_specs
-    )
-    if pool_size <= 0:
-        return BOPoolStage(
-            pool=None,
-            max_enumerated_specs=max_enumerated_specs,
-            n_candidate_specs=0,
-            grid_info=grid_info,
-            capacity_exhausted=True,
-        )
-    pool, n_candidate_specs = pool_prep_fn(
-        conformers=conformers,
-        slab=slab,
-        slab_for_sites=slab_for_sites,
-        config=config,
-        smiles=smiles,
-        molecule_name=molecule_name,
-        surface_type=surface_type,
-        pool_size=pool_size,
-        site_context=site_context,
-        conformer_energies=conformer_energies,
-        grid_info=grid_info,
-    )
-    return BOPoolStage(
-        pool=pool,
-        max_enumerated_specs=max_enumerated_specs,
-        n_candidate_specs=n_candidate_specs,
-        grid_info=grid_info,
-        capacity_exhausted=False,
-    )
 
 
 @dataclass
@@ -820,6 +874,8 @@ def prepare_substrate_for_screening(
     conformers: list[Atoms],
     base_slab_for_frozen: Atoms | None,
     config: AdsorptionConfig,
+    *,
+    base_slab_for_sites: Atoms | None = None,
 ) -> SubstrateRefState:
     """Resolve placement and freeze references without modifying the substrate.
 
@@ -833,15 +889,23 @@ def prepare_substrate_for_screening(
         Base slab for freeze constraints.
     config
         Adsorption configuration.
+    base_slab_for_sites
+        Optional site/occupancy prefix reference. When set, its length defines
+        the substrate prefix for site enumeration; freeze still comes from
+        *base_slab_for_frozen*. When omitted, *base_slab_for_frozen* keeps the
+        historical dual role (site cut + freeze).
     """
     validate_substrate_conformer_sizing(
         slab.atoms,
         conformers=conformers,
         config=config,
     )
+    site_ref = (
+        base_slab_for_sites if base_slab_for_sites is not None else base_slab_for_frozen
+    )
     slab_for_sites = _build_surface_reference_slab(
         slab.atoms,
-        base_slab_for_frozen,
+        site_ref,
         material_type=slab.material_type,
     )
     effective_base_slab_for_frozen = (
@@ -899,15 +963,15 @@ def build_representative_relaxation_atoms(
         slab_for_sites,
         config,
         smiles,
-        1,
+        8,
         site_context=site_context,
         full_slab=slab_atoms,
         conformer_energies=conformer_energies,
         material_type=material_type,
     )
-    if specs:
+    for spec in specs:
         result, _ = generate_placement_from_spec_with_reason(
-            specs[0],
+            spec,
             conformers,
             slab_atoms,
             config,
@@ -924,13 +988,11 @@ def build_representative_relaxation_atoms(
     positions = largest.get_positions().copy()
     z_min = float(np.min(positions[:, 2]))
     slab_z_max = float(np.max(slab_atoms.get_positions()[:, 2]))
-    z_lo, _ = _compute_site_z_base(
-        config,
-        slab_atoms,
-        None,
-        largest.get_chemical_symbols(),
+    z_offset = (
+        slab_z_max
+        + max(float(config.min_initial_distance), MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM)
+        - z_min
     )
-    z_offset = slab_z_max + z_lo - z_min
     positions[:, 2] += z_offset
     ads = largest.copy()
     ads.set_positions(positions)
@@ -967,7 +1029,7 @@ def resolve_workload_config(
     config
         Adsorption configuration.
     ts_model
-        Transition-state model.
+        TorchSim model.
     representative_atoms
         Representative atoms for capacity probing.
     frozen_indices
@@ -1079,7 +1141,7 @@ def resolve_saturation_step_workload_config(
     config
         Adsorption configuration.
     ts_model
-        Transition-state model.
+        TorchSim model.
     conformers
         List of conformer geometries.
     slab_atoms
@@ -1238,6 +1300,7 @@ class ScreeningPrepareRequest:
     ts_model: Any
     config: AdsorptionConfig
     base_slab_for_frozen: Atoms | None = None
+    base_slab_for_sites: Atoms | None = None
     slab_energy_override: float | None = None
     symmetry_broken: bool = False
     bo_enabled: bool = False
@@ -1255,12 +1318,12 @@ def _missing_molecule_reference(
     config: AdsorptionConfig,
 ) -> ReferenceFailure:
     """Return a soft reference failure, or raise when configured to fail hard."""
-    reason = missing_reference_energy(molecule_name)
+    reason = f"missing reference energy for {molecule_name}"
     if config.fail_on_missing_reference:
         raise ValueError(
             f"{reason}; cannot continue with fail_on_missing_reference=True"
         )
-    logger.warning(MISSING_REFERENCE_ENERGY_FMT, molecule_name)
+    logger.warning("%s", reason)
     return ReferenceFailure(reason=reason)
 
 
@@ -1321,6 +1384,15 @@ def _prepare_molecule_screening(
             conformers, conformer_energies = conformer_pack
     else:
         t_conformers = time.perf_counter() - t0
+    if not conformers:
+        logger.warning("No conformers available for %s", request.molecule_name)
+        return (
+            None,
+            ConformerFailure(
+                reason=could_not_generate_conformers(request.molecule_name)
+            ),
+            resolved_reference,
+        )
     if conformer_energies is not None and len(conformer_energies) != len(conformers):
         raise ValueError(
             f"conformer_energies length {len(conformer_energies)} does not match "
@@ -1332,6 +1404,7 @@ def _prepare_molecule_screening(
         conformers,
         request.base_slab_for_frozen,
         request.config,
+        base_slab_for_sites=request.base_slab_for_sites,
     )
     slab_for_sites = substrate_ref.slab_for_sites
     effective_base_slab_for_frozen = substrate_ref.effective_base_slab_for_frozen
@@ -1403,42 +1476,43 @@ def _prepare_molecule_screening(
 def require_num_placements(config: AdsorptionConfig, suffix: str = "") -> int:
     """Return ``config.num_placements`` or raise when unset."""
     if config.num_placements is None:
-        raise ValueError(num_placements_must_be_set(suffix))
+        raise ValueError(f"num_placements must be set {suffix}".rstrip())
     return config.num_placements
 
 
-def warn_empty_molecule_worklist(load_status: str, *, listed_csv: str) -> None:
-    """Log when molecule loading produced an empty worklist."""
-    msg = empty_molecule_input_message(load_status, listed_csv=listed_csv)
-    if msg is not None:
-        logger.warning("%s", msg)
-
-
-def empty_molecule_input_message(
+def empty_worklist_early_exit(
+    molecule_pairs: Sequence[tuple[str, str]],
     load_status: str,
     *,
-    listed_csv: str,
-) -> str | None:
-    """Human-readable message when molecule loading yields an empty worklist."""
+    surface_type: str,
+    listed_csv_name: str,
+) -> bool:
+    """Warn and return ``True`` when the worklist is empty (binding and saturation)."""
+    if molecule_pairs:
+        return False
+    listed_csv = (results_dir_for(surface_type) / listed_csv_name).as_posix()
     if load_status == "all_skipped":
-        return (
-            f"No molecules to process: all inputs already listed in {listed_csv}. "
-            "Set skip_existing=False (or skip_saturation_file=False) to rerun."
+        logger.warning(
+            "No molecules to process: all inputs already listed in %s. "
+            "Set skip_existing=False (or skip_saturation_file=False) to rerun.",
+            listed_csv,
         )
-    if load_status == "empty_file":
-        return (
+    elif load_status == "empty_file":
+        logger.warning(
             "No molecules to process: input file empty or no valid rows. "
             "Expected CSV columns smiles and name."
         )
-    return None
+    return True
 
 
 def _normalize_molecules_input(
-    molecules: list[tuple[str, str]] | tuple[str, str] | str,
+    molecules: Sequence[tuple[str, str]] | tuple[str, str] | str,
     *,
     skip_existing: bool,
     surface_type: str,
     skip_saturation_file: bool = False,
+    multi_molecule_saturation: bool = False,
+    warn_skipped: bool = True,
 ) -> tuple[list[tuple[str, str]], str, str]:
     """Normalize campaign *molecules* input to ``(smiles, name)`` pairs.
 
@@ -1451,6 +1525,8 @@ def _normalize_molecules_input(
             skip_existing=skip_existing,
             surface_type=surface_type,
             skip_saturation_file=skip_saturation_file,
+            multi_molecule_saturation=multi_molecule_saturation,
+            warn_skipped=warn_skipped,
         )
         pairs = list(zip(smiles_list, molecule_names, strict=True))
         return pairs, load_status, molecules
@@ -1459,12 +1535,15 @@ def _normalize_molecules_input(
         raise ValueError("molecules must be a non-empty list")
 
     pairs = _normalize_molecule_pairs(molecules)
-    if skip_existing:
-        molecule_names, smiles_list, load_status = _load_normalized_molecule_pairs(
-            pairs,
+    if skip_existing or skip_saturation_file:
+        molecule_names, smiles_list, load_status = _select_molecules_for_processing(
+            all_molecules=[name for _, name in pairs],
+            all_smiles=[smiles for smiles, _ in pairs],
             skip_existing=skip_existing,
-            surface_type=surface_type,
             skip_saturation_file=skip_saturation_file,
+            results_dir=results_dir_or_manual(surface_type),
+            multi_molecule_saturation=multi_molecule_saturation,
+            warn_skipped=warn_skipped,
         )
         pairs = list(zip(smiles_list, molecule_names, strict=True))
     else:
@@ -1490,8 +1569,7 @@ def _read_molecules_csv(csv_file: str) -> tuple[list[str], list[str]]:
         if col0 in smiles_aliases and col1 in name_aliases:
             start = 1
 
-    all_smiles: list[str] = []
-    all_molecules: list[str] = []
+    raw_pairs: list[tuple[str, str]] = []
     for row in rows[start:]:
         if len(row) < 2:
             continue
@@ -1499,10 +1577,11 @@ def _read_molecules_csv(csv_file: str) -> tuple[list[str], list[str]]:
         name = row[1].strip()
         if not smiles or not name or smiles.lower() == "nan" or name.lower() == "nan":
             continue
-        all_smiles.append(smiles)
-        all_molecules.append(name)
-    require_unique_molecule_names(all_molecules)
-    return all_smiles, all_molecules
+        raw_pairs.append((smiles, name))
+    if not raw_pairs:
+        return [], []
+    normalized = _normalize_molecule_pairs(raw_pairs)
+    return [smi for smi, _ in normalized], [name for _, name in normalized]
 
 
 def load_molecules(
@@ -1510,6 +1589,9 @@ def load_molecules(
     skip_existing: bool = True,
     surface_type: str | None = None,
     skip_saturation_file: bool = False,
+    *,
+    multi_molecule_saturation: bool = False,
+    warn_skipped: bool = True,
 ) -> tuple[list[str], list[str], str]:
     """Load molecules from a two-column (smiles, name) CSV.
 
@@ -1523,6 +1605,10 @@ def load_molecules(
         Surface type label.
     skip_saturation_file
         Whether to skip based on saturation summary.
+    multi_molecule_saturation
+        When True with multiple molecules, match the combined saturation label.
+    warn_skipped
+        Log a warning when existing entries are skipped.
     """
     results_dir = results_dir_or_manual(surface_type)
     all_smiles, all_molecules = _read_molecules_csv(csv_file)
@@ -1533,55 +1619,45 @@ def load_molecules(
         skip_existing=skip_existing,
         skip_saturation_file=skip_saturation_file,
         results_dir=results_dir,
-    )
-
-
-def _load_normalized_molecule_pairs(
-    pairs: list[tuple[str, str]],
-    *,
-    skip_existing: bool,
-    surface_type: str | None,
-    skip_saturation_file: bool,
-) -> tuple[list[str], list[str], str]:
-    results_dir = results_dir_or_manual(surface_type)
-    all_smiles = [smiles for smiles, _ in pairs]
-    all_molecules = [name for _, name in pairs]
-    return _select_molecules_for_processing(
-        all_molecules=all_molecules,
-        all_smiles=all_smiles,
-        skip_existing=skip_existing,
-        skip_saturation_file=skip_saturation_file,
-        results_dir=results_dir,
+        multi_molecule_saturation=multi_molecule_saturation,
+        warn_skipped=warn_skipped,
     )
 
 
 def _normalize_molecule_pairs(
-    molecule_pairs: list[tuple[str, str]] | tuple[str, str],
+    molecule_pairs: Sequence[tuple[str, str]] | tuple[str, str],
 ) -> list[tuple[str, str]]:
-    if isinstance(molecule_pairs, tuple):
-        if len(molecule_pairs) != 2:
-            raise ValueError(
-                "molecule tuple input must be a (smiles, molecule_name) pair"
-            )
-        smiles, molecule_name = molecule_pairs
-        if not isinstance(smiles, str) or not isinstance(molecule_name, str):
-            raise TypeError(
-                "molecule tuple input must be a (smiles: str, molecule_name: str) pair"
-            )
-        return [(smiles, molecule_name)]
+    raw_pairs: Sequence[Any]
+    if (
+        isinstance(molecule_pairs, tuple)
+        and len(molecule_pairs) == 2
+        and not isinstance(molecule_pairs[0], tuple)
+        and not isinstance(molecule_pairs[1], tuple)
+    ):
+        raw_pairs = [molecule_pairs]
+    elif isinstance(molecule_pairs, (list, tuple)):
+        raw_pairs = molecule_pairs
+    else:
+        raise TypeError(
+            "molecules must be a (smiles, name) pair or sequence of (smiles, name) pairs"
+        )
 
     normalized: list[tuple[str, str]] = []
-    for pair in molecule_pairs:
+    for pair in raw_pairs:
         if not isinstance(pair, tuple) or len(pair) != 2:
             raise ValueError(
-                "molecule list input must contain only (smiles, molecule_name) tuples"
+                "molecules must contain only (smiles, molecule_name) tuples"
             )
         smiles, molecule_name = pair
         if not isinstance(smiles, str) or not isinstance(molecule_name, str):
             raise TypeError(
-                "molecule list input must contain only (smiles: str, molecule_name: str) tuples"
+                "molecules must contain only (smiles: str, molecule_name: str) tuples"
             )
-        normalized.append((smiles, molecule_name))
+        cleaned_smiles = smiles.strip()
+        if not cleaned_smiles:
+            raise ValueError("molecule SMILES must be a non-empty string")
+        safe_name = validate_safe_path_label(molecule_name, field_name="molecule_name")
+        normalized.append((cleaned_smiles, safe_name))
     require_unique_molecule_names([name for _, name in normalized])
     return normalized
 
@@ -1593,6 +1669,8 @@ def _select_molecules_for_processing(
     skip_existing: bool,
     skip_saturation_file: bool,
     results_dir: Path | str,
+    multi_molecule_saturation: bool = False,
+    warn_skipped: bool = True,
 ) -> tuple[list[str], list[str], str]:
     if not all_molecules:
         return [], [], "empty_file"
@@ -1608,19 +1686,37 @@ def _select_molecules_for_processing(
             summary = results_path / ADSORPTION_ENERGIES_DETAILED_CSV
             summary_columns = ("molecule",)
         existing_df = _read_csv_or_none(summary)
-        if existing_df is None and not summary.exists():
+        if existing_df is None:
             logger.debug("No existing summary at %s", summary)
-        elif existing_df is None:
-            logger.warning(
-                "Skip list ignored for unreadable summary %s; will reprocess all molecules",
-                summary,
-            )
         else:
             for column in summary_columns:
                 if column in existing_df.columns:
                     existing_molecules.update(
-                        str(v) for v in existing_df[column].values
+                        str(v) for v in existing_df[column].values if pd.notna(v)
                     )
+
+        skip_flag = (
+            "skip_saturation_file=False"
+            if skip_saturation_file and not skip_existing
+            else "skip_existing=False"
+        )
+        if (
+            skip_saturation_file
+            and multi_molecule_saturation
+            and len(all_molecules) > 1
+        ):
+            combo_label = saturation_molecule_label(all_molecules)
+            if combo_label in existing_molecules:
+                if warn_skipped:
+                    logger.warning(
+                        "Skipped already-processed multi-molecule saturation %r "
+                        "listed in %s. Set %s to force a fresh run",
+                        combo_label,
+                        summary,
+                        skip_flag,
+                    )
+                return [], [], "all_skipped"
+            return all_molecules, all_smiles, "ok"
 
         molecules = []
         smiles = []
@@ -1628,13 +1724,8 @@ def _select_molecules_for_processing(
             if m not in existing_molecules:
                 molecules.append(m)
                 smiles.append(s)
-        if existing_molecules:
-            skipped = len(all_molecules) - len(molecules)
-            skip_flag = (
-                "skip_saturation_file=False"
-                if skip_saturation_file
-                else "skip_existing=False"
-            )
+        skipped = len(all_molecules) - len(molecules)
+        if skipped > 0 and warn_skipped:
             logger.warning(
                 "Skipped %d already-processed molecule(s) listed in %s. "
                 "Set %s to force a fresh run",
@@ -1647,3 +1738,25 @@ def _select_molecules_for_processing(
         return molecules, smiles, "ok"
 
     return all_molecules, all_smiles, "ok"
+
+
+def _maybe_write_initial_placements(
+    combined_list: Sequence[Atoms],
+    placement_ids: Sequence[int],
+    *,
+    config: AdsorptionConfig,
+    surface_type: str,
+    molecule_name: str,
+) -> None:
+    """Write ``initial_<pid>.xyz`` debug files when ``debug_write_initial_placements`` is set."""
+    if not config.debug_write_initial_placements or not combined_list:
+        return
+    xyz_dir = molecule_all_xyz_dir(results_dir_for(surface_type), molecule_name)
+    for combined, pid in zip(combined_list, placement_ids, strict=True):
+        path = xyz_dir / f"initial_{pid:03d}.xyz"
+        _write_clean_xyz(combined, str(path))
+    logger.info(
+        "Wrote %d initial placement XYZ files to %s",
+        len(combined_list),
+        xyz_dir,
+    )

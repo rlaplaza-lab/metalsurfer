@@ -20,7 +20,6 @@ from metalsurfer.placement._constants import (
     _AZIMUTH,
     _AZIMUTH_IN_PLANE,
     _EARLY_CAP_WORKING_SET_MULTIPLIER,
-    _POROUS_SITE_INDEX_WEIGHT,
     _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
     _TILT_FULL,
     _WALL_Z_FRACTIONS,
@@ -479,6 +478,7 @@ def test_same_count_reserves_each_finite_site_type(
         seed=TEST_SEED,
         site_bin_for_index=lambda _site: "0",
         site_clearance_for_index=_coverage_clearance,
+        site_is_ligand_for_index=lambda idx: int(idx) == 2,
     )
     assert len(specs) == n_desired
     assert specs[0].site_type == "atop"
@@ -875,11 +875,12 @@ def test_porous_short_draw_follows_span_order():
     specs = _span_draw(
         site_indices,
         lambda _idx: "pore",
-        site_index_weight=_POROUS_SITE_INDEX_WEIGHT,
+        round_robin_sites=True,
         site_is_void_for_index=lambda _idx: True,
     )
     n_z = len(_Z_FRACTIONS)
     assert [s.site_index for s in specs[:n_z]] == [site_indices[0]] * n_z
+    assert specs[0].z_fraction == pytest.approx(0.5)
     assert specs[n_z].site_index == site_indices[1]
 
 
@@ -1055,3 +1056,141 @@ def test_parallel_flat_unravel_matches_product_order():
             )
             == expected
         )
+
+
+def test_inf_clearance_substrate_site_ranks_ahead_of_finite():
+    """Far-side unobstructed substrate sites (+inf clearance) rank first, not dropped."""
+    same_type = build_batch_placement_specs(
+        n_conformers=1,
+        site_indices=[0, 1, 2],
+        site_type_for_index=lambda _i: "hollow",
+        shape="round",
+        n_binders=1,
+        flat_aromatic=False,
+        parallel_fraction=0.0,
+        n_desired=3,
+        seed=TEST_SEED,
+        site_bin_for_index=lambda _site: "0",
+        site_clearance_for_index=lambda idx: (
+            float("inf") if int(idx) == 2 else float(idx)
+        ),
+        site_is_ligand_for_index=lambda _idx: False,
+    )
+    assert same_type and same_type[0].site_index == 2
+
+    multi_type = build_batch_placement_specs(
+        n_conformers=1,
+        site_indices=[0, 1, 2],
+        site_type_for_index=_coverage_type,
+        shape="round",
+        n_binders=1,
+        flat_aromatic=False,
+        parallel_fraction=0.0,
+        n_desired=len(_WALL_Z_FRACTIONS) + 1,
+        seed=TEST_SEED,
+        site_bin_for_index=lambda _site: "0",
+        site_clearance_for_index=_coverage_clearance,
+        site_is_ligand_for_index=lambda _idx: False,
+    )
+    assert any(spec.site_index == 2 for spec in multi_type)
+
+
+def test_covered_non_flat_aromatic_respects_boltzmann_conformer_weights():
+    """Boltzmann weights prioritize the lowest-energy conformer on covered round adsorbates."""
+    specs = build_batch_placement_specs(
+        n_conformers=3,
+        site_indices=list(range(6)),
+        site_type_for_index=lambda _i: "hollow",
+        shape="round",
+        n_binders=1,
+        flat_aromatic=False,
+        parallel_fraction=0.0,
+        n_desired=6,
+        seed=TEST_SEED,
+        site_bin_for_index=lambda i: "0" if i < 3 else "1",
+        site_clearance_for_index=lambda _i: 2.0,
+        site_is_ligand_for_index=lambda _i: False,
+        conformer_energies=[1.0, 0.0, 1.0],
+        conformer_weighting="boltzmann",
+        boltzmann_temperature=300.0,
+    )
+    assert specs
+    assert all(spec.conformer_index == 1 for spec in specs)
+
+
+def test_porous_wall_buckets_rotate_sites_across_heights():
+    """With round_robin_sites=True, void buckets stay on site 0 across z while wall buckets rotate sites."""
+    specs = _span_draw(
+        [0, 1, 2, 3, 4],
+        lambda idx: "pore" if idx < 2 else "atop",
+        preferred_site_types=("pore",),
+        round_robin_sites=True,
+        site_is_void_for_index=lambda idx: idx < 2,
+    )
+    pore_sites = [s.site_index for s in specs if s.site_type == "pore"]
+    atop_sites = [s.site_index for s in specs if s.site_type == "atop"]
+    assert pore_sites[: len(_Z_FRACTIONS)] == [0] * len(_Z_FRACTIONS)
+    assert atop_sites[: len(_WALL_Z_FRACTIONS)] == [2, 3, 4]
+
+    # Single site type with mixed substrate + ligand sites still puts substrate first
+    # via recursive ligand_sites forwarding, and mixed void+wall bucket uses wall order.
+    from metalsurfer.placement.policy import _phased_axis_order
+
+    sub_spec = PlacementSpec(0, "round", False, None, 0, "atop", 0.0, 0.0, 0.0, 0.5, 0)
+    lig_spec = PlacementSpec(0, "round", False, None, 1, "atop", 0.0, 0.0, 0.0, 0.5, 1)
+    ordered = _phased_axis_order(
+        [(lig_spec, 0.0, ("atop", 1)), (sub_spec, 1.0, ("atop", 0))],
+        phase=1,
+        ligand_sites=frozenset({1}),
+    )
+    assert ordered[0].site_index == 0
+
+    mixed_bucket = [
+        PlacementSpec(0, "round", False, None, s, "0", 0.0, 0.0, 0.0, zf, i)
+        for i, (s, zf) in enumerate([(0, 0.5), (0, 0.7), (1, 0.5), (1, 0.7)])
+    ]
+    picked = _stratified_sample(
+        mixed_bucket,
+        n_desired=2,
+        seed=0,
+        round_robin_sites=True,
+        void_sites=frozenset({0}),
+    )
+    # Mixed bucket (not pure void) must rotate sites across z rather than repeating site 0.
+    assert len({s.site_index for s in picked}) == 2
+
+
+def test_bare_catalog_covers_all_unique_sites_before_repeating():
+    """On a 4-site fcc(111)/hcp(0001) slab (atop, bridge, fcc, hcp), n>=4 visits all 4."""
+    site_types = {0: "atop", 1: "bridge", 2: "hollow", 3: "hollow"}
+    specs_5 = build_batch_placement_specs(
+        n_conformers=1,
+        site_indices=[0, 1, 2, 3],
+        site_type_for_index=lambda i: site_types[i],
+        shape="flat",
+        n_binders=0,
+        flat_aromatic=False,
+        parallel_fraction=0.8,
+        n_desired=5,
+        seed=42,
+    )
+    assert len(specs_5) == 5
+    # First 4 placements must cover every unique site (including both hollow orbits).
+    assert {s.site_index for s in specs_5[:4]} == {0, 1, 2, 3}
+    assert {s.site_index for s in specs_5} == {0, 1, 2, 3}
+
+    specs_16 = build_batch_placement_specs(
+        n_conformers=1,
+        site_indices=[0, 1, 2, 3],
+        site_type_for_index=lambda i: site_types[i],
+        shape="flat",
+        n_binders=0,
+        flat_aromatic=False,
+        parallel_fraction=0.8,
+        n_desired=16,
+        seed=42,
+    )
+    assert len(specs_16) == 16
+    # Every unique site gets multiple placements across a 16-pose draw.
+    for site_idx in (0, 1, 2, 3):
+        assert sum(1 for s in specs_16 if s.site_index == site_idx) >= 3

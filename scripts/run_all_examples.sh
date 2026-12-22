@@ -7,7 +7,14 @@
 #
 # Usage (from repo root, with metalsurfer conda env and GPU):
 #   ./scripts/run_all_examples.sh
+#   METALSURFER_EXAMPLE_SHARD=core ./scripts/run_all_examples.sh
 #   nohup bash scripts/run_all_examples.sh > logs/example_runs/all_$(date +%Y%m%d_%H%M).log 2>&1 &
+#
+# Optional METALSURFER_EXAMPLE_SHARD selector:
+#   all (default) -- all 8 Python + 5 YAML examples
+#   core          -- 6 fast Python examples + all 5 YAML examples (~45 min on T4)
+#   rutile        -- water_oh_rutile_saturation.py (~115 min on T4)
+#   camphor       -- camphor_cu111_binding_energy.py (~210 min on T4)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,17 +43,61 @@ LOG_DIR="${ROOT}/logs/example_runs"
 mkdir -p "$LOG_DIR"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 
-# Python demos (camphor last: GPU-heavy).
-PYTHON_EXAMPLES=(
-  examples/ethene_pt12_binding_energy.py
-  examples/ethene_ru55_binding_energy.py
-  examples/ethene_ru_slab_binding_energy.py
-  examples/h2_ru_slab_binding_energy.py
-  examples/h2_pt13_binding_energy.py
-  examples/co2_mof_binding_energy.py
-  examples/water_oh_rutile_saturation.py
-  examples/camphor_cu111_binding_energy.py
-)
+SHARD="${METALSURFER_EXAMPLE_SHARD:-all}"
+case "$SHARD" in
+  all)
+    PYTHON_EXAMPLES=(
+      examples/ethene_pt12_binding_energy.py
+      examples/ethene_ru55_binding_energy.py
+      examples/ethene_ru_slab_binding_energy.py
+      examples/h2_ru_slab_binding_energy.py
+      examples/h2_pt13_binding_energy.py
+      examples/co2_mof_binding_energy.py
+      examples/water_oh_rutile_saturation.py
+      examples/camphor_cu111_binding_energy.py
+    )
+    YAML_EXAMPLES=(
+      examples/ethene_ru_slab_binding_energy.yaml
+      examples/h2_ru_slab_binding_energy.yaml
+      examples/co2_mof_binding_energy.yaml
+      examples/water_cu111_adsorption_bo.yaml
+      examples/ethane_cu_saturation.yaml
+    )
+    ;;
+  core)
+    PYTHON_EXAMPLES=(
+      examples/ethene_pt12_binding_energy.py
+      examples/ethene_ru55_binding_energy.py
+      examples/ethene_ru_slab_binding_energy.py
+      examples/h2_ru_slab_binding_energy.py
+      examples/h2_pt13_binding_energy.py
+      examples/co2_mof_binding_energy.py
+    )
+    YAML_EXAMPLES=(
+      examples/ethene_ru_slab_binding_energy.yaml
+      examples/h2_ru_slab_binding_energy.yaml
+      examples/co2_mof_binding_energy.yaml
+      examples/water_cu111_adsorption_bo.yaml
+      examples/ethane_cu_saturation.yaml
+    )
+    ;;
+  rutile)
+    PYTHON_EXAMPLES=(
+      examples/water_oh_rutile_saturation.py
+    )
+    YAML_EXAMPLES=()
+    ;;
+  camphor)
+    PYTHON_EXAMPLES=(
+      examples/camphor_cu111_binding_energy.py
+    )
+    YAML_EXAMPLES=()
+    ;;
+  *)
+    echo "Unknown METALSURFER_EXAMPLE_SHARD='${SHARD}'; expected all, core, rutile, or camphor." >&2
+    exit 1
+    ;;
+esac
 
 # Must match each example's surface_type / results_dir (not the script basename).
 declare -A PYTHON_RESULTS=(
@@ -58,14 +109,6 @@ declare -A PYTHON_RESULTS=(
   [examples/co2_mof_binding_energy.py]=results_co2_mof
   [examples/water_oh_rutile_saturation.py]=results_water_oh_rutile_saturation
   [examples/camphor_cu111_binding_energy.py]=results_camphor_cu111
-)
-
-YAML_EXAMPLES=(
-  examples/ethene_ru_slab_binding_energy.yaml
-  examples/h2_ru_slab_binding_energy.yaml
-  examples/co2_mof_binding_energy.yaml
-  examples/water_cu111_adsorption_bo.yaml
-  examples/ethane_cu_saturation.yaml
 )
 
 declare -A YAML_RESULTS=(
@@ -110,17 +153,21 @@ _run_one() {
   fi
 }
 
-for example in "${PYTHON_EXAMPLES[@]}"; do
-  name="$(basename "$example" .py)"
-  results_dir="${PYTHON_RESULTS[$example]:-results_${name}}"
-  _run_one "$name" "\"$PYTHON\" \"$example\"" "$results_dir"
-done
+if (( ${#PYTHON_EXAMPLES[@]} > 0 )); then
+  for example in "${PYTHON_EXAMPLES[@]}"; do
+    name="$(basename "$example" .py)"
+    results_dir="${PYTHON_RESULTS[$example]:-results_${name}}"
+    _run_one "$name" "\"$PYTHON\" \"$example\"" "$results_dir"
+  done
+fi
 
-for yaml in "${YAML_EXAMPLES[@]}"; do
-  name="$(basename "$yaml" .yaml)"
-  results_dir="${YAML_RESULTS[$yaml]:-results_${name}}"
-  _run_one "yaml_${name}" "\"$PYTHON\" examples/run_campaign_yaml.py \"$yaml\"" "$results_dir"
-done
+if (( ${#YAML_EXAMPLES[@]} > 0 )); then
+  for yaml in "${YAML_EXAMPLES[@]}"; do
+    name="$(basename "$yaml" .yaml)"
+    results_dir="${YAML_RESULTS[$yaml]:-results_${name}}"
+    _run_one "yaml_${name}" "\"$PYTHON\" examples/run_campaign_yaml.py \"$yaml\"" "$results_dir"
+  done
+fi
 
 echo ""
 echo "===== EXAMPLE RUN SUMMARY ====="

@@ -248,15 +248,16 @@ def test_placement_all_lists_public_reexports_only():
 def test_not_exported_at_top_level():
     """These names are not top-level metalsurfer attrs (some live under surface_prep).
 
-    Substrate / create_slab_from_bulk / deposit_adatoms remain available via
+    create_slab_from_bulk / deposit_adatoms remain available via
     metalsurfer.surface_prep; this only guards against accidental top-level exports.
     """
     import metalsurfer
 
+    assert metalsurfer.Substrate is metalsurfer.surface_prep.Substrate
+
     removed = (
         "precompute_results",
         "results_dir",
-        "Substrate",
         "setup_directories",
         "process_molecule",
         "create_slab_from_bulk",

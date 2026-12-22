@@ -11,17 +11,20 @@ from collections import Counter
 import numpy as np
 from ase import Atoms
 from ase.constraints import FixAtoms
+from scipy.spatial import KDTree
 
+from .._geom_pbc import wrap_cartesian
 from .._logging import log_prefix_context
 from .._numeric_defaults import (
     DEFAULT_FROZEN_SUBSTRATE_DISPLACEMENT_TOL_ANG,
+    DEFAULT_SITE_VOID_MIN_CLEARANCE,
     DEFAULT_TOP_LAYER_TOLERANCE,
 )
 from .._utils import cell_has_volume
 from ..exceptions import GeometryValidationError
 from ..placement._material import material_aware_pbc, validate_material_type
+from ..placement.geometry import framework_radii_from_symbols
 from ..placement.site_coords import (
-    derive_pore_threshold,
     periodic_accessibility_tree,
     top_layer_mask_by_normal,
 )
@@ -116,47 +119,84 @@ def identify_relaxable_surface_indices(
         r_max = float(np.max(dists))
         return [int(i) for i, d in enumerate(dists) if d >= r_max - float(tolerance)]
 
-    symbols = slab.get_chemical_symbols()
-    if pore_threshold is None:
-        pore_threshold = derive_pore_threshold(symbols)
-
+    if pore_threshold is not None:
+        thr = float(pore_threshold)
+        radii = framework_radii_from_symbols(list(slab.get_chemical_symbols()))
+        max_r = float(np.max(radii)) if len(radii) else 1.3
+        void_min_clearance = min(
+            float(DEFAULT_SITE_VOID_MIN_CLEARANCE),
+            max(0.5, thr - max_r),
+        )
+    else:
+        thr = None
+        void_min_clearance = float(DEFAULT_SITE_VOID_MIN_CLEARANCE)
     sites = get_unified_sites(
         slab,
         material_type="porous",
+        site_generator="voronoi",
+        void_min_clearance=void_min_clearance,
+        void_max_distance=None,
         top_layer_tolerance=float(tolerance),
-        pore_threshold=float(pore_threshold),
-        enrich=False,
     )
-    # Empty pore supports: nearest framework atom under porous MIC.
+    pore_sites = [
+        site
+        for site in sites
+        if site.site_type == "pore"
+        and (thr is None or site.nn_distance is None or float(site.nn_distance) >= thr)
+    ]
+    if not pore_sites:
+        logger.warning(
+            "relax_top_layer=True on porous substrate identified no pore-boundary "
+            "atoms; freezing entire substrate during placement relaxation"
+        )
+        return []
+
+    tol = max(0.0, float(tolerance))
     pbc = np.asarray(material_aware_pbc("porous"), dtype=bool)
     cell = np.asarray(slab.get_cell(), dtype=float)
+    raw_site_pts = np.asarray([site.xyz for site in pore_sites], dtype=float).reshape(
+        -1, 3
+    )
     if cell_has_volume(cell):
-        max_distance = float(np.max(np.linalg.norm(cell, axis=1)))
+        wrapped_all = wrap_cartesian(np.vstack([positions, raw_site_pts]), cell, pbc)
+        wrapped_pos = wrapped_all[:n_atoms]
+        site_pts = wrapped_all[n_atoms:]
+        primary_dists, _ = KDTree(wrapped_pos).query(site_pts, k=1)
+        max_distance = float(np.max(primary_dists)) + tol
         neighbor_tree = periodic_accessibility_tree(
-            positions, cell, pbc, max_distance=max_distance
+            wrapped_pos, cell, pbc, max_distance=max_distance
         )
     else:
+        site_pts = raw_site_pts
         neighbor_tree = periodic_accessibility_tree(
             positions, cell, pbc, max_distance=0.0
         )
+
     boundary: set[int] = set()
-    for site in sites:
-        if site.site_type != "pore":
-            continue
-        raw_indices = site.slab_indices
-        if raw_indices:
-            idx = int(raw_indices[0])
-        else:
-            _, nn = neighbor_tree.query(
-                np.asarray(site.xyz, dtype=float).reshape(1, 3), k=1
-            )
-            idx = int(np.asarray(nn).reshape(-1)[0]) % n_atoms
-        if 0 <= idx < n_atoms:
-            boundary.add(idx)
+    for site in pore_sites:
+        for raw_idx in site.slab_indices:
+            idx = int(raw_idx)
+            if 0 <= idx < n_atoms:
+                boundary.add(idx)
+
+    site_pts_arr = np.asarray(site_pts, dtype=np.float64).reshape(-1, 3)
+    d_raw_all, _ = neighbor_tree.query(site_pts_arr, k=1)
+    d_min_all = np.asarray(d_raw_all, dtype=float).reshape(-1)
+    finite_mask = np.isfinite(d_min_all)
+    if np.any(finite_mask):
+        hit_lists = neighbor_tree.query_ball_point(
+            site_pts_arr[finite_mask],
+            r=d_min_all[finite_mask] + tol + 1e-9,
+        )
+        for hits in hit_lists:
+            for hit in hits:
+                idx = int(hit) % n_atoms
+                if 0 <= idx < n_atoms:
+                    boundary.add(idx)
 
     if not boundary:
         logger.warning(
-            "Relax_top_layer=True on porous substrate identified no pore-boundary "
+            "relax_top_layer=True on porous substrate identified no pore-boundary "
             "atoms; freezing entire substrate during placement relaxation"
         )
     return sorted(boundary)
@@ -198,6 +238,11 @@ def compute_frozen_indices(
     pore_threshold
         Pore threshold for porous materials.
     """
+    validate_material_type(material_type)
+    if isinstance(freeze_symbols, (str, bytes)):
+        raise ValueError(
+            "freeze_symbols must be a sequence of element symbols, not a bare string"
+        )
     n_slab = len(slab)
 
     if freeze_symbols:
@@ -286,7 +331,7 @@ def max_frozen_substrate_displacement(
             f"reference slab has {len(ref_pos)} atoms, expected at least "
             f"{slab_size} (slab_size)"
         )
-    kept = [idx for idx in frozen_indices if idx < slab_size]
+    kept = [idx for idx in frozen_indices if 0 <= idx < slab_size]
     if not kept:
         return 0.0
     deltas = opt_pos[kept] - ref_pos[kept]

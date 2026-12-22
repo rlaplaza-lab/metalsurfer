@@ -1,0 +1,1160 @@
+{
+  "schema_version": 1,
+  "systems": {
+    "amorphous_porous_sponge_porous": {
+      "material_type": "porous",
+      "order": "disordered",
+      "n_atoms": 50,
+      "formula": "O32Si18",
+      "clustered_total": 563,
+      "clustered_by_type": {
+        "atop": 56,
+        "bridge": 152,
+        "hollow": 223,
+        "pore": 132
+      },
+      "hollow_orders": {
+        "3": 139,
+        "4": 67,
+        "5": 15,
+        "6": 2
+      },
+      "sym_total": 563,
+      "sym_by_type": {
+        "atop": 56,
+        "bridge": 152,
+        "hollow": 223,
+        "pore": 132
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 431,
+      "clearance_outward_total": 431,
+      "bare_outward_ok": 429,
+      "exposed_covered": 50,
+      "exposed_total": 50,
+      "wall_nn_median": 1.384,
+      "void_clear_min": 1.507,
+      "void_clear_max": 2.879
+    },
+    "au13_dented_np": {
+      "material_type": "nanoparticle",
+      "order": "disordered",
+      "n_atoms": 12,
+      "formula": "Au12",
+      "clustered_total": 62,
+      "clustered_by_type": {
+        "atop": 12,
+        "bridge": 30,
+        "hollow": 20
+      },
+      "hollow_orders": {
+        "3": 20
+      },
+      "sym_total": 62,
+      "sym_by_type": {
+        "atop": 12,
+        "bridge": 30,
+        "hollow": 20
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 62,
+      "clearance_outward_total": 62,
+      "bare_outward_ok": 62,
+      "exposed_covered": 11,
+      "exposed_total": 11,
+      "wall_nn_median": 1.617,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "au13_np": {
+      "material_type": "nanoparticle",
+      "order": "regular",
+      "n_atoms": 13,
+      "formula": "Au13",
+      "clustered_total": 62,
+      "clustered_by_type": {
+        "atop": 12,
+        "bridge": 30,
+        "hollow": 20
+      },
+      "hollow_orders": {
+        "3": 20
+      },
+      "sym_total": 5,
+      "sym_by_type": {
+        "atop": 1,
+        "bridge": 2,
+        "hollow": 2
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 62,
+      "clearance_outward_total": 62,
+      "bare_outward_ok": 62,
+      "exposed_covered": 12,
+      "exposed_total": 12,
+      "wall_nn_median": 1.517,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "au38_toct_np": {
+      "material_type": "nanoparticle",
+      "order": "regular",
+      "n_atoms": 38,
+      "formula": "Au38",
+      "clustered_total": 170,
+      "clustered_by_type": {
+        "atop": 32,
+        "bridge": 84,
+        "hollow": 54
+      },
+      "hollow_orders": {
+        "3": 48,
+        "4": 6
+      },
+      "sym_total": 8,
+      "sym_by_type": {
+        "atop": 2,
+        "bridge": 3,
+        "hollow": 3
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 170,
+      "clearance_outward_total": 170,
+      "bare_outward_ok": 170,
+      "exposed_covered": 24,
+      "exposed_total": 24,
+      "wall_nn_median": 1.442,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "au55_amorphous_np": {
+      "material_type": "nanoparticle",
+      "order": "disordered",
+      "n_atoms": 53,
+      "formula": "Au53",
+      "clustered_total": 223,
+      "clustered_by_type": {
+        "atop": 41,
+        "bridge": 108,
+        "hollow": 74
+      },
+      "hollow_orders": {
+        "3": 69,
+        "4": 5
+      },
+      "sym_total": 223,
+      "sym_by_type": {
+        "atop": 41,
+        "bridge": 108,
+        "hollow": 74
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 223,
+      "clearance_outward_total": 223,
+      "bare_outward_ok": 223,
+      "exposed_covered": 24,
+      "exposed_total": 24,
+      "wall_nn_median": 1.682,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "au55_np": {
+      "material_type": "nanoparticle",
+      "order": "regular",
+      "n_atoms": 55,
+      "formula": "Au55",
+      "clustered_total": 194,
+      "clustered_by_type": {
+        "atop": 42,
+        "bridge": 96,
+        "hollow": 56
+      },
+      "hollow_orders": {
+        "3": 32,
+        "4": 24
+      },
+      "sym_total": 9,
+      "sym_by_type": {
+        "atop": 3,
+        "bridge": 3,
+        "hollow": 3
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 194,
+      "clearance_outward_total": 194,
+      "bare_outward_ok": 194,
+      "exposed_covered": 12,
+      "exposed_total": 12,
+      "wall_nn_median": 1.442,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "cu111_slab": {
+      "material_type": "slab",
+      "order": "regular",
+      "n_atoms": 27,
+      "formula": "Cu27",
+      "clustered_total": 54,
+      "clustered_by_type": {
+        "atop": 9,
+        "bridge": 27,
+        "hollow": 18
+      },
+      "hollow_orders": {
+        "3": 18
+      },
+      "sym_total": 4,
+      "sym_by_type": {
+        "atop": 1,
+        "bridge": 1,
+        "hollow": 2
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 54,
+      "clearance_outward_total": 54,
+      "bare_outward_ok": 54,
+      "exposed_covered": 9,
+      "exposed_total": 9,
+      "wall_nn_median": 1.276,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "fe100_bcc_slab": {
+      "material_type": "slab",
+      "order": "regular",
+      "n_atoms": 27,
+      "formula": "Fe27",
+      "clustered_total": 36,
+      "clustered_by_type": {
+        "atop": 9,
+        "bridge": 18,
+        "hollow": 9
+      },
+      "hollow_orders": {
+        "4": 9
+      },
+      "sym_total": 3,
+      "sym_by_type": {
+        "atop": 1,
+        "bridge": 1,
+        "hollow": 1
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 36,
+      "clearance_outward_total": 36,
+      "bare_outward_ok": 36,
+      "exposed_covered": 9,
+      "exposed_total": 9,
+      "wall_nn_median": 1.435,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pillared_slit_pore_porous": {
+      "material_type": "porous",
+      "order": "regular",
+      "n_atoms": 40,
+      "formula": "C40",
+      "clustered_total": 206,
+      "clustered_by_type": {
+        "atop": 36,
+        "bridge": 101,
+        "hollow": 48,
+        "pore": 21
+      },
+      "hollow_orders": {
+        "3": 18,
+        "6": 30
+      },
+      "sym_total": 38,
+      "sym_by_type": {
+        "atop": 7,
+        "bridge": 20,
+        "hollow": 7,
+        "pore": 4
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 185,
+      "clearance_outward_total": 185,
+      "bare_outward_ok": 185,
+      "exposed_covered": 40,
+      "exposed_total": 40,
+      "wall_nn_median": 1.42,
+      "void_clear_min": 2.098,
+      "void_clear_max": 3.017
+    },
+    "pt100_slab": {
+      "material_type": "slab",
+      "order": "regular",
+      "n_atoms": 27,
+      "formula": "Pt27",
+      "clustered_total": 36,
+      "clustered_by_type": {
+        "atop": 9,
+        "bridge": 18,
+        "hollow": 9
+      },
+      "hollow_orders": {
+        "4": 9
+      },
+      "sym_total": 3,
+      "sym_by_type": {
+        "atop": 1,
+        "bridge": 1,
+        "hollow": 1
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 36,
+      "clearance_outward_total": 36,
+      "bare_outward_ok": 36,
+      "exposed_covered": 9,
+      "exposed_total": 9,
+      "wall_nn_median": 1.386,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt110_slab": {
+      "material_type": "slab",
+      "order": "regular",
+      "n_atoms": 36,
+      "formula": "Pt36",
+      "clustered_total": 108,
+      "clustered_by_type": {
+        "atop": 18,
+        "bridge": 54,
+        "hollow": 36
+      },
+      "hollow_orders": {
+        "3": 36
+      },
+      "sym_total": 7,
+      "sym_by_type": {
+        "atop": 2,
+        "bridge": 3,
+        "hollow": 2
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 108,
+      "clearance_outward_total": 108,
+      "bare_outward_ok": 108,
+      "exposed_covered": 9,
+      "exposed_total": 9,
+      "wall_nn_median": 1.493,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt111_slab": {
+      "material_type": "slab",
+      "order": "regular",
+      "n_atoms": 27,
+      "formula": "Pt27",
+      "clustered_total": 54,
+      "clustered_by_type": {
+        "atop": 9,
+        "bridge": 27,
+        "hollow": 18
+      },
+      "hollow_orders": {
+        "3": 18
+      },
+      "sym_total": 4,
+      "sym_by_type": {
+        "atop": 1,
+        "bridge": 1,
+        "hollow": 2
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 54,
+      "clearance_outward_total": 54,
+      "bare_outward_ok": 54,
+      "exposed_covered": 9,
+      "exposed_total": 9,
+      "wall_nn_median": 1.386,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt111_vacancy_adatom_slab": {
+      "material_type": "slab",
+      "order": "disordered",
+      "n_atoms": 48,
+      "formula": "Pt48",
+      "clustered_total": 96,
+      "clustered_by_type": {
+        "atop": 16,
+        "bridge": 48,
+        "hollow": 32
+      },
+      "hollow_orders": {
+        "3": 32
+      },
+      "sym_total": 96,
+      "sym_by_type": {
+        "atop": 16,
+        "bridge": 48,
+        "hollow": 32
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 96,
+      "clearance_outward_total": 96,
+      "bare_outward_ok": 96,
+      "exposed_covered": 16,
+      "exposed_total": 16,
+      "wall_nn_median": 1.431,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt19_rod_anisotropic_np": {
+      "material_type": "nanoparticle",
+      "order": "disordered",
+      "n_atoms": 20,
+      "formula": "Pt20",
+      "clustered_total": 116,
+      "clustered_by_type": {
+        "atop": 22,
+        "bridge": 59,
+        "hollow": 35
+      },
+      "hollow_orders": {
+        "3": 33,
+        "4": 2
+      },
+      "sym_total": 116,
+      "sym_by_type": {
+        "atop": 22,
+        "bridge": 59,
+        "hollow": 35
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 116,
+      "clearance_outward_total": 116,
+      "bare_outward_ok": 116,
+      "exposed_covered": 16,
+      "exposed_total": 16,
+      "wall_nn_median": 1.482,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt211_stepped_slab": {
+      "material_type": "slab",
+      "order": "regular",
+      "n_atoms": 36,
+      "formula": "Pt36",
+      "clustered_total": 48,
+      "clustered_by_type": {
+        "atop": 9,
+        "bridge": 24,
+        "hollow": 15
+      },
+      "hollow_orders": {
+        "3": 12,
+        "4": 3
+      },
+      "sym_total": 14,
+      "sym_by_type": {
+        "atop": 3,
+        "bridge": 6,
+        "hollow": 5
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 48,
+      "clearance_outward_total": 48,
+      "bare_outward_ok": 48,
+      "exposed_covered": 6,
+      "exposed_total": 6,
+      "wall_nn_median": 1.386,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt4_square_2d_np": {
+      "material_type": "nanoparticle",
+      "order": "regular",
+      "n_atoms": 4,
+      "formula": "Pt4",
+      "clustered_total": 10,
+      "clustered_by_type": {
+        "atop": 4,
+        "bridge": 4,
+        "hollow": 2
+      },
+      "hollow_orders": {
+        "4": 2
+      },
+      "sym_total": 3,
+      "sym_by_type": {
+        "atop": 1,
+        "bridge": 1,
+        "hollow": 1
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 10,
+      "clearance_outward_total": 10,
+      "bare_outward_ok": 10,
+      "exposed_covered": 4,
+      "exposed_total": 4,
+      "wall_nn_median": 1.385,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt4_tetra_np": {
+      "material_type": "nanoparticle",
+      "order": "regular",
+      "n_atoms": 4,
+      "formula": "Pt4",
+      "clustered_total": 14,
+      "clustered_by_type": {
+        "atop": 4,
+        "bridge": 6,
+        "hollow": 4
+      },
+      "hollow_orders": {
+        "3": 4
+      },
+      "sym_total": 3,
+      "sym_by_type": {
+        "atop": 1,
+        "bridge": 1,
+        "hollow": 1
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 14,
+      "clearance_outward_total": 14,
+      "bare_outward_ok": 14,
+      "exposed_covered": 4,
+      "exposed_total": 4,
+      "wall_nn_median": 1.388,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt75_marks_decahedron_np": {
+      "material_type": "nanoparticle",
+      "order": "regular",
+      "n_atoms": 75,
+      "formula": "Pt75",
+      "clustered_total": 322,
+      "clustered_by_type": {
+        "atop": 57,
+        "bridge": 160,
+        "hollow": 105
+      },
+      "hollow_orders": {
+        "3": 100,
+        "4": 5
+      },
+      "sym_total": 95,
+      "sym_by_type": {
+        "atop": 18,
+        "bridge": 45,
+        "hollow": 32
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 322,
+      "clearance_outward_total": 322,
+      "bare_outward_ok": 322,
+      "exposed_covered": 32,
+      "exposed_total": 32,
+      "wall_nn_median": 1.411,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt7cu6_alloy_np": {
+      "material_type": "nanoparticle",
+      "order": "regular",
+      "n_atoms": 13,
+      "formula": "Cu6Pt7",
+      "clustered_total": 62,
+      "clustered_by_type": {
+        "atop": 12,
+        "bridge": 30,
+        "hollow": 20
+      },
+      "hollow_orders": {
+        "3": 20
+      },
+      "sym_total": 22,
+      "sym_by_type": {
+        "atop": 4,
+        "bridge": 10,
+        "hollow": 8
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 62,
+      "clearance_outward_total": 62,
+      "bare_outward_ok": 62,
+      "exposed_covered": 12,
+      "exposed_total": 12,
+      "wall_nn_median": 1.457,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt_cu_coreshell_disordered_np": {
+      "material_type": "nanoparticle",
+      "order": "disordered",
+      "n_atoms": 38,
+      "formula": "Cu28Pt10",
+      "clustered_total": 180,
+      "clustered_by_type": {
+        "atop": 32,
+        "bridge": 87,
+        "hollow": 61
+      },
+      "hollow_orders": {
+        "3": 58,
+        "4": 3
+      },
+      "sym_total": 180,
+      "sym_by_type": {
+        "atop": 32,
+        "bridge": 87,
+        "hollow": 61
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 180,
+      "clearance_outward_total": 180,
+      "bare_outward_ok": 180,
+      "exposed_covered": 25,
+      "exposed_total": 25,
+      "wall_nn_median": 1.375,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt_disordered_stepped_slab": {
+      "material_type": "slab",
+      "order": "disordered",
+      "n_atoms": 40,
+      "formula": "Pt40",
+      "clustered_total": 82,
+      "clustered_by_type": {
+        "atop": 15,
+        "bridge": 45,
+        "hollow": 22
+      },
+      "hollow_orders": {
+        "3": 22
+      },
+      "sym_total": 82,
+      "sym_by_type": {
+        "atop": 15,
+        "bridge": 45,
+        "hollow": 22
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 82,
+      "clearance_outward_total": 82,
+      "bare_outward_ok": 82,
+      "exposed_covered": 8,
+      "exposed_total": 8,
+      "wall_nn_median": 1.521,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt_kinked_high_disorder_slab": {
+      "material_type": "slab",
+      "order": "disordered",
+      "n_atoms": 39,
+      "formula": "Pt39",
+      "clustered_total": 89,
+      "clustered_by_type": {
+        "atop": 15,
+        "bridge": 46,
+        "hollow": 28
+      },
+      "hollow_orders": {
+        "3": 23,
+        "4": 4,
+        "5": 1
+      },
+      "sym_total": 89,
+      "sym_by_type": {
+        "atop": 15,
+        "bridge": 46,
+        "hollow": 28
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 89,
+      "clearance_outward_total": 89,
+      "bare_outward_ok": 89,
+      "exposed_covered": 7,
+      "exposed_total": 7,
+      "wall_nn_median": 1.562,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "pt_ni_saa_disordered_slab": {
+      "material_type": "slab",
+      "order": "disordered",
+      "n_atoms": 48,
+      "formula": "Ni12Pt36",
+      "clustered_total": 96,
+      "clustered_by_type": {
+        "atop": 16,
+        "bridge": 48,
+        "hollow": 32
+      },
+      "hollow_orders": {
+        "3": 32
+      },
+      "sym_total": 96,
+      "sym_by_type": {
+        "atop": 16,
+        "bridge": 48,
+        "hollow": 32
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 96,
+      "clearance_outward_total": 96,
+      "bare_outward_ok": 96,
+      "exposed_covered": 16,
+      "exposed_total": 16,
+      "wall_nn_median": 1.469,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "ru0001_hcp_slab": {
+      "material_type": "slab",
+      "order": "regular",
+      "n_atoms": 27,
+      "formula": "Ru27",
+      "clustered_total": 54,
+      "clustered_by_type": {
+        "atop": 9,
+        "bridge": 27,
+        "hollow": 18
+      },
+      "hollow_orders": {
+        "3": 18
+      },
+      "sym_total": 4,
+      "sym_by_type": {
+        "atop": 1,
+        "bridge": 1,
+        "hollow": 2
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 54,
+      "clearance_outward_total": 54,
+      "bare_outward_ok": 54,
+      "exposed_covered": 9,
+      "exposed_total": 9,
+      "wall_nn_median": 1.35,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "ru55_ico_np": {
+      "material_type": "nanoparticle",
+      "order": "regular",
+      "n_atoms": 55,
+      "formula": "Ru55",
+      "clustered_total": 242,
+      "clustered_by_type": {
+        "atop": 42,
+        "bridge": 120,
+        "hollow": 80
+      },
+      "hollow_orders": {
+        "3": 80
+      },
+      "sym_total": 14,
+      "sym_by_type": {
+        "atop": 3,
+        "bridge": 6,
+        "hollow": 5
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 242,
+      "clearance_outward_total": 242,
+      "bare_outward_ok": 242,
+      "exposed_covered": 12,
+      "exposed_total": 12,
+      "wall_nn_median": 1.425,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "rubtak01_mof_disordered_porous": {
+      "material_type": "porous",
+      "order": "disordered",
+      "n_atoms": 440,
+      "formula": "C192H96O128Zr24",
+      "clustered_total": 4309,
+      "clustered_by_type": {
+        "atop": 595,
+        "bridge": 1168,
+        "hollow": 1150,
+        "pore": 1396
+      },
+      "hollow_orders": {
+        "3": 726,
+        "4": 341,
+        "5": 70,
+        "6": 13
+      },
+      "sym_total": 4309,
+      "sym_by_type": {
+        "atop": 595,
+        "bridge": 1168,
+        "hollow": 1150,
+        "pore": 1396
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 2913,
+      "clearance_outward_total": 2913,
+      "bare_outward_ok": 2813,
+      "exposed_covered": 440,
+      "exposed_total": 440,
+      "wall_nn_median": 1.118,
+      "void_clear_min": 1.505,
+      "void_clear_max": 3.663
+    },
+    "rubtak01_mof_porous": {
+      "material_type": "porous",
+      "order": "regular",
+      "n_atoms": 440,
+      "formula": "C192H96O128Zr24",
+      "clustered_total": 2816,
+      "clustered_by_type": {
+        "atop": 576,
+        "bridge": 1200,
+        "hollow": 624,
+        "pore": 416
+      },
+      "hollow_orders": {
+        "3": 192,
+        "4": 384,
+        "6": 48
+      },
+      "sym_total": 28,
+      "sym_by_type": {
+        "atop": 7,
+        "bridge": 10,
+        "hollow": 4,
+        "pore": 7
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 2400,
+      "clearance_outward_total": 2400,
+      "bare_outward_ok": 2208,
+      "exposed_covered": 440,
+      "exposed_total": 440,
+      "wall_nn_median": 1.142,
+      "void_clear_min": 2.067,
+      "void_clear_max": 3.129
+    },
+    "sio2_zeolite_al_disordered_porous": {
+      "material_type": "porous",
+      "order": "disordered",
+      "n_atoms": 288,
+      "formula": "Al4O192Si92",
+      "clustered_total": 2303,
+      "clustered_by_type": {
+        "atop": 378,
+        "bridge": 621,
+        "hollow": 741,
+        "pore": 563
+      },
+      "hollow_orders": {
+        "3": 599,
+        "4": 133,
+        "5": 9
+      },
+      "sym_total": 2303,
+      "sym_by_type": {
+        "atop": 378,
+        "bridge": 621,
+        "hollow": 741,
+        "pore": 563
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 1740,
+      "clearance_outward_total": 1740,
+      "bare_outward_ok": 1736,
+      "exposed_covered": 288,
+      "exposed_total": 288,
+      "wall_nn_median": 1.025,
+      "void_clear_min": 1.5,
+      "void_clear_max": 3.336
+    },
+    "sio2_zeolite_porous": {
+      "material_type": "porous",
+      "order": "regular",
+      "n_atoms": 288,
+      "formula": "O192Si96",
+      "clustered_total": 1940,
+      "clustered_by_type": {
+        "atop": 407,
+        "bridge": 509,
+        "hollow": 568,
+        "pore": 456
+      },
+      "hollow_orders": {
+        "3": 516,
+        "4": 52
+      },
+      "sym_total": 275,
+      "sym_by_type": {
+        "atop": 66,
+        "bridge": 66,
+        "hollow": 74,
+        "pore": 69
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 1484,
+      "clearance_outward_total": 1484,
+      "bare_outward_ok": 1483,
+      "exposed_covered": 288,
+      "exposed_total": 288,
+      "wall_nn_median": 0.933,
+      "void_clear_min": 1.503,
+      "void_clear_max": 3.338
+    },
+    "sio_cage_3d_porous": {
+      "material_type": "porous",
+      "order": "regular",
+      "n_atoms": 56,
+      "formula": "O36Si20",
+      "clustered_total": 691,
+      "clustered_by_type": {
+        "atop": 36,
+        "bridge": 276,
+        "hollow": 307,
+        "pore": 72
+      },
+      "hollow_orders": {
+        "3": 240,
+        "4": 67
+      },
+      "sym_total": 35,
+      "sym_by_type": {
+        "atop": 3,
+        "bridge": 10,
+        "hollow": 14,
+        "pore": 8
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 619,
+      "clearance_outward_total": 619,
+      "bare_outward_ok": 619,
+      "exposed_covered": 56,
+      "exposed_total": 56,
+      "wall_nn_median": 1.364,
+      "void_clear_min": 1.517,
+      "void_clear_max": 2.548
+    },
+    "sio_cage_disordered_defect_porous": {
+      "material_type": "porous",
+      "order": "disordered",
+      "n_atoms": 53,
+      "formula": "O34Si19",
+      "clustered_total": 680,
+      "clustered_by_type": {
+        "atop": 67,
+        "bridge": 184,
+        "hollow": 306,
+        "pore": 123
+      },
+      "hollow_orders": {
+        "3": 186,
+        "4": 98,
+        "5": 18,
+        "6": 4
+      },
+      "sym_total": 680,
+      "sym_by_type": {
+        "atop": 67,
+        "bridge": 184,
+        "hollow": 306,
+        "pore": 123
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 557,
+      "clearance_outward_total": 557,
+      "bare_outward_ok": 553,
+      "exposed_covered": 53,
+      "exposed_total": 53,
+      "wall_nn_median": 1.415,
+      "void_clear_min": 1.509,
+      "void_clear_max": 2.735
+    },
+    "sio_channel_disordered_porous": {
+      "material_type": "porous",
+      "order": "disordered",
+      "n_atoms": 16,
+      "formula": "O8Si8",
+      "clustered_total": 77,
+      "clustered_by_type": {
+        "atop": 15,
+        "bridge": 20,
+        "pore": 42
+      },
+      "hollow_orders": {},
+      "sym_total": 77,
+      "sym_by_type": {
+        "atop": 15,
+        "bridge": 20,
+        "pore": 42
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 35,
+      "clearance_outward_total": 35,
+      "bare_outward_ok": 34,
+      "exposed_covered": 16,
+      "exposed_total": 16,
+      "wall_nn_median": 1.223,
+      "void_clear_min": 1.546,
+      "void_clear_max": 3.056
+    },
+    "sio_channel_porous": {
+      "material_type": "porous",
+      "order": "regular",
+      "n_atoms": 16,
+      "formula": "O8Si8",
+      "clustered_total": 60,
+      "clustered_by_type": {
+        "atop": 16,
+        "bridge": 32,
+        "pore": 12
+      },
+      "hollow_orders": {},
+      "sym_total": 8,
+      "sym_by_type": {
+        "atop": 2,
+        "bridge": 3,
+        "pore": 3
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 48,
+      "clearance_outward_total": 48,
+      "bare_outward_ok": 48,
+      "exposed_covered": 16,
+      "exposed_total": 16,
+      "wall_nn_median": 0.995,
+      "void_clear_min": 2.414,
+      "void_clear_max": 3.114
+    },
+    "sio_dual_channel_porous": {
+      "material_type": "porous",
+      "order": "regular",
+      "n_atoms": 114,
+      "formula": "O24Si90",
+      "clustered_total": 699,
+      "clustered_by_type": {
+        "atop": 66,
+        "bridge": 234,
+        "hollow": 372,
+        "pore": 27
+      },
+      "hollow_orders": {
+        "3": 210,
+        "4": 156,
+        "6": 6
+      },
+      "sym_total": 93,
+      "sym_by_type": {
+        "atop": 13,
+        "bridge": 32,
+        "hollow": 43,
+        "pore": 5
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 672,
+      "clearance_outward_total": 672,
+      "bare_outward_ok": 672,
+      "exposed_covered": 114,
+      "exposed_total": 114,
+      "wall_nn_median": 1.524,
+      "void_clear_min": 1.825,
+      "void_clear_max": 2.702
+    },
+    "tio2_110_o_vacancy_slab": {
+      "material_type": "slab",
+      "order": "disordered",
+      "n_atoms": 47,
+      "formula": "O31Ti16",
+      "clustered_total": 58,
+      "clustered_by_type": {
+        "atop": 12,
+        "bridge": 20,
+        "hollow": 26
+      },
+      "hollow_orders": {
+        "3": 16,
+        "4": 9,
+        "5": 1
+      },
+      "sym_total": 58,
+      "sym_by_type": {
+        "atop": 12,
+        "bridge": 20,
+        "hollow": 26
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 57,
+      "clearance_outward_total": 58,
+      "bare_outward_ok": 53,
+      "exposed_covered": 7,
+      "exposed_total": 7,
+      "wall_nn_median": 1.19,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "tio2_110_oxide_slab": {
+      "material_type": "slab",
+      "order": "regular",
+      "n_atoms": 48,
+      "formula": "O32Ti16",
+      "clustered_total": 56,
+      "clustered_by_type": {
+        "atop": 12,
+        "bridge": 20,
+        "hollow": 24
+      },
+      "hollow_orders": {
+        "3": 16,
+        "4": 8
+      },
+      "sym_total": 8,
+      "sym_by_type": {
+        "atop": 3,
+        "bridge": 3,
+        "hollow": 2
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 56,
+      "clearance_outward_total": 56,
+      "bare_outward_ok": 56,
+      "exposed_covered": 8,
+      "exposed_total": 8,
+      "wall_nn_median": 1.218,
+      "void_clear_min": null,
+      "void_clear_max": null
+    },
+    "tio2_nanocluster_np": {
+      "material_type": "nanoparticle",
+      "order": "disordered",
+      "n_atoms": 18,
+      "formula": "O12Ti6",
+      "clustered_total": 73,
+      "clustered_by_type": {
+        "atop": 17,
+        "bridge": 32,
+        "hollow": 24
+      },
+      "hollow_orders": {
+        "3": 20,
+        "4": 4
+      },
+      "sym_total": 73,
+      "sym_by_type": {
+        "atop": 17,
+        "bridge": 32,
+        "hollow": 24
+      },
+      "sym_mult_ok": true,
+      "clearance_outward_ok": 73,
+      "clearance_outward_total": 73,
+      "bare_outward_ok": 69,
+      "exposed_covered": 14,
+      "exposed_total": 14,
+      "wall_nn_median": 1.167,
+      "void_clear_min": null,
+      "void_clear_max": null
+    }
+  }
+}

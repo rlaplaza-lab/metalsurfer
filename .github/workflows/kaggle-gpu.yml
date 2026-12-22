@@ -5,7 +5,7 @@ name: Kaggle GPU tests
 #
 # mode=smoke (default): gpu_smoke subset via scripts/run_gpu_tests.sh — weekly cron.
 # mode=full: entire GPU test suite (manual only; burns Kaggle GPU quota).
-# mode=examples: run_all_examples.sh (manual; heavy, T4 ~60 min).
+# mode=examples: sharded run_all_examples.sh (core / rutile / camphor; max-parallel: 1).
 
 on:
   workflow_dispatch:
@@ -42,12 +42,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  kaggle-gpu:
-    name: Kaggle GPU (${{ github.event.inputs.mode || 'smoke' }}, ${{ github.event.inputs.ref || 'main' }})
+  plan:
+    name: Plan Kaggle GPU matrix
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    outputs:
+      ref: ${{ steps.cfg.outputs.ref }}
+      mode: ${{ steps.cfg.outputs.mode }}
+      marker: ${{ steps.cfg.outputs.marker }}
+      matrix: ${{ steps.cfg.outputs.matrix }}
     steps:
-      - name: Resolve mode and ref
+      - name: Resolve mode, ref, and shards
         id: cfg
         env:
           INPUT_REF: ${{ github.event.inputs.ref }}
@@ -60,21 +64,36 @@ jobs:
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
           echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
           echo "marker=${MARKER}" >> "$GITHUB_OUTPUT"
-          # Unique kernel slug per mode: concurrent smoke/full/examples runs
-          # would otherwise collide on the same kernel (status polling and
-          # log downloads always see the latest pushed version).
-          echo "slug-suffix=${MODE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved ref=${REF} mode=${MODE} marker=${MARKER:-<script default>}"
+          if [ "${MODE}" = "examples" ]; then
+            MATRIX='{"include":[{"shard":"core","slug_suffix":"examples-core","timeout_seconds":7200},{"shard":"rutile","slug_suffix":"examples-rutile","timeout_seconds":10800},{"shard":"camphor","slug_suffix":"examples-camphor","timeout_seconds":18000}]}'
+          elif [ "${MODE}" = "full" ]; then
+            MATRIX='{"include":[{"shard":"all","slug_suffix":"full","timeout_seconds":10800}]}'
+          else
+            MATRIX='{"include":[{"shard":"all","slug_suffix":"smoke","timeout_seconds":3600}]}'
+          fi
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ref=${REF} mode=${MODE} marker=${MARKER:-<script default>} matrix=${MATRIX}"
 
+  kaggle-gpu:
+    name: Kaggle GPU (${{ needs.plan.outputs.mode }}/${{ matrix.shard }}, ${{ needs.plan.outputs.ref }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.cfg.outputs.ref }}
+          ref: ${{ needs.plan.outputs.ref }}
 
       - name: Render Kaggle runner script
         env:
-          GPU_MODE: ${{ steps.cfg.outputs.mode }}
-          PYTEST_MARKER: ${{ steps.cfg.outputs.marker }}
+          GPU_MODE: ${{ needs.plan.outputs.mode }}
+          EXAMPLE_SHARD: ${{ matrix.shard }}
+          PYTEST_MARKER: ${{ needs.plan.outputs.marker }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           if [ -z "${HF_TOKEN}" ]; then
@@ -89,13 +108,17 @@ jobs:
           template = Path(".github/scripts/kaggle_gpu_runner.template.py").read_text()
           rendered = (
               template.replace("__GPU_MODE__", os.environ["GPU_MODE"])
+              .replace("__EXAMPLE_SHARD__", os.environ.get("EXAMPLE_SHARD", "all"))
               .replace("__PYTEST_MARKER__", os.environ.get("PYTEST_MARKER", ""))
               .replace("__HF_TOKEN__", os.environ["HF_TOKEN"])
           )
           out = Path(".github/scripts/kaggle_gpu_runner.py")
           out.write_text(rendered)
           print(f"Wrote {out} ({len(rendered)} bytes)")
-          print(f"mode={os.environ['GPU_MODE']} marker={os.environ.get('PYTEST_MARKER') or '<none>'}")
+          print(
+              f"mode={os.environ['GPU_MODE']} shard={os.environ.get('EXAMPLE_SHARD', 'all')} "
+              f"marker={os.environ.get('PYTEST_MARKER') or '<none>'}"
+          )
           PY
 
       - name: Configure Kaggle credentials
@@ -106,7 +129,7 @@ jobs:
 
       - name: Publish CI source bundle to Kaggle dataset
         env:
-          GIT_REF: ${{ steps.cfg.outputs.ref }}
+          GIT_REF: ${{ needs.plan.outputs.ref }}
         run: |
           python -m pip install --upgrade kaggle
           tar -czf /tmp/metalsurfer-src.tar.gz \
@@ -148,19 +171,12 @@ jobs:
       - name: Run tests on Kaggle GPU
         run: |
           python -m pip install --upgrade kaggle
-          if [ "${{ steps.cfg.outputs.mode }}" = "examples" ]; then
-            TIMEOUT=10800
-          elif [ "${{ steps.cfg.outputs.mode }}" = "full" ]; then
-            TIMEOUT=10800
-          else
-            TIMEOUT=3600
-          fi
           python .github/scripts/kaggle_run_kernel.py \
             --code-file .github/scripts/kaggle_gpu_runner.py \
             --machine-shape NvidiaTeslaT4 \
             --fetch-seconds 15 \
-            --slug-suffix "${{ steps.cfg.outputs.slug-suffix }}" \
-            --timeout-seconds "${TIMEOUT}"
+            --slug-suffix "${{ matrix.slug_suffix }}" \
+            --timeout-seconds "${{ matrix.timeout_seconds }}"
 
       - name: Dump Kaggle kernel log on failure
         if: failure()
@@ -169,4 +185,4 @@ jobs:
           python -m pip install --upgrade kaggle
           python .github/scripts/setup_kaggle_auth.py --require-existing
           python .github/scripts/dump_kaggle_kernel_log.py \
-            "metalsurfergpuci-${{ steps.cfg.outputs.slug-suffix }}" /tmp/kaggle-log
+            "metalsurfergpuci-${{ matrix.slug_suffix }}" /tmp/kaggle-log
