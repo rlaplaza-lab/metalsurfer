@@ -69,33 +69,17 @@ def _parse_smiles_metadata(
     return symbols, n_aromatic, tuple(tagged), tuple(charged)
 
 
-def _smiles_aromatic_binder_info(smiles: str) -> tuple[bool, int] | None:
-    """Return ``(flat_aromatic_with_en, n_aromatic_atoms)`` from cached SMILES metadata."""
+def _marked_binders(smiles: str | None) -> tuple[tuple[int, ...], bool]:
+    """Return ``(marked_indices, exclusive_marked)`` in a single cached lookup."""
+    if smiles is None:
+        return (), False
     meta = _parse_smiles_metadata(smiles)
     if meta is None:
-        return None
-    symbols, n_aromatic, tagged, charged = meta
-    if tagged:
-        binders = geom._binding_atom_candidates(list(symbols), tagged, exclusive=True)
-    else:
-        binders = geom._binding_atom_candidates(list(symbols), charged)
-    return bool(n_aromatic > 0 and binders), n_aromatic
-
-
-def _smiles_tag_charge_indices(
-    smiles: str,
-) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
-    """Return ``(tagged_indices, charged_indices)`` for *smiles* (preserving ``[H:1]``).
-
-    *tagged* atoms have a nonzero RDKit atom-map number (``[C:1]``, ``[H:1]``);
-    *charged* atoms have a nonzero formal charge (``[CH2+]``, ``[C-]``).
-    An atom can appear in both. ``None`` marks a failed parse.
-    """
-    meta = _parse_smiles_metadata(smiles)
-    if meta is None:
-        return None
+        return (), False
     _symbols, _n_aromatic, tagged, charged = meta
-    return tagged, charged
+    if tagged:
+        return tagged, True
+    return charged, False
 
 
 def _adsorbate_binder_indices(
@@ -111,39 +95,18 @@ def _adsorbate_binder_indices(
     electronegative elements (O, N, S, halogens) union formally charged
     atoms. Without SMILES, only element-based binders are used.
     """
-    if smiles is None:
-        return geom._binding_atom_candidates(symbols)
-    info = _smiles_tag_charge_indices(smiles)
-    if info is None:
-        return geom._binding_atom_candidates(symbols)
-    tagged, charged = info
-    if tagged:
-        return geom._binding_atom_candidates(symbols, tagged, exclusive=True)
-    return geom._binding_atom_candidates(symbols, charged)
+    marked, exclusive = _marked_binders(smiles)
+    return geom._binding_atom_candidates(symbols, marked, exclusive=exclusive)
 
 
 def _marked_binder_indices(smiles: str | None) -> tuple[int, ...]:
-    """SMILES indices passed into geometry for EN-down (tags or charges).
-
-    When tags are present they are returned alone (exclusive mode); otherwise
-    charged-atom indices. Empty when there is no SMILES or parse fails.
-    Prefer :func:`_adsorbate_binder_indices` for the full resolved binder list.
-    """
-    if smiles is None:
-        return ()
-    info = _smiles_tag_charge_indices(smiles)
-    if info is None:
-        return ()
-    tagged, charged = info
-    return tagged if tagged else charged
+    """SMILES indices passed into geometry for EN-down (tags or charges)."""
+    return _marked_binders(smiles)[0]
 
 
 def _exclusive_marked_binders(smiles: str | None) -> bool:
     """Return whether EN-down should use tagged atoms exclusively."""
-    if smiles is None:
-        return False
-    info = _smiles_tag_charge_indices(smiles)
-    return bool(info is not None and info[0])
+    return _marked_binders(smiles)[1]
 
 
 def _is_flat_aromatic_with_en(smiles: str) -> bool:
@@ -152,14 +115,18 @@ def _is_flat_aromatic_with_en(smiles: str) -> bool:
     Uses the heavy-atom SMILES graph only (no explicit H addition); aromaticity
     and binder identity are defined on heavy atoms.
     """
-    info = _smiles_aromatic_binder_info(smiles)
-    return bool(info is not None and info[0])
-
-
-def _aromatic_ring_atom_count(smiles: str) -> int | None:
-    """Return aromatic heavy-atom count for *smiles*, or None if parse fails."""
-    info = _smiles_aromatic_binder_info(smiles)
-    return None if info is None else info[1]
+    meta = _parse_smiles_metadata(smiles)
+    if meta is None:
+        return False
+    symbols, n_aromatic, tagged, charged = meta
+    if n_aromatic <= 0:
+        return False
+    binders = (
+        geom._binding_atom_candidates(list(symbols), tagged, exclusive=True)
+        if tagged
+        else geom._binding_atom_candidates(list(symbols), charged)
+    )
+    return bool(binders)
 
 
 def _estimate_parallel_fraction(
@@ -188,9 +155,9 @@ def _estimate_parallel_fraction(
 
     n_ring = 0
     if smiles is not None:
-        counted = _aromatic_ring_atom_count(smiles)
-        if counted is not None:
-            n_ring = counted
+        meta = _parse_smiles_metadata(smiles)
+        if meta is not None:
+            n_ring = meta[1]
     if n_ring == 0:
         n_ring = sum(1 for s in symbols if s == "C")
 

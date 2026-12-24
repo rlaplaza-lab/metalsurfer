@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from ._constants import _VECTOR_NORM_EPS
+from ._constants import _VECTOR_NORM_EPS, _XYZ_HASH_DECIMALS
 
 if TYPE_CHECKING:
     from scipy.spatial import KDTree
@@ -114,9 +114,9 @@ def site_sort_key(
         float(xyz[1]),
         float(xyz[2]),
         str(site.site_type),
-        round(float(normal[0]), 6) + 0.0,
-        round(float(normal[1]), 6) + 0.0,
-        round(float(normal[2]), 6) + 0.0,
+        round(float(normal[0]), _XYZ_HASH_DECIMALS) + 0.0,
+        round(float(normal[1]), _XYZ_HASH_DECIMALS) + 0.0,
+        round(float(normal[2]), _XYZ_HASH_DECIMALS) + 0.0,
     )
 
 

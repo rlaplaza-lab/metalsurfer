@@ -468,8 +468,8 @@ def test_save_saturation_results_empty_list_returns_early(workdir):
     assert not (workdir / "results_empty_test" / "saturation_summary.csv").exists()
 
 
-def test_save_saturation_results_warns_on_multiple_single_results(workdir, caplog):
-    """Multiple single-molecule results in the list trigger a truncation warning."""
+def test_save_saturation_results_handles_multiple_single_results(workdir, caplog):
+    """Multiple single-molecule results save without spurious truncation warnings."""
     slab = make_slab()
     combined = place_molecule_on_slab(slab, make_water())
     sr = make_saturation_run(
@@ -485,9 +485,10 @@ def test_save_saturation_results_warns_on_multiple_single_results(workdir, caplo
             config=AdsorptionConfig(),
             material_type="slab",
         )
-    assert any(
+    assert not any(
         re.search(r"received 2 single-molecule", r.message) for r in caplog.records
     )
+    assert (workdir / "results_multi_single_test" / "saturation_summary.csv").exists()
 
 
 def test_save_saturation_results_writes_csv_and_xyz(workdir):

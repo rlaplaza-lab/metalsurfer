@@ -16,6 +16,7 @@ from ..._numeric_defaults import (
     DEFAULT_SEED,
     DEFAULT_UCB_KAPPA,
 )
+from ..._utils import require_finite_float
 from ...config import (
     BO_INITIAL_SAMPLING_OPTIONS,
     AdsorptionConfig,
@@ -31,6 +32,11 @@ from .types import AcquisitionType, InitialSamplingType
 # Below this z, EI uses the asymptotic Mills-ratio expansion instead of
 # imp*Phi(z) + sigma*phi(z), which cancels catastrophically in float64.
 _EI_MILLS_TAIL_Z: float = -20.0
+_EI_PDF_UNDERFLOW_Z: float = -40.0
+_LOG_TAIL_SPAN_MAX: float = 1e150
+_LOG_TAIL_RESCALE_FACTOR: float = 1e6
+_LOG_TAIL_FLOOR_REL_STEP: float = 1e-6
+_PENALTY_POSITIVE_FALLBACK_FRACTION: float = 0.5
 
 logger = logging.getLogger(__name__)
 
@@ -77,13 +83,6 @@ def _finite_sigma_z(
     )
 
 
-def _require_finite_scalar(value: float, name: str) -> float:
-    """Validate that a scalar hyperparameter is a finite non-boolean float."""
-    if isinstance(value, (bool, np.bool_)) or not math.isfinite(float(value)):
-        raise ValueError(f"{name} must be finite, got {value!r}")
-    return float(value)
-
-
 def lcb_scores(
     mu: np.ndarray,
     sigma: np.ndarray,
@@ -103,7 +102,7 @@ def lcb_scores(
     kappa
         Exploration-exploitation trade-off parameter.
     """
-    kappa_val = _require_finite_scalar(kappa, "kappa")
+    kappa_val = require_finite_float(kappa, "kappa")
     mu_raw = np.asarray(mu, dtype=float)
     sigma_raw = np.asarray(sigma, dtype=float)
     if mu_raw.shape != sigma_raw.shape:
@@ -141,24 +140,24 @@ def _apply_log_tail_fallback(
     max_log = float(np.max(finite_logs))
     min_log = float(np.min(finite_logs))
     span = max_log - min_log
-    if not math.isfinite(span) or span > 1e150:
+    if not math.isfinite(span) or span > _LOG_TAIL_SPAN_MAX:
         scale = max(abs(max_log), abs(min_log), 1.0)
         u_max = max_log / scale
         shifted = np.where(
             np.isfinite(log_underflow),
-            -1.0 + ((log_underflow / scale) - u_max) * 1e6,
+            -1.0 + ((log_underflow / scale) - u_max) * _LOG_TAIL_RESCALE_FACTOR,
             -np.inf,
         )
     else:
         shifted = log_underflow - max_log - 1.0
     finite_shifted = shifted[np.isfinite(shifted)]
     min_finite = float(np.min(finite_shifted))
-    step = max(1.0, abs(min_finite) * 1e-6)
+    step = max(1.0, abs(min_finite) * _LOG_TAIL_FLOOR_REL_STEP)
     neg_inf_mask = np.isneginf(shifted)
     if np.any(neg_inf_mask):
         inf_floor = min_finite - step
         shifted = np.where(neg_inf_mask, inf_floor, shifted)
-        zero_floor = inf_floor - max(1.0, abs(inf_floor) * 1e-6)
+        zero_floor = inf_floor - max(1.0, abs(inf_floor) * _LOG_TAIL_FLOOR_REL_STEP)
     else:
         zero_floor = min_finite - step
     out[underflow_mask] = shifted
@@ -174,8 +173,8 @@ def _prepare_improvement_inputs(
     xi: float,
 ) -> tuple[np.ndarray, np.ndarray, float, float, np.ndarray, np.ndarray, np.ndarray]:
     """Validate EI/PI inputs and build ``(valid, pos_sigma, zero_sigma)`` masks."""
-    f_best_val = _require_finite_scalar(f_best, "f_best")
-    xi_val = _require_finite_scalar(xi, "xi")
+    f_best_val = require_finite_float(f_best, "f_best")
+    xi_val = require_finite_float(xi, "xi")
     mu_raw = np.asarray(mu, dtype=float)
     sigma_raw = np.asarray(sigma, dtype=float)
     if mu_raw.shape != sigma_raw.shape:
@@ -207,7 +206,7 @@ def _improvement_scores(
     imp = f_best_val - mu - xi_val
     z = _finite_sigma_z(imp, sigma, pos_sigma)
     if kind == "ei":
-        linear = np.empty_like(mu)
+        linear = np.zeros_like(mu)
         deep_tail = pos_sigma & (z < _EI_MILLS_TAIL_Z)
         regular = pos_sigma & ~deep_tail
         if np.any(regular):
@@ -221,7 +220,11 @@ def _improvement_scores(
             inv_z = 1.0 / zd
             inv_z2 = inv_z * inv_z
             mills = inv_z2 * (1.0 - 3.0 * inv_z2 + 15.0 * inv_z2 * inv_z2)
-            pdf_zd = np.where(zd > -40.0, stats.norm.pdf(np.maximum(zd, -40.0)), 0.0)
+            pdf_zd = np.where(
+                zd > _EI_PDF_UNDERFLOW_Z,
+                stats.norm.pdf(np.maximum(zd, _EI_PDF_UNDERFLOW_Z)),
+                0.0,
+            )
             linear[deep_tail] = np.maximum(sigma[deep_tail] * pdf_zd * mills, 0.0)
         deg = np.maximum(imp, 0.0)
     else:
@@ -370,7 +373,7 @@ def _farthest_point_indices(
     n_pool = matrix.shape[0]
     if n_pick >= n_pool:
         return list(range(n_pool))
-    return _greedy_farthest_fill(scaled, [int(rng.randint(n_pool))], n_pick, rng)
+    return _greedy_farthest_fill(scaled, [], n_pick, rng)
 
 
 def _stratified_conformer_indices(
@@ -461,9 +464,7 @@ def select_initial_bo_indices(
         ]
         if position_cols:
             raw_xyz = candidate_features[position_cols].to_numpy(dtype=float)
-            return _greedy_farthest_fill(
-                raw_xyz, [int(rng.randint(n_pool))], n_pick, rng
-            )
+            return _greedy_farthest_fill(raw_xyz, [], n_pick, rng)
         return _farthest_point_indices(
             candidate_features,
             n_pick,
@@ -545,7 +546,7 @@ def _safe_penalty_strength(
     if positive_fallback:
         mean_val = float(np.mean(values))
         if math.isfinite(mean_val) and mean_val > 0.0:
-            return 0.5 * mean_val
+            return _PENALTY_POSITIVE_FALLBACK_FRACTION * mean_val
     return 1.0
 
 
@@ -644,8 +645,6 @@ def select_candidates_batch_diverse(
     working = np.where(np.isnan(s), nan_sentinel, s).copy()
     inv_ls_sq = 0.5 / (lengthscale * lengthscale)
     for _ in range(min(batch_size, len(available))):
-        if rem.size == 0:
-            break
         vals = working[rem]
         best_pos = int(np.argmax(vals) if higher_is_better else np.argmin(vals))
         pick = int(rem[best_pos])
@@ -893,7 +892,7 @@ def splice_exploration_picks(
 
     Returns a new list; *chosen* is not modified.
     """
-    frac = _require_finite_scalar(exploration_fraction, "exploration_fraction")
+    frac = require_finite_float(exploration_fraction, "exploration_fraction")
     if frac <= 0.0 or not chosen:
         return list(chosen)
     blocked = set(evaluated_indices or ())

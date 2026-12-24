@@ -21,6 +21,7 @@ from .._numeric_defaults import (
     DEFAULT_FMAX,
     DEFAULT_REFERENCE_OPTIMIZATION_STEPS,
     DEFAULT_SLAB_RELAXATION_STEPS,
+    OOM_BACKOFF_FACTOR,
 )
 from ..config import SLAB_RELAXATION_MODE, AdsorptionConfig
 from ..exceptions import DependencyMissingError, OptimizationError
@@ -31,7 +32,9 @@ from ._model import (
     _atoms_to_sim_state,
     _device_is_cuda,
     _device_key,
+    _resolve_device,
     _resolve_model_device,
+    _to_numpy,
     _unpack_static_energy_forces,
     _validate_model_pbc,
 )
@@ -43,6 +46,14 @@ _DYNAMIC_AUTOBATCHER_CAP_MULTIPLIER = 2.0
 _DYNAMIC_AUTOBATCHER_CAP_MIN = 5_000
 _DYNAMIC_AUTOBATCHER_CAP_MAX = 200_000
 _DYNAMIC_AUTOBATCHER_CAP_BUCKET = 5_000
+_OOM_ERROR_LOG_MAX_CHARS = 500
+# Memory/capacity probe errors caught when probing parallel batch width.
+_CAPACITY_PROBE_ERRORS: tuple[type[BaseException], ...] = (
+    RuntimeError,
+    MemoryError,
+    OSError,
+    ValueError,
+)
 
 _MAX_CACHE_ENTRIES = 128
 _CACHE_LOCK = threading.RLock()
@@ -136,23 +147,41 @@ def _get_cached_scaler(key: _ScalerKey) -> float | None:
         return _SCALER_CACHE.get(key)
 
 
-def _record_scaler(
+def _put_bounded_cache(
+    cache: dict[_ScalerKey, float],
     key: _ScalerKey | None,
     value: Any,
     *,
     ts_model: Any = None,
+    keep_min: bool = False,
 ) -> None:
     scaler = _valid_positive_scaler(value)
     if key is None or scaler is None:
         return
     _register_model_finalizer(ts_model)
     with _CACHE_LOCK:
-        if key in _SCALER_CACHE:
-            del _SCALER_CACHE[key]
+        if keep_min:
+            prev = cache.get(key)
+            scaler = min(prev, scaler) if prev is not None else scaler
+            if key not in cache:
+                while len(cache) >= _MAX_CACHE_ENTRIES:
+                    cache.pop(next(iter(cache)))
         else:
-            while len(_SCALER_CACHE) >= _MAX_CACHE_ENTRIES:
-                _SCALER_CACHE.pop(next(iter(_SCALER_CACHE)))
-        _SCALER_CACHE[key] = scaler
+            if key in cache:
+                del cache[key]
+            else:
+                while len(cache) >= _MAX_CACHE_ENTRIES:
+                    cache.pop(next(iter(cache)))
+        cache[key] = scaler
+
+
+def _record_scaler(
+    key: _ScalerKey | None,
+    value: Any,
+    *,
+    ts_model: Any = None,
+) -> None:
+    _put_bounded_cache(_SCALER_CACHE, key, value, ts_model=ts_model, keep_min=False)
 
 
 def _get_backoff_cap(key: _ScalerKey) -> float | None:
@@ -166,17 +195,22 @@ def _record_backoff_cap(
     *,
     ts_model: Any = None,
 ) -> None:
-    scaler = _valid_positive_scaler(value)
-    if key is None or scaler is None:
-        return
-    _register_model_finalizer(ts_model)
-    with _CACHE_LOCK:
-        prev = _BACKOFF_SCALER_CAPS.get(key)
-        cap = min(prev, scaler) if prev is not None else scaler
-        if key not in _BACKOFF_SCALER_CAPS:
-            while len(_BACKOFF_SCALER_CAPS) >= _MAX_CACHE_ENTRIES:
-                _BACKOFF_SCALER_CAPS.pop(next(iter(_BACKOFF_SCALER_CAPS)))
-        _BACKOFF_SCALER_CAPS[key] = cap
+    _put_bounded_cache(
+        _BACKOFF_SCALER_CAPS, key, value, ts_model=ts_model, keep_min=True
+    )
+
+
+def _resolve_effective_scaler(
+    key: _ScalerKey,
+    configured_scaler: float | None,
+    max_n_atoms: int,
+) -> float | None:
+    """Resolve effective scaler from config/cache clamped by any recorded OOM cap."""
+    raw = configured_scaler or _get_cached_scaler(key)
+    backoff_cap = _get_backoff_cap(key)
+    if backoff_cap is not None:
+        raw = min(raw, backoff_cap) if raw is not None else backoff_cap
+    return _clamp_scaler(raw, max_n_atoms)
 
 
 def _pop_scaler(key: _ScalerKey | None) -> float | None:
@@ -222,6 +256,9 @@ def clear_autobatcher_cache(drain_cuda: bool = False) -> None:
         _drain_cuda()
 
 
+_VALID_TS_OPTIMIZERS: tuple[str, ...] = ("bfgs", "fire", "lbfgs")
+
+
 def _resolve_ts_optimizer(name: str) -> Any:
     """Map optimizer name (``'fire'``, ``'lbfgs'``, ``'bfgs'``) to ``ts.Optimizer``."""
     ts = _deps.ts
@@ -236,7 +273,7 @@ def _resolve_ts_optimizer(name: str) -> Any:
         return mapping[name]
     except KeyError as exc:
         raise ValueError(
-            f"Unknown ts_optimizer {name!r}; expected one of {sorted(mapping)}"
+            f"Unknown ts_optimizer {name!r}; expected one of {list(_VALID_TS_OPTIMIZERS)}"
         ) from exc
 
 
@@ -412,11 +449,10 @@ def _build_constrained_sim_state(
         state.constraints = []
         return state
     torch = _deps.torch
-    if torch is not None and _deps.ts_constraints is not None:
-        idx_t = torch.tensor(
-            global_frozen, dtype=torch.long, device=state.positions.device
-        )
-        state.constraints = [_deps.ts_constraints.FixAtoms(atom_idx=idx_t)]
+    if torch is None or _deps.ts_constraints is None:
+        raise _deps.missing_torch_sim("_build_constrained_sim_state")
+    idx_t = torch.tensor(global_frozen, dtype=torch.long, device=state.positions.device)
+    state.constraints = [_deps.ts_constraints.FixAtoms(atom_idx=idx_t)]
     return state
 
 
@@ -497,14 +533,9 @@ def estimate_parallel_relaxation_capacity(
                 f"Invalid memory scaler metric from probe: {first_metric!r}"
             )
 
-        raw_known = configured_scaler or _get_cached_scaler(key)
-        backoff_cap = _get_backoff_cap(key)
-        if backoff_cap is not None:
-            raw_known = (
-                min(raw_known, backoff_cap) if raw_known is not None else backoff_cap
-            )
-        if raw_known is not None:
-            scaler = _clamp_scaler(raw_known, max_n_atoms) or float(max(1, max_n_atoms))
+        resolved_scaler = _resolve_effective_scaler(key, configured_scaler, max_n_atoms)
+        if resolved_scaler is not None:
+            scaler = resolved_scaler
             n_systems = max(1, int(scaler // first_metric))
         else:
             if _deps.determine_max_batch_size is None:
@@ -539,7 +570,7 @@ def estimate_parallel_relaxation_capacity(
         return ParallelCapacity(n_systems=n_systems, max_memory_scaler=scaler)
     except (OptimizationError, DependencyMissingError):
         raise
-    except _deps._CAPACITY_PROBE_ERRORS as exc:
+    except _CAPACITY_PROBE_ERRORS as exc:
         if not _is_capacity_probe_error(exc):
             raise
         serial = ParallelCapacity(
@@ -591,7 +622,9 @@ def _invoke_with_autobatcher_backoff(
     )
     floor = float(max(1, max_n_atoms))
     halved = (
-        max(floor, 0.5 * failed) if failed is not None and failed > floor else floor
+        max(floor, OOM_BACKOFF_FACTOR * failed)
+        if failed is not None and failed > floor
+        else floor
     )
     retry_targets = [halved, floor] if halved > floor else [floor]
     _pop_scaler(key)
@@ -601,7 +634,7 @@ def _invoke_with_autobatcher_backoff(
             "GPU capacity failure during %s (%s: %s); retrying with scaler=%.3g",
             context,
             type(last_exc).__name__,
-            str(last_exc)[:500],
+            str(last_exc)[:_OOM_ERROR_LOG_MAX_CHARS],
             attempt_scaler,
         )
         retry_ab = make_retry_batcher(attempt_scaler)
@@ -611,7 +644,10 @@ def _invoke_with_autobatcher_backoff(
             ) from last_exc
         try:
             out = invoke_fn(retry_ab)
-            backed_off = getattr(retry_ab, "max_memory_scaler", None) or attempt_scaler
+            backed_off = (
+                _valid_positive_scaler(getattr(retry_ab, "max_memory_scaler", None))
+                or attempt_scaler
+            )
             if not (failed is None and attempt_scaler <= floor):
                 _record_backoff_cap(key, backed_off, ts_model=ts_model)
                 if record_cache:
@@ -680,13 +716,7 @@ def _prepare_autobatcher(
         include_cell_forces=include_cell_forces,
         optimizer_name=optimizer_name,
     )
-    raw_scaler = configured_scaler or _get_cached_scaler(key)
-    backoff_cap = _get_backoff_cap(key)
-    if backoff_cap is not None:
-        raw_scaler = (
-            min(raw_scaler, backoff_cap) if raw_scaler is not None else backoff_cap
-        )
-    seeded_scaler = _clamp_scaler(raw_scaler, max_n_atoms)
+    seeded_scaler = _resolve_effective_scaler(key, configured_scaler, max_n_atoms)
     cls_name = getattr(batcher_cls, "__name__", type(batcher_cls).__name__)
 
     def _make_batcher(scaler: float | None) -> Any:
@@ -752,6 +782,8 @@ def batch_static(
         _validate_systems_pbc(atoms_list, "batch_static system")
 
     model_dev = getattr(ts_model, "device", None)
+    if model_dev is None and config is not None:
+        model_dev = _resolve_device(config.device)
     dtype = getattr(ts_model, "dtype", None)
     padding = (
         float(config.autobatcher_max_memory_padding)
@@ -851,21 +883,16 @@ def _batch_energies_to_numpy(energies: Any) -> np.ndarray | None:
     """Convert batched or per-system energies to a 1-D float64 NumPy array."""
     if energies is None:
         return None
-    detach = getattr(energies, "detach", None)
-    if callable(detach):
+    if callable(getattr(energies, "detach", None)):
         try:
-            return np.asarray(energies.detach().cpu().numpy(), dtype=float).reshape(-1)
+            return _to_numpy(energies, dtype=float).reshape(-1)
         except (TypeError, ValueError, AttributeError, RuntimeError):
             pass
     try:
-        out: list[float] = []
-        for e in energies:
-            if e is None:
-                out.append(float("nan"))
-            elif callable(getattr(e, "detach", None)):
-                out.append(float(e.detach().cpu().numpy().squeeze()))
-            else:
-                out.append(float(np.asarray(e).squeeze()))
+        out: list[float] = [
+            float("nan") if e is None else float(_to_numpy(e).squeeze())
+            for e in energies
+        ]
         return np.asarray(out, dtype=float)
     except (TypeError, ValueError, AttributeError, RuntimeError):
         return None
@@ -880,12 +907,7 @@ def _unpack_per_system_forces(
     forces = getattr(state, "forces", None)
     if forces is None:
         return [None] * n_systems
-    detach = getattr(forces, "detach", None)
-    forces_np = (
-        np.asarray(forces.detach().cpu().numpy(), dtype=float)
-        if callable(detach)
-        else np.asarray(forces, dtype=float)
-    )
+    forces_np = _to_numpy(forces, dtype=float)
     expected_atoms = int(sum(atom_counts))
     if forces_np.shape != (expected_atoms, 3):
         logger.warning(
@@ -904,11 +926,7 @@ def _unpack_per_system_forces(
             )
         return [forces_np]
 
-    idx_np = (
-        np.asarray(system_idx.detach().cpu().numpy()).reshape(-1)
-        if callable(getattr(system_idx, "detach", None))
-        else np.asarray(system_idx).reshape(-1)
-    )
+    idx_np = _to_numpy(system_idx).reshape(-1)
     if idx_np.shape[0] != expected_atoms:
         raise OptimizationError(
             "Batched forces do not align with system_idx: "
@@ -956,7 +974,8 @@ def _run_batched_optimize(
         frozen_indices_per_system and any(len(f) > 0 for f in frozen_indices_per_system)
     )
     if ts is None or (
-        (require_constraints or has_frozen) and _deps.ts_constraints is None
+        (require_constraints or has_frozen)
+        and (_deps.ts_constraints is None or _deps.torch is None)
     ):
         raise _deps.missing_torch_sim(context)
     if ts_model is None:
@@ -970,7 +989,6 @@ def _run_batched_optimize(
             validate_pbc=False,
             require_energy=False,
             require_finite_energy=False,
-            max_memory_padding=config.autobatcher_max_memory_padding,
             config=config,
         )
         return (
@@ -1264,6 +1282,29 @@ def relax_structures_batched(
                 )
     if mode == "cell_only":
         frozen_indices_per_system = [list(range(len(a))) for a in items]
+    elif frozen_indices_per_system is not None:
+        if len(frozen_indices_per_system) != len(items):
+            raise ValueError(
+                f"frozen_indices_per_system length ({len(frozen_indices_per_system)}) "
+                f"!= systems length ({len(items)})"
+            )
+        for sys_i, (atoms_i, frozen_i) in enumerate(
+            zip(items, frozen_indices_per_system, strict=True)
+        ):
+            n_atoms_i = len(atoms_i)
+            for idx in frozen_i:
+                idx_int = int(idx)
+                if idx_int < 0 or idx_int >= n_atoms_i:
+                    raise ValueError(
+                        f"Frozen index {idx_int} out of range [0, {n_atoms_i}) "
+                        f"for system {sys_i}"
+                    )
+
+    if str(optimizer_name) not in _VALID_TS_OPTIMIZERS:
+        raise ValueError(
+            f"Unknown ts_optimizer {optimizer_name!r}; "
+            f"expected one of {list(_VALID_TS_OPTIMIZERS)}"
+        )
 
     init_kwargs: dict[str, Any] | None = None
     if include_cell:

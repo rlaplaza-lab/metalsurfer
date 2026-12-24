@@ -17,6 +17,7 @@ from .._numeric_defaults import (
     DEFAULT_BO_N_ESTIMATORS,
     DEFAULT_N_JOBS,
     DEFAULT_SEED,
+    POSE_SCALER_STD_FLOOR,
 )
 from ..placement._constants import _QUATERNION_NORM_EPS
 from .features import _QUAT_FEATURE_NAMES, FEATURE_NAMES
@@ -24,7 +25,10 @@ from .features import _QUAT_FEATURE_NAMES, FEATURE_NAMES
 ModelType = Literal["ridge", "gradient_boost"]
 TreeSurrogateKind = Literal["random_forest", "extra_trees"]
 
-_POSE_SCALER_STD_FLOOR = 1e-2
+_QUAT_UNIT_NORM_ATOL = 1e-2
+_SCALER_FLOOR_MIN = 1e-12
+_CONSTANT_FEATURE_STD_EPS = 1e-8
+_SMALL_N_LEAF_DIVISOR = 3
 
 
 def _sanitize_sample_weight(
@@ -83,7 +87,7 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
     back to variance-floored z-scoring across all columns.
     """
 
-    def __init__(self, scale_floor: float = _POSE_SCALER_STD_FLOOR) -> None:
+    def __init__(self, scale_floor: float = POSE_SCALER_STD_FLOOR) -> None:
         """Initialize the pose-metric scaler.
 
         Parameters
@@ -146,7 +150,8 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
                 q_norms = np.linalg.norm(arr[:, -4:], axis=1)
                 finite_q = np.isfinite(q_norms)
                 self.has_pose_quat_ = bool(
-                    np.any(finite_q) and np.allclose(q_norms[finite_q], 1.0, atol=1e-2)
+                    np.any(finite_q)
+                    and np.allclose(q_norms[finite_q], 1.0, atol=_QUAT_UNIT_NORM_ATOL)
                 )
             else:
                 self.has_pose_quat_ = False
@@ -186,12 +191,12 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
                     mean = np.zeros(n_lead, dtype=float)
                     std = np.zeros(n_lead, dtype=float)
             self.mean_ = np.where(np.isfinite(mean), mean, 0.0)
-            threshold = max(float(self.scale_floor), 1e-12)
+            threshold = max(float(self.scale_floor), _SCALER_FLOOR_MIN)
             # Constant / machine-epsilon features keep unit scale (1.0), while
             # small physical variations taper smoothly via max(std, floor)
             # instead of jumping 100x across the threshold.
             self.scale_ = np.where(
-                np.isfinite(std) & (std >= 1e-8),
+                np.isfinite(std) & (std >= _CONSTANT_FEATURE_STD_EPS),
                 np.maximum(std, threshold),
                 1.0,
             )
@@ -243,19 +248,23 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
             n_out = n_lead + (9 if self.has_pose_quat_ else 0)
             return np.empty((0, n_out), dtype=float)
         parts: list[np.ndarray] = []
-        lead_cols = getattr(self, "lead_col_indices_", tuple(range(n_lead)))
-        quat_cols = getattr(
-            self,
-            "quat_col_indices_",
-            tuple(range(self.n_features_in_ - 4, self.n_features_in_))
-            if self.has_pose_quat_
-            else None,
-        )
         if n_lead > 0:
-            parts.append((arr[:, list(lead_cols)] - self.mean_) / self.scale_)
-        if self.has_pose_quat_ and quat_cols is not None:
-            parts.append(_quat_to_half_rotmat_vec(arr[:, list(quat_cols)]))
+            parts.append(
+                (arr[:, list(self.lead_col_indices_)] - self.mean_) / self.scale_
+            )
+        if self.has_pose_quat_ and self.quat_col_indices_ is not None:
+            parts.append(_quat_to_half_rotmat_vec(arr[:, list(self.quat_col_indices_)]))
         return parts[0] if len(parts) == 1 else np.hstack(parts)
+
+
+def _wrap_surrogate_pipeline(reg: Any, *, include_scaler: bool = True) -> Pipeline:
+    """Wrap *reg* in a scikit-learn Pipeline with an optional :class:`_PoseMetricScaler`."""
+    steps: list[tuple[str, Any]] = (
+        [("scaler", _PoseMetricScaler()), ("regressor", reg)]
+        if include_scaler
+        else [("regressor", reg)]
+    )
+    return Pipeline(steps)
 
 
 def clamp_tree_min_samples_leaf(n_samples: int, default_leaf: int) -> int:
@@ -273,7 +282,7 @@ def clamp_tree_min_samples_leaf(n_samples: int, default_leaf: int) -> int:
     int
         ``min(default_leaf, max(1, n_samples // 3))``.
     """
-    return min(int(default_leaf), max(1, int(n_samples) // 3))
+    return min(int(default_leaf), max(1, int(n_samples) // _SMALL_N_LEAF_DIVISOR))
 
 
 def tree_regressor_for_bayesian_surrogate(
@@ -393,9 +402,4 @@ def _build_estimator(
         )
     else:
         raise ValueError(f"Unknown model_type: {model_type!r}")
-    steps: list[tuple[str, Any]] = (
-        [("scaler", _PoseMetricScaler()), ("regressor", est)]
-        if include_scaler
-        else [("regressor", est)]
-    )
-    return Pipeline(steps)
+    return _wrap_surrogate_pipeline(est, include_scaler=include_scaler)

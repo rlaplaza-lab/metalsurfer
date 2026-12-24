@@ -13,10 +13,9 @@ import numpy as np
 from ase import Atoms
 
 from .._logging import log_context, log_prefix_context
-from .._messages import could_not_generate_conformers
+from .._numeric_defaults import SITE_BASE_PREFIX_ATOL_ANG
 from ..config import AdsorptionConfig
 from ..conformers import create_conformers_from_smiles
-from ..filters import count_adsorbate_connected_components
 from ..models import (
     BOStepMemory,
     BOTransferInfo,
@@ -36,7 +35,7 @@ from ..placement.generators import (
     estimate_conformer_count,
 )
 from ..placement.site_context import SiteContext, site_context_for_sampling
-from ..reporting import ConformerFailure, FailureSummary
+from ..reporting import FailureSummary
 from ..result_paths import SATURATION_SUMMARY_CSV, results_dir_or_manual
 from ..surface_prep import Substrate, apply_material_pbc
 from ..surface_prep.freeze import frozen_indices_from_constraints
@@ -55,9 +54,11 @@ from .joint_tuplet import (
 )
 from .shared import (
     MoleculeScreenOutcome,
+    _adsorbate_unit_count_ok,
     _bootstrap_screening_run,
     _build_surface_reference_slab,
     _compute_slab_energy,
+    _conformer_failure_or_raise,
     _dump_debug_sites_if_enabled,
     _missing_molecule_reference,
     _normalize_molecules_input,
@@ -73,8 +74,6 @@ from .shared import (
 )
 
 logger = logging.getLogger(__name__)
-
-_SITE_BASE_PREFIX_ATOL_ANG = 1e-4
 
 
 @dataclass(frozen=True)
@@ -96,7 +95,7 @@ def _require_site_base_prefix_match(
     site_atoms: Atoms,
     *,
     label: str = "base_slab_for_sites",
-    atol: float = _SITE_BASE_PREFIX_ATOL_ANG,
+    atol: float = SITE_BASE_PREFIX_ATOL_ANG,
 ) -> None:
     """Raise if *site_atoms* is not a chemical+positional prefix of *initial_slab*."""
     n = len(site_atoms)
@@ -196,11 +195,6 @@ def resolve_saturation_slab_refs(
             raise ValueError(
                 "FixAtoms on base_slab_for_frozen includes index "
                 f"{max(frozen)} >= len(base_slab_for_frozen)={len(freeze_ref)}"
-            )
-        if max(frozen) >= n_initial:
-            raise ValueError(
-                "FixAtoms on base_slab_for_frozen includes index "
-                f"{max(frozen)} >= len(substrate)={n_initial}"
             )
     if frozen and len(freeze_ref) == n_initial and max(frozen) < n_initial - 1:
         logger.warning(
@@ -540,6 +534,7 @@ def _resolve_step_workload_config(
     symmetry_broken: bool,
     material_type: str,
     site_context: SiteContext | None = None,
+    conformer_energies: list[float] | None = None,
 ) -> AdsorptionConfig:
     """Autotune and scale the step workload, or return *config* unchanged."""
     if not needs_workload_autotune(config, bo=bo_enabled):
@@ -561,6 +556,7 @@ def _resolve_step_workload_config(
         bo_enabled=bo_enabled,
         material_type=material_type,
         site_context=site_context,
+        conformer_energies=conformer_energies,
     )
     return _scale_budget_for_tuplet(
         resolved,
@@ -668,23 +664,13 @@ def _saturation_adsorbate_topology_ok(
     (merged fragments) or unexpected splits while allowing strong
     adsorbate-material interactions that do not change adsorbate connectivity.
     """
-    if config.skip_topology_check:
-        return True, ""
-
-    n_components = count_adsorbate_connected_components(
+    return _adsorbate_unit_count_ok(
         atoms,
-        base_slab_len,
-        config.connectivity_multiplier,
+        base_slab_len=base_slab_len,
+        expected_units=len(reference_unit_smiles),
+        config=config,
         material_type=material_type,
     )
-    if n_components != len(reference_unit_smiles):
-        return (
-            False,
-            f"expected {len(reference_unit_smiles)} adsorbate units, "
-            f"found {n_components} connected fragments",
-        )
-
-    return True, ""
 
 
 def _joint_topology_check(
@@ -913,12 +899,11 @@ def _resolve_conformer_packs_for_molecules(
                 config=config,
                 ts_model=ctx.ts_model,
             )
-        if pack is None:
-            logger.warning("Could not generate conformers for %s; skipping", mol)
+        if pack is None or not pack[0]:
             _record_saturation_failure(
                 ctx.failure_summary_out,
                 mol,
-                ConformerFailure(reason=could_not_generate_conformers(mol)),
+                _conformer_failure_or_raise(mol, config),
             )
             continue
         packs[mol] = pack
@@ -1190,6 +1175,7 @@ def _prepare_saturation_step_context(
     conformers: list[Atoms],
     smiles: str,
     symmetry_broken: bool,
+    conformer_energies: list[float] | None = None,
 ) -> tuple[SiteContext, AdsorptionConfig]:
     """Resolve site catalog, autotune workload, and dump debug sites once per step."""
     slab_for_sites = _build_surface_reference_slab(
@@ -1214,6 +1200,7 @@ def _prepare_saturation_step_context(
         symmetry_broken=symmetry_broken,
         material_type=slab.material_type,
         site_context=step_site_context,
+        conformer_energies=conformer_energies,
     )
     _dump_debug_sites_if_enabled(
         slab_for_sites,
@@ -1260,6 +1247,7 @@ def _run_single_molecule_saturation(
             conformers=cached_conformers,
             smiles=smiles,
             symmetry_broken=preamble.symmetry_broken,
+            conformer_energies=cached_conformer_energies,
         )
         if config.saturation_molecules_per_step > 1:
             resolved_joint = _resolve_joint_tuplet_step(
@@ -1428,7 +1416,7 @@ def _run_multi_molecule_saturation(
         slab: Substrate,
     ) -> _StepScreenOutcome | None:
         nonlocal config
-        largest_conformers, _ = conformer_cache[largest_mol]
+        largest_conformers, largest_conformer_energies = conformer_cache[largest_mol]
         shared_site_context, step_config = _prepare_saturation_step_context(
             ctx,
             step=step,
@@ -1437,6 +1425,7 @@ def _run_multi_molecule_saturation(
             conformers=largest_conformers,
             smiles=active_smiles[largest_mol],
             symmetry_broken=preamble.symmetry_broken,
+            conformer_energies=largest_conformer_energies,
         )
         config = step_config
 
@@ -1769,6 +1758,17 @@ def run_saturation_screening(
         ):
             return []
 
+        if (
+            bo_enabled
+            and config.multi_molecule_saturation
+            and len(molecule_pairs) > 1
+            and int(config.saturation_molecules_per_step) > 1
+        ):
+            raise ValueError(
+                "Joint n-tuplet Bayesian screening is single-species only; "
+                "multi_molecule_saturation with saturation_molecules_per_step > 1 "
+                "cannot use bo_enabled=True"
+            )
         activity_by_molecule = resolve_saturation_activities(
             all_molecule_names,
             config.saturation_activities,

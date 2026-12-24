@@ -270,7 +270,7 @@ def _write_run_metadata_file(results_dir: Path, metadata: dict[str, Any]) -> Pat
                     ValueError(f"Expected JSON object, got {type(loaded).__name__}"),
                 )
                 existing = None
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             _warn_unreadable_existing(path, exc)
             existing = None
     merged = _merge_run_metadata(existing, metadata)
@@ -862,13 +862,12 @@ def _persist_saturation_outputs(
             Any,
         ]
     ],
-    run_settings_kwargs: dict[str, Any] | None,
     log_message: str,
 ) -> None:
     """Shared writer for single- and multi-molecule saturation artifacts.
 
-    Writes detail/placement/summary CSVs, per-run step trees + final slabs, and
-    optional run settings. Callers only specialize label columns when building rows.
+    Writes detail/placement/summary CSVs and per-run step trees + final slabs.
+    Callers only specialize label columns when building rows.
     """
     save_all = config.saturation_save_all_placements
     _write_saturation_csv_bundle(
@@ -895,8 +894,6 @@ def _persist_saturation_outputs(
         )
         if final_slab_atoms is not None:
             _write_final_saturated_slab(final_slab_atoms, mol_dir)
-    if run_settings_kwargs is not None:
-        write_run_settings(surface_type, config, **run_settings_kwargs)
     logger.info(log_message, results_dir)
 
 
@@ -943,14 +940,15 @@ def _collect_saturation_csv_rows(
             is_multi_mol = isinstance(step_result, MultiMolSaturationStepResult)
             for winner in committed_units:
                 winner_row = dict(base_detail_row)
-                winner_row.update(
-                    {col: getattr(winner, col) for col in _TUPLET_WINNER_COLUMNS}
-                )
-                winner_row.update(
-                    winner.placement_descriptor.to_row(
-                        include_provenance=include_provenance
+                if winner is not step_result.best_result:
+                    winner_row.update(
+                        {col: getattr(winner, col) for col in _TUPLET_WINNER_COLUMNS}
                     )
-                )
+                    winner_row.update(
+                        winner.placement_descriptor.to_row(
+                            include_provenance=include_provenance
+                        )
+                    )
                 if is_multi_mol:
                     winner_row["molecule"] = winner.molecule
                 if is_tuplet:
@@ -991,7 +989,6 @@ def _persist_saturation_run(
             Any,
         ]
     ],
-    run_settings_kwargs: dict[str, Any] | None,
     log_message: str,
 ) -> None:
     """Shared persistence path for single- and multi-molecule saturation runs.
@@ -1030,7 +1027,6 @@ def _persist_saturation_run(
         placement_rows=placement_rows,
         summary_rows=summary_rows_factory(results_dir),
         structure_runs=structure_runs,
-        run_settings_kwargs=run_settings_kwargs,
         log_message=log_message,
     )
 
@@ -1090,16 +1086,9 @@ def save_saturation_results(
             surface_type=surface_type,
             config=config,
             material_type=material_type,
-            write_settings=False,
         )
 
     if singles:
-        if len(singles) > 1:
-            logger.warning(
-                "save_saturation_results received %d single-molecule results; "
-                "all entries will be saved (no per-molecule truncation)",
-                len(singles),
-            )
         _persist_saturation_run(
             surface_type=surface_type,
             config=config,
@@ -1132,7 +1121,6 @@ def save_saturation_results(
                 )
                 for sr in singles
             ],
-            run_settings_kwargs=None,
             log_message="Saved saturation results to %s",
         )
 
@@ -1156,7 +1144,6 @@ def _save_multi_mol_saturation_results_impl(
     *,
     config: AdsorptionConfig,
     material_type: str,
-    write_settings: bool,
 ) -> None:
     labeled = [(saturation_molecule_label(r.molecules), r) for r in results]
     _persist_saturation_run(
@@ -1186,17 +1173,6 @@ def _save_multi_mol_saturation_results_impl(
             )
             for mol_label, r in labeled
         ],
-        run_settings_kwargs=(
-            {
-                "n_molecules": sum(len(r.molecules) for r in results),
-                "total_steps": sum(len(r.steps) for r in results),
-                "n_molecules_at_saturation": sum(
-                    r.n_molecules_at_saturation for r in results
-                ),
-            }
-            if write_settings
-            else None
-        ),
         log_message="Saved multi-mol saturation results to %s",
     )
 
@@ -1229,7 +1205,7 @@ def save_multi_mol_saturation_results(
     material_type
         ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
     """
-    _save_multi_mol_saturation_results_impl(
+    save_saturation_results(
         [result],
         surface_type=surface_type,
         config=config,
@@ -1298,11 +1274,10 @@ def write_run_metadata(
     t_total_s
         Total wall-clock time in seconds.
     """
-    results_dir = results_dir_for(surface_type)
-    metadata = _build_run_metadata(
-        surface_type=surface_type,
-        config=config,
-        extra_fields=_timing_extra_fields(
+    write_run_settings(
+        surface_type,
+        config,
+        **_timing_extra_fields(
             smiles_file=smiles_file,
             n_molecules=n_molecules,
             total_configs=total_configs,
@@ -1310,8 +1285,6 @@ def write_run_metadata(
             t_total_s=t_total_s,
         ),
     )
-    path = _write_run_metadata_file(results_dir, metadata)
-    logger.info("%s written to %s", "Run metadata", path)
 
 
 def _sanitize_vasp_system_label(text: str) -> str:
@@ -1328,7 +1301,7 @@ def _write_poscar_if_valid(
     label: str,
 ) -> bool:
     """Atomically write a VASP5 POSCAR if *atoms* has a valid right-handed cell."""
-    cell = np.asarray(atoms.get_cell(), dtype=float)
+    cell = atoms.get_cell()
     if not cell_has_volume(cell, positive_only=True):
         reason = (
             "left-handed cell (det < 0) is invalid for VASP POSCAR"

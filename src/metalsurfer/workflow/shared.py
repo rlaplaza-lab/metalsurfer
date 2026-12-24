@@ -22,12 +22,13 @@ from .._messages import (
     warn_skip_desorption_check,
 )
 from .._numeric_defaults import (
+    DEFAULT_CAPACITY_PROBE_SPECS,
     K_B_EV_PER_K,
     MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
     STANDARD_PRESSURE_BAR,
     STANDARD_TEMPERATURE_K,
 )
-from .._utils import require_unique_molecule_names
+from .._utils import is_finite_number, require_unique_molecule_names
 from ..config import AdsorptionConfig, resolved_bo_eval_budget
 from ..conformers import create_conformers_from_smiles
 from ..exceptions import OptimizationError
@@ -203,13 +204,12 @@ def resolve_saturation_activities(
     else:
         resolved = {}
         for name, activity in zip(molecule_names, activities, strict=True):
-            val = float("nan") if isinstance(activity, bool) else float(activity)
-            if not math.isfinite(val) or val <= 0.0:
+            if not is_finite_number(activity) or float(activity) <= 0.0:
                 raise ValueError(
                     f"saturation_activities for {name!r} must be finite and > 0, "
                     f"got {activity!r}"
                 )
-            resolved[name] = val
+            resolved[name] = float(activity)
     if omega_shifts is None:
         return resolved
     shifts = _broadcast_omega_shifts(molecule_names, omega_shifts)
@@ -525,6 +525,7 @@ def _validate_geometry(
     frozen_indices: Sequence[int] | None = None,
 ) -> tuple[bool, str]:
     """Quick sanity checks on the optimised structure."""
+    del slab
     energy = atoms.get_potential_energy()
     if not np.isfinite(energy):
         return False, f"non-finite energy: {energy}"
@@ -576,7 +577,6 @@ def _validate_geometry(
 
 def _validate_relaxed_structure_common(
     opt_atoms: Atoms,
-    slab_atoms: Atoms,
     frozen_reference: Atoms,
     config: AdsorptionConfig,
     material_type: str,
@@ -606,7 +606,7 @@ def _validate_relaxed_structure_common(
 
     ok, reason = _validate_geometry(
         opt_atoms,
-        slab_atoms,
+        frozen_reference,
         config,
         material_type=material_type,
         frozen_indices=frozen_idx,
@@ -641,7 +641,6 @@ def _validate_adsorption(
         return False, f"non-finite adsorption distance: {min_d}", None
 
     if config.skip_desorption_check:
-        warn_skip_desorption_check(logger)
         return True, "", float(min_d)
     if min_d > config.binding_distance_threshold:
         return False, f"desorbed ({min_d:.2f} A)", min_d
@@ -673,7 +672,7 @@ def _evaluate_optimized_candidate(
         base_slab_for_frozen if base_slab_for_frozen is not None else slab_atoms
     )
     ok, _kind, reason = _validate_relaxed_structure_common(
-        opt_atoms, slab_atoms, frozen_reference, config, material_type
+        opt_atoms, frozen_reference, config, material_type
     )
     if not ok:
         return None, PlacementFailureEvent(
@@ -806,6 +805,35 @@ def _unique_relaxed_message(*, n_unique: int, n_collapsed: int) -> str:
     )
 
 
+_DEFAULT_FILTER_RESULTS = filter_results
+
+
+def _adsorbate_unit_count_ok(
+    atoms: Atoms,
+    *,
+    base_slab_len: int,
+    expected_units: int,
+    config: AdsorptionConfig,
+    material_type: str,
+) -> tuple[bool, str]:
+    """Check that the adsorbate suffix has *expected_units* connected components."""
+    if config.skip_topology_check:
+        return True, ""
+    n_comp = count_adsorbate_connected_components(
+        atoms,
+        base_slab_len,
+        config.connectivity_multiplier,
+        material_type=material_type,
+    )
+    if n_comp != expected_units:
+        return (
+            False,
+            f"expected {expected_units} adsorbate units, "
+            f"found {n_comp} connected fragments",
+        )
+    return True, ""
+
+
 def _finalize_screen_results(
     results: list[ScreeningResult],
     *,
@@ -816,6 +844,8 @@ def _finalize_screen_results(
     surface_prefix_atoms: int | None = None,
     expected_adsorbate_units: int | None = None,
     permanent_slab_len: int | None = None,
+    already_desorption_checked: bool = False,
+    already_topology_checked: bool = False,
 ) -> tuple[list[ScreeningResult], float, FilterFailure | None, list[ScreeningResult]]:
     """Filter results and set filter-stage failure summary.
 
@@ -823,23 +853,31 @@ def _finalize_screen_results(
     """
     n_before_filter = len(results)
     candidates = results
-    if expected_adsorbate_units is not None and not config.skip_topology_check:
+    if (
+        expected_adsorbate_units is not None
+        and not config.skip_topology_check
+        and not already_topology_checked
+    ):
         base_len = (
             len(slab_atoms) if permanent_slab_len is None else int(permanent_slab_len)
         )
         candidates = [
             entry
             for entry in results
-            if count_adsorbate_connected_components(
+            if _adsorbate_unit_count_ok(
                 entry.atoms,
-                base_len,
-                config.connectivity_multiplier,
+                base_slab_len=base_len,
+                expected_units=expected_adsorbate_units,
+                config=config,
                 material_type=material_type,
-            )
-            == expected_adsorbate_units
+            )[0]
         ]
     t0 = time.perf_counter()
     duplicates: list[ScreeningResult] = []
+    extra_filter_kwargs: dict[str, Any] = {}
+    if filter_results is _DEFAULT_FILTER_RESULTS:
+        extra_filter_kwargs["already_desorption_checked"] = already_desorption_checked
+        extra_filter_kwargs["already_topology_checked"] = already_topology_checked
     filtered = filter_results(
         candidates,
         slab=slab_atoms,
@@ -848,6 +886,7 @@ def _finalize_screen_results(
         material_type=material_type,
         duplicate_results_out=duplicates,
         surface_prefix_atoms=surface_prefix_atoms,
+        **extra_filter_kwargs,
     )
     t_filtering = time.perf_counter() - t0
 
@@ -896,7 +935,7 @@ def prepare_substrate_for_screening(
         historical dual role (site cut + freeze).
     """
     validate_substrate_conformer_sizing(
-        slab.atoms,
+        slab,
         conformers=conformers,
         config=config,
     )
@@ -963,7 +1002,7 @@ def build_representative_relaxation_atoms(
         slab_for_sites,
         config,
         smiles,
-        8,
+        DEFAULT_CAPACITY_PROBE_SPECS,
         site_context=site_context,
         full_slab=slab_atoms,
         conformer_energies=conformer_energies,
@@ -1133,6 +1172,7 @@ def resolve_saturation_step_workload_config(
     bo_enabled: bool,
     material_type: str,
     site_context: SiteContext | None = None,
+    conformer_energies: list[float] | None = None,
 ) -> AdsorptionConfig:
     """Resolve placement budget before multi-molecule budget splitting.
 
@@ -1181,6 +1221,7 @@ def resolve_saturation_step_workload_config(
         site_context=site_context,
         freeze_ref=freeze_ref,
         bo_enabled=bo_enabled,
+        conformer_energies=conformer_energies,
     )
 
 
@@ -1327,6 +1368,18 @@ def _missing_molecule_reference(
     return ReferenceFailure(reason=reason)
 
 
+def _conformer_failure_or_raise(
+    molecule_name: str,
+    config: AdsorptionConfig,
+) -> ConformerFailure:
+    """Return a soft conformer failure, or raise when ``fail_on_conformer_failure`` is set."""
+    reason = could_not_generate_conformers(molecule_name)
+    if config.fail_on_conformer_failure:
+        raise OptimizationError(reason)
+    logger.warning("%s", reason)
+    return ConformerFailure(reason=reason)
+
+
 def _prepare_molecule_screening(
     request: ScreeningPrepareRequest,
 ) -> tuple[MoleculeScreeningContext | None, FailureSummary | None, str]:
@@ -1371,26 +1424,18 @@ def _prepare_molecule_screening(
             )
             t_conformers = time.perf_counter() - t0
             if conformer_pack is None:
-                logger.warning(
-                    "Could not generate conformers for %s", request.molecule_name
-                )
                 return (
                     None,
-                    ConformerFailure(
-                        reason=could_not_generate_conformers(request.molecule_name)
-                    ),
+                    _conformer_failure_or_raise(request.molecule_name, request.config),
                     resolved_reference,
                 )
             conformers, conformer_energies = conformer_pack
     else:
         t_conformers = time.perf_counter() - t0
     if not conformers:
-        logger.warning("No conformers available for %s", request.molecule_name)
         return (
             None,
-            ConformerFailure(
-                reason=could_not_generate_conformers(request.molecule_name)
-            ),
+            _conformer_failure_or_raise(request.molecule_name, request.config),
             resolved_reference,
         )
     if conformer_energies is not None and len(conformer_energies) != len(conformers):

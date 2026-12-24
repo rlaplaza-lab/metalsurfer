@@ -259,7 +259,7 @@ def process_molecule(
             failure: FailureSummary
             if n_optimization_failed == len(all_combined):
                 failure = OptimizationFailure(
-                    n_placements_attempted=len(placement_ids),
+                    n_placements_attempted=fill.n_specs_attempted,
                     n_initial_placements=len(all_combined),
                     n_optimized=n_optimized,
                     n_optimization_failed=n_optimization_failed,
@@ -283,6 +283,7 @@ def process_molecule(
             surface_prefix_atoms=surface_prefix_atoms,
             expected_adsorbate_units=expected_adsorbate_units,
             permanent_slab_len=permanent_slab_len,
+            already_desorption_checked=True,
         )
 
         t_mol_total = time.perf_counter() - t_mol_start

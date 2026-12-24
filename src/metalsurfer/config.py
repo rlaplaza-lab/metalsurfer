@@ -20,8 +20,10 @@ from ._numeric_defaults import (
     CONTACT_COVALENT_SCALE_DEFAULT,
     CONTACT_MAX_CLOSEST_APPROACH_ANGSTROM,
     DEFAULT_BO_ACQUISITION,
+    DEFAULT_BO_FAILURE_PENALTY,
     DEFAULT_BO_MIN_STEP_OBSERVATIONS,
     DEFAULT_BO_N_ESTIMATORS,
+    DEFAULT_BO_PRIOR_STEP_WINDOW,
     DEFAULT_BO_PROXIMITY_LENGTHSCALE,
     DEFAULT_BO_SIMILARITY_LENGTHSCALE,
     DEFAULT_BO_TOTAL_BATCHES,
@@ -62,7 +64,7 @@ from ._numeric_defaults import (
     STANDARD_TEMPERATURE_K,
 )
 from .models import PlacementSpec
-from .reporting import BO_FAILURE_PENALTY_STAGES, FailureStage
+from .reporting import BO_FAILURE_PENALTY_STAGES
 from .site_plugin_ids import (
     PLUGIN_ALLOWED_MATERIALS as _SITE_GENERATOR_ALLOWED_MATERIALS,
 )
@@ -136,17 +138,17 @@ SLAB_RELAXATION_OPTIMIZER_OPTIONS: tuple[str, ...] = _choice_options(
     SLAB_RELAXATION_OPTIMIZER
 )
 
-_BO_FAILURE_PENALTY_DEFAULTS: dict[FailureStage, float] = {
+_DEFAULT_BO_FAILURE_PENALTY_OVERRIDES: dict[str, float] = {
     "generation": 18.0,
     "optimization": 20.0,
     "validation": 14.0,
     "energy_cap": 12.0,
     "filter": 11.0,
 }
-
-_DEFAULT_BO_FAILURE_PENALTY_OVERRIDES: dict[str, float] = {
-    stage: _BO_FAILURE_PENALTY_DEFAULTS[stage] for stage in BO_FAILURE_PENALTY_STAGES
-}
+if set(_DEFAULT_BO_FAILURE_PENALTY_OVERRIDES) != set(BO_FAILURE_PENALTY_STAGES):
+    raise RuntimeError(
+        "_DEFAULT_BO_FAILURE_PENALTY_OVERRIDES keys must match BO_FAILURE_PENALTY_STAGES"
+    )
 
 
 @dataclass
@@ -164,7 +166,7 @@ class BOTransferConfig:
     exploration_fraction: float = DEFAULT_TRANSFER_EXPLORATION_FRACTION
     proximity_lengthscale: float = DEFAULT_BO_PROXIMITY_LENGTHSCALE
     proximity_floor: float = BO_TRANSFER_PROXIMITY_FLOOR_DEFAULT
-    prior_step_window: int | None = 2
+    prior_step_window: int | None = DEFAULT_BO_PRIOR_STEP_WINDOW
     recency_lengthscale: float = BO_TRANSFER_RECENCY_LENGTHSCALE_DEFAULT
 
     def __post_init__(self) -> None:
@@ -187,7 +189,7 @@ class BOConfig:
     n_estimators: int = DEFAULT_BO_N_ESTIMATORS
     candidate_pool_size: int | None = None
     include_failure_negatives: bool = True
-    failure_penalty_default: float = 10.0
+    failure_penalty_default: float = DEFAULT_BO_FAILURE_PENALTY
     failure_penalty_overrides: dict[str, float] = field(
         default_factory=lambda: dict(_DEFAULT_BO_FAILURE_PENALTY_OVERRIDES)
     )
@@ -503,6 +505,13 @@ def _coerce_float_sequence(
             raise ValueError(f"{name}[{i}] must be {kind}, got {item!r}")
         values.append(value)
     return tuple(values)
+
+
+def _check_non_empty_str(name: str, value: Any, *, suffix: str = "") -> str:
+    if not isinstance(value, str) or not value.strip():
+        tail = f" {suffix}" if suffix else ""
+        raise ValueError(f"{name} must be a non-empty string{tail}")
+    return value.strip()
 
 
 def _check_device(value: str) -> None:
@@ -936,11 +945,6 @@ def _validate_bo_fields(bo: BOConfig) -> None:
             f"got {type(bo.failure_penalty_overrides).__name__}"
         )
     for penalty_key, penalty_value in bo.failure_penalty_overrides.items():
-        if not isinstance(penalty_key, str) or not penalty_key:
-            raise ValueError(
-                "bo.failure_penalty_overrides keys must be non-empty strings, "
-                f"got {penalty_key!r}"
-            )
         _check_choice(
             f"bo.failure_penalty_overrides key {penalty_key!r}",
             penalty_key,
@@ -1215,13 +1219,8 @@ class AdsorptionConfig:
         )
         _check_positive("connectivity_multiplier", self.connectivity_multiplier)
 
-        if not isinstance(self.model_name, str) or not self.model_name.strip():
-            raise ValueError("model_name must be a non-empty string")
-        self.model_name = self.model_name.strip()
-
-        if not isinstance(self.task_name, str) or not self.task_name.strip():
-            raise ValueError("task_name must be a non-empty string")
-        self.task_name = self.task_name.strip()
+        self.model_name = _check_non_empty_str("model_name", self.model_name)
+        self.task_name = _check_non_empty_str("task_name", self.task_name)
 
         validate_uma_setup(self.model_name, self.task_name, self.dispersion)
 

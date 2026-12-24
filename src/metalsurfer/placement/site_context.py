@@ -141,10 +141,11 @@ def _site_context_cache_key(
         config, symmetry_broken=symmetry_broken
     )
     base = _unique_sites_cache_key(slab, config, material_type=material_type)
+    sym_tol = 0.0 if effective_broken else float(config.symmetry_tolerance) + 0.0
     sym_bytes = struct.pack(
         "<?d",
         bool(effective_broken),
-        float(config.symmetry_tolerance) + 0.0,
+        sym_tol,
     )
     return hashlib.sha256(base.encode("ascii") + sym_bytes).hexdigest()
 

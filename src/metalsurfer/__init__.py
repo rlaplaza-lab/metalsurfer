@@ -36,6 +36,7 @@ from .models import (
     ScreeningResult,
     ScreeningRunResult,
 )
+from .result_paths import results_dir_for
 
 if TYPE_CHECKING:
     from .campaign_schema import CampaignDocument as CampaignDocument
@@ -47,7 +48,6 @@ if TYPE_CHECKING:
     from .campaigns import run_saturation_bo as run_saturation_bo
     from .placement import enumerate_placement_specs as enumerate_placement_specs
     from .placement import generate_placement_from_spec as generate_placement_from_spec
-    from .result_paths import results_dir_for as results_dir_for
     from .surface_prep import Substrate as Substrate
     from .surface_prep import finalize_substrate as finalize_substrate
     from .surface_prep import prepare_substrate as prepare_substrate
@@ -111,9 +111,6 @@ _LAZY_MODULES = {
     "campaign_schema": {
         "load_campaign_yaml",
         "CampaignDocument",
-    },
-    "result_paths": {
-        "results_dir_for",
     },
 }
 

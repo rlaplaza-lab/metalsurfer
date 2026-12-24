@@ -23,6 +23,7 @@ from .._constants import (
     _DISTANCE_ZERO_EPS,
     _GRID_AXIS_KEY_DECIMALS,
     _VECTOR_NORM_EPS,
+    _VOID_DEFAULT_CLEARANCE_ANGSTROM,
     _WALL_SHELL_MIN_GAP_ANGSTROM,
     _WALL_VDW_Z_FRACTION,
     _WALL_Z_FRACTIONS,
@@ -30,6 +31,7 @@ from .._constants import (
 )
 from .._material import material_aware_pbc
 from ..cutoffs import (
+    max_pair_gate,
     mixed_covalent_vdw_thresholds,
     pair_thresholds,
     tabulated_radii,
@@ -80,24 +82,16 @@ def _com_hi_for_vdw_landing(nominal: float, landing: float) -> float:
     """
     frac = (_WALL_VDW_Z_FRACTION - 0.5) / 0.5
     gap = max(0.0, float(landing) - float(nominal))
-    if frac <= _DISTANCE_ZERO_EPS:
-        return float(landing)
     return float(nominal) + gap / frac
 
 
 def _void_half_width_for_wall_step(gap: float) -> float:
     """Half-width whose first void ``z_fraction`` step matches the wall step."""
-    wall_step_frac = (
-        float(_WALL_Z_FRACTIONS[1] - _WALL_Z_FRACTIONS[0])
-        if len(_WALL_Z_FRACTIONS) >= 2
-        else 0.2
-    )
-    wall_full_frac = max(_WALL_VDW_Z_FRACTION - 0.5, _DISTANCE_ZERO_EPS)
+    wall_step_frac = float(_WALL_Z_FRACTIONS[1] - _WALL_Z_FRACTIONS[0])
+    wall_full_frac = float(_WALL_VDW_Z_FRACTION - 0.5)
     wall_step = (wall_step_frac / wall_full_frac) * max(float(gap), 0.0)
-    void_step_frac = (
-        float(_Z_FRACTIONS[1] - _Z_FRACTIONS[0]) if len(_Z_FRACTIONS) >= 2 else 0.2
-    )
-    return wall_step / max(2.0 * void_step_frac, _DISTANCE_ZERO_EPS)
+    void_step_frac = float(_Z_FRACTIONS[1] - _Z_FRACTIONS[0])
+    return wall_step / (2.0 * void_step_frac)
 
 
 def _height_interval_family_key(spec: PlacementSpec) -> tuple:
@@ -304,6 +298,46 @@ def _allowed_clearances(
     ]
 
 
+def _cleared_height_intervals_from_active(
+    act_n: np.ndarray,
+    vert: np.ndarray,
+    *,
+    window: tuple[float, float],
+) -> list[tuple[float, float]]:
+    """Merge exclusion intervals from precomputed active normal offsets & half-spans."""
+    w_lo, w_hi = float(window[0]), float(window[1])
+    if w_hi < w_lo:
+        return []
+    starts = -act_n - vert
+    ends = -act_n + vert
+    keep_iv = ends > starts
+    raw_intervals = sorted(
+        zip(starts[keep_iv].tolist(), ends[keep_iv].tolist(), strict=True)
+    )
+    merged: list[tuple[float, float]] = []
+    for a, b in raw_intervals:
+        if merged and a <= merged[-1][1]:
+            if b > merged[-1][1]:
+                merged[-1] = (merged[-1][0], b)
+        else:
+            merged.append((a, b))
+
+    overlapping = [(a, b) for a, b in merged if b > w_lo and a < w_hi]
+    if not overlapping:
+        return [(w_lo, w_hi)]
+
+    cleared: list[tuple[float, float]] = []
+    if overlapping[0][0] >= w_lo:
+        cleared.append((w_lo, overlapping[0][0]))
+    for idx in range(len(overlapping) - 1):
+        c_lo, c_hi = overlapping[idx][1], overlapping[idx + 1][0]
+        if c_hi >= c_lo:
+            cleared.append((c_lo, c_hi))
+    if overlapping[-1][1] <= w_hi:
+        cleared.append((overlapping[-1][1], w_hi))
+    return cleared
+
+
 def _cleared_height_intervals(
     frame: _ContactFrame,
     allowed: np.ndarray,
@@ -325,34 +359,7 @@ def _cleared_height_intervals(
     act_lat = lat[active]
     act_n = frame.mic_n[active]
     vert = np.sqrt(np.maximum(0.0, act_allow * act_allow - act_lat * act_lat))
-    starts = -act_n - vert
-    ends = -act_n + vert
-    keep_iv = ends > starts
-    raw_intervals = sorted(
-        zip(starts[keep_iv].tolist(), ends[keep_iv].tolist(), strict=True)
-    )
-    merged: list[tuple[float, float]] = []
-    for a, b in raw_intervals:
-        if merged and a <= merged[-1][1]:
-            if b > merged[-1][1]:
-                merged[-1] = (merged[-1][0], b)
-        else:
-            merged.append((a, b))
-
-    overlapping = [(a, b) for a, b in merged if b > w_lo and a < w_hi]
-    if not overlapping:
-        return [(w_lo, w_hi)], True
-
-    cleared: list[tuple[float, float]] = []
-    if overlapping[0][0] >= w_lo:
-        cleared.append((w_lo, overlapping[0][0]))
-    for idx in range(len(overlapping) - 1):
-        c_lo, c_hi = overlapping[idx][1], overlapping[idx + 1][0]
-        if c_hi >= c_lo:
-            cleared.append((c_lo, c_hi))
-    if overlapping[-1][1] <= w_hi:
-        cleared.append((overlapping[-1][1], w_hi))
-    return cleared, True
+    return _cleared_height_intervals_from_active(act_n, vert, window=(w_lo, w_hi)), True
 
 
 def _pbc3d_max_travel(mol_extent: float, max_gate: float) -> float:
@@ -374,13 +381,30 @@ def _expand_pbc_contact_frame(
     cell: np.ndarray,
     pbc: np.ndarray,
     reach: float,
-) -> tuple[_ContactFrame, int]:
+) -> tuple[_ContactFrame, np.ndarray]:
     """Build a non-periodic contact frame over periodic images within *reach*."""
     base = np.asarray(site_xyz, dtype=float)
     slab_pos = np.asarray(slab_positions, dtype=float)
+    n_shell = len(slab_pos)
+    if n_shell == 0:
+        frame = _contact_frame(
+            rotated_pos,
+            site_xyz=base,
+            place_normal=place_normal,
+            slab_positions=slab_pos,
+            cell=np.eye(3, dtype=float),
+            pbc=[False, False, False],
+        )
+        return frame, np.empty(0, dtype=int)
     centered_slab = base + minimum_image_cartesian_delta(slab_pos - base, cell, pbc)
-    offsets = _periodic_image_offsets(cell, pbc, float(reach))
-    ext_pos = np.vstack([centered_slab + off for off in offsets])
+    offsets = np.asarray(_periodic_image_offsets(cell, pbc, float(reach)), dtype=float)
+    ext_all = (centered_slab[None, :, :] + offsets[:, None, :]).reshape(-1, 3)
+    keep = (
+        np.linalg.norm(ext_all - base, axis=1)
+        <= float(reach) + _CONTACT_SHELL_MARGIN_ANGSTROM
+    )
+    ext_pos = ext_all[keep]
+    orig_idx = np.flatnonzero(keep) % n_shell
     frame = _contact_frame(
         rotated_pos,
         site_xyz=base,
@@ -389,7 +413,7 @@ def _expand_pbc_contact_frame(
         cell=np.eye(3, dtype=float),
         pbc=[False, False, False],
     )
-    return frame, len(offsets)
+    return frame, orig_idx
 
 
 def _wall_cleared_bounds_from_frame(
@@ -424,65 +448,60 @@ def _wall_cleared_bounds_from_frame(
         else 0.0
     )
     d_support = floor_d + min_upper if apply_anchor_floor else min_upper
-    if apply_anchor_floor and max_shift is not None:
-        # Per-atom overhead ceiling: classify framework atoms strictly by their
-        # height above the support plane, independent of adsorbate height.
-        rel_h = frame.rotated @ frame.n_hat
-        work_allowed = (
-            np.asarray(allowed, dtype=float) + _CONTACT_CLEARANCE_PAD_ANGSTROM
-        )
-        active = frame.lateral < work_allowed
-        if np.any(active):
-            vert = np.where(
-                active,
-                np.sqrt(
-                    np.maximum(
-                        0.0, work_allowed * work_allowed - frame.lateral * frame.lateral
-                    )
-                ),
-                0.0,
-            )
-            starts = np.where(active, -frame.mic_n - vert, float("inf"))
-            # Exclude only low-angle grazing curved-wall neighbors within one
-            # contact radius of the support plane (lateral >= fw_above_support):
-            # any active framework atom strictly above the support plane that
-            # either clears one contact radius or sits more overhead than
-            # lateral (fw_above_support > lateral) caps the ceiling so narrow
-            # opposite walls cannot be tunneled through.
-            fw_above_support = (rel_h[:, None] - frame.mic_n) - min_upper
-            overhead_pair = (
-                active
-                & (fw_above_support > _DISTANCE_ZERO_EPS)
-                & (
-                    (fw_above_support > work_allowed + _DISTANCE_ZERO_EPS)
-                    | (fw_above_support > frame.lateral + _DISTANCE_ZERO_EPS)
-                )
-            )
-            overhead = np.any(overhead_pair, axis=0)
-            if np.any(overhead):
-                atom_min_start = np.min(starts, axis=0)
-                hi_bound = min(hi_bound, float(np.min(atom_min_start[overhead])))
-    if hi_bound < floor_d:
-        return None
-    cleared, any_active = _cleared_height_intervals(
-        frame, allowed, window=(floor_d, hi_bound)
-    )
+
+    work_allowed = np.asarray(allowed, dtype=float) + _CONTACT_CLEARANCE_PAD_ANGSTROM
+    active = frame.lateral < work_allowed
+    any_active = bool(np.any(active))
     if not any_active:
         rel_h = frame.rotated @ frame.n_hat
-        i_low = int(np.argmin(rel_h))
-        j_near = int(np.argmin(frame.lateral[i_low]))
-        h_needed = (
-            frame.base_h
-            - float(frame.mic_n[i_low, j_near])
-            + float(allowed[i_low, j_near])
-        )
         if apply_anchor_floor:
-            h_needed = max(float(h_needed), frame.base_h + floor_d)
+            plane_h = (
+                float(support_plane_h) if support_plane_h is not None else frame.base_h
+            )
+            h_needed = max(frame.base_h + floor_d, plane_h - float(np.min(rel_h)))
+        else:
+            i_low = int(np.argmin(rel_h))
+            j_near = int(np.argmin(frame.lateral[i_low]))
+            h_needed = (
+                frame.base_h
+                - float(frame.mic_n[i_low, j_near])
+                + float(allowed[i_low, j_near])
+            )
         contact_h = float(h_needed) + _CONTACT_CLEARANCE_PAD_ANGSTROM
         upper_h = float("inf") if max_shift is None else frame.base_h + hi_bound
         if max_shift is not None and contact_h > upper_h + _DISTANCE_ZERO_EPS:
             return None
         return contact_h, upper_h
+
+    act_allow = work_allowed[active]
+    act_lat = frame.lateral[active]
+    act_n = frame.mic_n[active]
+    act_vert = np.sqrt(np.maximum(0.0, act_allow * act_allow - act_lat * act_lat))
+    if apply_anchor_floor and max_shift is not None:
+        # Per-atom overhead ceiling: classify framework atoms strictly by their
+        # height above the support plane AND above the adsorbate atom at floor_d.
+        rel_h = frame.rotated @ frame.n_hat
+        starts = np.full(frame.lateral.shape, float("inf"), dtype=float)
+        starts[active] = -act_n - act_vert
+        fw_above_support = (rel_h[:, None] - frame.mic_n) - min_upper
+        overhead_pair = (
+            active
+            & (fw_above_support > _DISTANCE_ZERO_EPS)
+            & (-frame.mic_n > floor_d + _DISTANCE_ZERO_EPS)
+            & (
+                (fw_above_support > work_allowed + _DISTANCE_ZERO_EPS)
+                | (fw_above_support > frame.lateral + _DISTANCE_ZERO_EPS)
+            )
+        )
+        overhead = np.any(overhead_pair, axis=0)
+        if np.any(overhead):
+            atom_min_start = np.min(starts, axis=0)
+            hi_bound = min(hi_bound, float(np.min(atom_min_start[overhead])))
+    if hi_bound < floor_d:
+        return None
+    cleared = _cleared_height_intervals_from_active(
+        act_n, act_vert, window=(floor_d, hi_bound)
+    )
 
     if not apply_anchor_floor:
         if not cleared:
@@ -496,11 +515,8 @@ def _wall_cleared_bounds_from_frame(
     # at any opposite pore wall strictly above the support plane.
     valid_wall = [(lo, hi) for lo, hi in cleared if hi > d_support + _DISTANCE_ZERO_EPS]
     if not valid_wall:
-        if max_shift is not None:
-            return None
-        c_lo, c_hi = cleared[-1]
-    else:
-        c_lo, c_hi = valid_wall[0]
+        return None
+    c_lo, c_hi = valid_wall[0]
     contact_h = float(frame.base_h + c_lo)
     if c_lo <= floor_d + _DISTANCE_ZERO_EPS:
         contact_h = float(frame.base_h + floor_d + _CONTACT_CLEARANCE_PAD_ANGSTROM)
@@ -584,7 +600,7 @@ def _void_height_interval_analytic(
         needs_multi_image = reach >= 0.5 * min_spacing
 
     if needs_multi_image:
-        work_frame, n_images = _expand_pbc_contact_frame(
+        work_frame, orig_idx = _expand_pbc_contact_frame(
             rotated_pos,
             site_xyz=base,
             place_normal=place_normal,
@@ -593,7 +609,7 @@ def _void_height_interval_analytic(
             pbc=pbc_arr,
             reach=reach,
         )
-        work_allowed = np.tile(base_allowed, (1, n_images))
+        work_allowed = base_allowed[:, orig_idx]
     else:
         work_frame = (
             frame
@@ -680,21 +696,32 @@ def _contact_shell_indices(
     if not uniq_m or not uniq_s:
         max_gate = float(config.min_initial_distance)
     elif geom.min_pair_clearance_angstrom is _DEFAULT_MIN_PAIR_CLEARANCE:
-        cov_m_max = float(np.max(tabulated_radii(uniq_m, kind="covalent")))
-        cov_s_max = float(np.max(tabulated_radii(uniq_s, kind="covalent")))
-        vdw_m_max = float(np.max(tabulated_radii(uniq_m, kind="vdw")))
-        vdw_s_max = float(np.max(tabulated_radii(uniq_s, kind="vdw")))
-        cov_sum_max = cov_m_max + cov_s_max
-        max_gate = max(
-            float(config.min_initial_distance),
-            float(config.min_contact_ratio) * cov_sum_max,
-            float(config.vdw_overlap_scale) * (vdw_m_max + vdw_s_max),
+        max_gate = max_pair_gate(
+            uniq_m,
+            uniq_s,
+            min_distance=float(config.min_initial_distance),
+            min_contact_ratio=float(config.min_contact_ratio),
+            connectivity_multiplier=float(config.connectivity_multiplier),
+            n_substrate=len(uniq_s),
+            include_vdw=True,
+            vdw_overlap_scale=float(config.vdw_overlap_scale),
+            contact_covalent_scale=(
+                float(config.contact_covalent_scale)
+                if (config.strict_initial_placement or config.require_multiple_contact)
+                else None
+            ),
         )
-        if config.strict_initial_placement or config.require_multiple_contact:
-            max_gate = max(max_gate, float(config.contact_covalent_scale) * cov_sum_max)
         if has_pre_adsorbates:
             max_gate = max(
-                max_gate, float(config.connectivity_multiplier) * cov_sum_max
+                max_gate,
+                max_pair_gate(
+                    uniq_m,
+                    uniq_s,
+                    min_distance=float(config.min_initial_distance),
+                    min_contact_ratio=float(config.connectivity_multiplier),
+                    connectivity_multiplier=float(config.connectivity_multiplier),
+                    n_substrate=len(uniq_s),
+                ),
             )
     else:
         max_gate = max(
@@ -785,29 +812,31 @@ def _feasible_height_interval(
         shell_pos = slab_positions
         shell_syms = slab_symbols
 
-    frame = _contact_frame(
-        rotated_pos,
-        site_xyz=base,
-        place_normal=place_normal,
-        slab_positions=shell_pos,
-        cell=cell,
-        pbc=pbc,
-    )
     cov_allowed: np.ndarray | None = None
     upper_clear_h = float("inf")
     dists_nom: np.ndarray | None = None
     need_contact_check = bool(
         config.strict_initial_placement or config.require_multiple_contact
     )
+    rot_arr = np.asarray(rotated_pos, dtype=float)
+    shell_pos_arr = np.asarray(shell_pos, dtype=float)
+    n_hat_unit = geom.unit_normal(place_normal)
+    base_h_val = float(np.dot(base, n_hat_unit))
+    shell_empty = rot_arr.size == 0 or shell_pos_arr.size == 0
+
+    def _vdw_allowed_with_pre_ads(base_cov: np.ndarray) -> np.ndarray:
+        vdw_mat = _allowed_clearances(symbols, shell_syms, config, _vdw_pair_clearance)
+        if has_pre_ads and shell_n_sub is not None and shell_n_sub < vdw_mat.shape[1]:
+            vdw_mat = vdw_mat.copy()
+            vdw_mat[:, shell_n_sub:] = base_cov[:, shell_n_sub:]
+        return vdw_mat
 
     if is_void:
-        if not frame.empty:
+        if not shell_empty:
             cov_allowed = _allowed_clearances(
                 symbols, shell_syms, config, None, n_substrate=shell_n_sub
             )
-            vdw_allowed = _allowed_clearances(
-                symbols, shell_syms, config, _vdw_pair_clearance
-            )
+            vdw_allowed = _vdw_allowed_with_pre_ads(cov_allowed)
             local_vdw_gap = (
                 float(np.median(vdw_allowed - cov_allowed))
                 if cov_allowed.size > 0
@@ -819,16 +848,14 @@ def _feasible_height_interval(
         # clearance (never by un-floored wall solves that can jump by c/2).
         site_clear = (
             float(site.clearance)
-            if site is not None and site.clearance is not None
-            else 2.0
+            if site.clearance is not None
+            else _VOID_DEFAULT_CLEARANCE_ANGSTROM
         )
-        void_gap = float(
-            np.clip(
-                max(local_vdw_gap, _WALL_SHELL_MIN_GAP_ANGSTROM),
-                _WALL_SHELL_MIN_GAP_ANGSTROM,
-                max(_WALL_SHELL_MIN_GAP_ANGSTROM, min(2.0, site_clear)),
-            )
+        void_hi = max(
+            _WALL_SHELL_MIN_GAP_ANGSTROM,
+            min(_VOID_DEFAULT_CLEARANCE_ANGSTROM, site_clear),
         )
+        void_gap = min(max(local_vdw_gap, _WALL_SHELL_MIN_GAP_ANGSTROM), void_hi)
         com_lo, com_nominal, com_hi = _void_height_interval_analytic(
             rotated_pos,
             symbols,
@@ -840,42 +867,40 @@ def _feasible_height_interval(
             pbc=pbc,
             config=config,
             diversity=2.0 * _void_half_width_for_wall_step(void_gap),
-            frame=frame,
+            frame=None,
             allowed=cov_allowed,
         )
     else:
-        if frame.empty:
-            contact_h = frame.base_h
+        if shell_empty:
+            contact_h = base_h_val
             vdw_h = contact_h
         else:
             cov_allowed = _allowed_clearances(
                 symbols, shell_syms, config, None, n_substrate=shell_n_sub
             )
-            vdw_allowed = _allowed_clearances(
-                symbols, shell_syms, config, _vdw_pair_clearance
+            vdw_allowed = (
+                cov_allowed
+                if bool(config.reject_vdw_overlaps)
+                else _vdw_allowed_with_pre_ads(cov_allowed)
             )
             support_plane_h = _height_above_supports(
                 site,
                 slab_positions,
                 place_normal,
                 reduce="max",
-                fallback=frame.base_h,
+                fallback=base_h_val,
                 cell=cell,
                 pbc=pbc,
             )
-            wall_frame = frame
             wall_cov_allowed = cov_allowed
             wall_vdw_allowed = vdw_allowed
             wall_max_shift: float | None = None
             pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
             cell_arr = np.asarray(cell, dtype=float)
+            needs_multi_image = False
             if bool(np.all(pbc_arr)) and cell_has_volume(cell_arr):
                 min_spacing = float(np.min(_reciprocal_plane_spacings(cell_arr)))
-                mol_extent = (
-                    float(np.max(np.linalg.norm(frame.rotated, axis=1)))
-                    if len(frame.rotated) > 0
-                    else 0.0
-                )
+                mol_extent = float(np.max(np.linalg.norm(rot_arr, axis=1)))
                 max_gate = (
                     float(
                         max(
@@ -889,7 +914,8 @@ def _feasible_height_interval(
                 max_travel = _pbc3d_max_travel(mol_extent, max_gate)
                 reach = mol_extent + max_gate + max_travel
                 if reach >= 0.5 * min_spacing:
-                    wall_frame, n_images = _expand_pbc_contact_frame(
+                    needs_multi_image = True
+                    wall_frame, orig_idx = _expand_pbc_contact_frame(
                         rotated_pos,
                         site_xyz=base,
                         place_normal=place_normal,
@@ -898,14 +924,23 @@ def _feasible_height_interval(
                         pbc=pbc_arr,
                         reach=reach,
                     )
-                    wall_cov_allowed = np.tile(cov_allowed, (1, n_images))
-                    wall_vdw_allowed = np.tile(vdw_allowed, (1, n_images))
+                    wall_cov_allowed = cov_allowed[:, orig_idx]
+                    wall_vdw_allowed = vdw_allowed[:, orig_idx]
                     wall_max_shift = max_travel
                 else:
                     dir_mic = float(
-                        _directional_mic_half_span(frame.n_hat, cell_arr, pbc_arr)[0]
+                        _directional_mic_half_span(n_hat_unit, cell_arr, pbc_arr)[0]
                     )
                     wall_max_shift = min(dir_mic, max_travel)
+            if not needs_multi_image:
+                wall_frame = _contact_frame(
+                    rotated_pos,
+                    site_xyz=base,
+                    place_normal=place_normal,
+                    slab_positions=shell_pos,
+                    cell=cell,
+                    pbc=pbc,
+                )
             contact_bounds = _wall_cleared_bounds_from_frame(
                 wall_frame,
                 wall_cov_allowed,
@@ -916,14 +951,17 @@ def _feasible_height_interval(
             if contact_bounds is None:
                 return None
             contact_h, upper_clear_h = contact_bounds
-            vdw_bounds = _wall_cleared_bounds_from_frame(
-                wall_frame,
-                wall_vdw_allowed,
-                apply_anchor_floor=True,
-                support_plane_h=support_plane_h,
-                max_shift=wall_max_shift,
-            )
-            vdw_h = contact_h if vdw_bounds is None else vdw_bounds[0]
+            if bool(config.reject_vdw_overlaps):
+                vdw_h = contact_h
+            else:
+                vdw_bounds = _wall_cleared_bounds_from_frame(
+                    wall_frame,
+                    wall_vdw_allowed,
+                    apply_anchor_floor=True,
+                    support_plane_h=support_plane_h,
+                    max_shift=wall_max_shift,
+                )
+                vdw_h = contact_h if vdw_bounds is None else vdw_bounds[0]
         landing = max(float(vdw_h), float(contact_h) + _WALL_SHELL_MIN_GAP_ANGSTROM)
         if np.isfinite(upper_clear_h):
             landing = max(float(contact_h), min(landing, upper_clear_h))
@@ -932,7 +970,7 @@ def _feasible_height_interval(
         upper_targets: list[float] = []
         if config.max_initial_distance is not None:
             upper_targets.append(float(config.max_initial_distance))
-        if config.strict_initial_placement:
+        if need_contact_check:
             upper_targets.append(float(config.max_closest_approach))
         sub_only_pos = (
             shell_pos[:shell_n_sub]
@@ -970,26 +1008,28 @@ def _feasible_height_interval(
 
     contact_fail_reason: str | None = None
     if not is_void and need_contact_check and dists_nom is not None:
-        min_contacts = int(config.min_contact_atoms)
-        if config.require_multiple_contact:
-            min_contacts = max(2, min_contacts)
-        if dists_nom.size == 0:
-            n_contact = 0
+        actual_nom = float(np.min(dists_nom)) if dists_nom.size > 0 else float("inf")
+        if not config.placement_distance_recovery and actual_nom > float(
+            config.max_closest_approach
+        ):
+            contact_fail_reason = "contact_distance_too_large"
         else:
-            thresh = pair_thresholds(
-                tabulated_radii(symbols, kind="covalent"),
-                tabulated_radii(sub_only_syms, kind="covalent"),
-                float(config.contact_covalent_scale),
-            )
-            n_contact = int(np.sum(np.any(within_cutoff(dists_nom, thresh), axis=1)))
-        if n_contact < min_contacts:
-            contact_fail_reason = "insufficient_contact_atoms"
-        elif config.strict_initial_placement and not config.placement_distance_recovery:
-            actual_nom = (
-                float(np.min(dists_nom)) if dists_nom.size > 0 else float("inf")
-            )
-            if actual_nom > float(config.max_closest_approach):
-                contact_fail_reason = "contact_distance_too_large"
+            min_contacts = int(config.min_contact_atoms)
+            if config.require_multiple_contact:
+                min_contacts = max(2, min_contacts)
+            if dists_nom.size == 0:
+                n_contact = 0
+            else:
+                thresh = pair_thresholds(
+                    tabulated_radii(symbols, kind="covalent"),
+                    tabulated_radii(sub_only_syms, kind="covalent"),
+                    float(config.contact_covalent_scale),
+                )
+                n_contact = int(
+                    np.sum(np.any(within_cutoff(dists_nom, thresh), axis=1))
+                )
+            if n_contact < min_contacts:
+                contact_fail_reason = "insufficient_contact_atoms"
 
     return _HeightInterval(
         com_lo=float(com_lo),
@@ -1041,11 +1081,9 @@ def _resolve_surface_ref(
         site_normal = np.asarray(site.normal, dtype=float)
         nrm = float(np.linalg.norm(site_normal))
         if nrm <= _VECTOR_NORM_EPS:
-            # Degenerate site normal: match _pose_from_spec outward slab normal.
-            if cell_has_volume(cell_arr):
-                out_n = _slab_outward_normal(pos, cell_arr)
-                return float(np.dot(site_xyz, out_n)), True
-            return float(_height_along_slab_normal(site_xyz, cell_arr)), True
+            # Degenerate site normal: match _resolve_placement_frame outward slab normal.
+            out_n = _slab_outward_normal(pos, cell_arr)
+            return float(np.dot(site_xyz, out_n)), True
         n_hat = site_normal / nrm
         vertex_h = float(np.dot(site_xyz, n_hat))
         if site.kind == "void":

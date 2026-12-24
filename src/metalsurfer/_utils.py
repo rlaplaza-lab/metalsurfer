@@ -6,9 +6,22 @@ from typing import Any
 
 import numpy as np
 
-# |det| at or below this → no usable 3D volume (MIC/PBC disabled).
-# Distinct from surface-prep geometry checks, which use SURFACE_CELL_GEOM_DET_EPS.
-CELL_DET_EPS: float = 1e-12
+from ._numeric_defaults import CELL_DET_EPS
+
+_SCALAR_NUMBER_TYPES = (int, float, str, np.integer, np.floating)
+
+
+def _try_parse_finite_float(value: Any) -> float | None:
+    """Parse a non-boolean scalar int/float/str/numpy-number to finite float."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, _SCALAR_NUMBER_TYPES
+    ):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if isfinite(parsed) else None
 
 
 def require_unique_molecule_names(
@@ -47,26 +60,13 @@ def is_finite_number(value: object) -> bool:
     value
         Value to test for finite float conversion.
     """
-    # bool is an int subclass; reject before the numeric isinstance check.
-    if isinstance(value, (bool, np.bool_)):
-        return False
-    if not isinstance(value, (int, float, str, np.floating, np.integer)):
-        return False
-    try:
-        return bool(isfinite(float(value)))
-    except (TypeError, ValueError, OverflowError):
-        return False
+    return _try_parse_finite_float(value) is not None
 
 
 def require_finite_float(value: Any, field_name: str) -> float:
     """Validate that *value* is a finite non-boolean real number."""
-    if value is None or isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"{field_name} must be finite, got {value!r}")
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{field_name} must be finite, got {value!r}") from exc
-    if not isfinite(parsed):
+    parsed = _try_parse_finite_float(value)
+    if parsed is None:
         raise ValueError(f"{field_name} must be finite, got {value!r}")
     return parsed
 

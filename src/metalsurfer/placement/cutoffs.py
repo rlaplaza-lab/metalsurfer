@@ -294,23 +294,37 @@ def max_pair_gate(
     n_substrate: int | None = None,
     include_vdw: bool = False,
     vdw_overlap_scale: float = 1.0,
+    contact_covalent_scale: float | None = None,
+    moving_cov_radii: np.ndarray | None = None,
+    fixed_cov_radii: np.ndarray | None = None,
+    moving_vdw_radii: np.ndarray | None = None,
+    fixed_sub_vdw_radii: np.ndarray | None = None,
 ) -> float:
     """Upper bound (Å) on any pair clearance gate between *moving* and *fixed*."""
     if not moving_symbols or not fixed_symbols:
         return float(min_distance)
-    mov_cov = tabulated_radii(moving_symbols, kind="covalent")
-    fix_cov = tabulated_radii(fixed_symbols, kind="covalent")
+    mov_cov = radii_or_cached(moving_symbols, moving_cov_radii, kind="covalent")
+    fix_cov = radii_or_cached(fixed_symbols, fixed_cov_radii, kind="covalent")
     max_mov_cov = float(np.max(mov_cov))
     n_sub = len(fixed_symbols) if n_substrate is None else int(n_substrate)
     gate = float(min_distance)
     if n_sub > 0:
         max_sub_cov = float(np.max(fix_cov[:n_sub]))
-        gate = max(gate, float(min_contact_ratio) * (max_mov_cov + max_sub_cov))
+        sub_scale = float(min_contact_ratio)
+        if contact_covalent_scale is not None:
+            sub_scale = max(sub_scale, float(contact_covalent_scale))
+        gate = max(gate, sub_scale * (max_mov_cov + max_sub_cov))
     if n_sub < len(fixed_symbols):
         max_ads_cov = float(np.max(fix_cov[n_sub:]))
         gate = max(gate, float(connectivity_multiplier) * (max_mov_cov + max_ads_cov))
     if include_vdw and n_sub > 0:
-        max_mov_vdw = float(np.max(tabulated_radii(moving_symbols, kind="vdw")))
-        max_sub_vdw = float(np.max(tabulated_radii(fixed_symbols[:n_sub], kind="vdw")))
-        gate = max(gate, float(vdw_overlap_scale) * (max_mov_vdw + max_sub_vdw))
+        mov_vdw = radii_or_cached(moving_symbols, moving_vdw_radii, kind="vdw")
+        sub_vdw = radii_or_cached(
+            fixed_symbols[:n_sub], fixed_sub_vdw_radii, kind="vdw"
+        )
+        gate = max(
+            gate,
+            float(vdw_overlap_scale)
+            * (float(np.max(mov_vdw)) + float(np.max(sub_vdw))),
+        )
     return float(gate)

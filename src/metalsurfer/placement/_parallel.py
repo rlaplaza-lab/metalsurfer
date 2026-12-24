@@ -10,6 +10,8 @@ from .._numeric_defaults import DEFAULT_N_JOBS
 
 __all__ = ["DEFAULT_N_JOBS", "parallel_map", "resolve_materialize_workers"]
 
+_PARALLEL_BATCH_MULTIPLIER: int = 4
+
 
 def _available_cpu_count() -> int:
     """Return process-usable CPU count respecting cgroup and affinity masks."""
@@ -79,14 +81,12 @@ def parallel_map[T, R](
     task count for the cutoff.
     """
     sequenced = list(items)
-    if len(sequenced) <= 1:
-        return [fn(item) for item in sequenced]
     count = len(sequenced) if n_tasks is None else int(n_tasks)
     workers = resolve_materialize_workers(n_jobs, n_tasks=count)
-    workers = min(workers, len(sequenced))
-    if workers <= 1 or count < min_tasks:
+    if len(sequenced) <= 1 or workers <= 1 or count < min_tasks:
         return [fn(item) for item in sequenced]
-    target_batches = max(1, 4 * workers)
+    workers = min(workers, len(sequenced))
+    target_batches = max(1, _PARALLEL_BATCH_MULTIPLIER * workers)
     batch_size = max(1, (len(sequenced) + target_batches - 1) // target_batches)
     pool = ThreadPoolExecutor(max_workers=workers)
     try:

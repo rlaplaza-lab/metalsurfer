@@ -5,11 +5,10 @@ energy/RMSD dedup. The adsorption-energy cap is applied per candidate before
 this batch step, not here. Decomposition can check connectivity
 (at multiple radii), formula, bond-pair counts, and coordination vs reference SMILES.
 
-:func:`adsorbate_connected_components` splits the adsorbate region into bonded
-fragments, and :func:`count_adsorbate_connected_components` counts them without
-allocating fragment ``Atoms`` slices; saturation uses them for topology checks
-before best-slab selection when ``saturation_discard_topology_rearrangements``
-is enabled.
+:func:`count_adsorbate_connected_components` counts bonded adsorbate fragments
+without allocating ``Atoms`` slices (used by saturation topology checks when
+``saturation_discard_topology_rearrangements`` is enabled);
+:func:`adsorbate_connected_components` returns the fragment ``Atoms`` objects.
 :func:`interadsorbate_clearance` is the adsorbate–adsorbate clash /
 BO occupancy-sigma decision (placement, n-tuplet packing, clash recovery).
 :func:`check_decomposition` is used by :func:`filter_results`.
@@ -28,7 +27,7 @@ from ase.data import atomic_numbers
 from scipy.optimize import linear_sum_assignment
 from scipy.sparse.csgraph import connected_components
 
-from ._geom_pbc import mic_unwrapped_positions, minimum_image_cartesian_delta
+from ._geom_pbc import mic_pairwise_deltas_and_distances, mic_unwrapped_positions
 from ._logging import warn_once
 from ._messages import SKIP_TOPOLOGY_CHECK_WARNING, warn_skip_desorption_check
 from ._numeric_defaults import (
@@ -89,14 +88,7 @@ def _mic_pairwise_distances(
         return np.zeros((n, n))
     cell = np.asarray(atoms.get_cell(), dtype=float)
     pbc = _pbc_for_cell(material_type, cell)
-    iu, ju = np.triu_indices(n, k=1)
-    deltas = coords[ju] - coords[iu]
-    if any(pbc):
-        deltas = minimum_image_cartesian_delta(deltas, cell, pbc)
-    pair_dists = np.linalg.norm(deltas, axis=1)
-    dist_matrix = np.zeros((n, n), dtype=float)
-    dist_matrix[iu, ju] = pair_dists
-    dist_matrix[ju, iu] = pair_dists
+    _, dist_matrix = mic_pairwise_deltas_and_distances(coords, cell, pbc)
     return dist_matrix
 
 
@@ -165,11 +157,7 @@ def _bond_counts_from_dist(
     return bonds
 
 
-class _UnparsedReference:
-    pass
-
-
-_UNPARSED_REFERENCE = _UnparsedReference()
+_UNPARSED_REFERENCE = object()
 
 
 class _ReferenceFingerprint(NamedTuple):
@@ -508,7 +496,7 @@ def check_decomposition(
     adsorbate_prefix_atoms: int | None = None,
     *,
     material_type: str,
-    reference_fingerprint: _ReferenceFingerprint | None | _UnparsedReference = (
+    reference_fingerprint: _ReferenceFingerprint | None | object = (
         _UNPARSED_REFERENCE
     ),
 ) -> tuple[bool, str]:
@@ -540,7 +528,11 @@ def check_decomposition(
         Omit to parse *reference_smiles*.
     """
     if adsorbate_prefix_atoms is not None:
-        if adsorbate_prefix_atoms < 0 or adsorbate_prefix_atoms > len(atoms):
+        if (
+            isinstance(adsorbate_prefix_atoms, bool)
+            or adsorbate_prefix_atoms < 0
+            or adsorbate_prefix_atoms > len(atoms)
+        ):
             return (
                 False,
                 f"invalid adsorbate_prefix_atoms ({adsorbate_prefix_atoms} "
@@ -565,16 +557,15 @@ def check_decomposition(
     if reference_smiles is None:
         return True, "connectivity intact (no SMILES reference for deeper checks)"
 
-    if reference_fingerprint is None:
-        ref_fp = None
-    elif isinstance(reference_fingerprint, _UnparsedReference) or (
-        type(reference_fingerprint).__name__ == "_UnparsedReference"
-    ):
+    ref_fp: _ReferenceFingerprint | None
+    if reference_fingerprint is _UNPARSED_REFERENCE:
         require_rdkit_chem("check_decomposition")
         ref_mol = _mol_from_smiles(reference_smiles)
         ref_fp = _fingerprint_from_mol(ref_mol) if ref_mol is not None else None
-    else:
+    elif isinstance(reference_fingerprint, _ReferenceFingerprint):
         ref_fp = reference_fingerprint
+    else:
+        ref_fp = None
 
     if ref_fp is None:
         return (
@@ -717,15 +708,6 @@ def check_desorption(
 # ---------------------------------------------------------------------------
 
 
-def _mic_unwrapped_positions(
-    pos: np.ndarray,
-    cell: np.ndarray,
-    pbc: list[bool],
-) -> np.ndarray:
-    """Unwrap *pos* contiguously via Prim's Minimum Spanning Tree over MIC edges."""
-    return mic_unwrapped_positions(pos, cell, pbc)
-
-
 def _local_pose_atoms(
     pos: np.ndarray,
     symbols: Sequence[str],
@@ -766,7 +748,7 @@ def _prepare_cached_local_pose(
     syms = list(atoms.get_chemical_symbols()[prefix_atoms:])
     composition = tuple(sorted(Counter(syms).items()))
     local_pos, local_syms = _local_pose_atoms(pos, syms)
-    unwrapped = _mic_unwrapped_positions(local_pos, cell, pbc)
+    unwrapped = mic_unwrapped_positions(local_pos, cell, pbc)
     centered = unwrapped - unwrapped.mean(axis=0)
     groups: dict[str, list[int]] = {}
     for idx, symbol in enumerate(local_syms):
@@ -861,14 +843,15 @@ def _deduplicate_by_energy_and_rmsd(
 
     sorted_results = sorted(finite_results, key=lambda r: float(r.energy_adsorption))
     ref_cell = np.asarray(sorted_results[0].atoms.get_cell(), dtype=float)
-    # Unwrapping shares one cell; mixed-cell inputs are undefined.
-    for entry in sorted_results[1:]:
-        other = np.asarray(entry.atoms.get_cell(), dtype=float)
-        if other.shape != ref_cell.shape or not np.allclose(other, ref_cell):
-            raise ValueError(
-                "filter_results deduplication requires a homogeneous cell; "
-                "got mixed cells across ScreeningResult.atoms"
-            )
+    # Periodic unwrapping shares one cell; non-periodic 0D clusters ignore the cell.
+    if any(material_aware_pbc(material_type)):
+        for entry in sorted_results[1:]:
+            other = np.asarray(entry.atoms.get_cell(), dtype=float)
+            if other.shape != ref_cell.shape or not np.allclose(other, ref_cell):
+                raise ValueError(
+                    "filter_results deduplication requires a homogeneous cell; "
+                    "got mixed cells across ScreeningResult.atoms"
+                )
 
     if (
         len(sorted_results) == 1
@@ -983,6 +966,8 @@ def filter_results(
     material_type: str,
     duplicate_results_out: list[ScreeningResult] | None = None,
     surface_prefix_atoms: int | None = None,
+    already_desorption_checked: bool = False,
+    already_topology_checked: bool = False,
 ) -> list[ScreeningResult]:
     """Apply decomposition, desorption and duplicate filters in sequence.
 
@@ -1027,7 +1012,7 @@ def filter_results(
     if config.skip_desorption_check:
         warn_skip_desorption_check(logger)
 
-    if not config.skip_topology_check:
+    if not config.skip_topology_check and not already_topology_checked:
         prefix = len(slab)
         ref_fp: _ReferenceFingerprint | None = None
         decomp_pred: Callable[[ScreeningResult], tuple[bool, str]]
@@ -1074,7 +1059,7 @@ def filter_results(
         )
 
     # -- desorption -----------------------------------------------------------
-    if not config.skip_desorption_check:
+    if not config.skip_desorption_check and not already_desorption_checked:
 
         def _desorption(entry: ScreeningResult) -> tuple[bool, str]:
             return check_desorption(

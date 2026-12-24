@@ -23,13 +23,21 @@ from ..._numeric_defaults import (
     DEFAULT_BO_N_ESTIMATORS,
     DEFAULT_N_JOBS,
     DEFAULT_SEED,
+    GP_CONSTANT_BOUNDS,
+    GP_LENGTH_SCALE_BOUNDS,
+    GP_MATERN_NU,
+    GP_PENALTY_ALPHA,
+    GP_PHYSICAL_ALPHA,
+    RESIDUAL_OOF_MIN_SAMPLES,
     RESIDUAL_SIGMA_DISTANCE_TEMPER,
+    RESIDUAL_SIGMA_MAX_INFLATION,
 )
 from ..regression import (
     TreeSurrogateKind,
     _build_estimator,
     _PoseMetricScaler,
     _sanitize_sample_weight,
+    _wrap_surrogate_pipeline,
     clamp_tree_min_samples_leaf,
     tree_regressor_for_bayesian_surrogate,
 )
@@ -38,6 +46,8 @@ from .types import DEFAULT_ENSEMBLE_MEMBERS, SurrogateType
 logger = logging.getLogger(__name__)
 
 _PARALLEL_TREE_PREDICT_MIN_WORK = 250_000
+_GP_N_RESTARTS_OPTIMIZER = 2
+_RESIDUAL_ANCHOR_WEIGHT_FRACTION = 0.5
 
 
 def matern_length_scale_for_n_features(n_features: int) -> float:
@@ -53,33 +63,29 @@ def matern_length_scale_for_n_features(n_features: int) -> float:
     return float(np.sqrt(n_features))
 
 
-_GP_PHYSICAL_ALPHA: float = 1e-4
-_GP_PENALTY_ALPHA: float = 0.25
-
-
 def _gaussian_process_regressor(
     n_features: int,
     random_state: int,
     *,
-    alpha: float | np.ndarray = _GP_PHYSICAL_ALPHA,
+    alpha: float | np.ndarray = GP_PHYSICAL_ALPHA,
 ) -> GaussianProcessRegressor:
     """Matern GP with marginal-likelihood-tuned length scale.
 
     Initialized at ``sqrt(n_features)`` from the intrinsic pose feature count;
-    the length scale is optimized within ``(1e-1, 1e2)`` during ``fit``.
+    the length scale is optimized within ``GP_LENGTH_SCALE_BOUNDS`` during ``fit``.
     """
     length_scale = matern_length_scale_for_n_features(n_features)
-    kernel = ConstantKernel(1.0, constant_value_bounds=(1e-2, 1e2)) * Matern(
+    kernel = ConstantKernel(1.0, constant_value_bounds=GP_CONSTANT_BOUNDS) * Matern(
         length_scale=length_scale,
-        length_scale_bounds=(1e-1, 1e2),
-        nu=2.5,
+        length_scale_bounds=GP_LENGTH_SCALE_BOUNDS,
+        nu=GP_MATERN_NU,
     )
     return GaussianProcessRegressor(
         kernel=kernel,
         alpha=alpha,
         normalize_y=True,
         random_state=random_state,
-        n_restarts_optimizer=2,
+        n_restarts_optimizer=_GP_N_RESTARTS_OPTIMIZER,
     )
 
 
@@ -287,8 +293,6 @@ _NN_LENGTHSCALE_FLOOR = 1e-3
 
 _RESIDUAL_STD_RELATIVE_FLOOR = 0.05
 
-_RESIDUAL_OOF_MIN_SAMPLES = 4
-
 _RESIDUAL_OOF_MAX_FOLDS = 3
 
 
@@ -349,7 +353,7 @@ def _out_of_fold_residual_std(
     interpolating-learner case) and no precomputed OOF residuals were supplied.
     """
     n = int(y_arr.size)
-    if n < _RESIDUAL_OOF_MIN_SAMPLES:
+    if n < RESIDUAL_OOF_MIN_SAMPLES:
         return None
     w_arr = _sanitize_sample_weight(sample_weight, n)
     cv = _residual_oof_kfold(n, random_state)
@@ -414,8 +418,8 @@ def _attach_residual_uncertainty(
 
     When *sample_weight* is provided, residual variance and target spread are
     weighted so downweighted prior-step rows cannot inflate ``bo_residual_std_``,
-    and the 1-NN KDTree is built from current/substantial-weight rows
-    (``w >= 0.5 * max(w)``, falling back to ``w > 0``).
+    and the 1-NN KDTree is built from substantial-weight rows
+    (``w >= 0.5 * max(w)``).
     """
     regressor = pipeline.named_steps["regressor"]
     y_arr = np.asarray(y, dtype=float).ravel()
@@ -485,7 +489,7 @@ def _attach_residual_uncertainty(
 
     if w_arr is not None:
         w_max = float(np.max(w_arr))
-        anchor_mask = w_arr >= 0.5 * w_max
+        anchor_mask = w_arr >= _RESIDUAL_ANCHOR_WEIGHT_FRACTION * w_max
         anchor_idx = np.flatnonzero(anchor_mask)
         X_anchor = _slice_rows(X, anchor_idx)
     else:
@@ -561,7 +565,7 @@ def _sigma_from_residual(
     else:
         lengthscale = float(lengthscale)
     sigma = base * (1.0 + RESIDUAL_SIGMA_DISTANCE_TEMPER * (d / lengthscale))
-    return np.minimum(sigma, 2.0 * base)
+    return np.minimum(sigma, RESIDUAL_SIGMA_MAX_INFLATION * base)
 
 
 def train_surrogate(
@@ -647,12 +651,7 @@ def train_surrogate(
             n_jobs=n_jobs,
             n_samples=n_samples,
         )
-        steps: list[tuple[str, Any]] = (
-            [("regressor", reg)]
-            if _pre_scaled
-            else [("scaler", _PoseMetricScaler()), ("regressor", reg)]
-        )
-        pipeline = Pipeline(steps)
+        pipeline = _wrap_surrogate_pipeline(reg, include_scaler=not _pre_scaled)
         pipeline.fit(X, y, **_pipeline_fit_kwargs(pipeline, w_arr))
         logger.info(
             "Trained %s surrogate on %d samples (%d trees)",
@@ -700,7 +699,7 @@ def train_surrogate(
             if _n_intrinsic_features is None
             else int(_n_intrinsic_features)
         )
-        gp_alpha: float | np.ndarray = _GP_PHYSICAL_ALPHA
+        gp_alpha: float | np.ndarray = GP_PHYSICAL_ALPHA
         if is_penalty is not None:
             pen = np.asarray(is_penalty, dtype=bool).ravel()
             if pen.shape[0] != n_samples:
@@ -708,14 +707,9 @@ def train_surrogate(
                     f"is_penalty length ({pen.shape[0]}) must match y ({n_samples})"
                 )
             if np.any(pen):
-                gp_alpha = np.where(pen, _GP_PENALTY_ALPHA, _GP_PHYSICAL_ALPHA)
+                gp_alpha = np.where(pen, GP_PENALTY_ALPHA, GP_PHYSICAL_ALPHA)
         gp_reg = _gaussian_process_regressor(n_features, random_state, alpha=gp_alpha)
-        gp_steps: list[tuple[str, Any]] = (
-            [("regressor", gp_reg)]
-            if _pre_scaled
-            else [("scaler", _PoseMetricScaler()), ("regressor", gp_reg)]
-        )
-        pipeline = Pipeline(gp_steps)
+        pipeline = _wrap_surrogate_pipeline(gp_reg, include_scaler=not _pre_scaled)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ConvergenceWarning)
             pipeline.fit(X, y)

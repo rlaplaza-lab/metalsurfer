@@ -92,6 +92,7 @@ def _deduplicate_conformer_records[T](
     conformers: Sequence[Atoms],
     energies: Sequence[float],
     *,
+    distance_threshold: float,
     energy_threshold: float,
     key_fn: Callable[[int, Atoms, np.ndarray], T],
     is_duplicate_fn: Callable[[T, T], bool],
@@ -106,7 +107,7 @@ def _deduplicate_conformer_records[T](
         if pos.ndim != 2 or pos.shape[1] != 3 or not np.all(np.isfinite(pos)):
             continue
         valid.append((conf, e, key_fn(idx, conf, pos)))
-    if len(valid) <= 1 or energy_threshold <= 0.0:
+    if len(valid) <= 1 or distance_threshold <= 0.0 or energy_threshold <= 0.0:
         valid.sort(key=lambda rec: rec[1])
         return [rec[0] for rec in valid], [rec[1] for rec in valid]
     valid.sort(key=lambda rec: rec[1])
@@ -138,15 +139,11 @@ def _deduplicate_rdkit_conformers(
     energy_threshold: float,
 ) -> tuple[list[Atoms], list[float]]:
     """Deduplicate conformers via RDKit symmetry-aware ``GetBestRMS`` when feasible."""
-    if distance_threshold <= 0.0 or energy_threshold <= 0.0:
-        return _deduplicate_conformer_records(
-            conformers,
-            energies,
-            energy_threshold=0.0,
-            key_fn=lambda idx, _conf, _pos: idx,
-            is_duplicate_fn=lambda _a, _b: False,
-        )
-    automorphism_maps = _rdkit_automorphism_maps(mol, Chem)
+    automorphism_maps = (
+        None
+        if distance_threshold <= 0.0 or energy_threshold <= 0.0
+        else _rdkit_automorphism_maps(mol, Chem)
+    )
     if automorphism_maps is None:
         return remove_duplicate_conformers(
             conformers,
@@ -161,6 +158,7 @@ def _deduplicate_rdkit_conformers(
     return _deduplicate_conformer_records(
         conformers,
         energies,
+        distance_threshold=distance_threshold,
         energy_threshold=energy_threshold,
         key_fn=lambda idx, _conf, _pos: int(conf_ids[idx]),
         is_duplicate_fn=lambda cand_id, kept_id: (
@@ -232,7 +230,7 @@ def create_conformers_from_smiles(
             mol, numConfs=config.num_conformers, randomSeed=rdkit_seed
         )
     ]
-    if len(conf_ids) == 0 and config.num_conformers > 1:
+    if len(conf_ids) == 0:
         conf_ids = [
             int(cid)
             for cid in AllChem.EmbedMultipleConfs(
@@ -243,14 +241,8 @@ def create_conformers_from_smiles(
             )
         ]
     if len(conf_ids) == 0:
-        logger.warning(
-            "Could not generate conformers for %s, trying single conformer", smiles
-        )
-        AllChem.EmbedMolecule(mol, randomSeed=rdkit_seed, useRandomCoords=True)
-        if mol.GetNumConformers() == 0:
-            logger.warning("Failed to generate any conformer for %s", smiles)
-            return None
-        conf_ids = [int(conf.GetId()) for conf in mol.GetConformers()]
+        logger.warning("Failed to generate any conformer for %s", smiles)
+        return None
 
     ff_threads = resolve_materialize_workers(config.n_jobs, n_tasks=len(conf_ids))
     mmff_props = AllChem.MMFFGetMoleculeProperties(mol)
@@ -272,7 +264,7 @@ def create_conformers_from_smiles(
             ff_results = list(
                 AllChem.UFFOptimizeMoleculeConfs(mol, numThreads=ff_threads)
             )
-        except Exception:
+        except (RuntimeError, ValueError):
             logger.debug(
                 "UFF conformer optimization failed for %s", smiles, exc_info=True
             )
@@ -377,18 +369,11 @@ def remove_duplicate_conformers(
         )
     if not conformers:
         return [], []
-    if distance_threshold <= 0.0 or energy_threshold <= 0.0:
-        return _deduplicate_conformer_records(
-            conformers,
-            energies,
-            energy_threshold=0.0,
-            key_fn=lambda idx, _conf, _pos: idx,
-            is_duplicate_fn=lambda _a, _b: False,
-        )
 
     return _deduplicate_conformer_records(
         conformers,
         energies,
+        distance_threshold=distance_threshold,
         energy_threshold=energy_threshold,
         key_fn=lambda _idx, conf, pos: (
             pos - pos.mean(axis=0) if len(pos) > 0 else pos,

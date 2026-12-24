@@ -14,6 +14,7 @@ from .._logging import log_context
 from .._numeric_defaults import (
     DEFAULT_BO_AUTO_POOL_CAP,
     DEFAULT_BO_POOL_EVAL_OVERSAMPLE,
+    DEFAULT_BO_SURROGATE_WARMUP_TRIALS,
 )
 from ..config import (
     AdsorptionConfig,
@@ -22,9 +23,12 @@ from ..config import (
     resolved_bo_eval_budget,
 )
 from ..filters import (
+    _fingerprint_from_mol,
+    _mol_from_smiles,
+    _ReferenceFingerprint,
     check_decomposition,
-    count_adsorbate_connected_components,
     interadsorbate_clearance,
+    require_rdkit_chem,
 )
 from ..ml.bayesian import (
     build_cumulative_refit_surrogate,
@@ -45,8 +49,8 @@ from ..models import (
     ReferenceEnergies,
     ScreeningResult,
 )
+from ..placement._constants import _XY_RECOVERY_SEED_MIXER
 from ..placement.generators import (
-    _spec_grid_info,
     enumerate_placement_specs,
     estimate_placement_spec_capacity,
     log_site_sample,
@@ -59,12 +63,13 @@ from ..reporting import (
     FilterFailure,
 )
 from ..surface_prep import Substrate
-from .placement_fill import materialize_specs
+from .placement_fill import _resolve_spec_grid_and_capacity, materialize_specs
 from .shared import (
     MoleculeScreeningContext,
     MoleculeScreenOutcome,
     PlacementFailureEvent,
     ScreeningPrepareRequest,
+    _adsorbate_unit_count_ok,
     _finalize_screen_results,
     _maybe_write_initial_placements,
     _optimize_and_evaluate_placements,
@@ -74,6 +79,8 @@ from .shared import (
 )
 
 logger = logging.getLogger(__name__)
+
+_BO_RNG_MOL_SEED_MIXER = 7_385_609
 
 
 def _evaluate_placement_batch(
@@ -175,6 +182,7 @@ class BOPoolStage:
     n_candidate_specs: int
     grid_info: Any | None
     failure: BOPlacementFailure | None = None
+    site_context: SiteContext | None = None
 
 
 def _prepare_bo_pool_stage(
@@ -188,28 +196,17 @@ def _prepare_bo_pool_stage(
     conformer_energies: list[float] | None,
 ) -> BOPoolStage:
     """Resolve BO grid, capacity, pool size, features, scaler, and occupancy σ."""
-    grid_info = (
-        _spec_grid_info(
-            conformers,
-            slab_for_sites,
-            config,
-            smiles,
-            site_context,
-            full_slab=slab.atoms,
+    grid_info, max_enumerated_specs, resolved_site_context = (
+        _resolve_spec_grid_and_capacity(
+            conformers=conformers,
+            slab_for_sites=slab_for_sites,
+            config=config,
+            smiles=smiles,
+            site_context=site_context,
+            slab_atoms=slab.atoms,
             material_type=slab.material_type,
+            capacity_fn=estimate_placement_spec_capacity,
         )
-        if conformers
-        else None
-    )
-    max_enumerated_specs = estimate_placement_spec_capacity(
-        conformers,
-        slab_for_sites,
-        config,
-        smiles,
-        site_context=site_context,
-        full_slab=slab.atoms,
-        grid_info=grid_info,
-        material_type=slab.material_type,
     )
     if config.bo.candidate_pool_size is not None:
         pool_size = config.bo.candidate_pool_size
@@ -229,6 +226,7 @@ def _prepare_bo_pool_stage(
             n_candidate_specs=n_specs,
             grid_info=grid_info,
             failure=BOPlacementFailure(n_candidate_specs=n_specs, n_valid_pool=0),
+            site_context=resolved_site_context,
         )
 
     if pool_size <= 0:
@@ -245,7 +243,7 @@ def _prepare_bo_pool_stage(
         smiles,
         pool_size,
         filter_spec=config.placement_filter,
-        site_context=site_context,
+        site_context=resolved_site_context,
         seed=config.seed,
         full_slab=slab.atoms,
         conformer_energies=conformer_energies,
@@ -264,7 +262,7 @@ def _prepare_bo_pool_stage(
         slab.atoms,
         config,
         smiles=smiles,
-        site_context=site_context,
+        site_context=resolved_site_context,
         slab_for_sites=slab_for_sites,
         materialization_cache=materialization_cache,
         material_type=slab.material_type,
@@ -305,6 +303,7 @@ def _prepare_bo_pool_stage(
         max_enumerated_specs=max_enumerated_specs,
         n_candidate_specs=n_specs,
         grid_info=grid_info,
+        site_context=resolved_site_context,
     )
 
 
@@ -337,6 +336,8 @@ def _prepare_bo_screening_context(
         site_context=ctx.site_context,
         conformer_energies=ctx.conformer_energies,
     )
+    if stage.site_context is not None and stage.site_context is not ctx.site_context:
+        ctx.site_context = stage.site_context
     if stage.pool is None:
         return ctx, stage, resolved_reference, stage.failure
     return ctx, stage, resolved_reference, None
@@ -414,7 +415,11 @@ def bo_exploration_rng(
     random/exploration draws against their respective pools.
     """
     mol_key = 0 if molecule is None else zlib.crc32(molecule.encode("utf-8"))
-    combined = int(config_seed) + 1_000_003 * int(n_slab_atoms) + 7_385_609 * mol_key
+    combined = (
+        int(config_seed)
+        + _XY_RECOVERY_SEED_MIXER * int(n_slab_atoms)
+        + _BO_RNG_MOL_SEED_MIXER * mol_key
+    )
     return np.random.RandomState(combined % (2**31))
 
 
@@ -648,7 +653,7 @@ def run_bo_acquisition_loop(
         room = bo_eval_budget - state.total_evaluated
         if room <= 0:
             break
-        if state.n_independent_trials < 3:
+        if state.n_independent_trials < DEFAULT_BO_SURROGATE_WARMUP_TRIALS:
             n_extra = min(bo_batch_size, len(unevaluated), room)
             next_positions = rng.choice(
                 unevaluated, size=n_extra, replace=False
@@ -923,6 +928,12 @@ def process_molecule_bayesian(
             if replaced:
                 _recompute_best_from_observations()
 
+        ref_fp: _ReferenceFingerprint | None = None
+        if not config.skip_topology_check and reference_smiles is not None:
+            require_rdkit_chem("check_decomposition")
+            ref_mol = _mol_from_smiles(reference_smiles)
+            ref_fp = _fingerprint_from_mol(ref_mol) if ref_mol is not None else None
+
         def _check_batch_topology(result: ScreeningResult) -> str | None:
             if config.skip_topology_check:
                 return None
@@ -934,6 +945,7 @@ def process_molecule_bayesian(
                     connectivity_multiplier=config.connectivity_multiplier,
                     adsorbate_prefix_atoms=result.slab_size,
                     material_type=slab.material_type,
+                    reference_fingerprint=ref_fp,
                 )
                 if not ok:
                     return f"decomposed: {reason}"
@@ -943,17 +955,15 @@ def process_molecule_bayesian(
                     if permanent_slab_len is None
                     else int(permanent_slab_len)
                 )
-                n_comp = count_adsorbate_connected_components(
+                ok_units, unit_reason = _adsorbate_unit_count_ok(
                     result.atoms,
-                    base_len,
-                    config.connectivity_multiplier,
+                    base_slab_len=base_len,
+                    expected_units=expected_adsorbate_units,
+                    config=config,
                     material_type=slab.material_type,
                 )
-                if n_comp != expected_adsorbate_units:
-                    return (
-                        f"rearranged: expected {expected_adsorbate_units} "
-                        f"adsorbate units, found {n_comp}"
-                    )
+                if not ok_units:
+                    return f"rearranged: {unit_reason}"
             return None
 
         def _run_batch(pool_positions: list[int]) -> None:
@@ -1098,6 +1108,8 @@ def process_molecule_bayesian(
             surface_prefix_atoms=surface_prefix_atoms,
             expected_adsorbate_units=expected_adsorbate_units,
             permanent_slab_len=permanent_slab_len,
+            already_desorption_checked=True,
+            already_topology_checked=True,
         )
         duplicate_result_ids = {id(result) for result in bo_duplicate_results}
         kept_result_ids = {id(result) for result in filtered}

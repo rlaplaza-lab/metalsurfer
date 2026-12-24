@@ -22,6 +22,7 @@ from ..placement.site_context import SiteContext
 from ..placement.spec_height_policy import (
     _dedupe_same_height_specs,
     _height_interval_family_key,
+    _round_grid_float,
     _same_height_key,
 )
 from .shared import (
@@ -53,10 +54,10 @@ def placement_spec_key(
         spec.orientation_type,
         spec.site_index,
         spec.site_type,
-        float(spec.z_fraction),
-        float(spec.tilt_deg),
-        float(spec.azimuth_deg),
-        float(spec.azimuth_in_plane_deg),
+        _round_grid_float(spec.z_fraction),
+        _round_grid_float(spec.tilt_deg),
+        _round_grid_float(spec.azimuth_deg),
+        _round_grid_float(spec.azimuth_in_plane_deg),
         bool(spec.face_flip),
         spec.en_atom_index,
     )
@@ -129,6 +130,53 @@ def _filter_pool_by_bans(
     ):
         return specs
     return [s for s in specs if bans.allows(s)]
+
+
+def _resolve_spec_grid_and_capacity(
+    *,
+    conformers: list[Atoms],
+    slab_for_sites: Atoms,
+    config: AdsorptionConfig,
+    smiles: str,
+    site_context: SiteContext | None,
+    slab_atoms: Atoms,
+    material_type: str,
+    capacity_fn: Callable[..., int] | None = None,
+) -> tuple[_SpecGridInfo | None, int, SiteContext | None]:
+    """Resolve ``_SpecGridInfo``, enumerable capacity, and effective ``SiteContext``."""
+    grid_info = (
+        _spec_grid_info(
+            conformers,
+            slab_for_sites,
+            config,
+            smiles,
+            site_context,
+            full_slab=slab_atoms,
+            material_type=material_type,
+        )
+        if conformers
+        else None
+    )
+    resolved_site_context = (
+        grid_info.site_context
+        if grid_info is not None and grid_info.site_context is not None
+        else site_context
+    )
+    fn = estimate_placement_spec_capacity if capacity_fn is None else capacity_fn
+    capacity = max(
+        0,
+        fn(
+            conformers,
+            slab_for_sites,
+            config,
+            smiles,
+            site_context=resolved_site_context,
+            full_slab=slab_atoms,
+            grid_info=grid_info,
+            material_type=material_type,
+        ),
+    )
+    return grid_info, capacity, resolved_site_context
 
 
 def _estimate_capacity_int(
@@ -398,16 +446,7 @@ def fill_materialized_placements(
     """
     n_target = require_num_placements(config, "before materializing placements")
 
-    grid_info = _spec_grid_info(
-        conformers,
-        slab_for_sites,
-        config,
-        smiles,
-        site_context,
-        full_slab=slab_atoms,
-        material_type=material_type,
-    )
-    capacity_int = _estimate_capacity_int(
+    grid_info, capacity_int, resolved_site_context = _resolve_spec_grid_and_capacity(
         conformers=conformers,
         slab_for_sites=slab_for_sites,
         config=config,
@@ -415,15 +454,16 @@ def fill_materialized_placements(
         site_context=site_context,
         slab_atoms=slab_atoms,
         material_type=material_type,
-        grid_info=grid_info,
     )
+    if grid_info is None:
+        return MaterializeFillResult([], [], [], [], n_attempts=0)
     effective_target = _clamp_target_to_capacity(
         n_target=n_target,
         conformers=conformers,
         slab_for_sites=slab_for_sites,
         config=config,
         smiles=smiles,
-        site_context=site_context,
+        site_context=resolved_site_context,
         slab_atoms=slab_atoms,
         material_type=material_type,
         capacity=capacity_int,
@@ -472,7 +512,7 @@ def fill_materialized_placements(
             smiles,
             n_request,
             filter_spec=_filter_failed if exclude_failed else config.placement_filter,
-            site_context=site_context,
+            site_context=resolved_site_context,
             seed=seed,
             full_slab=slab_atoms,
             conformer_energies=conformer_energies,
@@ -509,7 +549,7 @@ def fill_materialized_placements(
             calculator=calculator,
             config=config,
             smiles=smiles,
-            site_context=site_context,
+            site_context=resolved_site_context,
             slab_for_sites=slab_for_sites,
             material_type=material_type,
             combined=combined,
@@ -526,7 +566,7 @@ def fill_materialized_placements(
     remaining = effective_target - len(combined)
     if remaining > 0 and config.placement_retry_enabled and bans.failed_keys:
         retry_capacity = (
-            max(0, capacity_int - len(combined))
+            max(0, capacity_int - len(combined) - len(bans.failed_keys))
             if config.placement_fill_clamp_to_capacity
             else None
         )

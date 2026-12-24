@@ -5,6 +5,96 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Consolidated shared numeric defaults and tolerances across
+  ``_numeric_defaults`` and ``placement._constants`` (eliminating scattered
+  inline literals across geometry, pose, optimization, ML/BO, and workflow
+  modules), unified ``_PoseMetricScaler`` pipeline wrapping, CSV coercion
+  helpers, PBC pairwise distance calculation, and adsorbate unit-count checks.
+- Removed dead code and redundant fallbacks: unused ``step_prefix`` argument on
+  ``SaturationStepResult.to_rows``, stale multi-single truncation warning in
+  ``save_saturation_results``, dead ``_PoseBatchCache.dissociative_pairs``,
+  unused private re-exports in ``placement.pose``, pass-through wrappers in
+  ``workflow.composite``, and redundant post-relaxation re-serialization and
+  filter passes.
+- Improved efficiency across hot paths: precomputed read-only MIC correction
+  tables, KDTree nearest-neighbor lookup in ``_min_feature_distances`` and
+  ``build_site_neighbor_table`` (for large catalogs), vectorized COM MIC checks
+  in ``workflow.composite``, precomputed RDKit reference fingerprints across BO
+  batches, reach-filtered 3D-PBC contact-frame expansion, single-variant alloy
+  construction when ``calculator is None``, and skipping redundant
+  conformer/filter passes when already verified.
+
+### Fixed
+
+- **Core, config, schema & surface prep**:
+  - ``campaign_schema`` rejects YAML ``null`` at parse time for non-optional
+    ``prepare_substrate`` fields (``alloy_fraction``, ``adatom_coverage``,
+    ``relax_top_layer``, ``enforce_top_layer_fraction``) and accepts NumPy
+    integer scalars in ``parse_int_strict``.
+  - ``validate_safe_path_label`` rejects all ASCII control characters;
+    ``_write_run_metadata_file`` catches ``UnicodeDecodeError`` on corrupt
+    metadata files; ``PlacementRecord.to_flat_dict(include_provenance=False)``
+    rejects unmaterialized ``spec_placeholder`` records.
+  - ``prepare_atoms_for_calculator`` checks ``cell_has_volume`` and
+    perpendicular cell height; ``pack_site_config_bytes`` always hashes
+    ``top_layer_tolerance``; ``parallel_map`` validates ``n_jobs`` before the
+    small-list shortcut; ``ensure_slab_z_alignment`` computes top vacuum
+    correctly on left-handed cells.
+  - ``_surfaces.py`` restores constraints and original PBC before attaching
+    ``TorchSimCalculator.from_precomputed`` (preserving the precomputed slab
+    energy cache), rejects non-finite variant energies, and emits
+    force-convergence warnings for both ``"ionic_only"`` and ``"full"`` modes.
+  - ``symmetry.py`` compares normalized eigenvalue spread against ``deg_tol``
+    and uses non-identity operations in ``_verify_site_orbits``.
+- **Placement site detection, policy & pose pipeline**:
+  - ``batch_clearances`` and rolling-probe candidate scoring add exact
+    ``query_ball_point`` fallback certificates on rare fixed-*k* truncations;
+    ``mic_nn_distances`` handles explicit-margin self-image exhaustion;
+    ``site_voronoi`` includes ``void_max_distance`` in periodic search margins;
+    ``site_topology`` normalizes 6-ring RMS deviation by ring length and no
+    longer clamps void clearance upward to ``probe_radius``; ``site_classify``
+    adds a deadband for horizontal step-edge normals; ``site_ligands`` leaves
+    uncomputed clearance as ``None`` instead of fabricating an atomic radius.
+  - ``_SpecGridInfo`` preserves auto-relaxed porous ``SiteContext`` through
+    ``fill_materialized_placements`` and ``_prepare_bo_pool_stage`` so
+    materialization never indexes into an unrelaxed catalog.
+  - ``_stratified_sample`` preserves ordering and dissociative subsampling when
+    ``len(specs) <= n_desired``; ``_stream_flats`` uses a bounded draw budget
+    to avoid excessive memory/runtime on large grids; ``_surface_aligned_rotation``
+    falls back cleanly when the chosen binder sits at the COM;
+    ``build_site_neighbor_table`` handles ``cross_type`` with positive limits
+    and ``SiteNeighborTable.count`` excludes self-occupancy.
+  - ``pose/height.py`` fixes curved-wall polyatomic false ceilings,
+    ``not any_active`` wall-jumping, ``require_multiple_contact`` capping, and
+    pre-adsorbate VDW enforcement; ``pose/recovery.py`` preserves exact-floor
+    nudges, avoids pushing porous wall poses into overhead walls, and stops
+    wrapping 3D-PBC porous coordinates on lateral shifts; ``pose/build.py``
+    keys ``height_intervals`` by ``id(slab)`` on covered slabs.
+- **Optimization, ML/BO & workflows**:
+  - ``batch_static`` resolves ``config.device`` when ``ts_model.device`` is
+    ``None``; ``relax_structures_batched`` validates ``optimizer_name``,
+    ``frozen_indices_per_system``, and retry memory scalers cleanly.
+  - ``transfer.py`` short-circuits zero-weight priors before CV/trust-gating
+    (preventing ``transfer_used_this_round=True`` with zero weight share) and
+    eliminates fragile ``partial.keywords`` / ``DataFrame.attrs`` side-channels;
+    ``acquisition.py`` avoids seeding farthest-point sampling on non-finite rows.
+  - ``workflow/reference.py`` filters non-finite coordinates, guards empty
+    post-dedup packs, reports true single-atom calculator errors, and raises
+    ``OptimizationError`` on batch-length mismatch; ``workflow/saturation.py``
+    validates incompatible multi-molecule joint BO configs before loading
+    models, guards empty conformer packs, and honors ``fail_on_conformer_failure``.
+  - ``workflow/composite.py`` preserves ``count_phase`` on incomplete packs and
+    uses PBC-unwrapped centroids; ``workflow/joint_tuplet.py`` tops up
+    surviving species pools after budget redistribution and reports accurate
+    ``OptimizationFailure`` / ``BOPlacementFailure`` / ``FilterFailure``
+    summaries; ``workflow/placement_fill.py`` accounts for failed keys in retry
+    capacity; ``workflow/core.py`` reports ``n_specs_attempted`` on
+    ``OptimizationFailure``.
+
 ## [0.12.0] - 2026-12-22
 
 ### Added

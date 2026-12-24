@@ -4,6 +4,7 @@ import contextvars
 import io
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -191,8 +192,7 @@ class _LogStreamToLogger(io.TextIOBase):
     def _clear_pending(self) -> None:
         self._pending_parts.clear()
 
-    def _maybe_emit_cr_snapshot(self, snapshot: str) -> None:
-        msg = snapshot.strip()
+    def _maybe_emit_cr_snapshot(self, msg: str) -> None:
         if not msg:
             return
         if msg == self._last_emit_msg:
@@ -211,16 +211,19 @@ class _LogStreamToLogger(io.TextIOBase):
             self._emit_log(msg)
         self._last_cr_text = ""
 
-    def flush(self) -> None:
-        # Emit any trailing content at context exit.
-        if self._pending_text().strip():
-            self._emit_final_line()
-            return
+    def _flush_cr_text(self) -> None:
         cr_msg = self._last_cr_text.strip()
         if cr_msg:
             self._last_cr_text = ""
             if cr_msg != self._last_emit_msg:
                 self._emit_log(cr_msg)
+
+    def flush(self) -> None:
+        # Emit any trailing content at context exit.
+        if self._pending_text().strip():
+            self._emit_final_line()
+            return
+        self._flush_cr_text()
 
     def write(self, s: str) -> int:
         """Write a string to the logger, handling newlines and carriage returns.
@@ -245,38 +248,28 @@ class _LogStreamToLogger(io.TextIOBase):
                 fallback.write(s)
             return len(s)
 
-        i = 0
-        n = len(s)
-        while i < n:
-            ch = s[i]
-            if ch == "\n":
-                if self._pending_parts:
+        for chunk in _LINE_SPLIT_RE.split(s):
+            if not chunk:
+                continue
+            if chunk == "\n":
+                if self._pending_text().strip():
                     self._emit_final_line()
                 else:
-                    cr_msg = self._last_cr_text.strip()
-                    if cr_msg:
-                        self._last_cr_text = ""
-                        if cr_msg != self._last_emit_msg:
-                            self._emit_log(cr_msg)
-                i += 1
-                continue
-
-            if ch == "\r":
-                snapshot = self._pending_text()
+                    self._clear_pending()
+                    self._flush_cr_text()
+            elif chunk == "\r":
+                msg = self._pending_text().strip()
                 self._clear_pending()
-                if snapshot.strip():
-                    self._last_cr_text = snapshot.strip()
-                    self._maybe_emit_cr_snapshot(snapshot)
-                i += 1
-                continue
+                if msg:
+                    self._last_cr_text = msg
+                    self._maybe_emit_cr_snapshot(msg)
+            else:
+                self._pending_parts.append(chunk)
 
-            j = i + 1
-            while j < n and s[j] not in "\n\r":
-                j += 1
-            self._pending_parts.append(s[i:j])
-            i = j
+        return len(s)
 
-        return n
+
+_LINE_SPLIT_RE = re.compile(r"([\r\n])")
 
 
 def _unwrap_capture_stream(stream: Any, fallback: Any) -> Any:

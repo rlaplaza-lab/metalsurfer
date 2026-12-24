@@ -10,7 +10,9 @@ from typing import Literal
 import numpy as np
 from ase import Atoms
 
+from .._geom_pbc import reciprocal_plane_spacings
 from .._numeric_defaults import CELL_C_PERP_TOL_ANG, MIN_CALCULATOR_CELL_C_ANG
+from .._utils import cell_has_volume
 from ..exceptions import GeometryValidationError
 from .site_types import Site
 
@@ -123,13 +125,9 @@ def prepare_atoms_for_calculator(
     work.set_pbc(calculator_pbc_for_atoms(work))
     if bool(np.all(work.get_pbc())):
         cell = np.asarray(work.get_cell(), dtype=float)
-        ab_cross = np.cross(cell[0], cell[1])
-        ab_area = float(np.linalg.norm(ab_cross))
-        c_perp = (
-            abs(float(np.dot(cell[2], ab_cross))) / ab_area
-            if ab_area > 1e-12
-            else float(np.linalg.norm(cell[2]))
-        )
+        if not cell_has_volume(cell):
+            raise error_cls(f"{context}: periodic cell is degenerate (zero volume).")
+        c_perp = float(reciprocal_plane_spacings(cell)[2])
         if c_perp + CELL_C_PERP_TOL_ANG < MIN_CALCULATOR_CELL_C_ANG:
             raise error_cls(
                 f"{context}: periodic perpendicular c-spacing too small "

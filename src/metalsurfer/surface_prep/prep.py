@@ -174,25 +174,6 @@ def relax_substrate(
     )
     if mode == "none":
         return container
-    if (
-        mode in ("cell_only", "full")
-        and calculator is not None
-        and getattr(calculator, "_compute_stress", True) is False
-    ):
-        from .. import optimization
-
-        if (
-            isinstance(calculator, optimization.TorchSimCalculator)
-            and calculator._model_name is not None
-            and calculator._task_name is not None
-        ):
-            calculator, _ = optimization.setup_single_model(
-                calculator._model_name,
-                calculator._device or config.device,
-                task_name=calculator._task_name,
-                dispersion=calculator._dispersion,
-                compute_stress=True,
-            )
     container.atoms = _relax_slab_structure(
         container.atoms,
         calculator,
@@ -512,11 +493,8 @@ def prepare_substrate(
             config=config,
             **slab_relax.as_kwargs(),
         )
-        # Clear any FairChem auto-attached partial FixAtoms so default
-        # finalize_substrate applies the configured freeze policy instead of
-        # treating them as caller-supplied constraints.
-        slab_container.atoms.set_constraint()
 
+    geometry_modified = False
     if from_loaded and slab_relax_mode != "none":
         slab_container = relax_substrate(
             slab_container,
@@ -525,6 +503,7 @@ def prepare_substrate(
             context="prepare_substrate",
             **slab_relax.as_kwargs(),
         )
+        geometry_modified = True
 
     ref_stem: str | None = None if from_loaded else "clean_slab"
     if has_alloy:
@@ -552,6 +531,7 @@ def prepare_substrate(
             top_layer_tolerance=top_layer_tolerance,
             **slab_relax.as_kwargs(),
         )
+        geometry_modified = True
         ref_stem = f"clean_{host}_{alloy_guest}_{int(round(alloy_fraction * 100))}_slab"
 
     if has_adatoms:
@@ -566,9 +546,10 @@ def prepare_substrate(
             top_layer_tolerance=top_layer_tolerance,
             **adatom_relax.as_kwargs(),
         )
+        geometry_modified = True
         ref_stem = f"clean_slab_{adatom_symbol}{int(round(adatom_coverage * 100))}"
 
-    if material_type == "slab" and should_align:
+    if material_type == "slab" and should_align and geometry_modified:
         slab_container.atoms = ensure_slab_z_alignment(slab_container.atoms)
     elif material_type == "nanoparticle" and align is not False:
         slab_container.atoms = _anchor_atoms_bottom(slab_container.atoms)

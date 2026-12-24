@@ -78,14 +78,14 @@ def generate_voronoi_void_sites(
     max_r = float(np.max(radii))
     spacings = _reciprocal_plane_spacings(cell_arr)
     # Per-axis margins avoid quadratic/cubic replica blow-up on anisotropic MOFs.
-    per_axis_margin = np.maximum(0.5 * spacings, min_clear + max_r) + float(
-        dedup_tolerance
-    )
-    extension_margin = float(np.max(per_axis_margin))
+    min_req = min_clear + max_r
+    if void_max_distance is not None:
+        min_req = max(min_req, float(void_max_distance))
+    per_axis_margin = np.maximum(0.5 * spacings, min_req)
+    # Guaranteed isotropic coverage across all 3 axes (smallest per-axis margin).
+    extension_margin = float(np.min(per_axis_margin)) + _VORONOI_DEDUP_TOLERANCE
     image_offsets = _periodic_image_offsets(cell_arr, pbc_arr, per_axis_margin)
-    extended = _build_periodic_images(
-        pos, cell_arr, pbc_arr, margin=extension_margin, offsets=image_offsets
-    )
+    extended = _build_periodic_images(pos, cell_arr, pbc_arr, offsets=image_offsets)
     if len(extended) < 4:
         return empty
 
@@ -131,21 +131,13 @@ def generate_voronoi_void_sites(
     clears = clears[acc]
     nn_cand = nn_cand[acc]
 
-    tol = float(dedup_tolerance)
-    dedup_offsets = _periodic_image_offsets(cell_arr, pbc_arr, tol)
-    keep = _deduplicate_points(
-        wrapped, tol, cell=cell_arr, pbc=pbc_arr, image_offsets=dedup_offsets
-    )
-    verts = wrapped[keep]
-    clears = clears[keep]
-    nn_dists = nn_cand[keep]
-    if len(verts) == 0:
-        return (*empty[:3], tree, extension_margin)
-
     # Subdivide long raw Voronoi ridges touching accepted primary-cell vertices.
     # Operating directly on raw Voronoi vertex coordinates handles boundary-crossing
     # ridges, 1-vertex-per-cell channels (k0 == k1), and ridges > L/2 without MIC
     # folding.
+    all_v = wrapped
+    all_c = clears
+    all_nn = nn_cand
     target_spacing = 2.0 * min_clear
     if target_spacing > _DISTANCE_ZERO_EPS:
         in_primary_acc = set(
@@ -198,14 +190,13 @@ def generate_voronoi_void_sites(
             if void_max_distance is not None:
                 mid_ok &= mid_nn <= float(void_max_distance) + 1e-9
             if np.any(mid_ok):
-                all_v = np.vstack([verts, mid_arr[mid_ok]])
-                all_c = np.concatenate([clears, mid_clears[mid_ok]])
-                all_nn = np.concatenate([nn_dists, mid_nn[mid_ok]])
-                keep_all = _deduplicate_points(
-                    all_v, tol, cell=cell_arr, pbc=pbc_arr, image_offsets=dedup_offsets
-                )
-                verts = all_v[keep_all]
-                clears = all_c[keep_all]
-                nn_dists = all_nn[keep_all]
+                all_v = np.vstack([all_v, mid_arr[mid_ok]])
+                all_c = np.concatenate([all_c, mid_clears[mid_ok]])
+                all_nn = np.concatenate([all_nn, mid_nn[mid_ok]])
 
-    return verts, nn_dists, clears, tree, extension_margin
+    tol = float(dedup_tolerance)
+    dedup_offsets = _periodic_image_offsets(cell_arr, pbc_arr, tol)
+    keep = _deduplicate_points(
+        all_v, tol, cell=cell_arr, pbc=pbc_arr, image_offsets=dedup_offsets
+    )
+    return all_v[keep], all_nn[keep], all_c[keep], tree, extension_margin

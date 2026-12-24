@@ -33,10 +33,14 @@ from ..models import (
 )
 from ..placement._material import material_aware_pbc
 from ..placement.generators import log_site_sample
+from ..placement.geometry import SiteNeighborTable, build_site_neighbor_table
 from ..placement.site_context import SiteContext, site_context_for_sampling
 from ..reporting import (
+    BOPlacementFailure,
     BOValidationFailure,
     FailureSummary,
+    FilterFailure,
+    OptimizationFailure,
     PlacementFailure,
     ValidationFailure,
 )
@@ -51,7 +55,6 @@ from .bayesian import (
     run_bo_acquisition_loop,
 )
 from .composite import (
-    _build_site_neighbor_table,
     _ContactMotif,
     _FragCache,
     _fragment_of,
@@ -61,7 +64,6 @@ from .composite import (
     _neighbor_table_for_poses,
     _pose_site,
     _site_positions,
-    _SiteNeighborTable,
     _SpeciesPairKey,
     assemble_joint_config_groups,
     assemble_quota_joint_configs,
@@ -361,7 +363,11 @@ def _composite_failure_stage(reason: str) -> str:
     """Map a stage-prefixed composite failure string to a BO penalty stage."""
     if reason == "optimizer_none":
         return "optimization"
-    return "energy_cap" if reason.startswith("energy_cap:") else "validation"
+    if reason.startswith("energy_cap:"):
+        return "energy_cap"
+    if reason.startswith("topology:"):
+        return "filter"
+    return "validation"
 
 
 def _summarize_composite_failures(failures: Sequence[str], *, label: str) -> None:
@@ -420,12 +426,21 @@ def _relax_groups(
     failure_summary: FailureSummary | None = None
     if not batch.valid:
         n_opt_failed = sum(1 for f in batch.failures if f == "optimizer_none")
-        failure_summary = ValidationFailure(
-            n_initial_placements=len(groups),
-            n_optimized=len(groups) - n_opt_failed,
-            n_optimization_failed=n_opt_failed,
-            validation_failures=dict(Counter(batch.failures)),
-        )
+        if n_opt_failed == len(groups):
+            failure_summary = OptimizationFailure(
+                n_placements_attempted=len(groups),
+                n_initial_placements=len(groups),
+                n_optimized=0,
+                n_optimization_failed=n_opt_failed,
+                validation_failures=dict(Counter(batch.failures)),
+            )
+        else:
+            failure_summary = ValidationFailure(
+                n_initial_placements=len(groups),
+                n_optimized=len(groups) - n_opt_failed,
+                n_optimization_failed=n_opt_failed,
+                validation_failures=dict(Counter(batch.failures)),
+            )
     return JointTupletScreenOutcome(
         valid_configs=batch.valid,
         flat_results=_flatten_configs(batch.valid),
@@ -614,6 +629,7 @@ def screen_joint_tuplet_multi(
         if not _is_viable(compositions[i])
     )
     if unspent > 0:
+        old_slots = dict(slots_by_mol)
         viable_order = [i for i in funding_order if _is_viable(compositions[i])]
         for i in range(len(compositions)):
             if not _is_viable(compositions[i]):
@@ -628,6 +644,34 @@ def screen_joint_tuplet_multi(
         slots_by_mol = _slots_by_molecule(
             compositions, per_comp_budgets, active_molecules
         )
+        for mol in active_molecules:
+            new_slots = slots_by_mol[mol]
+            if new_slots <= old_slots.get(mol, 0) or not pools.get(mol):
+                continue
+            target_pool_size = max(1, int(math.ceil(new_slots * oversample)))
+            if len(pools[mol]) >= target_pool_size:
+                continue
+            E_mol = ref_step.get_molecule_energy(mol)
+            if E_mol is None:
+                continue
+            confs, conf_energies = conformer_cache[mol]
+            topped = _materialize_pose_pool(
+                smiles=active_smiles[mol],
+                molecule_name=mol,
+                slab=current_slab,
+                base_slab=base_slab,
+                calculator=calculator,
+                conformers=confs,
+                conformer_energies=conf_energies,
+                config=config,
+                site_context=site_context,
+                E_slab=E_slab,
+                E_mol=E_mol,
+                pool_size=target_pool_size,
+                site_base=site_ref,
+            )
+            if len(topped) > len(pools[mol]):
+                pools[mol] = topped
 
     all_pooled = [pose for pool in pools.values() for pose in pool]
     site_ids = [int(pose.placement_descriptor.site_index) for pose in all_pooled]
@@ -667,6 +711,9 @@ def screen_joint_tuplet_multi(
         working_pools: dict[str, list[ScreeningResult]] = {
             mol: list(pool) for mol, pool in pools.items()
         }
+        shared_frag_cache: _FragCache = {}
+        shared_frame_cache: _FrameCache = {}
+        shared_seen_motifs: _MotifHistory = {}
         for comp_i in funding_order:
             quotas = compositions[comp_i]
             n_share = per_comp_budgets[comp_i]
@@ -685,6 +732,9 @@ def screen_joint_tuplet_multi(
                 site_types=types,
                 neighbor_table=neighbor_table,
                 site_context=site_context,
+                frag_cache=shared_frag_cache,
+                frame_cache=shared_frame_cache,
+                seen_motifs=shared_seen_motifs,
             )
             if comp_groups:
                 used_by_mol: dict[str, set[int]] = {mol: set() for mol in active_quotas}
@@ -750,12 +800,12 @@ def _resolve_catalog_neighbor_table(
 ) -> tuple[
     dict[int, np.ndarray] | None,
     dict[int, str] | None,
-    _SiteNeighborTable | None,
+    SiteNeighborTable | None,
 ]:
     """Resolve full catalog geometry and precompute its neighbor table once."""
     catalog, catalog_types = _catalog_site_geometry(site_context, site_ids)
     catalog_table = (
-        _build_site_neighbor_table(
+        build_site_neighbor_table(
             catalog,
             np.asarray(slab.atoms.get_cell(), dtype=float),
             material_aware_pbc(slab.material_type),
@@ -789,7 +839,7 @@ def _assemble_bo_joint_groups_from_specs(
     capacity: int | None = None,
     catalog: dict[int, np.ndarray] | None = None,
     catalog_types: dict[int, str] | None = None,
-    catalog_table: _SiteNeighborTable | None = None,
+    catalog_table: SiteNeighborTable | None = None,
     stubs: dict[int, ScreeningResult | None] | None = None,
     packing_state: _JointBOPackingState | None = None,
 ) -> tuple[list[list[ScreeningResult]], list[set[int]]]:
@@ -837,7 +887,7 @@ def _assemble_bo_joint_groups_from_specs(
                 material_type=slab.material_type,
                 slab_for_sites=slab_for_sites,
                 materialization_cache=materialization_cache,
-                capacity=capacity,
+                capacity=capacity if capacity is not None else len(all_specs),
             )
             if not fill.combined:
                 return None
@@ -1050,9 +1100,7 @@ def process_joint_tuplet_bayesian(
             if ctx.effective_base_slab_for_frozen is not None
             else slab.atoms
         )
-        site_ref = (
-            base_slab_for_sites if base_slab_for_sites is not None else freeze_ref
-        )
+        site_ref = ctx.slab_for_sites
         activity = require_saturation_activity(molecule_name, activity_by_molecule)
 
         # Hoist catalog neighbor table and materialized stubs across BO batches.
@@ -1170,16 +1218,27 @@ def process_joint_tuplet_bayesian(
         _summarize_composite_failures(
             all_batch_failures, label=f"{molecule_name} joint BO evaluation"
         )
-        failure_summary: FailureSummary | None = (
-            BOValidationFailure(
-                n_candidate_specs=len(pool.all_specs),
-                n_valid_pool=len(pool.valid_spec_indices),
-                n_evaluated=acq_state.total_evaluated,
-                n_valid_results=0,
-            )
-            if not valid_configs
-            else None
-        )
+        failure_summary: FailureSummary | None = None
+        if not valid_configs:
+            if acq_state.total_evaluated == 0:
+                failure_summary = BOPlacementFailure(
+                    n_candidate_specs=len(pool.all_specs),
+                    n_valid_pool=len(pool.valid_spec_indices),
+                )
+            elif all_batch_failures and all(
+                reason.startswith("topology:") for reason in all_batch_failures
+            ):
+                failure_summary = FilterFailure(
+                    n_before_filter=len(all_batch_failures),
+                    n_after_filter=0,
+                )
+            else:
+                failure_summary = BOValidationFailure(
+                    n_candidate_specs=len(pool.all_specs),
+                    n_valid_pool=len(pool.valid_spec_indices),
+                    n_evaluated=acq_state.total_evaluated,
+                    n_valid_results=0,
+                )
         bo_memory, transfer_info = _pack_bo_outputs(
             acq_state,
             transfer_state,

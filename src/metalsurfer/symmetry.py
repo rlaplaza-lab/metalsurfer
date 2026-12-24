@@ -27,7 +27,13 @@ from ._geom_pbc import (
     slab_normal,
     wrap_fractional,
 )
-from ._numeric_defaults import DEFAULT_SYMMETRY_TOLERANCE
+from ._numeric_defaults import (
+    BOUNDING_BOX_CELL_PAD_ANGSTROM,
+    CELL_C_PERP_TOL_ANG,
+    DEFAULT_SYMMETRY_TOLERANCE,
+    FRAME_REF_ALIGNMENT_DOT_THRESHOLD,
+    XYZ_HASH_DECIMALS,
+)
 from ._utils import cell_has_volume, union_find_cluster
 
 if TYPE_CHECKING:
@@ -41,6 +47,17 @@ _spglib_error_module.OLD_ERROR_HANDLING = False
 _SYMMETRY_PAIR_CHUNK_BYTES = 16 * 1024 * 1024
 # Prefer KDTree orbit matching once catalogs exceed this size.
 _SYMMETRY_KDTREE_MIN_SITES = 32
+_SYMPREC_FLOOR: float = 1e-5
+_OH_MAX_POINT_GROUP_ORDER: int = 48
+_CLUSTER_BOX_SYMPREC_MARGIN_SCALE: float = 8.0
+_INERTIA_DEG_TOL_RADIUS_SCALE: float = 4.0
+_CLUSTER_SHELL_PAIR_CAP: int = 24
+_CLUSTER_DIR_POOL_CAP: int = 32
+_CLUSTER_DIR_COLLINEAR_EPS: float = 1e-3
+_CLUSTER_DIR_ORTH_TOL: float = 1e-2
+_SYMMETRY_KDTREE_MAX_IMAGE_SHELLS: int = 4
+_SYMMETRY_OFFSET_DEDUP_DECIMALS: int = 9
+_INTRINSIC_TRANS_ATOL: float = 1e-6
 
 
 class _SymopKdtreeContext(NamedTuple):
@@ -100,7 +117,7 @@ class SymmetryAnalyzer:
             )
         self.atoms = atoms
         self.symmetry_tolerance = tol
-        self.symprec = max(self.symmetry_tolerance, 1e-5)
+        self.symprec = max(self.symmetry_tolerance, _SYMPREC_FLOOR)
         self._angle_tolerance = angle_tolerance
         self.pbc = atoms.get_pbc()
         self.cell = np.asarray(atoms.get_cell(), dtype=float)
@@ -139,7 +156,10 @@ class SymmetryAnalyzer:
         # Cluster: isotropic cubic box so cubic/icosahedral rotations are preserved.
         com = self.positions.mean(axis=0)
         rel = self.positions - com
-        margin = max(8.0 * self.symprec, 5.0)
+        margin = max(
+            _CLUSTER_BOX_SYMPREC_MARGIN_SCALE * self.symprec,
+            BOUNDING_BOX_CELL_PAD_ANGSTROM,
+        )
         radii = np.linalg.norm(rel, axis=1)
         half_scalar = float(np.max(radii)) + margin
         half = np.full(3, half_scalar, dtype=float)
@@ -166,7 +186,7 @@ class SymmetryAnalyzer:
             return
         self._dataset = ds_base
         best_ops = len(ds_base.rotations)
-        if best_ops >= 48:
+        if best_ops >= _OH_MAX_POINT_GROUP_ORDER:
             return
 
         candidates: list[np.ndarray] = []
@@ -175,8 +195,10 @@ class SymmetryAnalyzer:
         evals, evecs = np.linalg.eigh(inertia)
         r_max = float(np.max(radii))
         evals_norm = evals / max(len(rel), 1)
-        deg_tol = max(self.symprec, 4.0 * r_max * self.symprec)
-        if float(evals_norm[-1] - evals_norm[0]) > self.symprec:
+        deg_tol = max(
+            self.symprec, _INERTIA_DEG_TOL_RADIUS_SCALE * r_max * self.symprec
+        )
+        if float(evals_norm[-1] - evals_norm[0]) > deg_tol:
             q_in = evecs.copy()
             if float(np.linalg.det(q_in)) < 0.0:
                 q_in[:, 2] *= -1.0
@@ -195,7 +217,7 @@ class SymmetryAnalyzer:
                 p0 = shell_pts[0]
                 others = shell_pts[1:]
                 order = np.argsort(np.linalg.norm(others - p0, axis=1), kind="stable")
-                for other in others[order[:24]]:
+                for other in others[order[:_CLUSTER_SHELL_PAIR_CAP]]:
                     pool.append(p0 + other)
                     pool.append(p0 - other)
             pool.extend(shell_pts)
@@ -204,10 +226,13 @@ class SymmetryAnalyzer:
                 if nrm <= self.symprec:
                     continue
                 u = v / nrm
-                if any(abs(float(np.dot(u, d))) > 1.0 - 1e-3 for d in dirs_out):
+                if any(
+                    abs(float(np.dot(u, d))) > 1.0 - _CLUSTER_DIR_COLLINEAR_EPS
+                    for d in dirs_out
+                ):
                     continue
                 dirs_out.append(u)
-                if len(dirs_out) >= 32:
+                if len(dirs_out) >= _CLUSTER_DIR_POOL_CAP:
                     break
 
         if has_degeneracy and r_max > self.symprec:
@@ -227,7 +252,8 @@ class SymmetryAnalyzer:
                 if u_norm > self.symprec:
                     u_axis = u_axis / u_norm
                     if not any(
-                        abs(float(np.dot(u_axis, d))) > 1.0 - 1e-3 for d in dirs
+                        abs(float(np.dot(u_axis, d))) > 1.0 - _CLUSTER_DIR_COLLINEAR_EPS
+                        for d in dirs
                     ):
                         dirs.append(u_axis)
                     perp = rel - np.outer(rel @ u_axis, u_axis)
@@ -244,7 +270,7 @@ class SymmetryAnalyzer:
                     found_orth = False
                     for j in range(i + 1, len(dirs)):
                         u2 = dirs[j]
-                        if abs(float(np.dot(u1, u2))) < 1e-2:
+                        if abs(float(np.dot(u1, u2))) < _CLUSTER_DIR_ORTH_TOL:
                             orth_pairs.append((u1, u2))
                             found_orth = True
                     if not found_orth:
@@ -254,14 +280,15 @@ class SymmetryAnalyzer:
                 for u1, raw_u2 in orth_pairs + fallback_pairs:
                     v2 = raw_u2 - float(np.dot(raw_u2, u1)) * u1
                     n2 = float(np.linalg.norm(v2))
-                    if n2 > 1e-3:
+                    if n2 > _CLUSTER_DIR_COLLINEAR_EPS:
                         u2 = v2 / n2
                         u3 = np.cross(u1, u2)
                         candidates.append(np.column_stack([u1, u2, u3]))
 
+        box_len = 2.0 * half_scalar
         for q_mat in candidates:
-            lat_q = (2.0 * half_scalar) * q_mat.T
-            inv_q = np.linalg.inv(lat_q)
+            lat_q = box_len * q_mat.T
+            inv_q = q_mat / box_len
             frac_q = (rel @ inv_q) + 0.5
             try:
                 ds_q = spglib.get_symmetry_dataset(
@@ -276,7 +303,7 @@ class SymmetryAnalyzer:
                 self._inv_lattice = inv_q
                 self._fractional = frac_q
                 self._dataset = ds_q
-                if best_ops >= 48:
+                if best_ops >= _OH_MAX_POINT_GROUP_ORDER:
                     break
 
     def _spglib_kwargs(self) -> dict[str, Any]:
@@ -419,10 +446,10 @@ class SymmetryAnalyzer:
         """Check normal alignment (dot > 0.95, ~18°) when both sites carry normals."""
         rn_norm = np.linalg.norm(rot_normals, axis=-1)
         tn_norm = np.linalg.norm(target_normals, axis=-1)
-        both_valid = (rn_norm > 1e-9) & (tn_norm > 1e-9)
+        both_valid = (rn_norm > CELL_C_PERP_TOL_ANG) & (tn_norm > CELL_C_PERP_TOL_ANG)
         dots = np.einsum("...i,...i->...", rot_normals, target_normals)
         denom = np.where(both_valid, rn_norm * tn_norm, 1.0)
-        return (~both_valid) | ((dots / denom) > 0.95)
+        return (~both_valid) | ((dots / denom) > FRAME_REF_ALIGNMENT_DOT_THRESHOLD)
 
     def _orbit_connectivity(
         self,
@@ -526,10 +553,10 @@ class SymmetryAnalyzer:
     @staticmethod
     def _is_identity_op(R: np.ndarray, t: np.ndarray) -> bool:
         """Return True when ``(R, t)`` is the identity modulo integer lattice shifts."""
-        if not np.allclose(R, np.eye(3, dtype=float), atol=1e-9):
+        if not np.allclose(R, np.eye(3, dtype=float), atol=CELL_C_PERP_TOL_ANG):
             return False
         t_arr = np.asarray(t, dtype=float).reshape(3)
-        return bool(np.allclose(t_arr - np.rint(t_arr), 0.0, atol=1e-9))
+        return bool(np.allclose(t_arr - np.rint(t_arr), 0.0, atol=CELL_C_PERP_TOL_ANG))
 
     @staticmethod
     def _site_orbit_block_key(site: Site) -> tuple[str, int, tuple[str, ...]]:
@@ -624,7 +651,7 @@ class SymmetryAnalyzer:
             components = union_find_cluster(n, merge_pairs)
             orbits = [sorted(comp) for comp in sorted(components, key=min)]
             self._verify_site_orbits(
-                frac_pts, frac_ops, planar, orbits, normals=site_normals
+                frac_pts, non_id_ops, planar, orbits, normals=site_normals
             )
             return self._build_orbit_output(sorted_sites, orbits)
 
@@ -656,16 +683,15 @@ class SymmetryAnalyzer:
         tol_3d = max(0.0, float(self.symmetry_tolerance)) * (
             float(np.sqrt(2.0)) if planar else 1.0
         )
-        spacings = (
-            reciprocal_plane_spacings(b_red)
-            if b_red.shape == (3, 3)
-            else np.full(b_red.shape[0], np.inf)
-        )
+        spacings = reciprocal_plane_spacings(b_red)
         if np.all(tol_3d <= spacings):
             offsets = corr_cart
         else:
             n_imgs = [
-                min(4, max(1, int(np.ceil(tol_3d / float(sp)))))
+                min(
+                    _SYMMETRY_KDTREE_MAX_IMAGE_SHELLS,
+                    max(1, int(np.ceil(tol_3d / float(sp)))),
+                )
                 if np.isfinite(sp) and sp > 0.0
                 else 1
                 for sp in spacings
@@ -677,7 +703,9 @@ class SymmetryAnalyzer:
         if n_hat is not None:
             offsets = project_out_normal(offsets, n_hat)
             _, uniq_idx = np.unique(
-                np.round(offsets, decimals=9) + 0.0, axis=0, return_index=True
+                np.round(offsets, decimals=_SYMMETRY_OFFSET_DEDUP_DECIMALS) + 0.0,
+                axis=0,
+                return_index=True,
             )
             offsets = offsets[np.sort(uniq_idx)]
         return _SymopKdtreeContext(
@@ -771,8 +799,8 @@ class SymmetryAnalyzer:
             sep = cart_query_full[idx_i] - cart_ref_full[idx_j]
         keep = np.asarray(self._within_match_tolerance(sep, planar), dtype=bool)
         if normals is not None:
-            rot_n = self._apply_cart_rot_to_normals(normals, R)
-            keep &= self._normals_compatible(rot_n[idx_i], normals[idx_j])
+            rot_n = self._apply_cart_rot_to_normals(normals[idx_i], R)
+            keep &= self._normals_compatible(rot_n, normals[idx_j])
         kept = np.nonzero(keep)[0]
         return [(cand_i[k], cand_j[k]) for k in kept.tolist()]
 
@@ -861,17 +889,19 @@ class SymmetryAnalyzer:
         for _ in range(6):
             op_sum += power
             power = power @ r_mat
-            if np.allclose(power, eye, atol=1e-6):
+            if np.allclose(power, eye, atol=_INTRINSIC_TRANS_ATOL):
                 break
         else:
             return np.zeros(3, dtype=float)
         t_intr = (op_sum @ np.asarray(translation, dtype=float)) % 1.0
-        t_intr = np.where(np.isclose(t_intr, 1.0, atol=1e-6), 0.0, t_intr)
-        return np.round(t_intr, decimals=6) + 0.0
+        t_intr = np.where(
+            np.isclose(t_intr, 1.0, atol=_INTRINSIC_TRANS_ATOL), 0.0, t_intr
+        )
+        return np.round(t_intr, decimals=XYZ_HASH_DECIMALS) + 0.0
 
     def _operations_fingerprint(self, analyzer: SymmetryAnalyzer) -> str:
         keyed = sorted(
-            (np.round(rotation, decimals=6) + 0.0).tobytes()
+            (np.round(rotation, decimals=XYZ_HASH_DECIMALS) + 0.0).tobytes()
             + self._intrinsic_translation(rotation, translation).tobytes()
             for rotation, translation in analyzer._frac_ops_from_dataset()
         )

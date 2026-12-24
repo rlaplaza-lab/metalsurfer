@@ -11,13 +11,10 @@ from ...models import PlacementPose, PlacementSpec
 from .. import geometry as geom
 from .._constants import _VECTOR_NORM_EPS
 from .._material import material_aware_pbc, material_type_for_placement
-from ..orientation import (
-    _exclusive_marked_binders,
-    _marked_binder_indices,
-    orient_from_spec,
-)
+from ..orientation import _marked_binders, orient_from_spec
 from ..site_context import SiteContext, site_context_for_sampling
 from ..site_coords import _slab_outward_normal
+from .checks import _saturation_exclude_count
 from .context import (
     _HeightInterval,
     _PlacementContext,
@@ -29,7 +26,6 @@ from .context import (
 from .height import (
     _com_height_from_z_fraction,
     _feasible_height_interval,
-    _height_above_supports,
     _height_interval_family_key,
     _resolve_surface_ref,
 )
@@ -82,10 +78,10 @@ def _resolve_placement_frame(
     reference: Atoms,
     material_type: str,
     pose_cache: _PoseBatchCache | None,
-) -> tuple[str, float, bool, np.ndarray]:
-    """Shared site frame: ``(mat_type, surface_ref, is_local_ref, normal)``."""
+) -> tuple[str, float, np.ndarray]:
+    """Shared site frame: ``(mat_type, surface_ref, normal)``."""
     mat_type = material_type_for_placement(site, when_no_site=material_type)
-    surface_ref, is_local_ref = _resolve_surface_ref(
+    surface_ref, _ = _resolve_surface_ref(
         site,
         reference,
         mat_type,
@@ -93,10 +89,21 @@ def _resolve_placement_frame(
         positions=pose_cache.positions if pose_cache is not None else None,
     )
     if site is not None:
-        normal = geom.unit_normal(site.normal)
+        raw_n = np.asarray(site.normal, dtype=float)
+        if float(np.linalg.norm(raw_n)) > _VECTOR_NORM_EPS:
+            normal = geom.unit_normal(raw_n)
+        elif pose_cache is not None and pose_cache.n_hat is not None:
+            normal = geom.unit_normal(pose_cache.n_hat)
+        else:
+            normal = geom.unit_normal(
+                _slab_outward_normal(
+                    np.asarray(reference.get_positions(), dtype=float),
+                    np.asarray(reference.get_cell(), dtype=float),
+                )
+            )
     else:
         normal = np.array([0.0, 0.0, 1.0], dtype=float)
-    return mat_type, float(surface_ref), bool(is_local_ref), normal
+    return mat_type, float(surface_ref), normal
 
 
 def _pose_from_spec(
@@ -146,31 +153,17 @@ def _pose_from_spec(
         return None, "invalid_site_index"
     site = ctx.sites[spec.site_index]
 
-    ref_slab = reference
     zf = float(spec.z_fraction)
     # Ligand suffix: support/clearance/surface_ref use the full growing slab.
-    has_ligand_suffix = slab_for_sites is not None and len(slab) > len(ref_slab)
-    mat_type, surface_ref, _, normal = _resolve_placement_frame(
+    has_ligand_suffix = _saturation_exclude_count(slab, slab_for_sites) is not None
+    mat_type, surface_ref, place_normal = _resolve_placement_frame(
         material_type=material_type,
         site=site,
-        reference=slab if has_ligand_suffix else ref_slab,
+        reference=slab if has_ligand_suffix else reference,
         pose_cache=None if has_ligand_suffix else pose_cache,
     )
 
-    marked = _marked_binder_indices(smiles)
-    exclusive = _exclusive_marked_binders(smiles)
-    place_normal = geom.unit_normal(normal)
-    if float(np.linalg.norm(np.asarray(site.normal, dtype=float))) <= _VECTOR_NORM_EPS:
-        if pose_cache is not None and pose_cache.n_hat is not None:
-            place_normal = geom.unit_normal(pose_cache.n_hat)
-        else:
-            place_normal = geom.unit_normal(
-                _slab_outward_normal(
-                    np.asarray(ref_slab.get_positions(), dtype=float),
-                    np.asarray(ref_slab.get_cell(), dtype=float),
-                )
-            )
-        normal = place_normal
+    marked, exclusive = _marked_binders(smiles)
 
     base = np.asarray(site.xyz, dtype=float)
     base_h = float(np.dot(base, place_normal))
@@ -178,22 +171,23 @@ def _pose_from_spec(
         pos_for_support = np.asarray(slab.get_positions(), dtype=float)
         clear_symbols = list(slab.get_chemical_symbols())
     else:
-        pos_for_support = pose_cache_positions(pose_cache, ref_slab)
-        clear_symbols = list(ref_slab.get_chemical_symbols())
+        pos_for_support = pose_cache_positions(pose_cache, reference)
+        clear_symbols = list(reference.get_chemical_symbols())
     cell_arr = pose_cache_cell(pose_cache, slab)
     pbc = material_aware_pbc(mat_type)
     oriented = orient_from_spec(
         canonical_pos,
-        normal=normal,
+        normal=place_normal,
         symbols=symbols,
         spec=spec,
         marked_indices=marked,
         exclusive_marked=exclusive,
-        tangent_basis=site.tangent_basis if site is not None else None,
+        tangent_basis=site.tangent_basis,
     )
     rotated_pos = oriented.rotated_pos
     quat = oriented.quat
-    family_key = (*_height_interval_family_key(spec), len(slab))
+    slab_cache_tag = id(slab) if has_ligand_suffix else len(slab)
+    family_key = (*_height_interval_family_key(spec), slab_cache_tag)
     cached_iv: _HeightInterval | None | object = _MISSING_INTERVAL
     if pose_cache is not None:
         with pose_cache.lock:
@@ -209,7 +203,7 @@ def _pose_from_spec(
             cell=cell_arr,
             pbc=pbc,
             config=config,
-            n_substrate=len(ref_slab) if has_ligand_suffix else None,
+            n_substrate=len(reference) if has_ligand_suffix else None,
         )
         if pose_cache is not None:
             with pose_cache.lock:
@@ -225,19 +219,8 @@ def _pose_from_spec(
         zf, interval.com_lo, interval.com_nominal, interval.com_hi
     )
     placement_center = base + (com_h - base_h) * place_normal
-    contact_ref = _height_above_supports(
-        site,
-        pos_for_support,
-        place_normal,
-        reduce="max",
-        fallback=float(surface_ref),
-        cell=cell_arr,
-        pbc=pbc,
-    )
-    ctx_z_lo = float(interval.com_lo) - float(contact_ref)
-    ctx_z_hi = float(interval.com_hi) - float(contact_ref)
-    if ctx_z_hi < ctx_z_lo:
-        ctx_z_hi = ctx_z_lo
+    ctx_z_lo = float(interval.com_lo) - float(surface_ref)
+    ctx_z_hi = max(ctx_z_lo, float(interval.com_hi) - float(surface_ref))
 
     pose = PlacementPose(
         conformer_index=spec.conformer_index,
@@ -290,6 +273,7 @@ def _context_from_pose(
     pose_cache: _PoseBatchCache | None = None,
     *,
     material_type: str,
+    shape: str | None = None,
 ) -> _PlacementContext | None:
     """Replay path: normalize quaternion, rotate *canonical_pos*, resolve site for ``_finalize_placement``."""
     raw_q = np.array([pose.quat_w, pose.quat_x, pose.quat_y, pose.quat_z], dtype=float)
@@ -318,7 +302,7 @@ def _context_from_pose(
         and len(slab) > len(slab_for_sites)
         and any(int(idx) >= len(slab_for_sites) for idx in site.slab_indices)
     )
-    mat_type, surface_ref, _, normal = _resolve_placement_frame(
+    mat_type, surface_ref, normal = _resolve_placement_frame(
         material_type=material_type,
         site=site,
         reference=slab if is_ligand_site else reference,
@@ -342,5 +326,9 @@ def _context_from_pose(
         use_sites=ctx.use_sites,
         rotated_pos=rotated_pos,
         normal=normal,
-        shape=geom._classify_molecule_shape(canonical_pos)[0],
+        shape=(
+            shape
+            if shape is not None
+            else geom._classify_molecule_shape(canonical_pos)[0]
+        ),
     )

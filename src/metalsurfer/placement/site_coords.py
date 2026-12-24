@@ -56,6 +56,7 @@ from .._utils import cell_has_volume
 from .._utils import union_find_cluster as _union_find_cluster
 from ._constants import (
     _DISTANCE_ZERO_EPS,
+    _DISTINCT_NORMAL_DOT_MAX,
     _EXPOSED_SHADOW_NN_SCALE,
     _MIC_NN_DIRECT_MAX_POINTS,
     _STEP_TERRACE_MAX_GAP_ANGSTROM,
@@ -95,7 +96,7 @@ __all__ = [
     # Defined here.
     "SidePolicy",
     "_require_side_policy",
-    "_normals_oppose",
+    "_normals_distinct",
     "k_for_radii",
     "batch_clearances",
     "deduplicate_points_hemisphere_aware",
@@ -385,27 +386,26 @@ def batch_clearances(
     dists = np.asarray(dists_raw, dtype=float).reshape(len(pts), -1)
     idxs = np.asarray(idxs_raw, dtype=int).reshape(len(pts), -1)
     clear = np.min(dists - radii_arr[idxs % n_atoms], axis=1)
+    if len(tree.data) > k:
+        max_r = float(np.max(radii_arr))
+        maybe_truncated = np.flatnonzero((dists[:, -1] - max_r) < clear)
+        if len(maybe_truncated) > 0:
+            tree_data = np.asarray(tree.data, dtype=float)
+            for row in maybe_truncated:
+                radius = float(clear[row]) + max_r + _DISTANCE_ZERO_EPS
+                if radius <= 0.0:
+                    continue
+                hits = tree.query_ball_point(pts[row], r=radius)
+                if hits:
+                    hit_arr = np.asarray(hits, dtype=int)
+                    d_hits = np.linalg.norm(tree_data[hit_arr] - pts[row], axis=1)
+                    clear[row] = min(
+                        float(clear[row]),
+                        float(np.min(d_hits - radii_arr[hit_arr % n_atoms])),
+                    )
     if return_nn:
         return clear, dists[:, 0].copy()
     return clear
-
-
-# Two wall sites at the same anchor with normals separated by >= 45 deg
-# (cos 45° ≈ 0.7071) represent distinct directional pockets (e.g. symmetric
-# tilted oxide bridge pockets, orthogonal/trigonal MOF pores, or opposing
-# slab faces) and must not collapse into each other during deduplication.
-_DISTINCT_NORMAL_DOT_MAX: float = float(np.cos(np.radians(45.0)))
-
-
-def _normals_oppose(n_a: np.ndarray, n_b: np.ndarray) -> bool:
-    """Return True when both normals are non-degenerate and point in opposing hemispheres."""
-    a = np.asarray(n_a, dtype=float).reshape(3)
-    b = np.asarray(n_b, dtype=float).reshape(3)
-    na = float(np.linalg.norm(a))
-    nb = float(np.linalg.norm(b))
-    if na <= _VECTOR_NORM_EPS or nb <= _VECTOR_NORM_EPS:
-        return False
-    return float(np.dot(a / na, b / nb)) < 0.0
 
 
 def _normals_distinct(
@@ -456,20 +456,19 @@ def deduplicate_points_hemisphere_aware(
         if np.any(pbc_arr) and cell_has_volume(cell_arr)
         else None
     )
-    pair_dists = _pbc_pair_min_distances(
+    merge_pairs = _pbc_merge_pair_set(
         pts,
         tol + _DISTANCE_ZERO_EPS,
         image_offsets=offsets,
     )
     neighbors: list[list[int]] = [[] for _ in range(n)]
-    for (ii, jj), dist in pair_dists.items():
-        if dist <= tol + _DISTANCE_ZERO_EPS:
-            if group_keys is not None and group_keys[ii] != group_keys[jj]:
-                continue
-            if pair_compatible is not None and not pair_compatible(ii, jj):
-                continue
-            neighbors[ii].append(jj)
-            neighbors[jj].append(ii)
+    for ii, jj in merge_pairs:
+        if group_keys is not None and group_keys[ii] != group_keys[jj]:
+            continue
+        if pair_compatible is not None and not pair_compatible(ii, jj):
+            continue
+        neighbors[ii].append(jj)
+        neighbors[jj].append(ii)
     suppressed = np.zeros(n, dtype=bool)
     keep = np.zeros(n, dtype=bool)
     for i in range(n):
@@ -577,7 +576,20 @@ def mic_nn_distances(
     dists = np.asarray(dists_raw, dtype=float).reshape(n, -1)
     idxs = np.asarray(idxs_raw, dtype=int).reshape(n, -1)
     valid = (idxs % n) != np.arange(n, dtype=int)[:, None]
-    return np.where(valid, dists, np.inf).min(axis=1)
+    out = np.where(valid, dists, np.inf).min(axis=1)
+    # If an explicit small margin left self-images exhausting k, widen k on those rows.
+    missing = np.flatnonzero(~np.isfinite(out))
+    if len(missing) > 0 and k < len(ext):
+        k_full = min(len(ext), len(offsets) + 1)
+        if k_full > k:
+            d_m, i_m = tree.query(
+                np.asarray(pts[missing], dtype=np.float64).reshape(-1, 3), k=k_full
+            )
+            d_m_arr = np.asarray(d_m, dtype=float).reshape(len(missing), -1)
+            i_m_arr = np.asarray(i_m, dtype=int).reshape(len(missing), -1)
+            valid_m = (i_m_arr % n) != missing[:, None]
+            out[missing] = np.where(valid_m, d_m_arr, np.inf).min(axis=1)
+    return out
 
 
 def median_nn_or_fallback(
@@ -646,8 +658,7 @@ def periodic_accessibility_tree_with_shifts(
     if not np.any(pbc_arr) or not cell_has_volume(cell_arr) or len(pos) == 0:
         return KDTree(pos), np.zeros((1, 3), dtype=int)
     wrapped = _wrap_cartesian(pos, cell_arr, pbc_arr)
-    margin = float(max_distance) + _VORONOI_DEDUP_TOLERANCE
-    shifts = periodic_image_shifts(cell_arr, pbc_arr, margin)
+    shifts = periodic_image_shifts(cell_arr, pbc_arr, float(max_distance))
     cart_offsets = shifts.astype(float) @ cell_arr
     extended = (wrapped[None, :, :] + cart_offsets[:, None, :]).reshape(-1, 3)
     return KDTree(extended), shifts
@@ -872,6 +883,34 @@ def project_anchor_to_support_plane(
     return np.asarray(vert - delta * n_unit, dtype=float)
 
 
+def project_supported_anchor_with_supports(
+    xyz: np.ndarray,
+    normal: np.ndarray,
+    positions: np.ndarray,
+    support: np.ndarray | list[int] | tuple[int, ...],
+    *,
+    cell: np.ndarray | None = None,
+    pbc: Sequence[bool] | np.ndarray | None = None,
+    inv_cell: np.ndarray | None = None,
+    max_iters: int = 5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project *xyz* onto its MIC support plane and return ``(anchor, supp)``."""
+    vert = np.asarray(xyz, dtype=float).reshape(3).copy()
+    pos = np.asarray(positions, dtype=float)
+    supp = np.empty((0, 3), dtype=float)
+    for _ in range(int(max_iters)):
+        supp = mic_support_positions(
+            vert, pos, support, cell=cell, pbc=pbc, inv_cell=inv_cell
+        )
+        if len(supp) == 0:
+            return vert, supp
+        updated = project_anchor_to_support_plane(vert, normal, supp)
+        if float(np.linalg.norm(updated - vert)) <= 1e-10:
+            return updated, supp
+        vert = updated
+    return vert, supp
+
+
 def project_supported_anchor(
     xyz: np.ndarray,
     normal: np.ndarray,
@@ -884,19 +923,17 @@ def project_supported_anchor(
     max_iters: int = 5,
 ) -> np.ndarray:
     """Project *xyz* onto its MIC support plane until the MIC image is stable."""
-    vert = np.asarray(xyz, dtype=float).reshape(3).copy()
-    pos = np.asarray(positions, dtype=float)
-    for _ in range(int(max_iters)):
-        supp = mic_support_positions(
-            vert, pos, support, cell=cell, pbc=pbc, inv_cell=inv_cell
-        )
-        if len(supp) == 0:
-            return vert
-        updated = project_anchor_to_support_plane(vert, normal, supp)
-        if float(np.linalg.norm(updated - vert)) <= 1e-10:
-            return updated
-        vert = updated
-    return vert
+    anchor, _ = project_supported_anchor_with_supports(
+        xyz,
+        normal,
+        positions,
+        support,
+        cell=cell,
+        pbc=pbc,
+        inv_cell=inv_cell,
+        max_iters=max_iters,
+    )
+    return anchor
 
 
 def _mean_covalent_radius(

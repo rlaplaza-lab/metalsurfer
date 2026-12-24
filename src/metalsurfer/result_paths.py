@@ -30,9 +30,7 @@ def validate_safe_path_label(value: str, *, field_name: str = "label") -> str:
     if (
         "/" in cleaned
         or "\\" in cleaned
-        or "\x00" in cleaned
-        or "\r" in cleaned
-        or "\n" in cleaned
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
         or ".." in cleaned
         or cleaned == "."
     ):

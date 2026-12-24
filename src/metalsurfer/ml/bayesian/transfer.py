@@ -4,12 +4,11 @@ import logging
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
-from scipy.spatial.distance import cdist
+from scipy.spatial import KDTree
 from sklearn.pipeline import Pipeline
 
 from ..._numeric_defaults import (
@@ -24,11 +23,13 @@ from ..._numeric_defaults import (
     DEFAULT_BO_SIMILARITY_LENGTHSCALE,
     DEFAULT_N_JOBS,
     DEFAULT_SEED,
+    POSE_SCALER_STD_FLOOR,
+    RESIDUAL_OOF_MIN_SAMPLES,
 )
+from ..._utils import is_finite_number
 from ...config import require_transfer_capable_surrogate
-from ..regression import _POSE_SCALER_STD_FLOOR, _PoseMetricScaler
+from ..regression import _PoseMetricScaler
 from .surrogate import (
-    _RESIDUAL_OOF_MIN_SAMPLES,
     _residual_oof_kfold,
     train_surrogate,
 )
@@ -36,17 +37,16 @@ from .types import SurrogateType, TransferCapableSurrogateType
 
 logger = logging.getLogger(__name__)
 
+_WEIGHT_CAP_DENOM_FLOOR = 1e-8
+
 
 def _require_positive_lengthscale(
     lengthscale: float, name: str = "lengthscale"
 ) -> float:
     """Validate that a kernel lengthscale is finite and strictly positive."""
-    if isinstance(lengthscale, (bool, np.bool_)):
-        raise ValueError(f"{name} must be a positive float, got {lengthscale!r}")
-    val = float(lengthscale)
-    if not math.isfinite(val) or val <= 0.0:
+    if not is_finite_number(lengthscale) or float(lengthscale) <= 0.0:
         raise ValueError(f"{name} must be finite and > 0, got {lengthscale!r}")
-    return val
+    return float(lengthscale)
 
 
 def _capped_prior_weights(
@@ -60,10 +60,10 @@ def _capped_prior_weights(
     """
     if isinstance(n_current, (bool, np.bool_)) or int(n_current) < 0:
         raise ValueError(f"n_current must be >= 0, got {n_current!r}")
-    if isinstance(weight_cap, (bool, np.bool_)):
+    if not is_finite_number(weight_cap):
         raise ValueError(f"weight_cap must be in [0.0, 1.0), got {weight_cap!r}")
     cap = float(weight_cap)
-    if not math.isfinite(cap) or cap < 0.0 or cap >= 1.0:
+    if cap < 0.0 or cap >= 1.0:
         raise ValueError(f"weight_cap must be in [0.0, 1.0), got {weight_cap!r}")
     raw_arr = np.asarray(raw, dtype=float).ravel()
     if raw_arr.size == 0:
@@ -73,10 +73,23 @@ def _capped_prior_weights(
     total = float(np.sum(raw_arr))
     if total <= 0.0 or cap == 0.0 or int(n_current) == 0:
         return np.zeros(len(raw_arr), dtype=float)
-    scale = int(n_current) * cap / max(1.0 - cap, 1e-8)
+    scale = int(n_current) * cap / max(1.0 - cap, _WEIGHT_CAP_DENOM_FLOOR)
     if total > scale:
         return raw_arr * (scale / total)
     return raw_arr.copy()
+
+
+def _finalize_prior_weights(
+    raw: np.ndarray, *, n_current: int, weight_cap: float
+) -> tuple[np.ndarray, float] | None:
+    """Cap *raw* prior weights and return ``(weights, share)`` or ``None`` if zero."""
+    if n_current <= 0:
+        return None
+    weights = _capped_prior_weights(raw, n_current=n_current, weight_cap=weight_cap)
+    prior_sum = float(np.sum(weights))
+    if prior_sum <= 0.0:
+        return None
+    return weights, prior_sum / (prior_sum + float(n_current))
 
 
 @dataclass
@@ -100,7 +113,7 @@ def _min_feature_distances(
 
     Discrete ``conformer_index`` is excluded from the kernel metric (it remains a
     surrogate training feature). Remaining spatial columns are z-scored on the
-    concatenated prior+ref matrix with ``_POSE_SCALER_STD_FLOOR`` and pose
+    concatenated prior+ref matrix with ``POSE_SCALER_STD_FLOOR`` and pose
     quaternions map to antipodal-invariant ``0.5 * vec(R(q))`` coordinates.
     """
     if len(X_prior) == 0 or len(X_ref) == 0:
@@ -108,21 +121,32 @@ def _min_feature_distances(
     cols = [c for c in X_ref.columns if c != "conformer_index"]
     if not cols:
         return np.zeros(len(X_prior), dtype=float)
+    n_prior = len(X_prior)
     p_df = X_prior.reindex(columns=cols, fill_value=0.0)
     r_df = X_ref.reindex(columns=cols, fill_value=0.0)
     combined = pd.concat([p_df, r_df], ignore_index=True)
     finite_mask = np.all(np.isfinite(combined.to_numpy(dtype=float)), axis=1)
     if not np.any(finite_mask):
-        return np.full(len(p_df), np.nan, dtype=float)
-    scaler = _PoseMetricScaler(scale_floor=_POSE_SCALER_STD_FLOOR).fit(
+        return np.full(n_prior, np.nan, dtype=float)
+    scaler = _PoseMetricScaler(scale_floor=POSE_SCALER_STD_FLOOR).fit(
         combined.iloc[np.flatnonzero(finite_mask)]
     )
-    p_arr = scaler.transform(p_df)
-    r_arr = scaler.transform(r_df)
+    scaled_all = scaler.transform(combined)
+    p_arr = scaled_all[:n_prior]
+    r_arr = scaled_all[n_prior:]
     finite_r = r_arr[np.all(np.isfinite(r_arr), axis=1)]
     if len(finite_r) == 0:
-        return np.full(len(p_arr), np.nan, dtype=float)
-    return np.min(cdist(p_arr, finite_r), axis=1)
+        return np.full(n_prior, np.nan, dtype=float)
+    tree = KDTree(finite_r)
+    finite_p = np.all(np.isfinite(p_arr), axis=1)
+    if bool(np.all(finite_p)):
+        return np.asarray(cast(Any, tree).query(p_arr, k=1)[0], dtype=float).ravel()
+    out = np.full(n_prior, np.nan, dtype=float)
+    if bool(np.any(finite_p)):
+        out[finite_p] = np.asarray(
+            cast(Any, tree).query(p_arr[finite_p], k=1)[0], dtype=float
+        ).ravel()
+    return out
 
 
 def _align_to_columns(df: pd.DataFrame, ref: pd.DataFrame) -> pd.DataFrame:
@@ -130,9 +154,12 @@ def _align_to_columns(df: pd.DataFrame, ref: pd.DataFrame) -> pd.DataFrame:
     return df.reindex(columns=ref.columns, fill_value=0.0)
 
 
+_TransferWeightResult = tuple[
+    pd.DataFrame, np.ndarray, np.ndarray, float, np.ndarray | None
+]
 _TransferWeightBuilder = Callable[
-    [pd.DataFrame, np.ndarray, pd.DataFrame, np.ndarray],
-    tuple[pd.DataFrame, np.ndarray, np.ndarray, float] | None,
+    [pd.DataFrame, np.ndarray, pd.DataFrame, np.ndarray, np.ndarray | None],
+    _TransferWeightResult | None,
 ]
 
 
@@ -210,10 +237,10 @@ def prior_proximity_weights(
     floor
         Minimum weight value in ``[0.0, 1.0]``.
     """
-    if isinstance(floor, (bool, np.bool_)):
+    if not is_finite_number(floor):
         raise ValueError(f"floor must be in [0.0, 1.0], got {floor!r}")
     floor_val = float(floor)
-    if not math.isfinite(floor_val) or floor_val < 0.0 or floor_val > 1.0:
+    if floor_val < 0.0 or floor_val > 1.0:
         raise ValueError(f"floor must be in [0.0, 1.0], got {floor!r}")
     proximity = prior_similarity_to_current(X_prior, X_anchor, lengthscale=lengthscale)
     if len(proximity) == 0:
@@ -310,7 +337,6 @@ def _transfer_trust_gate(
     y_prev: np.ndarray,
     transfer_weights: np.ndarray,
     *,
-    fit_baseline: Callable[[np.ndarray | None], Any],
     surrogate: SurrogateType,
     n_estimators: int,
     random_state: int,
@@ -319,6 +345,7 @@ def _transfer_trust_gate(
     build_fold_transfer_weights: _TransferWeightBuilder,
     X_prev_raw: pd.DataFrame,
     y_prev_raw: np.ndarray,
+    prior_recency: np.ndarray | None = None,
     current_is_penalty: np.ndarray | None = None,
     prior_is_penalty: np.ndarray | None = None,
 ) -> tuple[float, float, Pipeline | None, np.ndarray | None, bool]:
@@ -396,12 +423,12 @@ def _transfer_trust_gate(
             base_pred[test_idx] = np.asarray(base_fold.predict(X_te)).ravel()
 
             fold_weighted = build_fold_transfer_weights(
-                X_prev_raw, y_prev_raw, X_tr, y_tr
+                X_prev_raw, y_prev_raw, X_tr, y_tr, prior_recency
             )
             if fold_weighted is None:
                 transfer_pred[test_idx] = base_pred[test_idx]
                 continue
-            X_prev_fold, y_prev_fold, fold_prior_weights, _ = fold_weighted
+            X_prev_fold, y_prev_fold, fold_prior_weights, _, _ = fold_weighted
             fold_weight = np.concatenate(
                 [np.ones(len(train_idx), dtype=float), fold_prior_weights],
                 axis=0,
@@ -424,10 +451,7 @@ def _transfer_trust_gate(
             "Out-of-fold transfer trust gate failed (%s); rejecting transfer",
             exc,
         )
-        base = fit_baseline(None)
-        base_pred_in = np.asarray(base.predict(X_current), dtype=float).ravel()
-        base_mae = float(np.mean(np.abs((y_current - base_pred_in)[eval_mask])))
-        return base_mae, float("nan"), None, None, True
+        return float("nan"), float("nan"), None, None, True
 
     base_oof_resid = (y_current - base_pred)[eval_mask]
     safe_base_oof = base_oof_resid if np.all(np.isfinite(base_oof_resid)) else None
@@ -517,16 +541,16 @@ def _similarity_transfer_weights(
     y_prior: np.ndarray,
     X_current: pd.DataFrame,
     _y_current: np.ndarray,
+    prior_recency: np.ndarray | None,
     *,
     similarity_lengthscale: float,
     min_similarity: float,
     weight_cap: float,
-    precomputed_recency: np.ndarray | None = None,
-) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, float] | None:
+) -> _TransferWeightResult | None:
     """Similarity-gate prior rows, then build capped recency-modulated weights."""
     recency_all = (
-        precomputed_recency
-        if precomputed_recency is not None and len(precomputed_recency) == len(X_prior)
+        prior_recency
+        if prior_recency is not None and len(prior_recency) == len(X_prior)
         else None
     )
 
@@ -535,32 +559,25 @@ def _similarity_transfer_weights(
         X_current,
         lengthscale=float(similarity_lengthscale),
     )
-    mask = similarity >= min_similarity
-    keep = np.flatnonzero(mask)
-    X_prior = X_prior.iloc[keep].reset_index(drop=True)
-    X_prior.attrs["_prior_keep_idx"] = keep
-    y_prior = y_prior[keep]
-    similarity = similarity[keep]
-
-    if len(X_prior) == 0:
+    keep = np.flatnonzero(similarity >= min_similarity)
+    if keep.size == 0:
         return None
 
+    X_kept = X_prior.iloc[keep].reset_index(drop=True)
+    y_kept = y_prior[keep]
+    sim_kept = similarity[keep]
     recency = (
         recency_all[keep]
         if recency_all is not None
-        else np.ones(len(X_prior), dtype=float)
+        else np.ones(len(X_kept), dtype=float)
     )
-    if float(np.sum(recency)) <= 0.0:
+    finalized = _finalize_prior_weights(
+        sim_kept * recency, n_current=len(X_current), weight_cap=weight_cap
+    )
+    if finalized is None:
         return None
-
-    n_current = len(X_current)
-    transfer_weights = _capped_prior_weights(
-        similarity * recency, n_current=n_current, weight_cap=weight_cap
-    )
-    transfer_weight_share = float(
-        np.sum(transfer_weights) / (np.sum(transfer_weights) + float(n_current))
-    )
-    return X_prior, y_prior, transfer_weights, transfer_weight_share
+    transfer_weights, transfer_weight_share = finalized
+    return X_kept, y_kept, transfer_weights, transfer_weight_share, keep
 
 
 def _cumulative_refit_weights(
@@ -568,25 +585,28 @@ def _cumulative_refit_weights(
     y_prior: np.ndarray,
     X_current: pd.DataFrame,
     _y_current: np.ndarray,
+    _prior_recency: np.ndarray | None,
     *,
     weight_cap: float,
     proximity_lengthscale: float,
     proximity_floor: float,
-) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, float]:
+) -> _TransferWeightResult | None:
     """Proximity-weight the cumulative prior+current training set."""
-    prior_weights = _cumulative_prior_weights(
+    if len(X_prior) == 0:
+        return None
+    prox = prior_proximity_weights(
         X_prior,
         X_current,
-        weight_cap=weight_cap,
-        proximity_lengthscale=proximity_lengthscale,
-        proximity_floor=proximity_floor,
+        lengthscale=proximity_lengthscale,
+        floor=proximity_floor,
     )
-    prior_weight_sum = float(np.sum(prior_weights))
-    total_weight_sum = prior_weight_sum + float(len(X_current))
-    transfer_weight_share = (
-        prior_weight_sum / total_weight_sum if total_weight_sum > 0.0 else 0.0
+    finalized = _finalize_prior_weights(
+        prox, n_current=len(X_current), weight_cap=weight_cap
     )
-    return X_prior, y_prior, prior_weights, transfer_weight_share
+    if finalized is None:
+        return None
+    prior_weights, transfer_weight_share = finalized
+    return X_prior, y_prior, prior_weights, transfer_weight_share, None
 
 
 def _run_transfer_round(
@@ -604,14 +624,15 @@ def _run_transfer_round(
     n_jobs: int,
     build_transfer_weights: _TransferWeightBuilder,
     prior_step_ages: list[int] | None = None,
+    prior_recency: np.ndarray | None = None,
     current_is_penalty: Sequence[bool] | np.ndarray | None = None,
     prior_is_penalty: Sequence[bool] | np.ndarray | None = None,
 ) -> TransferSurrogateResult:
     """Validate, align, weight, gate, and finalize one transfer round.
 
     *build_transfer_weights* returns ``(X_prior_used, y_prior_used, weights,
-    weight_share)``; ``None`` means the prior is unusable and the baseline is
-    returned unchanged.
+    weight_share, keep_idx)``; ``None`` means the prior is unusable and the
+    baseline is returned unchanged.
     """
     require_transfer_capable_surrogate(surrogate)
     y_current_arr = np.asarray(y_current, dtype=float).ravel()
@@ -682,7 +703,7 @@ def _run_transfer_round(
         )
         return result
 
-    if n_prev_x == 0 or len(X_current) < _RESIDUAL_OOF_MIN_SAMPLES:
+    if n_prev_x == 0 or len(X_current) < RESIDUAL_OOF_MIN_SAMPLES:
         return _no_transfer(_fit_baseline(), transfer_bad_rounds)
 
     X_prev = (
@@ -706,6 +727,7 @@ def _run_transfer_round(
     finite_prior = np.isfinite(y_prev) & np.all(
         np.isfinite(X_prev.to_numpy(dtype=float)), axis=1
     )
+    recency_arr = prior_recency
     if not bool(np.all(finite_prior)):
         keep_finite = np.flatnonzero(finite_prior)
         if keep_finite.size == 0:
@@ -714,31 +736,17 @@ def _run_transfer_round(
         y_prev = y_prev[keep_finite]
         if prior_pen_arr is not None:
             prior_pen_arr = prior_pen_arr[keep_finite]
-        if (
-            isinstance(build_transfer_weights, partial)
-            and "precomputed_recency" in build_transfer_weights.keywords
-            and build_transfer_weights.keywords["precomputed_recency"] is not None
-        ):
-            rec_arr = np.asarray(
-                build_transfer_weights.keywords["precomputed_recency"], dtype=float
-            )
-            if len(rec_arr) == len(finite_prior):
-                build_transfer_weights = partial(
-                    build_transfer_weights.func,
-                    *build_transfer_weights.args,
-                    **{
-                        **build_transfer_weights.keywords,
-                        "precomputed_recency": rec_arr[keep_finite],
-                    },
-                )
+        if recency_arr is not None and len(recency_arr) == len(finite_prior):
+            recency_arr = recency_arr[keep_finite]
 
     X_prev_raw = X_prev
     y_prev_raw = y_prev
-    weighted = build_transfer_weights(X_prev, y_prev, X_current, y_current_arr)
+    weighted = build_transfer_weights(
+        X_prev, y_prev, X_current, y_current_arr, recency_arr
+    )
     if weighted is None:
         return _no_transfer(_fit_baseline(), transfer_bad_rounds)
-    X_prev, y_prev, transfer_weights, transfer_weight_share = weighted
-    prior_keep_idx = X_prev.attrs.pop("_prior_keep_idx", None)
+    X_prev, y_prev, transfer_weights, transfer_weight_share, prior_keep_idx = weighted
     prior_pen_used: np.ndarray | None = None
     if prior_pen_arr is not None:
         if prior_keep_idx is not None:
@@ -758,7 +766,6 @@ def _run_transfer_round(
         X_prev,
         y_prev,
         transfer_weights,
-        fit_baseline=_fit_baseline,
         surrogate=surrogate,
         n_estimators=n_estimators,
         random_state=random_state,
@@ -767,6 +774,7 @@ def _run_transfer_round(
         build_fold_transfer_weights=build_transfer_weights,
         X_prev_raw=X_prev_raw,
         y_prev_raw=y_prev_raw,
+        prior_recency=recency_arr,
         current_is_penalty=pen_arr,
         prior_is_penalty=prior_pen_used,
     )
@@ -870,13 +878,25 @@ def build_transfer_surrogate(
         precomputed_recency = prior_recency_weights(
             prior_step_ages, lengthscale=recency_ls
         )
-    weight_builder = partial(
-        _similarity_transfer_weights,
-        similarity_lengthscale=similarity_lengthscale,
-        min_similarity=min_similarity,
-        weight_cap=weight_cap,
-        precomputed_recency=precomputed_recency,
-    )
+
+    def _weight_builder(
+        X_p: pd.DataFrame,
+        y_p: np.ndarray,
+        X_c: pd.DataFrame,
+        y_c: np.ndarray,
+        rec: np.ndarray | None,
+    ) -> _TransferWeightResult | None:
+        return _similarity_transfer_weights(
+            X_p,
+            y_p,
+            X_c,
+            y_c,
+            rec,
+            similarity_lengthscale=similarity_lengthscale,
+            min_similarity=min_similarity,
+            weight_cap=weight_cap,
+        )
+
     return _run_transfer_round(
         X_current,
         y_current,
@@ -889,8 +909,9 @@ def build_transfer_surrogate(
         transfer_bad_rounds=transfer_bad_rounds,
         trust_patience=trust_patience,
         n_jobs=n_jobs,
-        build_transfer_weights=weight_builder,
+        build_transfer_weights=_weight_builder,
         prior_step_ages=prior_step_ages,
+        prior_recency=precomputed_recency,
         current_is_penalty=current_is_penalty,
         prior_is_penalty=prior_is_penalty,
     )
@@ -920,12 +941,25 @@ def build_cumulative_refit_surrogate(
     Mirrors :func:`build_transfer_surrogate` but concatenates prior + current
     with proximity weights instead of similarity-gated prior rows.
     """
-    weight_builder = partial(
-        _cumulative_refit_weights,
-        weight_cap=weight_cap,
-        proximity_lengthscale=proximity_lengthscale,
-        proximity_floor=proximity_floor,
-    )
+
+    def _weight_builder(
+        X_p: pd.DataFrame,
+        y_p: np.ndarray,
+        X_c: pd.DataFrame,
+        y_c: np.ndarray,
+        rec: np.ndarray | None,
+    ) -> _TransferWeightResult | None:
+        return _cumulative_refit_weights(
+            X_p,
+            y_p,
+            X_c,
+            y_c,
+            rec,
+            weight_cap=weight_cap,
+            proximity_lengthscale=proximity_lengthscale,
+            proximity_floor=proximity_floor,
+        )
+
     return _run_transfer_round(
         X_current,
         y_current,
@@ -938,7 +972,7 @@ def build_cumulative_refit_surrogate(
         transfer_bad_rounds=transfer_bad_rounds,
         trust_patience=trust_patience,
         n_jobs=n_jobs,
-        build_transfer_weights=weight_builder,
+        build_transfer_weights=_weight_builder,
         current_is_penalty=current_is_penalty,
         prior_is_penalty=prior_is_penalty,
     )

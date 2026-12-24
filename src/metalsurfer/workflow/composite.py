@@ -38,7 +38,11 @@ from ..filters import (
 )
 from ..models import PlacementDescriptor, ScreeningResult, saturation_molecule_label
 from ..optimization import optimize_adsorbate_slab_batched
-from ..placement._constants import _OCCUPANCY_NEIGHBOR_GRAPH_DISTANCE
+from ..placement._constants import (
+    _CONTACT_CLEARANCE_PAD_ANGSTROM,
+    _MOTIF_NOVELTY_WEIGHT,
+    _VECTOR_NORM_EPS,
+)
 from ..placement._material import calculator_pbc_for_atoms, material_aware_pbc
 from ..placement.clash import (
     atom_radii_for_symbols,
@@ -65,6 +69,7 @@ from ..placement.site_coords import _slab_normal
 from .shared import (
     _copy_with_material_pbc,
     _maybe_write_initial_placements,
+    _propagate_charge_and_spin,
     _validate_relaxed_structure_common,
 )
 
@@ -102,8 +107,6 @@ def build_composite_candidate(
     composite = slab_atoms.copy()
     for adsorbate in adsorbates:
         composite.extend(adsorbate)
-    from .shared import _propagate_charge_and_spin
-
     _propagate_charge_and_spin(composite, slab_atoms, *adsorbates)
     composite.set_pbc(calculator_pbc_for_atoms(composite))
     return composite
@@ -128,6 +131,30 @@ def _fragment_of(
     return frag
 
 
+def _unwrapped_positions_and_com(
+    pos: np.ndarray,
+    *,
+    cell: np.ndarray | None = None,
+    pbc: Sequence[bool] | np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return PBC-unwrapped coordinates and mean COM for an adsorbate fragment."""
+    arr = np.asarray(pos, dtype=float)
+    if len(arr) == 0:
+        return arr, np.zeros(3, dtype=float)
+    unwrapped = (
+        arr[0] + minimum_image_cartesian_delta(arr - arr[0], cell, pbc)
+        if (
+            len(arr) > 1
+            and cell is not None
+            and pbc is not None
+            and bool(np.any(pbc))
+            and cell_has_volume(cell)
+        )
+        else arr
+    )
+    return unwrapped, np.mean(unwrapped, axis=0)
+
+
 def _resolve_site_normal(
     candidate: ScreeningResult,
     slab_atoms: Atoms,
@@ -140,13 +167,13 @@ def _resolve_site_normal(
     fallback = _slab_normal(cell)
     if site_normal is not None:
         arr = np.asarray(site_normal, dtype=float).reshape(3)
-        if float(np.linalg.norm(arr)) > 1e-12:
+        if float(np.linalg.norm(arr)) > _VECTOR_NORM_EPS:
             return unit_normal(arr, fallback=fallback)
     if site_context is not None and site_context.sites:
         idx = int(candidate.placement_descriptor.site_index)
         if 0 <= idx < len(site_context.sites):
             arr = np.asarray(site_context.sites[idx].normal, dtype=float).reshape(3)
-            if float(np.linalg.norm(arr)) > 1e-12:
+            if float(np.linalg.norm(arr)) > _VECTOR_NORM_EPS:
                 return unit_normal(arr, fallback=fallback)
     return fallback
 
@@ -200,13 +227,14 @@ def _apply_suffix_to_result(
     pos = atoms.get_positions()
     pos[result.slab_size :] = np.asarray(new_suffix, dtype=float)
     atoms.set_positions(pos)
-    com = np.mean(new_suffix, axis=0)
+    cell = np.asarray(slab_atoms.get_cell(), dtype=float)
+    pbc = material_aware_pbc(material_type)
+    _, com = _unwrapped_positions_and_com(new_suffix, cell=cell, pbc=pbc)
     desc = result.placement_descriptor
     quat_w = desc.quat_w
     quat_x = desc.quat_x
     quat_y = desc.quat_y
     quat_z = desc.quat_z
-    cell = np.asarray(slab_atoms.get_cell(), dtype=float)
     n_hat = _resolve_site_normal(result, slab_atoms, site_normal=site_normal)
     if (
         az_delta is not None
@@ -262,7 +290,9 @@ def _try_rescue_suffix(
 ) -> ScreeningResult | None:
     """Clash-descend a candidate suffix against *fixed_pos*; None if unsalvageable."""
     ads = candidate.atoms[candidate.slab_size :].copy()
-    origin = np.mean(np.asarray(ads.get_positions(), dtype=float), axis=0)
+    _, origin = _unwrapped_positions_and_com(
+        np.asarray(ads.get_positions(), dtype=float), cell=cell, pbc=pbc
+    )
     n_hat = _resolve_site_normal(
         candidate, slab_atoms, site_context=site_context, site_normal=site_normal
     )
@@ -456,7 +486,12 @@ def _pose_site(pose: ScreeningResult) -> int:
 
 def _pose_com(pose: ScreeningResult) -> np.ndarray:
     fragment = pose.atoms[pose.slab_size :]
-    return np.mean(np.asarray(fragment.get_positions(), dtype=float), axis=0)
+    _, com = _unwrapped_positions_and_com(
+        np.asarray(fragment.get_positions(), dtype=float),
+        cell=np.asarray(pose.atoms.get_cell(), dtype=float),
+        pbc=np.asarray(pose.atoms.get_pbc(), dtype=bool),
+    )
+    return com
 
 
 def _site_positions(poses: Sequence[ScreeningResult]) -> dict[int, np.ndarray]:
@@ -467,30 +502,13 @@ def _site_positions(poses: Sequence[ScreeningResult]) -> dict[int, np.ndarray]:
     return {sid: np.mean(np.stack(rows), axis=0) for sid, rows in acc.items()}
 
 
-_SiteNeighborTable = SiteNeighborTable
-
-
-def _build_site_neighbor_table(
-    positions: Mapping[int, np.ndarray],
-    cell: np.ndarray,
-    pbc: Sequence[bool],
-    site_types: Mapping[int, str] | None = None,
-    *,
-    max_distance: int = _OCCUPANCY_NEIGHBOR_GRAPH_DISTANCE,
-) -> _SiteNeighborTable:
-    """Precompute catalog neighbor adjacency once for repeated occupancy lookups."""
-    return build_site_neighbor_table(
-        positions, cell, pbc, site_types, max_distance=max_distance
-    )
-
-
 def _neighbor_table_for_poses(
     poses: Sequence[ScreeningResult],
     slab_atoms: Atoms,
     material_type: str,
     site_positions: Mapping[int, np.ndarray] | None,
     site_types: Mapping[int, str] | None,
-) -> _SiteNeighborTable:
+) -> SiteNeighborTable:
     """Resolve site coordinates/types and build the neighbor table once."""
     positions = (
         dict(site_positions) if site_positions is not None else _site_positions(poses)
@@ -503,7 +521,7 @@ def _neighbor_table_for_poses(
         pose_at=poses.__getitem__,
         site_at=lambda index: _pose_site(poses[index]),
     )
-    return _build_site_neighbor_table(
+    return build_site_neighbor_table(
         positions,
         np.asarray(slab_atoms.get_cell(), dtype=float),
         material_aware_pbc(material_type),
@@ -596,7 +614,7 @@ _ContactMotif = tuple[np.ndarray, np.ndarray]
 _SpeciesPairKey = tuple[str, str]
 _MotifHistory = dict[_SpeciesPairKey, list[_ContactMotif]]
 _MAX_MOTIF_DIST_SQ = 8.0  # max ||u1 - u2||^2 + ||v1 - v2||^2 on S^2 x S^2
-_MOTIF_NOVELTY_WEIGHT = 0.5
+_RADIUS_ISOTROPIC_EPS = 1e-6
 
 
 @dataclass(frozen=True)
@@ -644,18 +662,7 @@ def _pose_lateral_frame(
     if len(pos) == 0:
         frame = _LateralPoseFrame(np.zeros(3, dtype=float), 0.0, 0.0, rot, True)
     else:
-        unwrapped = (
-            pos[0] + minimum_image_cartesian_delta(pos - pos[0], cell, pbc)
-            if (
-                len(pos) > 1
-                and cell is not None
-                and pbc is not None
-                and bool(np.any(pbc))
-                and cell_has_volume(cell)
-            )
-            else pos
-        )
-        com = np.mean(unwrapped, axis=0)
+        unwrapped, com = _unwrapped_positions_and_com(pos, cell=cell, pbc=pbc)
         radius = float(np.max(np.linalg.norm(unwrapped - com, axis=1)))
         cov = tabulated_radii(frag.get_chemical_symbols(), kind="covalent")
         frame = _LateralPoseFrame(
@@ -663,7 +670,9 @@ def _pose_lateral_frame(
             radius=radius,
             max_cov_r=float(np.max(cov)),
             rot=rot,
-            isotropic=(len(pos) <= 1) or (radius <= 1e-6) or (not has_rot),
+            isotropic=(len(pos) <= 1)
+            or (radius <= _RADIUS_ISOTROPIC_EPS)
+            or (not has_rot),
         )
     cache[key] = (frag, frame)
     return frame
@@ -689,6 +698,7 @@ def _lateral_contact_geometry(
     *,
     cand_mol: str = "",
     group_mols: Sequence[str] | None = None,
+    group_coms: np.ndarray | None = None,
     cell: np.ndarray,
     pbc: np.ndarray,
     material_type: str,
@@ -697,21 +707,29 @@ def _lateral_contact_geometry(
     seen_motifs: Mapping[_SpeciesPairKey, Sequence[_ContactMotif]],
 ) -> tuple[int, float, float, list[tuple[_SpeciesPairKey, _ContactMotif]]]:
     """Return ``(n_lateral, novelty, best_ratio, keyed_motifs)``; ``n_lateral == -1`` on clash."""
+    if not group_frags:
+        return 0, 0.0, float("inf"), []
     n_lat = 0
     best_ratio = float("inf")
     motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] = []
     g_mols = list(group_mols) if group_mols is not None else [""] * len(group_frags)
-    for gf, g_frame, g_mol in zip(group_frags, group_frames, g_mols, strict=True):
-        delta = minimum_image_cartesian_delta(
-            (cand_frame.com - g_frame.com).reshape(1, 3), cell, pbc
-        )[0]
-        dist = float(np.linalg.norm(delta))
+    coms = (
+        group_coms
+        if group_coms is not None
+        else np.vstack([g.com for g in group_frames])
+    )
+    deltas = minimum_image_cartesian_delta(cand_frame.com - coms, cell, pbc)
+    dists = np.linalg.norm(deltas, axis=1)
+    for idx_g, (gf, g_frame, g_mol) in enumerate(
+        zip(group_frags, group_frames, g_mols, strict=True)
+    ):
+        dist = float(dists[idx_g])
         if (
             dist
             > cand_frame.radius
             + g_frame.radius
             + outer * (cand_frame.max_cov_r + g_frame.max_cov_r)
-            + 1e-6
+            + _CONTACT_CLEARANCE_PAD_ANGSTROM
         ):
             continue
         ratio = min_interadsorbate_covalent_ratio(
@@ -722,8 +740,10 @@ def _lateral_contact_geometry(
         if ratio <= outer:
             n_lat += 1
             best_ratio = min(best_ratio, ratio)
-            if dist > 1e-12 and not (g_frame.isotropic and cand_frame.isotropic):
-                v_gc = delta / dist
+            if dist > _VECTOR_NORM_EPS and not (
+                g_frame.isotropic and cand_frame.isotropic
+            ):
+                v_gc = deltas[idx_g] / dist
                 u_g = np.zeros(3) if g_frame.isotropic else g_frame.rot.T @ v_gc
                 u_c = (
                     np.zeros(3) if cand_frame.isotropic else cand_frame.rot.T @ (-v_gc)
@@ -753,7 +773,7 @@ def _select_packing_partner(
     *,
     pose_at: Callable[[int], ScreeningResult | None],
     site_at: Callable[[int], int | None],
-    neighbor_table: _SiteNeighborTable,
+    neighbor_table: SiteNeighborTable,
     slab_atoms: Atoms,
     config: AdsorptionConfig,
     material_type: str,
@@ -761,8 +781,7 @@ def _select_packing_partner(
     count_phase: int,
     site_context: SiteContext | None = None,
     frag_cache: _FragCache | None = None,
-    peek_adsorbate: Callable[[int], tuple[Atoms, PlacementDescriptor] | None]
-    | None = None,
+    peek_adsorbate: Callable[[int], tuple[Atoms, PlacementDescriptor] | None],
     mol_at: Callable[[int], str] | None = None,
     frame_cache: _FrameCache | None = None,
     seen_motifs: Mapping[_SpeciesPairKey, Sequence[_ContactMotif]] | None = None,
@@ -787,25 +806,16 @@ def _select_packing_partner(
     pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
     inner, outer = lateral_contact_shell(config.connectivity_multiplier)
     shell_mid = 0.5 * (inner + outer)
-    shell_half = max(0.5 * (outer - inner), 1e-6)
+    shell_half = max(0.5 * (outer - inner), _RADIUS_ISOTROPIC_EPS)
     f_cache: _FrameCache = frame_cache if frame_cache is not None else {}
     motifs_history = seen_motifs if seen_motifs is not None else {}
-    group_frags = (
-        [_fragment_of(pose, frag_cache) for pose in group]
-        if peek_adsorbate is not None
-        else []
-    )
+    group_frags = [_fragment_of(pose, frag_cache) for pose in group]
     group_mols = [pose.molecule for pose in group]
-    group_frames = (
-        [
-            _pose_lateral_frame(
-                gf, pose.placement_descriptor, f_cache, cell=cell, pbc=pbc
-            )
-            for gf, pose in zip(group_frags, group, strict=True)
-        ]
-        if group_frags
-        else []
-    )
+    group_frames = [
+        _pose_lateral_frame(gf, pose.placement_descriptor, f_cache, cell=cell, pbc=pbc)
+        for gf, pose in zip(group_frags, group, strict=True)
+    ]
+    group_coms = np.vstack([g.com for g in group_frames])
 
     bins: dict[tuple[int, int], list[tuple[tuple[float, ...], int]]] = defaultdict(list)
     motifs_by_idx: dict[int, list[tuple[_SpeciesPairKey, _ContactMotif]]] = {}
@@ -814,7 +824,7 @@ def _select_packing_partner(
         if site is None or int(site) in packed_sites:
             continue
         nc = neighbor_table.count(int(site), packed_sites)
-        peeked = peek_adsorbate(index) if peek_adsorbate is not None else None
+        peeked = peek_adsorbate(index)
         if peeked is not None:
             cand_frag, cand_desc = peeked
             cand_mol = mol_at(index) if mol_at is not None else group_mols[0]
@@ -825,6 +835,7 @@ def _select_packing_partner(
                 group_frames,
                 cand_mol=cand_mol,
                 group_mols=group_mols,
+                group_coms=group_coms,
                 cell=cell,
                 pbc=pbc,
                 material_type=material_type,
@@ -859,16 +870,12 @@ def _select_packing_partner(
                 )
             else:
                 bins[(0, 0)].append(((0.0 if n_lat == 0 else 1.0, float(pos_i)), index))
-        elif peek_adsorbate is not None:
-            if nc > 0:
-                bins[(1, 0)].append(
-                    ((0.0, -float(nc), 0.0, 0.0, float("inf"), float(pos_i)), index)
-                )
-            else:
-                bins[(0, 0)].append(((0.0, float(pos_i)), index))
+        elif nc > 0:
+            bins[(1, 0)].append(
+                ((0.0, -float(nc), 0.0, 0.0, float("inf"), float(pos_i)), index)
+            )
         else:
-            key = (0, 0) if nc == 0 else (1, nc)
-            bins[key].append(((float(pos_i),), index))
+            bins[(0, 0)].append(((0.0, float(pos_i)), index))
     if not bins:
         return None
     keys = sorted(bins)
@@ -915,11 +922,10 @@ def _grow_packed_group(
     n_target: int,
     positions: Mapping[int, np.ndarray] | None = None,
     site_types: Mapping[int, str] | None = None,
-    neighbor_table: _SiteNeighborTable | None = None,
+    neighbor_table: SiteNeighborTable | None = None,
     site_context: SiteContext | None = None,
     frag_cache: _FragCache | None = None,
-    peek_adsorbate: Callable[[int], tuple[Atoms, PlacementDescriptor] | None]
-    | None = None,
+    peek_adsorbate: Callable[[int], tuple[Atoms, PlacementDescriptor] | None],
     mol_at: Callable[[int], str] | None = None,
     frame_cache: _FrameCache | None = None,
     seen_motifs: _MotifHistory | None = None,
@@ -943,7 +949,7 @@ def _grow_packed_group(
             typed = _typed_catalog(
                 pos_map, site_types, packed, live, pose_at=pose_at, site_at=site_at
             )
-            table = _build_site_neighbor_table(
+            table = build_site_neighbor_table(
                 pos_map,
                 np.asarray(slab_atoms.get_cell(), dtype=float),
                 material_aware_pbc(material_type),
@@ -954,7 +960,7 @@ def _grow_packed_group(
             live,
             pose_at=pose_at,
             site_at=site_at,
-            neighbor_table=table or _SiteNeighborTable({}, {}),
+            neighbor_table=table or SiteNeighborTable({}, {}),
             slab_atoms=slab_atoms,
             config=config,
             material_type=material_type,
@@ -992,8 +998,11 @@ def assemble_joint_config_groups(
     n_substrate: int | None = None,
     site_positions: Mapping[int, np.ndarray] | None = None,
     site_types: Mapping[int, str] | None = None,
-    neighbor_table: _SiteNeighborTable | None = None,
+    neighbor_table: SiteNeighborTable | None = None,
     site_context: SiteContext | None = None,
+    frag_cache: _FragCache | None = None,
+    frame_cache: _FrameCache | None = None,
+    seen_motifs: _MotifHistory | None = None,
 ) -> list[list[ScreeningResult]]:
     """Build up to *n_configs* groups of exactly *n_per_config* poses.
 
@@ -1008,13 +1017,13 @@ def assemble_joint_config_groups(
     table = neighbor_table or _neighbor_table_for_poses(
         remaining, slab_atoms, material_type, site_positions, site_types
     )
-    frag_cache: _FragCache = {}
-    frame_cache: _FrameCache = {}
-    seen_motifs: _MotifHistory = {}
+    f_frag_cache: _FragCache = frag_cache if frag_cache is not None else {}
+    f_frame_cache: _FrameCache = frame_cache if frame_cache is not None else {}
+    motifs_hist: _MotifHistory = seen_motifs if seen_motifs is not None else {}
     groups: list[list[ScreeningResult]] = []
     count_phase = 0
     while len(groups) < n_configs and len(remaining) >= n_per_config:
-        group, chosen, count_phase = _grow_packed_group(
+        group, chosen, next_phase = _grow_packed_group(
             [],
             range(len(remaining)),
             pose_at=remaining.__getitem__,
@@ -1027,18 +1036,19 @@ def assemble_joint_config_groups(
             n_target=n_per_config,
             neighbor_table=table,
             site_context=site_context,
-            frag_cache=frag_cache,
+            frag_cache=f_frag_cache,
             peek_adsorbate=lambda index: (
-                _fragment_of(remaining[index], frag_cache),
+                _fragment_of(remaining[index], f_frag_cache),
                 remaining[index].placement_descriptor,
             ),
             mol_at=lambda index: remaining[index].molecule,
-            frame_cache=frame_cache,
-            seen_motifs=seen_motifs,
+            frame_cache=f_frame_cache,
+            seen_motifs=motifs_hist,
         )
         if len(group) != n_per_config:
             remaining.pop(0)
             continue
+        count_phase = next_phase
         for index in sorted(chosen, reverse=True):
             remaining.pop(index)
         groups.append(group)
@@ -1056,8 +1066,11 @@ def assemble_quota_joint_configs(
     n_substrate: int | None = None,
     site_positions: Mapping[int, np.ndarray] | None = None,
     site_types: Mapping[int, str] | None = None,
-    neighbor_table: _SiteNeighborTable | None = None,
+    neighbor_table: SiteNeighborTable | None = None,
     site_context: SiteContext | None = None,
+    frag_cache: _FragCache | None = None,
+    frame_cache: _FrameCache | None = None,
+    seen_motifs: _MotifHistory | None = None,
 ) -> list[list[ScreeningResult]]:
     """Build joint configs with exact per-species slot counts from *quotas*.
 
@@ -1080,6 +1093,9 @@ def assemble_quota_joint_configs(
             site_types=site_types,
             neighbor_table=neighbor_table,
             site_context=site_context,
+            frag_cache=frag_cache,
+            frame_cache=frame_cache,
+            seen_motifs=seen_motifs,
         )
     remaining: dict[str, list[ScreeningResult]] = {
         mol: list(pools.get(mol, [])) for mol in quotas
@@ -1092,9 +1108,9 @@ def assemble_quota_joint_configs(
         site_positions,
         site_types,
     )
-    frag_cache: _FragCache = {}
-    frame_cache: _FrameCache = {}
-    seen_motifs: _MotifHistory = {}
+    f_frag_cache: _FragCache = frag_cache if frag_cache is not None else {}
+    f_frame_cache: _FrameCache = frame_cache if frame_cache is not None else {}
+    motifs_hist: _MotifHistory = seen_motifs if seen_motifs is not None else {}
     groups: list[list[ScreeningResult]] = []
     count_phase = 0
     seed_mol = recipe[0]
@@ -1118,7 +1134,7 @@ def assemble_quota_joint_configs(
                 index: int, pool: Sequence[ScreeningResult] = mol_pool
             ) -> tuple[Atoms, PlacementDescriptor]:
                 pose = pool[index]
-                return _fragment_of(pose, frag_cache), pose.placement_descriptor
+                return _fragment_of(pose, f_frag_cache), pose.placement_descriptor
 
             def _mol_name(
                 index: int, pool: Sequence[ScreeningResult] = mol_pool
@@ -1138,11 +1154,11 @@ def assemble_quota_joint_configs(
                 n_target=len(group) + 1,
                 neighbor_table=table,
                 site_context=site_context,
-                frag_cache=frag_cache,
+                frag_cache=f_frag_cache,
                 peek_adsorbate=_mol_ads,
                 mol_at=_mol_name,
-                frame_cache=frame_cache,
-                seen_motifs=seen_motifs,
+                frame_cache=f_frame_cache,
+                seen_motifs=motifs_hist,
                 commit_motifs=False,
                 out_motifs=pending_motifs,
             )
@@ -1160,7 +1176,7 @@ def assemble_quota_joint_configs(
             remaining[seed_mol].pop(0)
             continue
         for pair_key, motif in pending_motifs:
-            seen_motifs.setdefault(pair_key, []).append(motif)
+            motifs_hist.setdefault(pair_key, []).append(motif)
         count_phase = next_phase
         groups.append(group)
     return groups
@@ -1262,7 +1278,7 @@ def _validate_relaxed_composite(
 ) -> tuple[list[float], str]:
     """Return per-unit surface distances or ``([], reason)`` on failure."""
     ok, kind, reason = _validate_relaxed_structure_common(
-        opt_atoms, slab_atoms, base_slab, config, material_type
+        opt_atoms, base_slab, config, material_type
     )
     if not ok:
         return [], f"{kind}: {reason}"

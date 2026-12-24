@@ -25,11 +25,7 @@ def pack_site_config_bytes(
         if config.site_void_min_clearance is None
         else float(config.site_void_min_clearance)
     )
-    top_layer_tol = (
-        float(config.top_layer_tolerance)
-        if config.site_generator == "topology"
-        else 0.0
-    )
+    top_layer_tol = float(config.top_layer_tolerance)
     head = struct.pack(
         "<dddddd?",
         float(config.site_probe_radius) + 0.0,

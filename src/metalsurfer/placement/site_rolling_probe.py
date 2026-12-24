@@ -29,19 +29,20 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import Literal
 
 import numpy as np
 from scipy.spatial import KDTree
 
 from .._geom_pbc import slab_normal, slab_outward_normal
 from .._numeric_defaults import (
+    AXIS_ALIGNMENT_SWITCH_DOT,
     DEFAULT_SITE_CONTACT_TOLERANCE,
     DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
     DEFAULT_SITE_PROBE_RADIUS,
 )
 from .._utils import cell_has_volume
 from ._constants import (
+    _DISTINCT_NORMAL_DOT_MAX,
     _ROLLING_PROBE_CLASH_TOL,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
     _VECTOR_NORM_EPS,
@@ -73,11 +74,15 @@ _SOURCE_HINT = "rolling_probe"
 _ATOP_SPHERE_SAMPLES: int = 256
 _EXPOSURE_STEPS_OPEN: int = 4
 _EXPOSURE_STEPS_POROUS: int = 2
-# Distinct contact normals on the same support motif are kept when separated by
-# at least 45° (cos 45° ≈ 0.7071): preserves symmetric tilted oxide bridge twins
-# (e.g. rutile TiO2(110) ~58° apart), orthogonal/trigonal MOF pore faces, and
-# opposing 2D slab/sheet faces.
-_SUPPORT_DISTINCT_NORMAL_DOT_MAX: float = math.cos(math.radians(45.0))
+_EXPOSURE_STEP_SKIN_FRACTION: float = 0.25
+_OPENNESS_STEP_MIN_ANGSTROM: float = 0.35
+_OPENNESS_SCORE_WEIGHT: float = 1e-2
+_CANDIDATE_CLEARANCE_SLOP_ANGSTROM: float = 1e-3
+_COPLANAR_RING_TOL_ANGSTROM: float = 1e-3
+_SIGHTLINE_AHEAD_T_MIN: float = 0.05
+_SIGHTLINE_AT_SURFACE_ALONG_MIN_ANGSTROM: float = -0.15
+_SIGHTLINE_CLEARANCE_SLOP_ANGSTROM: float = 1e-3
+_TREE_MARGIN_EXTRA_PAD_ANGSTROM: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -92,7 +97,6 @@ class CandidateSite:
     normal: np.ndarray
     score: float
     probe_position: np.ndarray | None = None
-    unblocked_ring: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,6 +122,7 @@ def build_wall_framework_setup(
     pbc: np.ndarray,
     *,
     probe_radius: float,
+    contact_tolerance: float = DEFAULT_SITE_CONTACT_TOLERANCE,
     framework_radii: np.ndarray | None = None,
     symbols: Sequence[str] | None = None,
     side_policy: SidePolicy = "positive",
@@ -150,7 +155,12 @@ def build_wall_framework_setup(
                 f"framework_radii length {len(radii)} != n_atoms {n_atoms}"
             )
     max_r = float(np.max(radii)) if n_atoms else 0.0
-    tree_dist = 2.0 * max_r + 3.0 * r_probe + 0.5
+    tol = max(0.0, float(contact_tolerance))
+    tree_dist = (
+        max(2.0 * max_r + 2.0 * r_probe, max_r + r_probe + tol)
+        + r_probe
+        + _TREE_MARGIN_EXTRA_PAD_ANGSTROM
+    )
     tree, tree_image_shifts = periodic_accessibility_tree_with_shifts(
         pos, cell_arr, pbc_arr, tree_dist
     )
@@ -231,7 +241,6 @@ def _side_policy_mask(
     cell: np.ndarray,
     pbc: np.ndarray,
     side_policy: SidePolicy,
-    vertices: np.ndarray | None = None,
     positions: np.ndarray | None = None,
     dot_min: float = 0.0,
 ) -> np.ndarray:
@@ -254,7 +263,7 @@ def _side_policy_mask(
     if n_periodic == 2 and cell_has_volume(cell):
         if positions is None:
             raise ValueError("slab side_policy requires framework positions")
-        if side_policy == "external":
+        if side_policy == "external" or (side_policy == "all" and dot_min <= 0.0):
             return keep
         non_p = next(i for i in range(3) if not bool(pbc_arr[i]))
         perm = [(non_p + 1) % 3, (non_p + 2) % 3, non_p]
@@ -266,7 +275,7 @@ def _side_policy_mask(
             keep &= dots >= tol
         elif side_policy == "negative":
             keep &= dots <= -tol
-        elif side_policy == "all" and dot_min > 0.0:
+        elif side_policy == "all":
             keep &= np.abs(dots) >= tol
     return keep
 
@@ -312,7 +321,6 @@ def wall_exposure_mask(
             cell=cell,
             pbc=pbc,
             side_policy=side_policy,
-            vertices=probe_positions,
             positions=positions,
             dot_min=dot_min,
         )
@@ -360,17 +368,11 @@ def _best_per_support_key(
     picked_all: list[CandidateSite] = []
     for group in groups.values():
         group_sorted = sorted(group, key=_candidate_rank_key)
-        all_unblocked = all(c.unblocked_ring for c in group_sorted)
         is_atop = len(group_sorted[0].support_indices) == 1
-        if all_unblocked:
-            dot_limit = -0.5
-        elif is_atop:
-            # Atop caps come from S^2 sampling; require >= 90° separation so
-            # narrow single-face crevices never split into rotation-dependent twins
-            # while still keeping opposite 2D sheet / nanotube / MOF faces.
-            dot_limit = 0.0
-        else:
-            dot_limit = _SUPPORT_DISTINCT_NORMAL_DOT_MAX
+        # Atop caps come from S^2 sampling; require >= 90° separation so
+        # narrow single-face crevices never split into rotation-dependent twins
+        # while still keeping opposite 2D sheet / nanotube / MOF faces.
+        dot_limit = 0.0 if is_atop else _DISTINCT_NORMAL_DOT_MAX
         accepted: list[CandidateSite] = []
         for cand in group_sorted:
             c_nrm = np.asarray(cand.normal, dtype=float).reshape(3)
@@ -380,8 +382,6 @@ def _best_per_support_key(
                 for prev in accepted
             ):
                 accepted.append(cand)
-                if all_unblocked and len(accepted) >= 2:
-                    break
         picked_all.extend(accepted)
     return picked_all
 
@@ -392,7 +392,6 @@ class _Contact:
 
     position: np.ndarray
     support_images: tuple[int, ...]
-    unblocked_ring: bool = False
 
 
 def _fibonacci_sphere(n: int) -> np.ndarray:
@@ -471,7 +470,7 @@ def _fast_tangent_basis(
     """Fast scalar orthonormal basis orthogonal to ``(dx, dy, dz)``."""
     inv_n = 1.0 / math.sqrt(dx * dx + dy * dy + dz * dz)
     nx, ny, nz = dx * inv_n, dy * inv_n, dz * inv_n
-    if abs(nx) <= 0.9:
+    if abs(nx) <= AXIS_ALIGNMENT_SWITCH_DOT:
         rx, ry, rz = 1.0, 0.0, 0.0
     else:
         rx, ry, rz = 0.0, 1.0, 0.0
@@ -969,9 +968,6 @@ def _atom_contacts(
             arc_thetas = _exact_bridge_arc_midpoints(
                 mid, h, u, v, nbr_pos, nbr_r_tol, idx_j
             )
-        is_unblocked = len(arc_thetas) == 12 or (
-            len(arc_thetas) == 1 and len(nbr_pos) <= 1
-        )
         for theta in arc_thetas:
             p_mid = mid + h * (math.cos(theta) * u + math.sin(theta) * v)
             if _point_clash_free_local(
@@ -981,7 +977,6 @@ def _atom_contacts(
                     _Contact(
                         position=p_mid,
                         support_images=(self_img, nbr_img[idx_j]),
-                        unblocked_ring=is_unblocked,
                     )
                 )
 
@@ -1055,13 +1050,18 @@ def _contacts_to_candidates(
     )
 
     k_shell = k_for_radii(radii, len(tree_data), base_k=12)
-    dists_raw, imgs_raw = tree.query(np.asarray(raw_verts, dtype=np.float64), k=k_shell)
+    dists_raw, imgs_raw = tree.query(
+        np.asarray(wrapped_verts, dtype=np.float64), k=k_shell
+    )
     dists_mat = np.asarray(dists_raw, dtype=float).reshape(len(contacts), -1)
     imgs_mat = np.asarray(imgs_raw, dtype=int).reshape(len(contacts), -1)
     bases_mat = imgs_mat % n_atoms
     eff_mat = dists_mat - radii[bases_mat]
     shell_cutoff = skin + tol + 1e-6
     in_shell = eff_mat <= shell_cutoff
+    max_r = float(np.max(radii))
+    ball_cutoff = max_r + shell_cutoff
+    can_truncate = len(tree_data) > k_shell
 
     out: list[CandidateSite] = []
     seen: set[
@@ -1078,21 +1078,38 @@ def _contacts_to_candidates(
         )
 
         shell_by_key: dict[tuple[int, tuple[int, int, int]], float] = {}
-        hit_cols = np.flatnonzero(in_shell[c_idx])
-        for col in hit_cols:
-            img_id = int(imgs_mat[c_idx, col])
-            base = int(bases_mat[c_idx, col])
-            row_sh = shifts_table[img_id // n_atoms]
-            adj_shift = (
-                int(row_sh[0]) - ws0,
-                int(row_sh[1]) - ws1,
-                int(row_sh[2]) - ws2,
-            )
-            eff = float(eff_mat[c_idx, col])
-            key_bs = (base, adj_shift)
-            prev = shell_by_key.get(key_bs)
-            if prev is None or eff < prev:
-                shell_by_key[key_bs] = eff
+        if can_truncate and float(dists_mat[c_idx, -1]) <= ball_cutoff:
+            ball_hits = tree.query_ball_point(vert, r=ball_cutoff)
+            if ball_hits:
+                hit_arr = np.asarray(ball_hits, dtype=int)
+                hit_bases = hit_arr % n_atoms
+                hit_eff = (
+                    np.linalg.norm(tree_data[hit_arr] - vert, axis=1) - radii[hit_bases]
+                )
+                for img_id, base, eff in zip(
+                    hit_arr.tolist(),
+                    hit_bases.tolist(),
+                    hit_eff.tolist(),
+                    strict=True,
+                ):
+                    if eff > shell_cutoff:
+                        continue
+                    row_sh = shifts_table[img_id // n_atoms]
+                    key_bs = (base, (int(row_sh[0]), int(row_sh[1]), int(row_sh[2])))
+                    prev = shell_by_key.get(key_bs)
+                    if prev is None or eff < prev:
+                        shell_by_key[key_bs] = eff
+        else:
+            hit_cols = np.flatnonzero(in_shell[c_idx])
+            for col in hit_cols:
+                img_id = int(imgs_mat[c_idx, col])
+                base = int(bases_mat[c_idx, col])
+                row_sh = shifts_table[img_id // n_atoms]
+                key_bs = (base, (int(row_sh[0]), int(row_sh[1]), int(row_sh[2])))
+                eff = float(eff_mat[c_idx, col])
+                prev = shell_by_key.get(key_bs)
+                if prev is None or eff < prev:
+                    shell_by_key[key_bs] = eff
 
         for seed_img in contact.support_images:
             s_img = int(seed_img)
@@ -1126,7 +1143,7 @@ def _contacts_to_candidates(
         )
         dists_t = tuple(float(v) for _, v in items)
         clearance = float(dists_t[0])
-        if clearance < skin - 1e-3:
+        if clearance < skin - _CANDIDATE_CLEARANCE_SLOP_ANGSTROM:
             continue
 
         # Shift vertex consistently with the canonicalized support frame.
@@ -1146,7 +1163,7 @@ def _contacts_to_candidates(
             d_plane = abs(
                 float(np.dot(vert_shifted - np.mean(supp_pos, axis=0), normal))
             )
-            if d_plane < 1e-3:
+            if d_plane < _COPLANAR_RING_TOL_ANGSTROM:
                 normals_to_emit.append(-normal)
 
         spread = float(np.std(dists_t)) if len(dists_t) > 1 else 0.0
@@ -1177,7 +1194,6 @@ def _contacts_to_candidates(
                     normal=emit_normal.copy(),
                     score=float(score),
                     probe_position=vert_shifted.copy(),
-                    unblocked_ring=contact.unblocked_ring,
                 )
             )
     return out
@@ -1240,7 +1256,7 @@ def _sightline_clear_mask(
         rel = obs_pos - a
         # 1. Overhead sightline occlusion.
         t = (rel @ seg) / seg_len_sq
-        ahead = (t > 0.05) & (t < 1.0)
+        ahead = (t > _SIGHTLINE_AHEAD_T_MIN) & (t < 1.0)
         if np.any(ahead):
             t_a = t[ahead]
             closest = a + t_a[:, None] * seg[None, :]
@@ -1251,7 +1267,7 @@ def _sightline_clear_mask(
                 continue
         # 2. In-plane / at-surface intervening non-support atom closer than supports.
         along = rel @ n_hat
-        at_surface = along >= -0.15
+        at_surface = along >= _SIGHTLINE_AT_SURFACE_ALONG_MIN_ANGSTROM
         if np.any(at_surface):
             obs_d = np.sqrt(
                 rel[at_surface, 0] ** 2
@@ -1259,7 +1275,11 @@ def _sightline_clear_mask(
                 + rel[at_surface, 2] ** 2
             )
             obs_clear = obs_d - obs_r[at_surface]
-            if bool(np.any(obs_clear < supp_anchor_clear - 1e-3)):
+            if bool(
+                np.any(
+                    obs_clear < supp_anchor_clear - _SIGHTLINE_CLEARANCE_SLOP_ANGSTROM
+                )
+            ):
                 keep[cand_i] = False
     return keep
 
@@ -1275,9 +1295,7 @@ def generate_rolling_probe_sites(
     n_jobs: int = DEFAULT_N_JOBS,
     framework_radii: np.ndarray | None = None,
     symbols: Sequence[str] | None = None,
-    side_policy: SidePolicy | Literal["all", "positive", "negative", "external"] = (
-        "positive"
-    ),
+    side_policy: SidePolicy = "positive",
     source_hint: str = _SOURCE_HINT,
 ) -> SiteCandidateBatch:
     """Enumerate exact rolling-probe wall-near adsorption sites."""
@@ -1286,6 +1304,7 @@ def generate_rolling_probe_sites(
         cell,
         pbc,
         probe_radius=float(probe_radius),
+        contact_tolerance=float(contact_tolerance),
         framework_radii=framework_radii,
         symbols=symbols,
         side_policy=side_policy,
@@ -1323,7 +1342,7 @@ def generate_rolling_probe_sites(
         -1, 3
     )
     is_porous = _is_3d_pbc(setup.pbc)
-    exp_step = 0.25 * skin
+    exp_step = _EXPOSURE_STEP_SKIN_FRACTION * skin
     exp_steps = _EXPOSURE_STEPS_POROUS if is_porous else _EXPOSURE_STEPS_OPEN
     keep = wall_exposure_mask(
         probe_pos,
@@ -1348,7 +1367,7 @@ def generate_rolling_probe_sites(
     cand_normals = np.asarray([c.normal for c in candidates], dtype=float).reshape(
         -1, 3
     )
-    open_step = max(0.5 * skin, 0.35)
+    open_step = max(0.5 * skin, _OPENNESS_STEP_MIN_ANGSTROM)
     ray_pts = wrap_if_periodic(
         (
             probe_pos[:, None, :]
@@ -1369,7 +1388,7 @@ def generate_rolling_probe_sites(
         axis=1,
     )
     candidates = [
-        replace(c, score=float(c.score) + 1e-2 * float(openness[idx]))
+        replace(c, score=float(c.score) + _OPENNESS_SCORE_WEIGHT * float(openness[idx]))
         for idx, c in enumerate(candidates)
     ]
 
@@ -1445,7 +1464,9 @@ def generate_rolling_probe_sites(
     if len(projected) > 1 and coincident_tol > 0.0:
         proj_verts = np.asarray([c.position for c in projected], dtype=float)
         proj_norms = np.asarray([c.normal for c in projected], dtype=float)
-        order = sorted(range(len(projected)), key=lambda i: -projected[i].score)
+        order = sorted(
+            range(len(projected)), key=lambda i: _candidate_rank_key(projected[i])
+        )
         ordered = [projected[i] for i in order]
         ordered_supp = [wrapped_supp_pos[i] for i in order]
         keep_dedup = deduplicate_points_hemisphere_aware(

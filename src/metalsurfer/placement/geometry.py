@@ -13,7 +13,6 @@ from .._geom_pbc import minimum_image_cartesian_delta
 from .._utils import cell_has_volume
 from ._cache_key import BoundedFifoCache
 from ._constants import (
-    _BINDER_ALIGNMENT_TARGET_DOT,
     _BINDER_VECTOR_MIN_NORM,
     _CONTACT_ATOM_VARIANCE_MAX,
     _CONTACT_MAX_CLOSEST_APPROACH_ANGSTROM,
@@ -525,7 +524,11 @@ class SiteNeighborTable:
         """Return occupied neighbor count for *site* (at least 1 on cross-type hit)."""
         occ_set = occupied if isinstance(occupied, set | frozenset) else set(occupied)
         c = len(self.same_type.get(site, _EMPTY_NEIGHBOR_IDS) & occ_set)
-        if c == 0 and (self.cross_type.get(site, _EMPTY_NEIGHBOR_IDS) & occ_set):
+        if (
+            c == 0
+            and site not in occ_set
+            and (self.cross_type.get(site, _EMPTY_NEIGHBOR_IDS) & occ_set)
+        ):
             return 1
         return c
 
@@ -559,7 +562,7 @@ def build_site_neighbor_table(
         same_type[origin] = frozenset(seen)
 
     cross_type: dict[int, frozenset[int]] = {}
-    if site_types is not None and spacing:
+    if limit > 0 and site_types is not None and spacing:
         non_pore_spacings = [
             val
             for sid, val in spacing.items()
@@ -574,10 +577,7 @@ def build_site_neighbor_table(
         all_xyz = np.asarray([positions[a] for a in all_ids], dtype=float).reshape(
             len(all_ids), 3
         )
-        dists = _mol_slab_pairwise_distances(
-            all_xyz, all_xyz, np.asarray(cell, dtype=float), [bool(f) for f in pbc]
-        )
-        a_types = np.array([str(site_types.get(a, "none")) for a in all_ids])
+        a_types = [str(site_types.get(a, "none")) for a in all_ids]
         windows = np.array(
             [
                 (
@@ -588,11 +588,43 @@ def build_site_neighbor_table(
             ],
             dtype=float,
         )
-        hits = (a_types[:, None] != a_types[None, :]) & (dists <= windows[:, None])
-        for i, origin in enumerate(all_ids):
-            cols = np.nonzero(hits[i])[0]
-            if cols.size:
-                cross_type[origin] = frozenset(all_ids[int(c)] for c in cols)
+        cell_arr = np.asarray(cell, dtype=float)
+        pbc_list = [bool(f) for f in pbc]
+        if len(all_ids) > _MIC_NN_DIRECT_MAX_POINTS:
+            from .site_coords import (
+                _pbc_pair_min_distances,
+                _periodic_image_offsets,
+                _wrap_cartesian,
+            )
+
+            pbc_arr = np.asarray(pbc_list, dtype=bool)
+            has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
+            work = _wrap_cartesian(all_xyz, cell_arr, pbc_arr) if has_pbc else all_xyz
+            max_r = float(np.max(windows))
+            offsets = (
+                _periodic_image_offsets(cell_arr, pbc_arr, max_r) if has_pbc else None
+            )
+            cross_adj: dict[int, set[int]] = {}
+            for (i, j), dist in _pbc_pair_min_distances(
+                work, max_r + _DISTANCE_ZERO_EPS, image_offsets=offsets
+            ).items():
+                if a_types[i] == a_types[j]:
+                    continue
+                if dist <= float(windows[i]):
+                    cross_adj.setdefault(all_ids[i], set()).add(all_ids[j])
+                if dist <= float(windows[j]):
+                    cross_adj.setdefault(all_ids[j], set()).add(all_ids[i])
+            cross_type = {sid: frozenset(nbrs) for sid, nbrs in cross_adj.items()}
+        else:
+            dists = _mol_slab_pairwise_distances(all_xyz, all_xyz, cell_arr, pbc_list)
+            a_types_arr = np.array(a_types)
+            hits = (a_types_arr[:, None] != a_types_arr[None, :]) & (
+                dists <= windows[:, None]
+            )
+            for i, origin in enumerate(all_ids):
+                cols = np.nonzero(hits[i])[0]
+                if cols.size:
+                    cross_type[origin] = frozenset(all_ids[int(c)] for c in cols)
     return SiteNeighborTable(same_type=same_type, cross_type=cross_type)
 
 
@@ -614,20 +646,14 @@ def occupied_neighbor_counts(
     inside one same-type lattice spacing. Those cross-type neighbours raise
     the floor; they are not added into the count.
     """
+    pos_keys = {int(site) for site in positions}
+    occupied_ids = {int(site) for site in occupied if int(site) in pos_keys}
+    if not occupied_ids or max(int(max_distance), 0) == 0:
+        return dict.fromkeys(pos_keys, 0)
     table = build_site_neighbor_table(
         positions, cell, pbc, site_types, max_distance=max_distance
     )
-    occupied_ids = {int(site) for site in occupied if int(site) in table.same_type}
-    if not occupied_ids or max(int(max_distance), 0) == 0:
-        return dict.fromkeys(table.same_type, 0)
-    return {
-        sid: (
-            len(table.same_type[sid] & occupied_ids)
-            if sid in occupied_ids
-            else table.count(sid, occupied_ids)
-        )
-        for sid in table.same_type
-    }
+    return {sid: table.count(sid, occupied_ids) for sid in table.same_type}
 
 
 def _mol_slab_pairwise_mic_vectors(
@@ -948,12 +974,13 @@ def _surface_aligned_rotation(
         v = pos[i]
         nv = np.linalg.norm(v)
         if nv > _BINDER_VECTOR_MIN_NORM:
-            best_vec = v / nv
-            dot = np.dot(best_vec, normal)
-            if dot > -_BINDER_ALIGNMENT_TARGET_DOT:
-                R = _rotation_to_align_vector_to_target(-best_vec, normal)
-                pos = (R @ pos.T).T
-                R_total = R
+            R = _rotation_to_align_vector_to_target(-(v / nv), normal)
+            pos = (R @ pos.T).T
+            R_total = R
+        else:
+            rotated, _, best_R = _principal_axis_rotation(pos, normal)
+            pos = rotated
+            R_total = best_R
     else:
         rotated, _, best_R = _principal_axis_rotation(pos, normal)
         pos = rotated
@@ -1439,6 +1466,7 @@ def check_initial_placement_distance(
     material_type: str,
     pairwise_distances: np.ndarray | None = None,
     slab_scratch: _SlabDistanceScratch | None = None,
+    mol_cov_r: np.ndarray | None = None,
 ) -> tuple[bool, float, str | None]:
     r"""Check if the initial placement satisfies distance constraints.
 
@@ -1487,24 +1515,24 @@ def check_initial_placement_distance(
     if dists.size == 0 or dists.shape[0] == 0 or dists.shape[1] == 0:
         return False, float("inf"), "empty_geometry"
 
-    mol_r = tabulated_radii(mol_syms, kind="covalent")
+    mol_r = (
+        radii_or_cached(mol_syms, mol_cov_r, kind="covalent")
+        if mol_cov_r is not None
+        else tabulated_radii(mol_syms, kind="covalent")
+    )
     slab_r = radii_or_cached(
         slab_syms,
         None if slab_scratch is None else slab_scratch.slab_cov_r,
         kind="covalent",
     )
-    clears_floor, actual_min, _max_pen, _abs_dot = covalent_floor_contact_metrics(
-        dists,
-        mol_pos,
-        slab_pos,
+    allowed = substrate_floor_thresholds(
         mol_r,
         slab_r,
-        min_distance=float(min_distance),
-        min_contact_ratio=float(min_contact_ratio),
-        cell=_cell,
-        pbc=_pbc,
+        scale=float(min_contact_ratio),
+        absolute_floor=float(min_distance),
     )
-    if not clears_floor:
+    actual_min = float(np.min(dists))
+    if bool(np.any(within_cutoff(dists, allowed))):
         return False, actual_min, "too_close"
     if max_initial_distance is not None and actual_min > max_initial_distance:
         return False, actual_min, "too_far"

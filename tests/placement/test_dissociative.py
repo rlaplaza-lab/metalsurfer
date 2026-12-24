@@ -1045,11 +1045,10 @@ def test_dissociative_pose_cache_isolation_and_sparse_np_cap():
         cov_a,
         AdsorptionConfig(enable_dissociative_placement=True),
         slab_for_sites=slab,
-        pose_cache=cache,
         material_type="slab",
     )
-    # Covered slab must not populate pose_cache.dissociative_pairs.
-    assert cache.dissociative_pairs == {}
+    # _PoseBatchCache no longer carries a dead dissociative_pairs attribute.
+    assert not hasattr(cache, "dissociative_pairs")
 
     # Sparse NP with opposite-face hollows 12 A apart must not pair across the NP.
     sparse_np = Atoms(

@@ -3,6 +3,7 @@
 import logging
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Literal, cast
 
 from .campaign_schema import CampaignDocument
@@ -180,6 +181,34 @@ def _preflight_empty_worklist(
             else ADSORPTION_ENERGIES_DETAILED_CSV
         ),
     )
+
+
+def _early_exit_if_empty_worklist(
+    molecules: list[tuple[str, str]] | str,
+    *,
+    is_saturation: bool,
+    mode: Literal["bo", "non_bo"],
+    surface_type: str,
+    multi_molecule_saturation: bool,
+    skip_existing: bool,
+) -> BindingCampaignResult | SaturationCampaignResult | None:
+    """Return an empty campaign result if preflight shows zero molecules to run."""
+    should_preflight = (
+        skip_existing
+        or (isinstance(molecules, list) and len(molecules) == 0)
+        or (isinstance(molecules, str) and Path(molecules).is_file())
+    )
+    if should_preflight and _preflight_empty_worklist(
+        molecules,
+        is_saturation=is_saturation,
+        surface_type=surface_type,
+        multi_molecule_saturation=multi_molecule_saturation,
+        skip_existing=skip_existing,
+    ):
+        return _empty_campaign_result(
+            is_saturation=is_saturation, mode=mode, surface_type=surface_type
+        )
+    return None
 
 
 def _run_binding_campaign(
@@ -472,21 +501,16 @@ def _run_saturation_campaign(
     run_metadata_out: dict[str, Any] | None,
     process_kwargs: dict[str, Any] | None = None,
 ) -> SaturationCampaignResult:
-    if (skip_existing or (isinstance(molecules, list) and len(molecules) == 0)) and (
-        _preflight_empty_worklist(
-            molecules,
-            is_saturation=True,
-            surface_type=surface_type,
-            multi_molecule_saturation=config.multi_molecule_saturation,
-            skip_existing=skip_existing,
-        )
-    ):
-        return cast(
-            SaturationCampaignResult,
-            _empty_campaign_result(
-                is_saturation=True, mode=mode, surface_type=surface_type
-            ),
-        )
+    empty = _early_exit_if_empty_worklist(
+        molecules,
+        is_saturation=True,
+        mode=mode,
+        surface_type=surface_type,
+        multi_molecule_saturation=config.multi_molecule_saturation,
+        skip_existing=skip_existing,
+    )
+    if empty is not None:
+        return cast(SaturationCampaignResult, empty)
 
     run_metadata: dict[str, Any] = (
         run_metadata_out if run_metadata_out is not None else {}
@@ -707,21 +731,19 @@ def run_campaign(document: CampaignDocument, *, skip_existing: bool = True) -> A
         Skip molecules already present in prior result CSVs (default: True).
     """
     is_sat = document.campaign in ("saturation", "saturation_bo")
-    if (
-        skip_existing
-        or (isinstance(document.molecules, list) and len(document.molecules) == 0)
-    ) and _preflight_empty_worklist(
+    mode: Literal["bo", "non_bo"] = (
+        "bo" if document.campaign.endswith("_bo") else "non_bo"
+    )
+    empty = _early_exit_if_empty_worklist(
         document.molecules,
         is_saturation=is_sat,
+        mode=mode,
         surface_type=document.surface_type,
         multi_molecule_saturation=document.config.multi_molecule_saturation,
         skip_existing=skip_existing,
-    ):
-        return _empty_campaign_result(
-            is_saturation=is_sat,
-            mode="bo" if document.campaign.endswith("_bo") else "non_bo",
-            surface_type=document.surface_type,
-        )
+    )
+    if empty is not None:
+        return empty
     substrate = prepare_substrate(
         **document.substrate,
         config=document.config,

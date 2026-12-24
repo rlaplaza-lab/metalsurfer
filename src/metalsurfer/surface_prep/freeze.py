@@ -16,6 +16,7 @@ from scipy.spatial import KDTree
 from .._geom_pbc import wrap_cartesian
 from .._logging import log_prefix_context
 from .._numeric_defaults import (
+    CELL_C_PERP_TOL_ANG,
     DEFAULT_FROZEN_SUBSTRATE_DISPLACEMENT_TOL_ANG,
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
     DEFAULT_TOP_LAYER_TOLERANCE,
@@ -31,6 +32,8 @@ from ..placement.site_coords import (
 from ..placement.site_enumeration import get_unified_sites
 
 logger = logging.getLogger(__name__)
+
+_PORE_VOID_MIN_CLEARANCE_FLOOR_ANG: float = 0.5
 
 __all__ = [
     "identify_relaxable_surface_indices",
@@ -122,10 +125,10 @@ def identify_relaxable_surface_indices(
     if pore_threshold is not None:
         thr = float(pore_threshold)
         radii = framework_radii_from_symbols(list(slab.get_chemical_symbols()))
-        max_r = float(np.max(radii)) if len(radii) else 1.3
+        max_r = float(np.max(radii))
         void_min_clearance = min(
             float(DEFAULT_SITE_VOID_MIN_CLEARANCE),
-            max(0.5, thr - max_r),
+            max(_PORE_VOID_MIN_CLEARANCE_FLOOR_ANG, thr - max_r),
         )
     else:
         thr = None
@@ -158,13 +161,20 @@ def identify_relaxable_surface_indices(
         -1, 3
     )
     if cell_has_volume(cell):
-        wrapped_all = wrap_cartesian(np.vstack([positions, raw_site_pts]), cell, pbc)
-        wrapped_pos = wrapped_all[:n_atoms]
-        site_pts = wrapped_all[n_atoms:]
-        primary_dists, _ = KDTree(wrapped_pos).query(site_pts, k=1)
-        max_distance = float(np.max(primary_dists)) + tol
+        site_pts = wrap_cartesian(raw_site_pts, cell, pbc)
+        nn_dists = [
+            float(site.nn_distance)
+            for site in pore_sites
+            if site.nn_distance is not None
+        ]
+        if len(nn_dists) == len(pore_sites):
+            max_distance = max(nn_dists) + tol
+        else:
+            wrapped_pos = wrap_cartesian(positions, cell, pbc)
+            primary_dists, _ = KDTree(wrapped_pos).query(site_pts, k=1)
+            max_distance = float(np.max(primary_dists)) + tol
         neighbor_tree = periodic_accessibility_tree(
-            wrapped_pos, cell, pbc, max_distance=max_distance
+            positions, cell, pbc, max_distance=max_distance
         )
     else:
         site_pts = raw_site_pts
@@ -186,7 +196,7 @@ def identify_relaxable_surface_indices(
     if np.any(finite_mask):
         hit_lists = neighbor_tree.query_ball_point(
             site_pts_arr[finite_mask],
-            r=d_min_all[finite_mask] + tol + 1e-9,
+            r=d_min_all[finite_mask] + tol + CELL_C_PERP_TOL_ANG,
         )
         for hits in hit_lists:
             for hit in hits:

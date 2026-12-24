@@ -9,6 +9,7 @@ from typing import cast
 import numpy as np
 from ase import Atoms
 
+from .._geom_pbc import project_out_normal
 from .._messages import no_accessible_sites_message
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
@@ -20,13 +21,13 @@ from .._numeric_defaults import (
     DEFAULT_SYMMETRY_TOLERANCE,
     DEFAULT_TOP_LAYER_TOLERANCE,
 )
-from .._utils import cell_has_volume
+from .._utils import CELL_DET_EPS, cell_has_volume
 from ..config import AdsorptionConfig
 from ..exceptions import GeometryValidationError
 from ..symmetry import SymmetryAnalyzer
+from ._constants import _XYZ_HASH_DECIMALS
 from ._material import (
     material_aware_pbc,
-    material_type_for_placement,
     require_atoms_pbc_matches_material,
     symmetry_mode_for_material,
     validate_material_type,
@@ -37,7 +38,7 @@ from .site_coords import (
     _cart_to_frac,
     _height_along_slab_normal,
     _minimum_image_cartesian_delta,
-    _normals_oppose,
+    _normals_distinct,
     _pbc_merge_pair_set,
     _periodic_image_offsets,
     _require_side_policy,
@@ -244,7 +245,8 @@ def _get_unified_sites_with_plugin_vertices(
             positions,
             cell,
             pbc_for_sites,
-            max(float(opts.probe_radius) + 4.0, float(opts.void_min_clearance) + 4.0),
+            max(float(opts.probe_radius), float(opts.void_min_clearance))
+            + BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
         )
 
     sites = build_site_records(
@@ -267,11 +269,15 @@ def _get_unified_sites_with_plugin_vertices(
 
         def _site_frac_key(i: int) -> tuple:
             frac = all_frac[i]
+            norm = sites[i].normal
             return (
                 float(frac[0]),
                 float(frac[1]),
                 float(frac[2]),
                 str(sites[i].site_type),
+                round(float(norm[0]), _XYZ_HASH_DECIMALS) + 0.0,
+                round(float(norm[1]), _XYZ_HASH_DECIMALS) + 0.0,
+                round(float(norm[2]), _XYZ_HASH_DECIMALS) + 0.0,
             )
 
         order = sorted(range(len(sites)), key=_site_frac_key)
@@ -321,11 +327,6 @@ def get_hollow_sites_for_adatoms(
     return [s for s in clustered if s.site_type in ("hollow", "pore")]
 
 
-def _env_fingerprint(site: Site) -> tuple:
-    """Return the local-environment fingerprint of *site*."""
-    return tuple(site.env_fingerprint)
-
-
 def _fps_compatible(fp_a: tuple, fp_b: tuple) -> bool:
     """Match support chemistry and side; tolerate ±1 distance-bin boundary drift."""
     if fp_a == fp_b:
@@ -362,20 +363,13 @@ def _cluster_equivalent_sites(
         return []
 
     n = len(sites)
-    mat_type = material_type_for_placement(
-        sites[0], when_no_site=sites[0].material_type
-    )
+    mat_type = validate_material_type(str(sites[0].material_type))
     pbc = np.asarray(material_aware_pbc(mat_type), dtype=bool)
     n_periodic = int(np.count_nonzero(pbc))
-    if n_periodic not in (0, 2, 3):
-        raise ValueError(
-            f"Unsupported PBC for site clustering: {pbc.tolist()} "
-            f"(material_type={mat_type!r}); expected 0, 2, or 3 periodic axes"
-        )
 
     order = sorted(range(n), key=lambda i: site_sort_key(sites[i]))
     sorted_sites = [sites[i] for i in order]
-    fps = [_env_fingerprint(s) for s in sorted_sites]
+    fps = [tuple(s.env_fingerprint) for s in sorted_sites]
     coords = np.asarray([s.xyz for s in sorted_sites], dtype=float).reshape(n, 3)
     normals = np.asarray(
         [
@@ -405,7 +399,7 @@ def _cluster_equivalent_sites(
             for a, b in raw_pairs
             if _pair_fp_ok(a, b)
             and abs(float(heights[a]) - float(heights[b])) < z_tol
-            and not _normals_oppose(normals[a], normals[b])
+            and not _normals_distinct(normals[a], normals[b])
         ]
         neighbors: list[list[int]] = [[] for _ in range(n)]
         if kept_pairs:
@@ -418,7 +412,7 @@ def _cluster_equivalent_sites(
             deltas = _minimum_image_cartesian_delta(
                 coords[idx_b] - coords[idx_a], cell, pbc
             )
-            proj = deltas - (deltas @ n_hat)[:, None] * n_hat
+            proj = project_out_normal(deltas, n_hat)
             dxy_sq = np.einsum("ij,ij->i", proj, proj)
             tol_sq = float(tolerance) * float(tolerance)
             for (a, b), d2 in zip(kept_pairs, dxy_sq, strict=True):
@@ -462,9 +456,9 @@ def _cluster_equivalent_sites(
                 float(xyz[0]),
                 float(xyz[1]),
                 float(xyz[2]),
-                round(float(norm[0]), 6) + 0.0,
-                round(float(norm[1]), 6) + 0.0,
-                round(float(norm[2]), 6) + 0.0,
+                round(float(norm[0]), _XYZ_HASH_DECIMALS) + 0.0,
+                round(float(norm[1]), _XYZ_HASH_DECIMALS) + 0.0,
+                round(float(norm[2]), _XYZ_HASH_DECIMALS) + 0.0,
             )
 
         return sorted(result, key=_void_priority)
@@ -476,12 +470,16 @@ def _cluster_equivalent_sites(
     def _slab_key(i: int) -> tuple:
         frac2 = rep_xyz[i] @ pinv_ab_T
         frac2 = frac2 - np.floor(frac2)
-        frac2 = np.where((frac2 >= 1.0 - 1e-12) | (frac2 < 0.0), 0.0, frac2)
+        frac2 = np.where((frac2 >= 1.0 - CELL_DET_EPS) | (frac2 < 0.0), 0.0, frac2)
+        norm = result[i].normal
         return (
             float(frac2[0]),
             float(frac2[1]),
             float(rep_heights[i]),
             str(result[i].site_type),
+            round(float(norm[0]), _XYZ_HASH_DECIMALS) + 0.0,
+            round(float(norm[1]), _XYZ_HASH_DECIMALS) + 0.0,
+            round(float(norm[2]), _XYZ_HASH_DECIMALS) + 0.0,
         )
 
     order_by_slab = sorted(range(len(result)), key=_slab_key)

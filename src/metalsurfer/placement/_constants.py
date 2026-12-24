@@ -1,5 +1,7 @@
 """Internal constants for placement numerics and physical heuristics."""
 
+import math
+
 from ase.data import atomic_numbers
 from ase.data import covalent_radii as ase_covalent_radii
 
@@ -64,6 +66,8 @@ def _compute_mean_framework_covalent_radius() -> float:
 
 # Minimum separation (Å) used to deduplicate coincident candidate vertices.
 _VORONOI_DEDUP_TOLERANCE: float = 0.1
+# Coincident sites whose normals differ by >= 45 deg stay distinct (e.g. tilted bridges).
+_DISTINCT_NORMAL_DOT_MAX: float = math.cos(math.radians(45.0))
 _DISTANCE_ZERO_EPS: float = 1e-12
 _SURFACE_COVALENT_RADIUS_FALLBACK: float = _compute_mean_framework_covalent_radius()
 
@@ -82,6 +86,9 @@ _DISSOCIATIVE_MAX_ADJACENT_SEP_NN_SCALE: float = 1.2
 _DISSOCIATIVE_MAX_ADJACENT_SEP_FLOOR_ANGSTROM: float = 1.5
 _DISSOCIATIVE_MAX_ADJACENT_SEP_CAP_ANGSTROM: float = 3.2
 _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM: float = 5.0
+_DISSOCIATIVE_PAIR_DIST_MIN_ANGSTROM: float = 1e-3
+_DISSOCIATIVE_PAIR_DIST_TIE_TOL_ANGSTROM: float = 0.25
+_DISSOCIATIVE_PAIR_WINDOW_SCALE: float = 1.25
 
 # ---------------------------------------------------------------------------
 # Nanoparticle / ligand topology helpers
@@ -98,9 +105,8 @@ _NP_PLANAR_4RING_TOL_SCALE: float = 0.15
 # ---------------------------------------------------------------------------
 # Site clustering and symmetry
 # ---------------------------------------------------------------------------
-_BOUNDING_BOX_CELL_PAD_ANGSTROM: float = 5.0
-_SLAB_Z_ABS_TOLERANCE_DEFAULT_ANGSTROM: float = (
-    _numeric_defaults.DEFAULT_TOP_LAYER_TOLERANCE
+_BOUNDING_BOX_CELL_PAD_ANGSTROM: float = (
+    _numeric_defaults.BOUNDING_BOX_CELL_PAD_ANGSTROM
 )
 
 # ---------------------------------------------------------------------------
@@ -109,7 +115,9 @@ _SLAB_Z_ABS_TOLERANCE_DEFAULT_ANGSTROM: float = (
 _QUATERNION_NORM_EPS: float = 1e-12
 _FRAME_PROJECTION_TIE_EPS: float = 1e-6
 _VECTOR_NORM_EPS: float = 1e-12
-_FRAME_REF_ALIGNMENT_DOT_THRESHOLD: float = 0.95
+_FRAME_REF_ALIGNMENT_DOT_THRESHOLD: float = (
+    _numeric_defaults.FRAME_REF_ALIGNMENT_DOT_THRESHOLD
+)
 _ROTATION_ALIGN_DOT_PARALLEL: float = 1.0 - 1e-12
 _ROTATION_ALIGN_DOT_ANTIPARALLEL: float = -(1.0 - 1e-12)
 _ROTATION_ALIGN_AXIS_SWITCH_DOT: float = _numeric_defaults.AXIS_ALIGNMENT_SWITCH_DOT
@@ -119,7 +127,6 @@ _FLAT_PLANARITY_MAX_EXCESS: float = 0.08
 _FLAT_SHAPE_I1_I3_MAX: float = 0.55
 _FLAT_SHAPE_I2_I3_MIN: float = 0.45
 _BINDER_VECTOR_MIN_NORM: float = 0.1
-_BINDER_ALIGNMENT_TARGET_DOT: float = 1.0 - 1e-12
 _PRINCIPAL_AXIS_ROTATION_STEPS: int = 36
 _PRINCIPAL_AXIS_ROTATION_STEP_DEG: float = 360.0 / _PRINCIPAL_AXIS_ROTATION_STEPS
 _PRINCIPAL_AXIS_SCORE_TIE_TOL: float = 1e-9
@@ -179,6 +186,19 @@ _WALL_Z_FRACTIONS: tuple[float, ...] = (0.5, 0.7, 0.9)
 _WALL_VDW_Z_FRACTION: float = 0.9
 # Keep the three wall samples from collapsing onto one height.
 _WALL_SHELL_MIN_GAP_ANGSTROM: float = 0.8
+# Fallback clearance (Å) and cap on void height-window half-span when site.clearance is unset.
+_VOID_DEFAULT_CLEARANCE_ANGSTROM: float = 2.0
+# Porous/slab occupancy cloud depth, height, and physisorption contact windows (Å).
+_BEHIND_SITE_DEPTH_ANGSTROM: float = 2.0
+_FRONT_SITE_HEIGHT_ANGSTROM: float = 4.0
+_OCCUPANCY_TAPER_SPAN_FRACTION: float = 0.5
+_PHYSISORPTION_SURFACE_CUTOFF_ANGSTROM: float = 4.2
+_PHYSISORPTION_H_SURFACE_CUTOFF_ANGSTROM: float = 3.6
+_PHYSISORPTION_NEIGHBOR_CUTOFF_ANGSTROM: float = 1.9
+# Wall-openness probe distances (Å) and lateral-contact motif novelty weight.
+_WALL_OPENNESS_PROBE_OFFSETS_ANGSTROM: tuple[float, ...] = (1.5, 2.5)
+_WALL_OPENNESS_TREE_MAX_DISTANCE_ANGSTROM: float = 6.0
+_MOTIF_NOVELTY_WEIGHT: float = 0.5
 # A lower atom is covered when a higher atom lies inside this fraction of the
 # median nearest-neighbour distance (lateral). 0.75 hides an FCC subsurface
 # hollow (~0.58 nn) and leaves a monatomic step edge (~1 nn).
@@ -212,6 +232,10 @@ _CLASH_DESCENT_AZIMUTH_BOUND_DEG: float = 20.0
 # Lateral salvage travel as a scale on the incoming in-plane footprint
 # (or mean covalent radius for single atoms).
 _CLASH_LATERAL_FOOTPRINT_SCALE: float = 1.0
+_CLASH_LATERAL_MIN_HALF_ANGSTROM: float = abs(
+    float(_numeric_defaults.DEFAULT_PLACEMENT_XY_RANGE[0])
+)
+_MERIT_CLEARANCE_PAD_ANGSTROM: float = 1e-4
 # L-BFGS-B function-evaluation budget for rigid clash descent.
 _CLASH_DESCENT_MAXFUN: int = 60
 # Minimum azimuth lever arm (Å) so tiny adsorbates keep a usable rotation scale.

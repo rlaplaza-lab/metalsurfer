@@ -8,6 +8,7 @@ import numpy as np
 from ase import Atoms
 
 from .._logging import warn_once
+from .._numeric_defaults import DEFAULT_ZERO_SLAB_ENERGY_EPS_EV
 from ..config import AdsorptionConfig
 from ..conformers import (
     create_conformers_from_smiles,
@@ -128,7 +129,7 @@ def calculate_reference_energies(
             f"Clean slab energy is not finite: {slab_energy}. "
             "The calculator may have failed; check GPU stability and model output."
         )
-    if abs(slab_energy) < 1e-6:
+    if abs(slab_energy) < DEFAULT_ZERO_SLAB_ENERGY_EPS_EV:
         raise OptimizationError(
             f"Clean slab energy is effectively zero ({slab_energy:.6e} eV). "
             "A real slab cannot have zero energy; the calculator likely returned "
@@ -156,7 +157,7 @@ def calculate_reference_energies(
             raw_by_smiles[smiles] = result
         if result is None:
             msg = f"Could not create {mol_name} from SMILES: {smiles}"
-            if config.fail_on_conformer_failure:
+            if config.fail_on_conformer_failure or config.fail_on_missing_reference:
                 raise OptimizationError(msg)
             logger.warning("%s", msg)
             continue
@@ -171,6 +172,7 @@ def calculate_reference_energies(
                 int(atoms0.info.get("charge", 0)),
             )
             source = "UMA atom_refs"
+            single_atom_reason = f"No UMA isolated-atom energy for {mol_name} (Z={z})"
             if (
                 energy is None
                 and atom_refs is None
@@ -184,18 +186,21 @@ def calculate_reference_energies(
                     if math.isfinite(candidate):
                         energy = candidate
                         source = "calculator"
+                    else:
+                        single_atom_reason = (
+                            f"Non-finite single-atom calculator energy for "
+                            f"{mol_name} (Z={z}): {candidate}"
+                        )
                 except Exception as exc:
-                    logger.warning(
-                        "Single-atom calculator evaluation failed for %s (Z=%d): %s",
-                        mol_name,
-                        z,
-                        exc,
+                    single_atom_reason = (
+                        f"Single-atom calculator evaluation failed for "
+                        f"{mol_name} (Z={z}): {exc}"
                     )
+                    logger.warning("%s", single_atom_reason)
             if energy is None:
-                reason = f"No UMA isolated-atom energy for {mol_name} (Z={z})"
                 if config.fail_on_conformer_failure or config.fail_on_missing_reference:
-                    raise OptimizationError(reason)
-                logger.warning("%s; omitting molecule", reason)
+                    raise OptimizationError(single_atom_reason)
+                logger.warning("%s; omitting molecule", single_atom_reason)
                 continue
             pack_energies = [energy] * len(conformers)
             conformer_packs[mol_name] = (
@@ -238,41 +243,41 @@ def calculate_reference_energies(
                 steps=config.reference_optimization_steps,
                 config=config,
             )
-            if len(batched_opt) == len(batched_conformers):
-                for smiles, start, end in slices:
-                    opt_by_smiles[smiles] = batched_opt[start:end]
-            else:
-                logger.warning(
-                    "Isolated molecule batch optimization returned %d results for %d "
-                    "conformers; discarding mismatched batch",
-                    len(batched_opt),
-                    len(batched_conformers),
+            if len(batched_opt) != len(batched_conformers):
+                raise OptimizationError(
+                    f"Isolated molecule batch optimization returned {len(batched_opt)} "
+                    f"results for {len(batched_conformers)} conformers"
                 )
-                for smiles, _, _ in slices:
-                    opt_by_smiles[smiles] = []
+            for smiles, start, end in slices:
+                opt_by_smiles[smiles] = batched_opt[start:end]
 
     for smiles, mol_names in multi_atom_mols_by_smiles.items():
         opt_results = opt_by_smiles.get(smiles, [])
         finite_opt = [
             (item[0], float(item[1]))
             for item in opt_results
-            if item is not None and math.isfinite(float(item[1]))
+            if item is not None
+            and math.isfinite(float(item[1]))
+            and bool(np.all(np.isfinite(item[0].get_positions())))
         ]
-        if not finite_opt:
+        if resolved_ts_model is not None and finite_opt:
+            dedup_confs, dedup_energies = remove_duplicate_conformers(
+                [atoms.copy() for atoms, _ in finite_opt],
+                [e for _, e in finite_opt],
+                distance_threshold=float(config.rmsd_dedup_threshold),
+                energy_threshold=float(config.energy_dedup_threshold),
+            )
+        else:
+            finite_opt.sort(key=lambda item: item[1])
+            dedup_confs = [atoms.copy() for atoms, _ in finite_opt]
+            dedup_energies = [e for _, e in finite_opt]
+        if not dedup_energies:
             for mol_name in mol_names:
                 msg = f"Failed to optimise any conformers for {mol_name}"
                 if config.fail_on_conformer_failure or config.fail_on_missing_reference:
                     raise OptimizationError(msg)
                 logger.warning("%s", msg)
             continue
-        relaxed_confs = [atoms.copy() for atoms, _ in finite_opt]
-        relaxed_energies = [e for _, e in finite_opt]
-        dedup_confs, dedup_energies = remove_duplicate_conformers(
-            relaxed_confs,
-            relaxed_energies,
-            distance_threshold=float(config.rmsd_dedup_threshold),
-            energy_threshold=float(config.energy_dedup_threshold),
-        )
         best_e = float(dedup_energies[0])
         for mol_name in mol_names:
             conformer_packs[mol_name] = (

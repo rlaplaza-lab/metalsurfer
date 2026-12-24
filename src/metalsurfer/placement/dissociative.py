@@ -20,6 +20,7 @@ from ._cache_key import (
     pack_site_config_bytes,
 )
 from ._constants import (
+    _CONTACT_CLEARANCE_PAD_ANGSTROM,
     _DISSOCIATIVE_MAX_ADJACENT_SEP_CAP_ANGSTROM,
     _DISSOCIATIVE_MAX_ADJACENT_SEP_FLOOR_ANGSTROM,
     _DISSOCIATIVE_MAX_ADJACENT_SEP_NN_SCALE,
@@ -27,6 +28,9 @@ from ._constants import (
     _DISSOCIATIVE_MIN_FRAGMENT_SEP_NN_SCALE,
     _DISSOCIATIVE_MIN_FRAGMENT_SEP_RADIUS_SCALE,
     _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM,
+    _DISSOCIATIVE_PAIR_DIST_MIN_ANGSTROM,
+    _DISSOCIATIVE_PAIR_DIST_TIE_TOL_ANGSTROM,
+    _DISSOCIATIVE_PAIR_WINDOW_SCALE,
     _SITE_NEIGHBOR_REL_TOL,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
     _VECTOR_NORM_EPS,
@@ -40,7 +44,6 @@ from .occupancy import (
     filter_sites_by_occupancy,
 )
 from .pose.checks import _validate_posed_adsorbate
-from .pose.context import _PoseBatchCache
 from .pose.finalize import _descriptor_from_placement, _optional_slab_xy_frac
 from .pose.height import (
     _com_height_from_z_fraction,
@@ -313,7 +316,6 @@ def _get_dissociative_site_pairs(
     occ_tag = (
         _xyz_array_hash(existing_adsorbate_positions) if occupancy_active else "none"
     )
-    foot_tag = "foot=vertex" if occupancy_active else "foot=off"
     ads_tag = (
         f"ads={','.join(str(s) for s in adsorbate_symbols)}|"
         f"cm={round(float(config.connectivity_multiplier), 4)}"
@@ -324,7 +326,7 @@ def _get_dissociative_site_pairs(
         sites_slab, config, material_type=material_type, cell=cell_arr
     )
     cache_key = hashlib.sha256(
-        f"{base}|sites={sites_tag}|occ={occ_tag}|{foot_tag}|{ads_tag}".encode()
+        f"{base}|sites={sites_tag}|occ={occ_tag}|{ads_tag}".encode()
     ).hexdigest()
 
     cached = _DISSOCIATIVE_PAIR_CACHE.get(cache_key)
@@ -449,10 +451,18 @@ def _compute_dissociative_site_pairs(
     if adsorbate_symbols is not None and len(adsorbate_symbols) >= 2:
         frag_r = tabulated_radii(adsorbate_symbols[:2], kind="covalent")
         frag_fuse = float(config.connectivity_multiplier) * float(frag_r[0] + frag_r[1])
-        min_fragment_sep = max(min_fragment_sep, frag_fuse + 1e-3)
-        if max_adjacent_sep < min_fragment_sep + 0.25:
+        min_fragment_sep = max(
+            min_fragment_sep, frag_fuse + _DISSOCIATIVE_PAIR_DIST_MIN_ANGSTROM
+        )
+        if (
+            max_adjacent_sep
+            < min_fragment_sep + _DISSOCIATIVE_PAIR_DIST_TIE_TOL_ANGSTROM
+        ):
             max_adjacent_sep = min(
-                max(max_adjacent_sep, min_fragment_sep + 1.25),
+                max(
+                    max_adjacent_sep,
+                    min_fragment_sep + _DISSOCIATIVE_PAIR_WINDOW_SCALE,
+                ),
                 _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM,
             )
     # Hollow-only NP catalogs can have mean NN just above the global cap
@@ -587,6 +597,7 @@ def _place_dissociative_two_sites(
     slab_for_sites: Atoms | None,
     slab_scratch: geom._SlabDistanceScratch | None = None,
     shared_normal: np.ndarray | None = None,
+    plane_heights: tuple[float, float] | None = None,
 ) -> tuple[Atoms, PlacementDescriptor] | None:
     """Place a diatomic at two sites with a shared height offset.
 
@@ -627,26 +638,32 @@ def _place_dissociative_two_sites(
     z_offset = float(height_override)
     base1 = np.asarray(site1.xyz, dtype=float)
     base2 = np.asarray(site2.xyz, dtype=float)
-
-    surface_ref1, _ = _resolve_surface_ref(site1, sites_slab, material_type)
-    surface_ref2, _ = _resolve_surface_ref(site2, sites_slab, material_type)
     site_reference_frame = "local_site"
-
     pbc = material_aware_pbc(material_type)
 
-    def _plane_h(site: Site, surface_ref: float) -> float:
-        return _height_above_supports(
-            site,
+    if plane_heights is not None:
+        h1, h2 = float(plane_heights[0]), float(plane_heights[1])
+    else:
+        surface_ref1, _ = _resolve_surface_ref(site1, sites_slab, material_type)
+        surface_ref2, _ = _resolve_surface_ref(site2, sites_slab, material_type)
+        h1 = _height_above_supports(
+            site1,
             ref_pos,
             n_hat,
             reduce="max",
-            fallback=float(surface_ref),
+            fallback=float(surface_ref1),
             cell=cell_arr,
             pbc=pbc,
         )
-
-    h1 = _plane_h(site1, surface_ref1)
-    h2 = _plane_h(site2, surface_ref2)
+        h2 = _height_above_supports(
+            site2,
+            ref_pos,
+            n_hat,
+            reduce="max",
+            fallback=float(surface_ref2),
+            cell=cell_arr,
+            pbc=pbc,
+        )
     pos1 = base1 + (h1 + z_offset - float(np.dot(base1, n_hat))) * n_hat
     pos2 = base2 + (h2 + z_offset - float(np.dot(base2, n_hat))) * n_hat
     h_surface = 0.5 * (h1 + h2)
@@ -727,7 +744,6 @@ def _generate_dissociative_placement_from_spec(
     site_context: SiteContext | None = None,
     *,
     slab_scratch: geom._SlabDistanceScratch | None = None,
-    pose_cache: _PoseBatchCache | None = None,
     material_type: str,
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
     """Place homonuclear-diatomic fragments at two surface sites."""
@@ -802,6 +818,7 @@ def _generate_dissociative_placement_from_spec(
     contact_gaps: list[float] = []
     standoff_gaps: list[float] = []
     upper_gaps: list[float] = []
+    site_plane_heights: list[float] = []
     for site in (site_a, site_b):
         interval = _feasible_height_interval(
             np.zeros((1, 3), dtype=float),
@@ -817,15 +834,17 @@ def _generate_dissociative_placement_from_spec(
         )
         if interval is None:
             return None, "infeasible_pose"
+        surface_ref, _ = _resolve_surface_ref(site, sites_slab, material_type)
         plane_h = _height_above_supports(
             site,
             clear_pos,
             n_hat,
             reduce="max",
-            fallback=float(np.dot(np.asarray(site.xyz, dtype=float), n_hat)),
+            fallback=float(surface_ref),
             cell=cell_arr,
             pbc=pbc,
         )
+        site_plane_heights.append(float(plane_h))
         contact_gaps.append(float(interval.com_nominal) - float(plane_h))
         upper_gaps.append(float(interval.com_hi) - float(plane_h))
         standoff = _com_height_from_z_fraction(
@@ -837,7 +856,7 @@ def _generate_dissociative_placement_from_spec(
         standoff_gaps.append(float(standoff) - float(plane_h))
     contact_gap = max(contact_gaps)
     max_allowed_gap = min(upper_gaps)
-    if contact_gap > max_allowed_gap + 1e-6:
+    if contact_gap > max_allowed_gap + _CONTACT_CLEARANCE_PAD_ANGSTROM:
         return None, "infeasible_pose"
     shared_standoff = max(contact_gap, min(min(standoff_gaps), max_allowed_gap))
     com_hi = min(_com_hi_for_vdw_landing(contact_gap, shared_standoff), max_allowed_gap)
@@ -858,6 +877,7 @@ def _generate_dissociative_placement_from_spec(
         slab_for_sites=slab_for_sites,
         slab_scratch=slab_scratch,
         shared_normal=n_hat,
+        plane_heights=(site_plane_heights[0], site_plane_heights[1]),
     )
     if placed is None:
         return None, "dissociative_validation_failed"

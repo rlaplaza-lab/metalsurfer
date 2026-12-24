@@ -28,6 +28,7 @@ from .geometry import (
 )
 from .site_classify import _side_label_from_normal, site_env_fingerprint
 from .site_coords import (
+    _normals_distinct,
     _periodic_delta,
     _slab_outward_normal,
     deduplicate_points_hemisphere_aware,
@@ -131,7 +132,7 @@ def ligand_local_sites(
                 "atop",
                 cell=cell,
                 nn_distance=0.0,
-                clearance=float(radii[ai_i]),
+                clearance=None,
             )
         )
         neighbor_hits = sub_tree.query_ball_point(atom_pos, r=max_bond)
@@ -187,8 +188,6 @@ def ligand_local_sites(
                     fallback=ref_n,
                     eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS,
                 )
-                if float(np.dot(b_norm, ref_n)) < 0.0:
-                    b_norm = -b_norm
                 cand_norms = [b_norm, ref_n]
             mid = wrap_if_periodic((atom_pos - 0.5 * delta).reshape(1, 3), cell, pbc)[0]
             bridge_mids.append(mid)
@@ -240,10 +239,7 @@ def ligand_local_sites(
                     "bridge",
                     cell=cell,
                     nn_distance=half_dist,
-                    clearance=max(
-                        0.0,
-                        half_dist - float(max(radii[ai_i], radii[j])),
-                    ),
+                    clearance=None,
                 )
             )
     return sites
@@ -322,7 +318,8 @@ def drop_sites_near_catalog(
         for idx, nbrs in enumerate(hits):
             e_nrm = extra_norms[idx]
             blocked = any(
-                float(np.dot(e_nrm, exist_norms[int(h) % n_exist])) >= 0.0 for h in nbrs
+                not _normals_distinct(e_nrm, exist_norms[int(h) % n_exist])
+                for h in nbrs
             )
             if not blocked:
                 survive_idx.append(idx)

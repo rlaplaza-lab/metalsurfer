@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Protocol
 
 import numpy as np
 from scipy.spatial import KDTree
@@ -30,10 +30,17 @@ from .._numeric_defaults import (
 )
 from ..config import validate_site_generator_for_material
 from ..site_plugin_ids import PLUGIN_ALLOWED_MATERIALS, SITE_GENERATORS
-from ._constants import _BOUNDING_BOX_CELL_PAD_ANGSTROM, _VORONOI_DEDUP_TOLERANCE
+from ._constants import (
+    _BOUNDING_BOX_CELL_PAD_ANGSTROM,
+    _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
+    _SURFACE_COVALENT_RADIUS_FALLBACK,
+    _SURFACE_NORMAL_FALLBACK_NORM_EPS,
+    _VORONOI_DEDUP_TOLERANCE,
+)
 from ._material import validate_material_type
 from .geometry import framework_radii_from_symbols
 from .site_coords import (
+    SidePolicy,
     _slab_vacuum_face_sign,
     exposed_lower_band_indices,
     framework_median_nn,
@@ -86,7 +93,7 @@ class SiteGenerationContext:
     top_layer_tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE
     equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE
     n_jobs: int = DEFAULT_N_JOBS
-    side_policy: Literal["all", "positive", "negative", "external"] = "positive"
+    side_policy: SidePolicy = "positive"
 
 
 def bounding_box_cell(
@@ -221,11 +228,13 @@ class VoronoiGenerator:
             idx_mat = np.asarray(idx_raw, dtype=int).reshape(len(verts), -1)
             tree_data = np.asarray(tree.data, dtype=float)
             for row in range(len(verts)):
-                shell = d_mat[row] <= float(d_mat[row, 0]) + 0.05
+                shell = (
+                    d_mat[row] <= float(d_mat[row, 0]) + _SITE_NEIGHBOR_ABS_TOL_ANGSTROM
+                )
                 centroid = np.mean(tree_data[idx_mat[row, shell]], axis=0)
                 raw_n = verts[row] - centroid
                 nrm = float(np.linalg.norm(raw_n))
-                if nrm > 1e-6:
+                if nrm > _SURFACE_NORMAL_FALLBACK_NORM_EPS:
                     normals[row] = raw_n / nrm
         return SiteCandidateBatch(
             vertices=verts,
@@ -255,7 +264,9 @@ class TopologyGenerator:
         pbc = ctx.pbc
         symbols = ctx.symbols
         radii = framework_radii_from_symbols(symbols)
-        max_r = float(np.max(radii)) if len(radii) else 1.3
+        max_r = (
+            float(np.max(radii)) if len(radii) else _SURFACE_COVALENT_RADIUS_FALLBACK
+        )
         tree_margin = 2.0 * max_r + 2.0 * float(ctx.probe_radius) + 1.0
         accessibility_tree = periodic_accessibility_tree(
             positions, cell, pbc, tree_margin
@@ -302,6 +313,7 @@ class TopologyGenerator:
                 symbols=symbols,
                 probe_radius=float(ctx.probe_radius),
                 face_sign=sign,
+                framework_radii=radii,
             )
             if len(topo.vertices) == 0:
                 continue
@@ -330,7 +342,9 @@ class TopologyGenerator:
         pbc = ctx.pbc
         local_tree = KDTree(positions)
         radii = framework_radii_from_symbols(ctx.symbols)
-        max_r = float(np.max(radii)) if len(radii) else 1.3
+        max_r = (
+            float(np.max(radii)) if len(radii) else _SURFACE_COVALENT_RADIUS_FALLBACK
+        )
         margin = 2.0 * max_r + 2.0 * float(ctx.probe_radius) + _VORONOI_DEDUP_TOLERANCE
 
         hull = _try_convex_hull(positions)
@@ -353,8 +367,8 @@ class TopologyGenerator:
             pbc=pbc,
             symbols=list(ctx.symbols),
             hull=hull,
-            local_tree=local_tree,
             hull_surface_indices=surface_idx,
+            framework_radii=radii,
         )
         if len(topo.vertices) == 0 or topo.normals is None:
             return empty_candidate_batch(

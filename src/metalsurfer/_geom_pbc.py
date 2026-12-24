@@ -25,8 +25,18 @@ from ._numeric_defaults import (
 )
 from ._utils import CELL_DET_EPS, cell_has_volume
 
-# Corrections for minimum_image_cartesian_delta, keyed by periodic dimension.
-_MIC_DIM_CORRECTIONS_CACHE: dict[int, np.ndarray] = {}
+
+# Precomputed read-only {-1, 0, 1}^d shifts keyed by periodic dimension (1..3).
+def _build_mic_dim_corrections() -> dict[int, np.ndarray]:
+    table: dict[int, np.ndarray] = {}
+    for dim in (1, 2, 3):
+        arr = np.asarray(list(product((-1, 0, 1), repeat=dim)), dtype=float)
+        arr.flags.writeable = False
+        table[dim] = arr
+    return table
+
+
+_MIC_DIM_CORRECTIONS: dict[int, np.ndarray] = _build_mic_dim_corrections()
 _UNIT_CUBE_CORNERS: np.ndarray = np.asarray(
     list(product((0.0, 1.0), repeat=3)), dtype=float
 )
@@ -38,18 +48,7 @@ _REDUCED_BASIS_CACHE: dict[
     tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
 ] = {}
 _REDUCED_BASIS_LOCK = threading.Lock()
-# Allow float32 TorchSim cell round-trip drift (~1e-5) on 60° hexagonal cells.
-_WELL_REDUCED_DOT_RATIO: float = 0.5 + 1e-4
 _GAUSS_REDUCE_MAX_ITERS: int = 32
-
-
-def _mic_corrections_for_dim(dim: int) -> np.ndarray:
-    cached = _MIC_DIM_CORRECTIONS_CACHE.get(dim)
-    if cached is not None:
-        return cached
-    corrections = np.asarray(list(product((-1, 0, 1), repeat=dim)), dtype=float)
-    _MIC_DIM_CORRECTIONS_CACHE[dim] = corrections
-    return corrections
 
 
 def _reduce_periodic_basis(basis: np.ndarray) -> np.ndarray:
@@ -83,7 +82,7 @@ def _reduce_periodic_basis(basis: np.ndarray) -> np.ndarray:
             # 3D Minkowski body-diagonal step: replace the longest vector if
             # b0 ± b1 ± b2 is strictly shorter (necessary for obtuse triclinic cells).
             best_vec: np.ndarray | None = None
-            best_n2 = float(norms_sq[2]) * (1.0 - 1e-12)
+            best_n2 = float(norms_sq[2]) * (1.0 - CELL_DET_EPS)
             for s0, s1, s2 in body_signs:
                 cand = s0 * b[0] + s1 * b[1] + s2 * b[2]
                 c_n2 = float(np.dot(cand, cand))
@@ -96,30 +95,6 @@ def _reduce_periodic_basis(basis: np.ndarray) -> np.ndarray:
         if not changed:
             break
     return b
-
-
-def _is_well_reduced_3d(cell_arr: np.ndarray) -> bool:
-    """Return True if all 3 rows satisfy pairwise & body-diagonal Minkowski bounds."""
-    norms_sq = np.einsum("ij,ij->i", cell_arr, cell_arr)
-    if np.any(norms_sq <= CELL_DET_EPS):
-        return False
-    for i in range(3):
-        for j in range(3):
-            if i != j and abs(float(np.dot(cell_arr[i], cell_arr[j]))) > (
-                _WELL_REDUCED_DOT_RATIO * float(norms_sq[i])
-            ):
-                return False
-    max_n2 = float(np.max(norms_sq)) * (1.0 - 1e-4)
-    for s0, s1, s2 in (
-        (1.0, 1.0, 1.0),
-        (1.0, 1.0, -1.0),
-        (1.0, -1.0, 1.0),
-        (-1.0, 1.0, 1.0),
-    ):
-        cand = s0 * cell_arr[0] + s1 * cell_arr[1] + s2 * cell_arr[2]
-        if float(np.dot(cand, cand)) < max_n2:
-            return False
-    return True
 
 
 def _cached_reduced_periodic_basis(
@@ -145,7 +120,7 @@ def _cached_reduced_periodic_basis(
     elif d == 1:
         norm_sq = float(np.dot(b_red[0], b_red[0]))
         pinv_b = (b_red.T / norm_sq).astype(np.float64)
-        corr_cart = _mic_corrections_for_dim(1) @ b_red
+        corr_cart = _MIC_DIM_CORRECTIONS[1] @ b_red
         corr_norm_sq = np.einsum("ij,ij->i", corr_cart, corr_cart)
         result = (b_red, pinv_b, corr_cart, corr_norm_sq)
     else:
@@ -156,7 +131,7 @@ def _cached_reduced_periodic_basis(
             result = None
         else:
             pinv_b = b_red.T @ np.linalg.inv(gram)
-            corr_cart = _mic_corrections_for_dim(d) @ b_red
+            corr_cart = _MIC_DIM_CORRECTIONS[d] @ b_red
             corr_norm_sq = np.einsum("ij,ij->i", corr_cart, corr_cart)
             result = (b_red, pinv_b, corr_cart, corr_norm_sq)
 
@@ -231,7 +206,9 @@ def wrap_fractional(frac: np.ndarray, pbc: Sequence[bool] | np.ndarray) -> np.nd
     for dim in range(3):
         if bool(pbc[dim]):
             col = wrapped[..., dim] - np.floor(wrapped[..., dim])
-            wrapped[..., dim] = np.where((col >= 1.0 - 1e-12) | (col < 0.0), 0.0, col)
+            wrapped[..., dim] = np.where(
+                (col >= 1.0 - CELL_DET_EPS) | (col < 0.0), 0.0, col
+            )
     return wrapped
 
 
@@ -303,18 +280,12 @@ def minimum_image_cartesian_delta(
     single = arr.ndim == 1
     flat = arr.reshape(-1, 3)
 
-    # Fast path for 3D PBC with an already-reduced cell when inv_cell is given.
-    if inv_cell is not None and bool(np.all(pbc_arr)) and _is_well_reduced_3d(cell_arr):
-        inv = np.asarray(inv_cell, dtype=float)
-        corr_cart = _mic_corrections_for_dim(3) @ cell_arr
-        corr_norm_sq = np.einsum("ij,ij->i", corr_cart, corr_cart)
-        rem_cart = flat - np.rint(flat @ inv) @ cell_arr
-    else:
-        basis_entry = _cached_reduced_periodic_basis(cell_arr, pbc_arr)
-        if basis_entry is None:
-            return arr.copy()
-        b_red, pinv_b, corr_cart, corr_norm_sq = basis_entry
-        rem_cart = flat - np.rint(flat @ pinv_b) @ b_red
+    _ = inv_cell  # Retained for API compatibility; cached reduced basis is O(1).
+    basis_entry = _cached_reduced_periodic_basis(cell_arr, pbc_arr)
+    if basis_entry is None:
+        return arr.copy()
+    b_red, pinv_b, corr_cart, corr_norm_sq = basis_entry
+    rem_cart = flat - np.rint(flat @ pinv_b) @ b_red
 
     best = np.argmin(corr_norm_sq[None, :] - 2.0 * (rem_cart @ corr_cart.T), axis=1)
     out = rem_cart - corr_cart[best]
@@ -322,6 +293,28 @@ def minimum_image_cartesian_delta(
     if single:
         return out[0]
     return out.reshape(arr.shape)
+
+
+def mic_pairwise_deltas_and_distances(
+    coords: np.ndarray,
+    cell: np.ndarray,
+    pbc: Sequence[bool] | np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return symmetric pairwise MIC delta ``(n, n, 3)`` and distance ``(n, n)`` arrays."""
+    arr = np.asarray(coords, dtype=float)
+    n = len(arr)
+    deltas = np.zeros((n, n, 3), dtype=float)
+    dists = np.zeros((n, n), dtype=float)
+    if n <= 1:
+        return deltas, dists
+    iu, ju = np.triu_indices(n, k=1)
+    pair_deltas = minimum_image_cartesian_delta(arr[ju] - arr[iu], cell, pbc)
+    pair_dists = np.linalg.norm(pair_deltas, axis=1)
+    deltas[iu, ju] = pair_deltas
+    deltas[ju, iu] = -pair_deltas
+    dists[iu, ju] = pair_dists
+    dists[ju, iu] = pair_dists
+    return deltas, dists
 
 
 def mic_unwrapped_positions(
@@ -335,15 +328,7 @@ def mic_unwrapped_positions(
     if n <= 1 or not any(bool(x) for x in pbc):
         return coords.copy()
 
-    iu, ju = np.triu_indices(n, k=1)
-    pair_deltas = minimum_image_cartesian_delta(coords[ju] - coords[iu], cell, pbc)
-    pair_dists = np.linalg.norm(pair_deltas, axis=1)
-    deltas = np.zeros((n, n, 3), dtype=float)
-    deltas[iu, ju] = pair_deltas
-    deltas[ju, iu] = -pair_deltas
-    dists = np.zeros((n, n), dtype=float)
-    dists[iu, ju] = pair_dists
-    dists[ju, iu] = pair_dists
+    deltas, dists = mic_pairwise_deltas_and_distances(coords, cell, pbc)
 
     unwrapped = np.empty_like(coords)
     unwrapped[0] = coords[0]

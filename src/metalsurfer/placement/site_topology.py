@@ -15,10 +15,15 @@ from typing import NamedTuple
 import numpy as np
 from scipy.spatial import ConvexHull, Delaunay, KDTree
 
-from .._numeric_defaults import CONTACT_COVALENT_SCALE_DEFAULT
+from .._numeric_defaults import (
+    AXIS_ALIGNMENT_SWITCH_DOT,
+    CONTACT_COVALENT_SCALE_DEFAULT,
+)
 from ._constants import (
     _NP_HULL_SURFACE_EPS,
+    _NP_NN_BOND_MAX_SCALE,
     _NP_PLANAR_4RING_TOL_SCALE,
+    _SURFACE_COVALENT_RADIUS_FALLBACK,
     _SURFACE_NORMAL_FALLBACK_NORM_EPS,
     _VORONOI_DEDUP_TOLERANCE,
 )
@@ -33,11 +38,23 @@ from .site_coords import (
     _slab_normal,
     _slab_plane_projectors,
     batch_clearances,
+    deduplicate_points_hemisphere_aware,
     ray_exposure_mask,
     wrap_if_periodic,
 )
 
 logger = logging.getLogger(__name__)
+
+# Slab Delaunay motif ratios (multiples of median nearest-neighbour spacing).
+_SLAB_BRIDGE_CUTOFF_NN_SCALE: float = 1.65
+_SLAB_EDGE_CUTOFF_NN_SCALE: float = 1.80
+_SLAB_QUAD_ASPECT_MAX: float = 1.48
+_SLAB_QUAD_DIAG_MIN_SCALE: float = 1.25
+_SLAB_QUAD_DIAG_MAX_SCALE: float = 1.58
+_SLAB_QUAD_DIAG_DIFF_MAX: float = 0.12
+_SLAB_RING_PLANAR_TOL_SCALE: float = 0.20
+_SLAB_HEX_BOND_CUTOFF_NN_SCALE: float = 1.25
+_NP_BOND_MIN_COVALENT_SCALE: float = 0.5
 
 
 class _SlabTopologyResult(NamedTuple):
@@ -193,7 +210,7 @@ def _fallback_cluster_normals(positions: np.ndarray) -> np.ndarray:
         axis = np.asarray(eigvecs[:, 2], dtype=float)
         ref = (
             np.array([0.0, 0.0, 1.0], dtype=float)
-            if abs(float(axis[2])) <= 0.9
+            if abs(float(axis[2])) <= AXIS_ALIGNMENT_SWITCH_DOT
             else np.array([1.0, 0.0, 0.0], dtype=float)
         )
         perp = np.cross(axis, ref)
@@ -341,7 +358,8 @@ def _chordless_planar_6rings(
                                 ring_pts = pts[list(cycle)]
                                 centered = ring_pts - np.mean(ring_pts, axis=0)
                                 eigvals = np.linalg.eigvalsh(centered.T @ centered)
-                                if float(np.sqrt(max(eigvals[0], 0.0))) > planar_tol:
+                                rms = float(np.sqrt(max(eigvals[0], 0.0) / len(cycle)))
+                                if rms > planar_tol:
                                     continue
                             seen.add(key)
                             rings.append(cycle)
@@ -383,8 +401,8 @@ def _iter_unique_simplex_sites(
         # Allow up to 1.80 * nn1 for triangulated rectangular 4-fold diagonals
         # (fcc(110) diagonal = sqrt(3) * nn1 = 1.732), while keeping bridges
         # bounded at 1.65 * nn1 so diagonals are never emitted as bridges.
-        bridge_cutoff = 1.65 * median_nn1
-        edge_cutoff = 1.80 * median_nn1
+        bridge_cutoff = _SLAB_BRIDGE_CUTOFF_NN_SCALE * median_nn1
+        edge_cutoff = _SLAB_EDGE_CUTOFF_NN_SCALE * median_nn1
 
     def _metric_dist(a: int, b: int) -> float:
         return float(np.linalg.norm(pts_metric[a] - pts_metric[b]))
@@ -460,21 +478,27 @@ def _iter_unique_simplex_sites(
         p_mean = 0.25 * sum(perim)
         # Aspect ratio <= 1.48 supports both square fcc(100) (1.0) and
         # rectangular fcc(110) (sqrt(2) ≈ 1.414) 4-fold hollows.
-        if p_min <= 1e-8 or p_max / p_min > 1.48:
+        if (
+            p_min <= _SURFACE_NORMAL_FALLBACK_NORM_EPS
+            or p_max / p_min > _SLAB_QUAD_ASPECT_MAX
+        ):
             continue
         if bridge_cutoff is not None and p_max > bridge_cutoff:
             continue
         d_w = _metric_dist(w1, w2)
         d_diag_max = max(d_uv, d_w)
-        if d_uv < 1.25 * p_mean or d_uv > 1.58 * p_mean:
+        if (
+            d_uv < _SLAB_QUAD_DIAG_MIN_SCALE * p_mean
+            or d_uv > _SLAB_QUAD_DIAG_MAX_SCALE * p_mean
+        ):
             continue
-        if abs(d_uv - d_w) > 0.12 * d_diag_max:
+        if abs(d_uv - d_w) > _SLAB_QUAD_DIAG_DIFF_MAX * d_diag_max:
             continue
         if pts_metric.shape[1] == 3:
             quad_3d = np.stack(
                 [pts_metric[u], pts_metric[w1], pts_metric[v], pts_metric[w2]]
             )
-            if not _is_planar_quad(quad_3d, tol=0.20 * p_mean):
+            if not _is_planar_quad(quad_3d, tol=_SLAB_RING_PLANAR_TOL_SCALE * p_mean):
                 continue
         merged_tris.add(t1)
         merged_tris.add(t2)
@@ -487,7 +511,7 @@ def _iter_unique_simplex_sites(
     hex_rings: list[tuple[int, int, int, int, int, int]] = []
     hex_interior_keys: set[tuple[int, int, int, int]] = set()
     if median_nn1 is not None:
-        bond_cut = 1.25 * median_nn1
+        bond_cut = _SLAB_HEX_BOND_CUTOFF_NN_SCALE * median_nn1
         nn_adj: dict[int, set[int]] = defaultdict(set)
         for (i_exp, j_exp), d_e in valid_edges.items():
             if d_e <= bond_cut:
@@ -495,7 +519,9 @@ def _iter_unique_simplex_sites(
                 nn_adj[j_exp].add(i_exp)
         if nn_adj:
             hex_rings = _chordless_planar_6rings(
-                nn_adj, pts_metric, planar_tol=0.20 * median_nn1
+                nn_adj,
+                pts_metric,
+                planar_tol=_SLAB_RING_PLANAR_TOL_SCALE * median_nn1,
             )
             for ring in hex_rings:
                 for ri in range(6):
@@ -595,6 +621,7 @@ def _generate_slab_topology_sites(
     symbols: Sequence[str],
     probe_radius: float,
     face_sign: float,
+    framework_radii: np.ndarray | None = None,
 ) -> _SlabTopologyResult:
     """Generate slab atop/bridge/hollow motifs on one exposed slab face."""
     empty_v = np.empty((0, 3), dtype=float)
@@ -605,8 +632,12 @@ def _generate_slab_topology_sites(
     n_hat = float(face_sign) * _slab_normal(cell)
     top_atom_indices = np.asarray(top_atom_indices, dtype=int)
     top_positions = positions[top_atom_indices]
-    radii = framework_radii_from_symbols(list(symbols))
-    max_r = float(np.max(radii[top_atom_indices])) if len(top_atom_indices) else 1.3
+    radii = (
+        framework_radii
+        if framework_radii is not None
+        else framework_radii_from_symbols(list(symbols))
+    )
+    max_r = float(np.max(radii[top_atom_indices]))
     lift_vec = (max_r + float(probe_radius)) * n_hat
 
     candidates: list[np.ndarray] = []
@@ -621,12 +652,6 @@ def _generate_slab_topology_sites(
         if len(anchors) == 0:
             return
         pts = wrap_if_periodic(np.asarray(anchors, dtype=float), cell, pbc)
-        if len(pts) > 1:
-            unique_mask = _deduplicate_points(
-                pts, _VORONOI_DEDUP_TOLERANCE, cell=cell, pbc=pbc
-            )
-            pts = pts[unique_mask]
-            atom_ids = [atom_ids[int(i)] for i in np.nonzero(unique_mask)[0]]
         candidates.append(pts)
         candidate_sources.extend([source] * len(pts))
         candidate_atoms.extend(atom_ids)
@@ -692,10 +717,7 @@ def _generate_slab_topology_sites(
     sources = [candidate_sources[i] for i in kept_idx]
     atoms = [candidate_atoms[i] for i in kept_idx]
     probe_pts = wrap_if_periodic(verts + lift_vec, cell, pbc)
-    clears = np.maximum(
-        batch_clearances(probe_pts, accessibility_tree, radii, len(positions)),
-        float(probe_radius),
-    )
+    clears = batch_clearances(probe_pts, accessibility_tree, radii, len(positions))
     normals = np.tile(n_hat.reshape(1, 3), (len(verts), 1))
     return _SlabTopologyResult(verts, clears, sources, atoms, normals)
 
@@ -717,6 +739,7 @@ def _generate_nanoparticle_topology_sites(
     hull: ConvexHull | None = None,
     local_tree: KDTree | None = None,
     hull_surface_indices: np.ndarray | None = None,
+    framework_radii: np.ndarray | None = None,
 ) -> _NPTopologyResult:
     """Atop / bridge / hollow sites on the outer hull skin + exposed dents."""
     empty = _NPTopologyResult(
@@ -748,8 +771,12 @@ def _generate_nanoparticle_topology_sites(
         if len(surf_idx) == 0:
             return empty._replace(hull=hull)
 
-    radii = framework_radii_from_symbols(symbols)
-    max_r = float(np.max(radii)) if len(radii) else 1.3
+    radii = (
+        framework_radii
+        if framework_radii is not None
+        else framework_radii_from_symbols(symbols)
+    )
+    max_r = float(np.max(radii)) if len(radii) else _SURFACE_COVALENT_RADIUS_FALLBACK
     com = np.mean(positions, axis=0)
     hull_idx = np.asarray(surf_idx, dtype=int)
     not_hull = np.ones(len(positions), dtype=bool)
@@ -757,7 +784,7 @@ def _generate_nanoparticle_topology_sites(
     near_idx = np.nonzero(not_hull)[0]
     bond_scale = float(CONTACT_COVALENT_SCALE_DEFAULT)
     max_pair_bond = bond_scale * 2.0 * max_r
-    dent_radius = max(float(metal_nn) * 1.2, max_pair_bond)
+    dent_radius = max(float(metal_nn) * _NP_NN_BOND_MAX_SCALE, max_pair_bond)
     planar_tol = float(metal_nn) * _NP_PLANAR_4RING_TOL_SCALE
 
     if len(near_idx) > 0 and dent_radius > 0.0:
@@ -773,7 +800,7 @@ def _generate_nanoparticle_topology_sites(
             near_idx,
             neighbor_radius=dent_radius,
             com=com,
-            local_tree=local_tree,
+            local_tree=local_tree if local_tree is not None else accessibility_tree,
         )
         alive = np.linalg.norm(outward, axis=1) > _SURFACE_NORMAL_FALLBACK_NORM_EPS
         near_idx = near_idx[alive]
@@ -817,7 +844,10 @@ def _generate_nanoparticle_topology_sites(
             )
             for (i, j), d in zip(raw_pairs, pair_d, strict=True):
                 r_sum = float(surf_radii[i] + surf_radii[j])
-                if float(d) < 0.5 * r_sum or float(d) > bond_scale * r_sum:
+                if (
+                    float(d) < _NP_BOND_MIN_COVALENT_SCALE * r_sum
+                    or float(d) > bond_scale * r_sum
+                ):
                     continue
                 adj[i].add(j)
                 adj[j].add(i)
@@ -953,14 +983,9 @@ def _generate_nanoparticle_topology_sites(
     cand_arr = np.asarray(pending_pts, dtype=float)
     probe_arr = np.asarray(pending_probes, dtype=np.float64).reshape(-1, 3)
     cand_normals = np.asarray(pending_normals, dtype=float)
-    clears = np.maximum(
-        batch_clearances(probe_arr, accessibility_tree, radii, len(positions)),
-        float(probe_radius),
-    )
+    clears = batch_clearances(probe_arr, accessibility_tree, radii, len(positions))
     if is_planar_2d:
         # Preserve opposing normals on both faces of planar 2D clusters.
-        from .site_coords import deduplicate_points_hemisphere_aware
-
         keep = deduplicate_points_hemisphere_aware(
             cand_arr,
             _VORONOI_DEDUP_TOLERANCE,

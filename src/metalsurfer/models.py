@@ -34,9 +34,8 @@ from ._csv_coerce import (
     parse_int_strict as _row_parse_int_strict,
 )
 from ._csv_coerce import (
-    require_key,
+    require_row_value as _require_row_value,
 )
-from ._messages import missing_required_column
 from ._utils import cell_has_volume
 from .reporting import (
     FailureSummary,
@@ -183,14 +182,6 @@ def provenance_export_fields(values: Mapping[str, Any]) -> dict[str, Any]:
         else:
             row[export_name] = val
     return row
-
-
-def _require_row_value(row: Mapping[str, Any], key: str) -> Any:
-    """Return a required CSV cell; missing or blank raises ``ValueError``."""
-    value = require_key(row, key)
-    if _row_is_missing(value):
-        raise ValueError(missing_required_column(key))
-    return value
 
 
 def _row_has_initial_columns(row: Mapping[str, Any]) -> bool:
@@ -559,9 +550,7 @@ class MoleculeSummary:
 
 def _has_valid_poscar_cell(atoms: Atoms) -> bool:
     """Return True when *atoms* has a positive-volume, right-handed cell."""
-    return cell_has_volume(
-        np.asarray(atoms.get_cell(), dtype=float), positive_only=True
-    )
+    return cell_has_volume(atoms.get_cell(), positive_only=True)
 
 
 def build_molecule_summary(
@@ -835,10 +824,9 @@ def _saturation_step_placement_dirs(
     step: int,
     *,
     write_vasp_inputs: bool,
-    step_prefix: bool = True,
 ) -> tuple[Path, Path | None]:
     """Return ``(xyz_dir, vasp_dir_or_none)`` for one saturation step."""
-    rel = step_placements_dirname(step) if step_prefix else "placements"
+    rel = step_placements_dirname(step)
     base = Path(results_dir)
     step_xyz = saturation_xyz_dir(base, mol_dir_label) / rel
     step_vasp = (
@@ -911,7 +899,6 @@ class SaturationStepResult:
         results_dir: str | Path,
         saturation_molecule: str,
         context_row: Mapping[str, Any] | None = None,
-        step_prefix: bool = True,
         write_vasp_inputs: bool = False,
         include_provenance: bool = False,
     ) -> list[dict[str, Any]]:
@@ -925,8 +912,6 @@ class SaturationStepResult:
             Molecule label for the saturation run.
         context_row
             Optional extra context fields to merge into each row.
-        step_prefix
-            If True, prefix placement directories with the step number.
         write_vasp_inputs
             If True, write VASP input directories.
         include_provenance
@@ -937,7 +922,6 @@ class SaturationStepResult:
             saturation_molecule,
             self.step,
             write_vasp_inputs=write_vasp_inputs,
-            step_prefix=step_prefix,
         )
         return _placement_rows_for_results(
             self.all_results,
@@ -1359,6 +1343,7 @@ class SaturationCampaignResult:
 
         total_steps = sum(len(run.steps) for run in self.runs)
         total_mols = sum(run.n_molecules_at_saturation for run in self.runs)
+        multi_run = len(self.runs) > 1
         text = _format_saturation_completion(
             label=label,
             n_molecules_at_saturation=total_mols,
@@ -1368,8 +1353,10 @@ class SaturationCampaignResult:
             extra_lines=[_saturation_run_breakdown_line(run) for run in self.runs],
             molecules_at_saturation_label=(
                 "Total molecules at saturation (sum across runs)"
+                if multi_run
+                else "Molecules at saturation"
             ),
-            steps_label="Total steps (sum across runs)",
+            steps_label="Total steps (sum across runs)" if multi_run else "Total steps",
         )
         if self.failure_summary:
             text = f"{text}\n\n{self.format_failure_summary()}"

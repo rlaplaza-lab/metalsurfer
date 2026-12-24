@@ -1,12 +1,13 @@
 """Shared CSV cell coercion helpers for result rows."""
 
 import json
-from math import isfinite
+from math import isfinite, isnan
 from typing import Any
 
 import numpy as np
 
 from ._messages import missing_required_column
+from ._utils import _SCALAR_NUMBER_TYPES
 
 # Canonical pandas NA strings (case-preserved for pandas ``na_values=...``).
 PANDAS_NA_VALUES: tuple[str, ...] = (
@@ -50,17 +51,14 @@ def is_missing(value: Any) -> bool:
     """
     if value is None:
         return True
+    if isinstance(value, (bool, np.bool_, int, np.integer, list, tuple, np.ndarray)):
+        return False
+    if isinstance(value, (float, np.floating)):
+        return bool(isnan(value))
     return _normalized_cell_text(value) in _MISSING_TOKENS
 
 
-def parse_int_strict(value: Any) -> int:
-    """Coerce a required CSV/dict cell to an exact integer, rejecting bool/fractions.
-
-    Accepts exact ``int``, integral finite ``float`` (e.g. ``2.0`` emitted by
-    pandas for nullable integer columns), and integer/integral-float strings.
-    """
-    if is_missing(value):
-        raise ValueError(f"missing integer value: {value!r}")
+def _parse_int_nonmissing(value: Any) -> int:
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"integer value must not be bool, got {value!r}")
     if isinstance(value, (int, np.integer)):
@@ -77,7 +75,7 @@ def parse_int_strict(value: Any) -> int:
         except ValueError:
             try:
                 fval = float(text)
-            except ValueError as exc:
+            except (ValueError, OverflowError) as exc:
                 raise ValueError(f"invalid integer literal: {value!r}") from exc
             if not isfinite(fval) or not fval.is_integer():
                 raise ValueError(f"expected exact integer, got {value!r}") from None
@@ -85,18 +83,36 @@ def parse_int_strict(value: Any) -> int:
     raise ValueError(f"invalid integer value: {value!r}")
 
 
+def parse_int_strict(value: Any) -> int:
+    """Coerce a required CSV/dict cell to an exact integer, rejecting bool/fractions.
+
+    Accepts exact ``int``, integral finite ``float`` (e.g. ``2.0`` emitted by
+    pandas for nullable integer columns), and integer/integral-float strings.
+    """
+    if is_missing(value):
+        raise ValueError(f"missing integer value: {value!r}")
+    return _parse_int_nonmissing(value)
+
+
+def _parse_float_nonmissing(value: Any) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"float value must not be bool, got {value!r}")
+    if not isinstance(value, _SCALAR_NUMBER_TYPES):
+        raise ValueError(f"invalid float value: {value!r}")
+    try:
+        fval = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid float value: {value!r}") from exc
+    if not isfinite(fval):
+        raise ValueError(f"float value must be finite, got {value!r}")
+    return fval
+
+
 def parse_float_strict(value: Any) -> float:
     """Coerce a required CSV/dict cell to a finite float, rejecting bool."""
     if is_missing(value):
         raise ValueError(f"missing float value: {value!r}")
-    if isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"float value must not be bool, got {value!r}")
-    if not isinstance(value, (int, float, str, np.integer, np.floating)):
-        raise ValueError(f"invalid float value: {value!r}")
-    fval = float(value)
-    if not isfinite(fval):
-        raise ValueError(f"float value must be finite, got {value!r}")
-    return fval
+    return _parse_float_nonmissing(value)
 
 
 def int_or_none(value: Any) -> int | None:
@@ -109,7 +125,7 @@ def int_or_none(value: Any) -> int | None:
     """
     if is_missing(value):
         return None
-    return parse_int_strict(value)
+    return _parse_int_nonmissing(value)
 
 
 def float_or_none(value: Any) -> float | None:
@@ -122,7 +138,7 @@ def float_or_none(value: Any) -> float | None:
     """
     if is_missing(value):
         return None
-    return parse_float_strict(value)
+    return _parse_float_nonmissing(value)
 
 
 def require_key(row: Any, key: str) -> Any:
@@ -140,6 +156,14 @@ def require_key(row: Any, key: str) -> Any:
     return row[key]
 
 
+def require_row_value(row: Any, key: str) -> Any:
+    """Return a required, non-missing CSV cell from *row*."""
+    value = require_key(row, key)
+    if is_missing(value):
+        raise ValueError(missing_required_column(key))
+    return value
+
+
 def parse_bool_strict(value: Any) -> bool:
     """Parse a required CSV boolean cell; raise on missing or unrecognised tokens."""
     if is_missing(value):
@@ -147,11 +171,16 @@ def parse_bool_strict(value: Any) -> bool:
     if isinstance(value, (bool, np.bool_)):
         return bool(value)
     if isinstance(value, (int, float, np.integer, np.floating)):
-        fval = float(value)
+        try:
+            fval = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"unrecognised boolean value: {value!r}") from exc
         if not isfinite(fval) or fval not in (0.0, 1.0):
             raise ValueError(f"unrecognised boolean value: {value!r}")
         return bool(int(fval))
-    text = _normalized_cell_text(value)
+    if not isinstance(value, str):
+        raise ValueError(f"unrecognised boolean value: {value!r}")
+    text = value.strip().lower()
     if text in _BOOL_TRUE_TOKENS:
         return True
     if text in _BOOL_FALSE_TOKENS:

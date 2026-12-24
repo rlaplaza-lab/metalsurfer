@@ -29,6 +29,9 @@ from .._csv_coerce import (
 from .._csv_coerce import (
     require_key as _require_row_key,
 )
+from .._csv_coerce import (
+    require_row_value as _require_row_value,
+)
 from .._messages import missing_required_column
 from .._numeric_defaults import (
     CONTACT_COVALENT_SCALE_DEFAULT,
@@ -55,7 +58,6 @@ from ..models import (
     PlacementDescriptor,
     PlacementSpec,
     ScreeningResult,
-    _require_row_value,
 )
 from ..placement._constants import _QUATERNION_NORM_EPS
 from ..placement.geometry import normalize_quaternion
@@ -109,10 +111,7 @@ def _require_conformer_index(value: Any) -> int:
 
 def _is_spec_placeholder(descriptor: PlacementDescriptor) -> bool:
     """Return True when *descriptor* carries an unmaterialized spec placeholder tag."""
-    return (
-        descriptor.site_source == _SPEC_PLACEHOLDER_TAG
-        or descriptor.site_reference_frame == _SPEC_PLACEHOLDER_TAG
-    )
+    return descriptor.site_source == _SPEC_PLACEHOLDER_TAG
 
 
 def _optional_str_cell(row: dict[str, Any], key: str) -> str:
@@ -338,7 +337,7 @@ def _descriptor_from_spec(spec: PlacementSpec) -> PlacementDescriptor:
         z_abs=0.0,
         shape="round",
         placement_mode_resolved="sites" if spec.site_index >= 0 else "no_sites",
-        site_source="spec_placeholder",
+        site_source=_SPEC_PLACEHOLDER_TAG,
         site_reference_frame="global_top_layer",
         site_xy_frac_a=0.0,
         site_xy_frac_b=0.0,
@@ -770,6 +769,11 @@ class PlacementRecord:
         include_provenance
             If True, include full provenance and context fields.
         """
+        if not include_provenance and _is_spec_placeholder(self.descriptor):
+            raise ValueError(
+                "Cannot export an unmaterialized spec_placeholder record without "
+                "include_provenance=True; materialize pose geometry first"
+            )
         context_hash = self.context.settings_hash()
         row: dict[str, Any] = {
             "record_hash": self.record_hash(context_hash=context_hash),

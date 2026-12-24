@@ -26,7 +26,7 @@ from .geometry import tangent_basis_from_normal, unit_normal
 from .site_coords import (
     _slab_normal,
     mic_support_positions,
-    project_supported_anchor,
+    project_supported_anchor_with_supports,
     wrap_if_periodic,
 )
 from .site_types import Site, site_kind_from_type_and_supports
@@ -64,7 +64,10 @@ def _side_label_from_normal(
     cell: np.ndarray,
 ) -> int:
     if material_type == "slab" and cell_has_volume(cell):
-        return 1 if float(np.dot(normal, _slab_normal(cell))) >= 0.0 else -1
+        dot = float(np.dot(normal, _slab_normal(cell)))
+        if abs(dot) <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+            return 0
+        return 1 if dot > 0.0 else -1
     return 0
 
 
@@ -104,7 +107,7 @@ def _canonical_wall_anchor_and_dists(
     ):
         anchor = 0.5 * (supp[0] + supp[1])
     else:
-        anchor = project_supported_anchor(
+        anchor, supp = project_supported_anchor_with_supports(
             xyz,
             normal,
             positions,
@@ -113,10 +116,8 @@ def _canonical_wall_anchor_and_dists(
             pbc=pbc,
             inv_cell=inv_cell,
         )
-        if float(np.linalg.norm(anchor - xyz)) > 1e-6:
-            supp = mic_support_positions(
-                anchor, positions, support_idx, cell=cell, pbc=pbc, inv_cell=inv_cell
-            )
+        if len(supp) == 0:
+            return anchor, ()
     diff = supp - anchor
     dists = tuple(
         float(d)
@@ -239,7 +240,7 @@ def build_site_records(
             normal, material_type=material_type, cell=cell_arr
         )
         env_fp = site_env_fingerprint(support, symbols, dists, side_label=side)
-        clearance = nn_distance if clearances is None else float(clearances[i])
+        clearance = None if clearances is None else float(clearances[i])
         sites.append(
             Site(
                 xyz=final_xyz[row_idx],

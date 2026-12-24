@@ -1,9 +1,6 @@
 """Pose construction, validation, and finalization."""
 
 from .build import (
-    _context_from_pose as _context_from_pose,
-)
-from .build import (
     _pose_from_spec as _pose_from_spec,
 )
 from .build import (
@@ -27,12 +24,6 @@ from .context import (
 from .context import (
     _PoseBatchCache as _PoseBatchCache,
 )
-from .context import (
-    _require_pose_z_abs as _require_pose_z_abs,
-)
-from .finalize import (
-    _descriptor_from_placement as _descriptor_from_placement,
-)
 from .finalize import (
     _finalize_placement as _finalize_placement,
 )
@@ -41,9 +32,6 @@ from .finalize import (
 )
 from .height import (
     _allowed_clearances as _allowed_clearances,
-)
-from .height import (
-    _com_floor_on_support_plane as _com_floor_on_support_plane,
 )
 from .height import (
     _com_height_from_frame as _com_height_from_frame,
@@ -73,13 +61,7 @@ from .height import (
     _height_interval_family_key as _height_interval_family_key,
 )
 from .height import (
-    _mol_positions_at_com_height as _mol_positions_at_com_height,
-)
-from .height import (
     _resolve_surface_ref as _resolve_surface_ref,
-)
-from .height import (
-    _void_height_interval_analytic as _void_height_interval_analytic,
 )
 from .height import (
     _z_fraction_from_com_height as _z_fraction_from_com_height,
@@ -91,31 +73,10 @@ from .recovery import (
     _apply_lateral_offset as _apply_lateral_offset,
 )
 from .recovery import (
-    _clash_recovery_fixed_cloud as _clash_recovery_fixed_cloud,
-)
-from .recovery import (
-    _contact_penetration as _contact_penetration,
-)
-from .recovery import (
     _contact_penetration_detail as _contact_penetration_detail,
 )
 from .recovery import (
-    _placement_normal as _placement_normal,
-)
-from .recovery import (
     _recover_distance_failure as _recover_distance_failure,
-)
-from .recovery import (
-    _recover_z_offset as _recover_z_offset,
-)
-from .recovery import (
-    _set_adsorbate_at_center as _set_adsorbate_at_center,
-)
-from .recovery import (
-    _try_clash_descent_recovery as _try_clash_descent_recovery,
-)
-from .recovery import (
-    _xy_recovery_offsets as _xy_recovery_offsets,
 )
 
 __all__ = [

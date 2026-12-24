@@ -17,6 +17,7 @@ import numpy as np
 from ase import Atoms
 
 from .._numeric_defaults import (
+    CELL_C_PERP_TOL_ANG,
     DEFAULT_FLAT_AROMATIC_PARALLEL_FRACTION,
     DEFAULT_SITE_PROBE_RADIUS,
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
@@ -26,6 +27,7 @@ from ..models import PlacementDescriptor, PlacementSpec
 from . import geometry as geom
 from . import policy
 from ._constants import (
+    _CONTACT_CLEARANCE_PAD_ANGSTROM,
     _PARALLEL_MATERIALIZE_MIN_TASKS,
     _POLICY_BRANCH_SEED_STEP,
     _PORE_SITE_CAP_FLOOR,
@@ -33,9 +35,12 @@ from ._constants import (
     _PORE_SITE_CAP_NUM_PLACEMENTS_DEFAULT,
     _SITE_CAP_WALL_RESERVE_FRACTION,
     _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
+    _WALL_OPENNESS_PROBE_OFFSETS_ANGSTROM,
+    _WALL_OPENNESS_TREE_MAX_DISTANCE_ANGSTROM,
 )
 from ._material import material_aware_pbc
 from ._parallel import parallel_map, resolve_materialize_workers
+from .cutoffs import tabulated_radii
 from .dissociative import (
     _generate_dissociative_placement_from_spec,
     _get_dissociative_site_pairs,
@@ -64,7 +69,7 @@ from .site_context import (
     site_context_for_sampling,
 )
 from .site_types import Site
-from .spec_height_policy import _round_grid_float, _spec_family_key
+from .spec_height_policy import _same_height_key
 
 logger = logging.getLogger(__name__)
 
@@ -135,15 +140,7 @@ def generate_placements_from_specs(
     if has_uncached:
         if pose_cache is None:
             pose_cache = build_pose_batch_cache(placement_ref, conformers)
-        will_thread = (
-            len(specs) >= _PARALLEL_MATERIALIZE_MIN_TASKS
-            and resolve_materialize_workers(workers_setting, n_tasks=len(specs)) > 1
-        )
-        if (
-            will_thread
-            and site_context is None
-            and any(int(spec.site_index) >= 0 for spec in specs)
-        ):
+        if site_context is None and any(int(spec.site_index) >= 0 for spec in specs):
             site_context = site_context_for_sampling(
                 placement_ref,
                 config,
@@ -209,6 +206,8 @@ class _SpecGridInfo:
     n_substrate: int | None = None
     # None on a bare surface, so the bins stay site_type.
     occupied_neighbor_counts: dict[int, int] | None = None
+    # Resolved SiteContext (including any narrow-pore auto-relaxation) for materialization.
+    site_context: SiteContext | None = None
 
 
 _SITE_TYPE_LOG_ORDER = ("hollow", "bridge", "atop", "pore")
@@ -372,7 +371,7 @@ def _adsorbate_auto_void_clearance_bounds(
         pos = np.asarray(conf.get_positions(), dtype=float)
         if len(pos) == 0:
             continue
-        radii = geom.framework_radii_from_symbols(list(conf.get_chemical_symbols()))
+        radii = tabulated_radii(list(conf.get_chemical_symbols()), kind="covalent")
         if len(pos) == 1:
             r2 = r3 = float(radii[0])
         else:
@@ -414,7 +413,7 @@ def _filter_voids_for_adsorbate_size(
 
     def _clears(idx: int, floor: float) -> bool:
         clr = sites[idx].clearance
-        return clr is None or float(clr) >= floor - 1e-6
+        return clr is None or float(clr) >= floor - _CONTACT_CLEARANCE_PAD_ANGSTROM
 
     wide = {i for i in void_ids if _clears(i, cylindrical_min)}
     keep_voids = wide or {i for i in void_ids if _clears(i, slit_min)}
@@ -441,19 +440,22 @@ def _bare_porous_wall_openness(
     pos = np.asarray(slab.get_positions(), dtype=float)
     radii = geom.framework_radii_from_symbols(list(slab.get_chemical_symbols()))
     pbc_arr = np.asarray(pbc, dtype=bool)
-    tree = periodic_accessibility_tree(pos, cell, pbc_arr, max_distance=6.0)
+    tree = periodic_accessibility_tree(
+        pos, cell, pbc_arr, max_distance=_WALL_OPENNESS_TREE_MAX_DISTANCE_ANGSTROM
+    )
     wxyz = np.asarray([sites[i].xyz for i in wall_ids], dtype=float).reshape(-1, 3)
-    wnorm = np.asarray([sites[i].normal for i in wall_ids], dtype=float).reshape(-1, 3)
-    wnorm = wnorm / np.maximum(np.linalg.norm(wnorm, axis=1, keepdims=True), 1e-12)
+    wnorm = geom._normalize_rows(
+        np.asarray([sites[i].normal for i in wall_ids], dtype=float).reshape(-1, 3)
+    )
+    offsets = np.asarray(_WALL_OPENNESS_PROBE_OFFSETS_ANGSTROM, dtype=float)
     probes = wrap_if_periodic(
-        (
-            wxyz[:, None, :]
-            + np.array([1.5, 2.5], dtype=float)[None, :, None] * wnorm[:, None, :]
-        ).reshape(-1, 3),
+        (wxyz[:, None, :] + offsets[None, :, None] * wnorm[:, None, :]).reshape(-1, 3),
         cell,
         pbc_arr,
     )
-    clr = batch_clearances(probes, tree, radii, len(pos)).reshape(len(wall_ids), 2)
+    clr = batch_clearances(probes, tree, radii, len(pos)).reshape(
+        len(wall_ids), len(offsets)
+    )
     out = np.full(len(sites), np.nan, dtype=float)
     out[wall_ids] = np.mean(clr, axis=1)
     return out
@@ -556,7 +558,8 @@ def _spec_grid_info(
     )
     if (
         auto_void_bounds is not None
-        and auto_void_bounds[0] < DEFAULT_SITE_VOID_MIN_CLEARANCE - 1e-6
+        and auto_void_bounds[0]
+        < DEFAULT_SITE_VOID_MIN_CLEARANCE - _CONTACT_CLEARANCE_PAD_ANGSTROM
         and not any(s.kind == "void" for s in _ctx.sites)
     ):
         _ctx = site_context_for_sampling(
@@ -614,11 +617,7 @@ def _spec_grid_info(
             for i, site in enumerate(unique_sites):
                 if any(int(idx) >= n_sub for idx in site.slab_indices):
                     anchor_ok.add(i)
-            if need_footprint:
-                if occupancy_radii is None:
-                    raise ValueError(
-                        "occupancy_radii required for footprint clearance ranking"
-                    )
+            if need_footprint and occupancy_radii is not None:
                 # Best per-conformer disk ranks the site. Because
                 # ``min_j(d_ij - r_j) - r_in`` is monotone decreasing in ``r_in``,
                 # taking the max across conformers equals evaluating the smallest
@@ -648,7 +647,8 @@ def _spec_grid_info(
         else:
             if (
                 auto_void_bounds is not None
-                and auto_void_bounds[0] > DEFAULT_SITE_VOID_MIN_CLEARANCE + 1e-6
+                and auto_void_bounds[0]
+                > DEFAULT_SITE_VOID_MIN_CLEARANCE + _CONTACT_CLEARANCE_PAD_ANGSTROM
             ):
                 site_indices = _filter_voids_for_adsorbate_size(
                     unique_sites,
@@ -751,6 +751,7 @@ def _spec_grid_info(
         n_clustered=n_clustered,
         n_substrate=len(slab),
         occupied_neighbor_counts=neighbor_counts,
+        site_context=_ctx,
     )
 
 
@@ -815,9 +816,7 @@ def _open_substrate_clearance(info: _SpecGridInfo, site_idx: int) -> float | Non
     if clearances is None or site_idx < 0 or site_idx >= len(clearances):
         return None
     value = float(clearances[int(site_idx)])
-    if math.isnan(value) or value < 0.0:
-        return None
-    return value
+    return value if policy._open_nonnegative(value) else None
 
 
 def _clearest_site_per_type(info: _SpecGridInfo) -> list[int]:
@@ -883,7 +882,9 @@ def _upright_contact_spec(
     orientation: Literal["parallel", "EN-down", "vertical", "round"] = "round"
     if info.flat_aromatic:
         orientation = (
-            "parallel" if float(parallel_fraction) >= 1.0 - 1e-9 else "EN-down"
+            "parallel"
+            if float(parallel_fraction) >= 1.0 - CELL_C_PERP_TOL_ANG
+            else "EN-down"
         )
     elif info.shape == "linear":
         orientation = "vertical"
@@ -910,9 +911,11 @@ def _upright_contact_spec(
     )
 
 
-def _pose_identity(spec: PlacementSpec) -> tuple[object, ...]:
+def _pose_identity(
+    spec: PlacementSpec, *, is_void: bool | None = None
+) -> tuple[object, ...]:
     """Geometry key shared by the contact prefix and the occupancy draw."""
-    return (*_spec_family_key(spec), _round_grid_float(spec.z_fraction))
+    return _same_height_key(spec, is_void=is_void)
 
 
 def _preferred_site_bins(info: _SpecGridInfo, *, prefer_pores: bool) -> tuple[str, ...]:
@@ -1061,7 +1064,9 @@ def _enumerate_covered_specs(
         batch = _draw(int(n_desired), draw_seed)
         added = 0
         for spec in batch:
-            identity = _pose_identity(spec)
+            identity = _pose_identity(
+                spec, is_void=_site_is_void_for_grid(info, int(spec.site_index))
+            )
             if identity in seen:
                 continue
             seen.add(identity)
@@ -1069,7 +1074,7 @@ def _enumerate_covered_specs(
             added += 1
             if len(specs) >= int(n_desired):
                 break
-        if added == 0:
+        if added == 0 or (filter_spec is None and len(batch) < int(n_desired)):
             break
         draw_seed += _POLICY_BRANCH_SEED_STEP
     for index, spec in enumerate(specs[:n_desired]):
@@ -1448,7 +1453,6 @@ def generate_placement_from_spec_with_reason(
             slab_for_sites=slab_for_sites,
             site_context=resolved_ctx,
             slab_scratch=slab_scratch,
-            pose_cache=pose_cache,
             material_type=material_type,
         )
 

@@ -43,14 +43,6 @@ except ImportError:  # pragma: no cover - depends on the optional MLIP stack
 else:  # pragma: no cover - depends on the optional MLIP stack
     torch = _torch_mod
 
-# GPU memory probe errors. torch.cuda.OutOfMemoryError subclasses RuntimeError,
-# so it is already covered; an OSError can also escape (CUDA IPC/driver).
-_CAPACITY_PROBE_ERRORS: tuple[type[BaseException], ...] = (
-    RuntimeError,
-    MemoryError,
-    OSError,
-)
-
 ts: Any = None
 ts_constraints: Any = None
 InFlightAutoBatcher: Any = None

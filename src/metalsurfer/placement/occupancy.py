@@ -16,17 +16,18 @@ from ase import Atoms
 
 from .._numeric_defaults import OCCUPANCY_FOOTPRINT_SCALE_DEFAULT
 from . import geometry as geom
-from ._constants import _OCCUPANCY_SIGMA_SHELL_SCALE, _VECTOR_NORM_EPS
+from ._constants import (
+    _BEHIND_SITE_DEPTH_ANGSTROM,
+    _FRONT_SITE_HEIGHT_ANGSTROM,
+    _OCCUPANCY_SIGMA_SHELL_SCALE,
+    _OCCUPANCY_TAPER_SPAN_FRACTION,
+    _PHYSISORPTION_H_SURFACE_CUTOFF_ANGSTROM,
+    _PHYSISORPTION_NEIGHBOR_CUTOFF_ANGSTROM,
+    _PHYSISORPTION_SURFACE_CUTOFF_ANGSTROM,
+    _VECTOR_NORM_EPS,
+)
 from .cutoffs import pair_thresholds, tabulated_radii, within_cutoff
 from .site_types import Site
-
-# Neighbor ligands on a small particle sit ~0.6–1.4 Å behind the tangent plane;
-# opposite-face atoms sit ~4.5–11 Å behind. Site normals are unit length, so
-# ``mic·n`` is a depth in Å. Only the deep side is ignored.
-_BEHIND_SITE_DEPTH_ANGSTROM = 2.0
-# Overhead column height above a wall site before Euclidean distance tapers in
-# so opposite pore walls across cavities are not falsely blocked.
-_FRONT_SITE_HEIGHT_ANGSTROM = 4.0
 
 
 def lateral_contact_shell(connectivity_multiplier: float) -> tuple[float, float]:
@@ -106,25 +107,35 @@ def bound_adsorbate_cloud(
     slab_radii = tabulated_radii(list(slab.get_chemical_symbols()), kind="covalent")
     pbc_list = list(pbc)
     dists = geom._mol_slab_pairwise_distances(positions, slab_pos, cell, pbc_list)
+    r_sum = pair_thresholds(radii, slab_radii, 1.0)
     cov_bound = np.any(
-        within_cutoff(
-            dists, pair_thresholds(radii, slab_radii, float(connectivity_multiplier))
-        ),
+        within_cutoff(dists, float(connectivity_multiplier) * r_sum),
         axis=1,
     )
     # Surface-contact window for unbound (physisorbed) adsorbate components:
     # keeps physisorbed guests (e.g. CH4/CO2/benzene at ~2.7–4.0 Å) while still
     # rejecting floating chains far above the surface (>= 5 Å).
     phys_cut = np.minimum(
-        4.2, np.maximum(3.6, 1.9 * pair_thresholds(radii, slab_radii, 1.0))
+        _PHYSISORPTION_SURFACE_CUTOFF_ANGSTROM,
+        np.maximum(
+            _PHYSISORPTION_H_SURFACE_CUTOFF_ANGSTROM,
+            _PHYSISORPTION_NEIGHBOR_CUTOFF_ANGSTROM * r_sum,
+        ),
     )
     phys_contact = np.any(dists <= phys_cut, axis=1)
 
     n_ads = len(positions)
-    keep = np.zeros(n_ads, dtype=bool)
-    if n_ads == 1:
-        keep[0] = bool(cov_bound[0] or phys_contact[0])
+    if bool(np.all(cov_bound)):
+        return positions, radii
+    if not bool(np.any(cov_bound | phys_contact)):
+        return (
+            np.zeros((0, positions.shape[-1]), dtype=float),
+            np.zeros((0,), dtype=float),
+        )
+    if n_ads == 1 or not bool(np.any(cov_bound)):
+        keep = cov_bound | phys_contact
     else:
+        keep = np.zeros(n_ads, dtype=bool)
         ads_dists = geom._mol_slab_pairwise_distances(
             positions, positions, cell, pbc_list
         )
@@ -262,7 +273,7 @@ def _lateral_distances(
     perp = vecs - dots[:, :, None] * n_hat[:, None, :]
     lateral = np.linalg.norm(perp, axis=2)
     front_h = float(_FRONT_SITE_HEIGHT_ANGSTROM)
-    taper_span = max(0.5 * front_h, _VECTOR_NORM_EPS)
+    taper_span = max(_OCCUPANCY_TAPER_SPAN_FRACTION * front_h, _VECTOR_NORM_EPS)
     alpha = np.clip((-dots - front_h) / taper_span, 0.0, 1.0)
     wall_dist = (1.0 - alpha) * lateral + alpha * euclid_arr
     wall_dist[dots > float(_BEHIND_SITE_DEPTH_ANGSTROM)] = np.inf
@@ -327,17 +338,12 @@ def _footprint_clearances_from_mic(
     existing_radii: np.ndarray,
     incoming_radius: float,
 ) -> np.ndarray:
-    """``min_j (d_eff_ij - r_j) - incoming_radius`` from precomputed distances or MIC vectors."""
+    """``min_j (d_eff_ij - r_j) - incoming_radius`` from precomputed lateral distances."""
     arr = np.asarray(mic_vecs, dtype=float)
     if arr.ndim >= 2 and arr.shape[1] == 0:
         return np.full(len(sites), np.inf, dtype=float)
-    if arr.ndim == 2:
-        lateral = arr
-    else:
-        normals = np.asarray([s.normal for s in sites], dtype=float)
-        lateral = _lateral_distances(arr, normals, is_void=_site_is_void_mask(sites))
     r_exist = np.asarray(existing_radii, dtype=float).reshape(1, -1)
-    return np.min(lateral - r_exist, axis=1) - float(incoming_radius)
+    return np.min(arr - r_exist, axis=1) - float(incoming_radius)
 
 
 def available_site_indices(

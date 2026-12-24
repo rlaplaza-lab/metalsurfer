@@ -16,6 +16,7 @@ from .config import (
     _check_bool,
     _check_choice,
     _check_in_range,
+    _check_non_empty_str,
     _check_positive,
     _format_unknown_key,
     _reject_unknown_keys,
@@ -98,16 +99,12 @@ def _parse_molecules(raw: Any) -> list[tuple[str, str]]:
     for index, item in enumerate(raw):
         entry = _require_mapping(item, context=f"molecules[{index}]")
         _reject_unknown_keys(entry, _MOLECULE_KEYS, context=f"molecules[{index}]")
-        smiles = entry.get("smiles")
-        name = entry.get("name")
-        if not isinstance(smiles, str) or not smiles.strip():
-            raise ValueError(f"molecules[{index}].smiles must be a non-empty string")
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError(f"molecules[{index}].name must be a non-empty string")
+        smiles = _check_non_empty_str(f"molecules[{index}].smiles", entry.get("smiles"))
         safe_name = validate_safe_path_label(
-            name, field_name=f"molecules[{index}].name"
+            entry.get("name"),  # type: ignore[arg-type]
+            field_name=f"molecules[{index}].name",
         )
-        pairs.append((smiles.strip(), safe_name))
+        pairs.append((smiles, safe_name))
     require_unique_molecule_names([name for _, name in pairs])
     return pairs
 
@@ -122,7 +119,7 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
                 raise ValueError(f"substrate.{tuple_key} must be a 3-element list")
             ints: list[int] = []
             for i, v in enumerate(value):
-                if isinstance(v, (str, bytes)) or not isinstance(v, (int, float)):
+                if isinstance(v, (str, bytes)):
                     raise ValueError(
                         f"substrate.{tuple_key}[{i}] must be an exact integer, got {v!r}"
                     )
@@ -141,7 +138,7 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
             f"substrate.supercell entries must be positive, got {substrate['supercell']!r}"
         )
     for frac_key in ("alloy_fraction", "adatom_coverage"):
-        if substrate.get(frac_key) is not None:
+        if frac_key in substrate:
             _check_in_range(
                 f"substrate.{frac_key}",
                 substrate[frac_key],
@@ -173,7 +170,7 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
                 "substrate.freeze_symbols entries must be non-empty strings"
             )
     for bool_key in ("relax_top_layer", "enforce_top_layer_fraction"):
-        if bool_key in substrate and substrate[bool_key] is not None:
+        if bool_key in substrate:
             _check_bool(f"substrate.{bool_key}", substrate[bool_key])
     if "align" in substrate and substrate["align"] is not None:
         _check_bool("substrate.align", substrate["align"])
@@ -185,12 +182,9 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
         "adatom_symbol",
     ):
         if str_key in substrate and substrate[str_key] is not None:
-            val = substrate[str_key]
-            if not isinstance(val, str) or not val.strip():
-                raise ValueError(
-                    f"substrate.{str_key} must be a non-empty string when provided"
-                )
-            substrate[str_key] = val.strip()
+            substrate[str_key] = _check_non_empty_str(
+                f"substrate.{str_key}", substrate[str_key], suffix="when provided"
+            )
     if "slab" in substrate and substrate["slab"] is not None:
         from .surface_prep._surfaces import Substrate
 
@@ -276,11 +270,9 @@ def parse_campaign_dict(data: dict[str, Any]) -> CampaignDocument:
         suffix=f"Allowed root keys: {sorted(_ROOT_KEYS)}",
     )
     campaign = _parse_campaign_kind(data.get("campaign"))
-    surface_type = data.get("surface_type")
-    if not isinstance(surface_type, str) or not surface_type.strip():
-        raise ValueError("surface_type must be a non-empty string")
     safe_surface_type = validate_safe_path_label(
-        surface_type, field_name="surface_type"
+        data.get("surface_type"),  # type: ignore[arg-type]
+        field_name="surface_type",
     )
 
     substrate = _normalize_substrate(data.get("substrate", {}))

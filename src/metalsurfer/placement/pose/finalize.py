@@ -141,7 +141,6 @@ def _finalize_placement(
         if (
             allow_distance_recovery
             and config.placement_distance_recovery
-            and fail_reason
             and fail_reason in RECOVERABLE_DISTANCE_REASONS
         ):
             ctx, fail_reason = _recover_distance_failure(
@@ -238,7 +237,7 @@ def generate_placement_from_pose(
         return None
 
     adsorbate = conformers[pose.conformer_index].copy()
-    canonical_pos, _shape = canonical_frame_for_conformer(
+    canonical_pos, shape = canonical_frame_for_conformer(
         adsorbate, int(pose.conformer_index), pose_cache
     )
 
@@ -251,6 +250,7 @@ def generate_placement_from_pose(
         slab_for_sites=slab_for_sites,
         pose_cache=pose_cache,
         material_type=material_type,
+        shape=shape,
     )
     if ctx is None:
         return None

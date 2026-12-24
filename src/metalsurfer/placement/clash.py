@@ -23,16 +23,14 @@ from ._constants import (
     _CLASH_DESCENT_MAXFUN,
     _CLASH_DESCENT_MAXITER,
     _CLASH_LATERAL_FOOTPRINT_SCALE,
+    _CLASH_LATERAL_MIN_HALF_ANGSTROM,
     _DISTANCE_ZERO_EPS,
+    _MERIT_CLEARANCE_PAD_ANGSTROM,
     _TUPLET_CLASH_RESCUE_COVALENT_SCALE,
 )
 from .cutoffs import pair_thresholds, tabulated_radii
 
 logger = logging.getLogger(__name__)
-
-# Merit target sits this far outside the acceptance cutoff so a zero merit
-# is strictly clear. The accept/reject predicate uses the unpadded threshold.
-_MERIT_CLEARANCE_PAD_ANGSTROM: float = 1e-4
 
 __all__ = [
     "atom_radii_for_symbols",
@@ -94,7 +92,7 @@ def clash_bounds_for_adsorbate(
             r_char = float(np.mean(radii))
 
     lat = float(_CLASH_LATERAL_FOOTPRINT_SCALE) * r_char
-    auto_half = max(0.5, lat)
+    auto_half = max(_CLASH_LATERAL_MIN_HALF_ANGSTROM, lat)
     if config.placement_x_range is None:
         x_range = (-auto_half, auto_half)
     else:
@@ -307,37 +305,25 @@ def _overlap_penalty_and_pos_grad(
 
 
 def _overlap_f_and_max_violation(
-    moving_pos: np.ndarray,
-    moving_radii: np.ndarray,
-    fixed_pos: np.ndarray,
-    fixed_radii: np.ndarray,
+    mov: np.ndarray,
+    fix: np.ndarray,
+    acceptance: np.ndarray,
+    acceptance_sq: np.ndarray,
+    merit_sq: np.ndarray,
     *,
     cell: np.ndarray,
     pbc: list[bool],
-    pair_scales: np.ndarray | Sequence[float] | float | None = None,
-    thresholds: np.ndarray | None = None,
 ) -> tuple[float, float, bool]:
-    """Return ``(overlap_penalty_f, max_pair_violation, all_clear)`` from one MIC.
-
-    Violation and clearance are measured against the unpadded acceptance threshold.
-    """
-    mov = np.asarray(moving_pos, dtype=float)
-    fix = np.asarray(fixed_pos, dtype=float)
+    """Return ``(overlap_penalty_f, max_pair_violation, all_clear)`` from one MIC."""
     if mov.size == 0 or fix.size == 0:
         return 0.0, 0.0, True
-    r_m = np.asarray(moving_radii, dtype=float).reshape(-1)
-    r_f = np.asarray(fixed_radii, dtype=float).reshape(-1)
     mic_vecs = geom._mol_slab_pairwise_mic_vectors(mov, fix, cell, pbc)
     dists_sq = np.einsum("ijk,ijk->ij", mic_vecs, mic_vecs)
-    acceptance = _acceptance_thresholds(r_m, r_f, pair_scales, thresholds)
-    merit = acceptance + _MERIT_CLEARANCE_PAD_ANGSTROM
-    overlap = np.maximum(0.0, merit * merit - dists_sq)
+    overlap = np.maximum(0.0, merit_sq - dists_sq)
     f = float(np.sum(overlap * overlap))
-    ok = bool(np.all(dists_sq > acceptance * acceptance))
-    if ok:
+    if bool(np.all(dists_sq > acceptance_sq)):
         return f, 0.0, True
-    dists = np.sqrt(dists_sq)
-    viol = float(np.max(np.maximum(0.0, acceptance - dists)))
+    viol = float(np.max(np.maximum(0.0, acceptance - np.sqrt(dists_sq))))
     return f, viol, False
 
 
@@ -375,7 +361,7 @@ def resolve_rigid_clash(
     base_pos = np.asarray(adsorbate.get_positions(), dtype=float)
     origin_arr = np.asarray(origin, dtype=float).reshape(3)
     frame = np.asarray(site_frame, dtype=float).reshape(3, 3)
-    normal = geom.unit_normal(frame[:, 2], fallback=frame[:, 2])
+    normal = geom.unit_normal(frame[:, 2])
 
     if moving_radii is None:
         moving_radii = atom_radii_for_symbols(
@@ -490,12 +476,12 @@ def resolve_rigid_clash(
     best_pos, _, _ = _positions_for_state(best_state)
     f_best, viol, ok = _overlap_f_and_max_violation(
         best_pos,
-        moving_radii,
         fix,
-        fix_r,
+        acceptance,
+        acceptance_sq,
+        merit_sq,
         cell=cell,
         pbc=pbc,
-        thresholds=acceptance,
     )
     az_delta = best_az_deg if rotate_azimuth else None
     if not ok:

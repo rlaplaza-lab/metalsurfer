@@ -3,7 +3,6 @@
 import dataclasses
 import threading
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -92,7 +91,6 @@ class _PoseBatchCache:
     height_intervals: dict[tuple, "_HeightInterval | None"] = dataclasses.field(
         default_factory=dict
     )
-    dissociative_pairs: dict[str, list[Any]] = dataclasses.field(default_factory=dict)
     lock: threading.Lock = dataclasses.field(
         default_factory=threading.Lock, repr=False, compare=False
     )

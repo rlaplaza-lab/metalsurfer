@@ -6,7 +6,7 @@ from ase import Atoms
 from ...config import AdsorptionConfig
 from .. import geometry as geom
 from .._material import material_aware_pbc
-from ..cutoffs import pair_thresholds, tabulated_radii, within_cutoff
+from ..cutoffs import pair_thresholds, radii_or_cached, tabulated_radii, within_cutoff
 
 
 def _saturation_exclude_count(
@@ -35,11 +35,7 @@ def _build_slab_distance_scratch(
         slab_syms = all_syms[:exclude_n]
         pre_ads_pos = all_pos[exclude_n:]
         pre_ads_syms = all_syms[exclude_n:]
-        pre_ads_cov_r = (
-            tabulated_radii(pre_ads_syms, kind="covalent")
-            if pre_ads_syms
-            else np.empty(0, dtype=float)
-        )
+        pre_ads_cov_r = tabulated_radii(pre_ads_syms, kind="covalent")
     else:
         slab_pos = all_pos
         slab_syms = all_syms
@@ -47,16 +43,8 @@ def _build_slab_distance_scratch(
         pre_ads_cov_r = None
     cell = np.asarray(slab.get_cell(), dtype=float)
     pbc = material_aware_pbc(mat_type)
-    slab_cov_r = (
-        tabulated_radii(slab_syms, kind="covalent")
-        if slab_syms
-        else np.empty(0, dtype=float)
-    )
-    slab_vdw_r = (
-        tabulated_radii(slab_syms, kind="vdw")
-        if slab_syms
-        else np.empty(0, dtype=float)
-    )
+    slab_cov_r = tabulated_radii(slab_syms, kind="covalent")
+    slab_vdw_r = tabulated_radii(slab_syms, kind="vdw")
     return geom._SlabDistanceScratch(
         slab_pos=slab_pos,
         cell=cell,
@@ -111,6 +99,7 @@ def _validate_posed_adsorbate(
             slab_scratch=slab_scratch,
         )
     )
+    mol_cov_r = tabulated_radii(_mol_syms, kind="covalent") if _mol_syms else None
     ok, _, dist_reason = geom.check_initial_placement_distance(
         adsorbate,
         slab,
@@ -123,6 +112,7 @@ def _validate_posed_adsorbate(
         material_type=mat_type,
         pairwise_distances=dists,
         slab_scratch=slab_scratch,
+        mol_cov_r=mol_cov_r,
     )
     if not ok:
         return dist_reason
@@ -132,15 +122,12 @@ def _validate_posed_adsorbate(
         and slab_scratch.pre_ads_pos is not None
         and len(slab_scratch.pre_ads_pos) > 0
         and len(_mol_pos) > 0
+        and mol_cov_r is not None
     ):
-        mol_cov_r = tabulated_radii(_mol_syms, kind="covalent")
-        pre_cov_r = (
-            slab_scratch.pre_ads_cov_r
-            if slab_scratch.pre_ads_cov_r is not None
-            and len(slab_scratch.pre_ads_cov_r) == len(slab_scratch.pre_ads_pos)
-            else tabulated_radii(
-                list(slab.get_chemical_symbols()[exclude_n:]), kind="covalent"
-            )
+        pre_cov_r = radii_or_cached(
+            list(slab.get_chemical_symbols()[exclude_n:]),
+            slab_scratch.pre_ads_cov_r,
+            kind="covalent",
         )
         pre_dists = geom._mol_slab_pairwise_distances(
             _mol_pos,

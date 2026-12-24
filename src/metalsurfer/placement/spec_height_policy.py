@@ -20,7 +20,6 @@ __all__ = [
     "_kept_z_fractions",
     "_round_grid_float",
     "_same_height_key",
-    "_spec_family_key",
     "_wall_contact_z_fraction",
     "_wall_z_fraction_is_contact",
 ]
@@ -28,11 +27,6 @@ __all__ = [
 
 def _round_grid_float(value: float) -> float:
     return round(float(value), _GRID_AXIS_KEY_DECIMALS)
-
-
-def _spec_family_key(spec: PlacementSpec) -> tuple:
-    """Canonical rounded geometry family key shared across policy, fill, and pose."""
-    return _height_interval_family_key(spec)
 
 
 def _wall_contact_z_fraction() -> float:
@@ -80,7 +74,7 @@ def _same_height_key(
     Fractions above the contact sample, and every void or dissociative
     fraction, stay distinct.
     """
-    family = _spec_family_key(spec)
+    family = _height_interval_family_key(spec)
     zf = _round_grid_float(spec.z_fraction)
     void = bool(is_void) or spec.site_type == "pore"
     if spec.orientation_type == "dissociative" or void:

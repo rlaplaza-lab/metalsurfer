@@ -1217,8 +1217,9 @@ def _stratified_sample(
     (:func:`_weighted_conformer_order`); that pass owns conformer order, and
     ``None`` leaves conformer in the shell round-robin.
     """
-    if len(specs) <= n_desired:
-        return list(specs)
+    if len(specs) <= 1 or n_desired <= 0:
+        return list(specs[: max(0, n_desired)])
+    limit = min(int(n_desired), len(specs))
 
     buckets: dict[str, list[PlacementSpec]] = defaultdict(list)
     for spec in specs:
@@ -1272,7 +1273,7 @@ def _stratified_sample(
         )
 
         if weights is not None:
-            best_first = _weighted_conformer_order(best_first, weights, n_desired)
+            best_first = _weighted_conformer_order(best_first, weights, limit)
         # Pop from end → reverse so preferred (earlier) specs come off first.
         buckets[key] = list(reversed(best_first))
 
@@ -1285,10 +1286,10 @@ def _stratified_sample(
             int(spec.site_index) for bucket in buckets.values() for spec in bucket
         }
         seen_sites: set[int] = set()
-        while len(selected) < n_desired and len(seen_sites) < len(all_sites):
+        while len(selected) < limit and len(seen_sites) < len(all_sites):
             progressed = False
             for key in keys:
-                if len(selected) >= n_desired or len(seen_sites) >= len(all_sites):
+                if len(selected) >= limit or len(seen_sites) >= len(all_sites):
                     break
                 bucket = buckets[key]
                 for idx in range(len(bucket) - 1, -1, -1):
@@ -1301,10 +1302,10 @@ def _stratified_sample(
             if not progressed:
                 break
 
-    while len(selected) < n_desired:
+    while len(selected) < limit:
         progressed = False
         for key in keys:
-            if len(selected) >= n_desired:
+            if len(selected) >= limit:
                 break
             bucket = buckets[key]
             if bucket:
@@ -1461,8 +1462,7 @@ def build_batch_placement_specs(
             )
             working_cap = _working_set_cap(n_desired)
             specs = _collect(items, cap=working_cap)
-            if len(specs) > n_desired:
-                specs = _subsample(specs, n_desired, seed, pair_indices)
+            specs = _subsample(specs, n_desired, seed, pair_indices)
     else:
         site_list = list(normalized_sites)
 
@@ -1502,7 +1502,7 @@ def build_batch_placement_specs(
         best_ci = _best_conformer_index(conformer_weights)
 
         def _stream_flats(
-            initial: Sequence[int], n_total: int, rng_extra: random.Random
+            initial: Sequence[int], n_total: int, rng_extra: random.Random, cap: int
         ) -> Iterator[int]:
             seen_flats: set[int] = set()
             for flat in initial:
@@ -1512,15 +1512,17 @@ def build_batch_placement_specs(
                     yield val
             if filter_spec is None or len(seen_flats) >= n_total:
                 return
-            if n_total <= _GRID_BUILD_CAP:
+            dense_limit = max(int(cap) * 16, 4096)
+            if n_total <= dense_limit:
                 remaining = [idx for idx in range(n_total) if idx not in seen_flats]
                 rng_extra.shuffle(remaining)
                 yield from remaining
                 return
-            budget = min(_GRID_BUILD_CAP, n_total - len(seen_flats))
-            for _ in range(budget * 2):
-                if len(seen_flats) >= n_total or budget <= 0:
-                    break
+            budget = min(n_total - len(seen_flats), max(int(cap) * 64, 16_384))
+            draws = 0
+            max_draws = budget * 2
+            while len(seen_flats) < n_total and budget > 0 and draws < max_draws:
+                draws += 1
                 cand = rng_extra.randrange(n_total)
                 if cand not in seen_flats:
                     seen_flats.add(cand)
@@ -1559,116 +1561,132 @@ def build_batch_placement_specs(
             )
             n_bind = max(n_binders, 1)
             shared_cap = _working_set_cap(n_desired)
-            par_rng = random.Random(seed)
-            par_flats = _working_set_flat_indices(n_par_total, shared_cap, par_rng)
-            n_aips = _parallel_tilt_aip_counts()
-            par_pair_stride = (
-                int(n_aips[0])
-                if not conformer_fastest
-                else (int(n_conformers) * int(n_aips[0]))
-            )
-            par_flats = _ensure_bin_pair_flats(
-                par_flats,
-                n_pairs=n_pairs,
-                pair_axis_stride=par_pair_stride,
-                cap=shared_cap,
-                rng=par_rng,
-                forced_offset=best_ci * int(n_aips[0]) if conformer_fastest else 0,
-                **pair_meta,
-            )
+
+            def _build_par_pool() -> list[PlacementSpec]:
+                par_rng = random.Random(seed)
+                par_flats = _working_set_flat_indices(n_par_total, shared_cap, par_rng)
+                n_aips = _parallel_tilt_aip_counts()
+                par_pair_stride = (
+                    int(n_aips[0])
+                    if not conformer_fastest
+                    else (int(n_conformers) * int(n_aips[0]))
+                )
+                par_flats = _ensure_bin_pair_flats(
+                    par_flats,
+                    n_pairs=n_pairs,
+                    pair_axis_stride=par_pair_stride,
+                    cap=shared_cap,
+                    rng=par_rng,
+                    forced_offset=best_ci * int(n_aips[0]) if conformer_fastest else 0,
+                    **pair_meta,
+                )
+
+                def _par_items():
+                    for flat in _stream_flats(
+                        par_flats, n_par_total, par_rng, shared_cap
+                    ):
+                        ci, ff, tl, azv, zfv, aip, si = _unravel_parallel_flat(
+                            flat,
+                            n_conformers=n_conformers,
+                            site_z_pairs=site_z_pairs,
+                            conformer_fastest=conformer_fastest,
+                        )
+                        yield _fields(
+                            conformer_index=ci,
+                            orientation_type="parallel",
+                            face_flip=ff,
+                            site_index=si,
+                            tilt_deg=tl,
+                            azimuth_deg=azv,
+                            azimuth_in_plane_deg=aip,
+                            z_fraction=zfv,
+                        )
+
+                return _collect(_par_items(), cap=shared_cap)
+
             en_seed = seed + _POLICY_BRANCH_SEED_STEP
-            en_leading = n_conformers * n_bind * len(_TILT_FULL) * len(_AZIMUTH)
-            n_en_total = en_leading * n_pairs
-            en_rng = random.Random(en_seed)
-            en_flats = _weighted_or_round_robin_flats(
-                leading_size=en_leading,
-                n_pairs=n_pairs,
-                n_conformers=n_conformers,
-                conformer_fastest=conformer_fastest,
-                cap=shared_cap,
-                rng=en_rng,
-                best_conformer_index=best_ci,
-                **pair_meta,
-            )
 
-            def _par_items():
-                for flat in _stream_flats(par_flats, n_par_total, par_rng):
-                    ci, ff, tl, azv, zfv, aip, si = _unravel_parallel_flat(
-                        flat,
-                        n_conformers=n_conformers,
-                        site_z_pairs=site_z_pairs,
-                        conformer_fastest=conformer_fastest,
-                    )
-                    yield _fields(
-                        conformer_index=ci,
-                        orientation_type="parallel",
-                        face_flip=ff,
-                        site_index=si,
-                        tilt_deg=tl,
-                        azimuth_deg=azv,
-                        azimuth_in_plane_deg=aip,
-                        z_fraction=zfv,
-                    )
-
-            # Under weighting, conformer varies fastest so a full walk is not
-            # conformer 0 first.
-            en_shape = (
-                (
-                    n_bind,
-                    len(_TILT_FULL),
-                    len(_AZIMUTH),
-                    n_pairs,
-                    n_conformers,
+            def _build_en_pool() -> list[PlacementSpec]:
+                en_leading = n_conformers * n_bind * len(_TILT_FULL) * len(_AZIMUTH)
+                n_en_total = en_leading * n_pairs
+                en_rng = random.Random(en_seed)
+                en_flats = _weighted_or_round_robin_flats(
+                    leading_size=en_leading,
+                    n_pairs=n_pairs,
+                    n_conformers=n_conformers,
+                    conformer_fastest=conformer_fastest,
+                    cap=shared_cap,
+                    rng=en_rng,
+                    best_conformer_index=best_ci,
+                    **pair_meta,
                 )
-                if conformer_fastest
-                else (
-                    n_conformers,
-                    n_bind,
-                    len(_TILT_FULL),
-                    len(_AZIMUTH),
-                    n_pairs,
-                )
-            )
-
-            def _en_items():
-                for flat in _stream_flats(en_flats, n_en_total, en_rng):
-                    coords = _unravel_product_index(flat, en_shape)
-                    if conformer_fastest:
-                        ei, tl_i, az_i, pair_i, ci = coords
-                    else:
-                        ci, ei, tl_i, az_i, pair_i = coords
-                    site, z_fraction = site_z_pairs[pair_i]
-                    yield _fields(
-                        conformer_index=ci,
-                        orientation_type="EN-down",
-                        en_atom_index=ei if n_binders > 1 else None,
-                        site_index=site,
-                        tilt_deg=_TILT_FULL[tl_i],
-                        azimuth_deg=_AZIMUTH[az_i],
-                        z_fraction=z_fraction,
+                # Under weighting, conformer varies fastest so a full walk is not
+                # conformer 0 first.
+                en_shape = (
+                    (
+                        n_bind,
+                        len(_TILT_FULL),
+                        len(_AZIMUTH),
+                        n_pairs,
+                        n_conformers,
                     )
+                    if conformer_fastest
+                    else (
+                        n_conformers,
+                        n_bind,
+                        len(_TILT_FULL),
+                        len(_AZIMUTH),
+                        n_pairs,
+                    )
+                )
 
-            # Size each working set for full n_desired so a filtered-out branch
-            # can be topped up from the other side's surplus.
-            par_pool = _collect(_par_items(), cap=shared_cap)
-            en_pool = _collect(_en_items(), cap=shared_cap)
-            n_par_take = min(n_par, len(par_pool))
-            n_en_take = min(n_en, len(en_pool))
+                def _en_items():
+                    for flat in _stream_flats(en_flats, n_en_total, en_rng, shared_cap):
+                        coords = _unravel_product_index(flat, en_shape)
+                        if conformer_fastest:
+                            ei, tl_i, az_i, pair_i, ci = coords
+                        else:
+                            ci, ei, tl_i, az_i, pair_i = coords
+                        site, z_fraction = site_z_pairs[pair_i]
+                        yield _fields(
+                            conformer_index=ci,
+                            orientation_type="EN-down",
+                            en_atom_index=ei if n_binders > 1 else None,
+                            site_index=site,
+                            tilt_deg=_TILT_FULL[tl_i],
+                            azimuth_deg=_AZIMUTH[az_i],
+                            z_fraction=z_fraction,
+                        )
+
+                return _collect(_en_items(), cap=shared_cap)
+
+            # Build a 0-quota branch lazily only if the active branch falls short.
+            par_pool: list[PlacementSpec] | None = (
+                _build_par_pool() if n_par > 0 else None
+            )
+            en_pool: list[PlacementSpec] | None = _build_en_pool() if n_en > 0 else None
+            n_par_take = min(n_par, len(par_pool)) if par_pool is not None else 0
+            n_en_take = min(n_en, len(en_pool)) if en_pool is not None else 0
             deficit = n_desired - (n_par_take + n_en_take)
             if deficit > 0:
+                if par_pool is None:
+                    par_pool = _build_par_pool()
                 par_extra = min(deficit, len(par_pool) - n_par_take)
                 n_par_take += par_extra
                 deficit -= par_extra
-                n_en_take += min(deficit, len(en_pool) - n_en_take)
+                if deficit > 0:
+                    if en_pool is None:
+                        en_pool = _build_en_pool()
+                    n_en_take += min(deficit, len(en_pool) - n_en_take)
 
             par_specs = (
                 _subsample(par_pool, n_par_take, seed, subsample_site_order)
-                if n_par_take > 0
+                if n_par_take > 0 and par_pool is not None
                 else []
             )
             en_specs = (
                 _subsample(en_pool, n_en_take, en_seed, subsample_site_order)
-                if n_en_take > 0
+                if n_en_take > 0 and en_pool is not None
                 else []
             )
             specs = par_specs + en_specs
@@ -1706,7 +1724,7 @@ def build_batch_placement_specs(
             )
 
             def _else_items():
-                for flat in _stream_flats(flat_indices, n_total, else_rng):
+                for flat in _stream_flats(flat_indices, n_total, else_rng, working_cap):
                     coords = _unravel_product_index(flat, shape_axes)
                     if conformer_fastest:
                         ei, ff_i, tl_i, az_i, pair_i, ci = coords

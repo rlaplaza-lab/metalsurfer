@@ -144,6 +144,13 @@ def _atoms_to_sim_state(
     return state
 
 
+def _to_numpy(value: Any, *, dtype: Any = None) -> np.ndarray:
+    """Convert a Torch tensor or array-like to a NumPy array (detaching to CPU)."""
+    detach = getattr(value, "detach", None)
+    raw = value.detach().cpu().numpy() if callable(detach) else value
+    return np.asarray(raw) if dtype is None else np.asarray(raw, dtype=dtype)
+
+
 def _unpack_static_energy_forces(
     res: Mapping[str, Any],
     *,
@@ -161,13 +168,13 @@ def _unpack_static_energy_forces(
             )
         energy = float("nan")
     else:
-        energy = float(energy_t.detach().cpu().numpy().squeeze())
+        energy = float(_to_numpy(energy_t).squeeze())
         if require_finite_energy and not np.isfinite(energy):
             raise OptimizationError(
                 f"ML model returned non-finite energy: {energy}. "
                 "Check GPU stability and model output."
             )
-    forces = forces_t.detach().cpu().numpy() if forces_t is not None else None
+    forces = _to_numpy(forces_t) if forces_t is not None else None
     return energy, forces
 
 
@@ -276,14 +283,14 @@ def _move_fairchem_predictor_to_device(model: Any, dev: Any) -> None:
         dev_str = str(dev)
         target_str = str(target) if target is not None else ""
         if target is not None:
-            both_cuda = target_str.startswith("cuda") and dev_str.startswith("cuda")
+            both_cuda = _device_is_cuda(target) and _device_is_cuda(dev)
             if target_str != dev_str and not both_cuda:
                 return
         resolved_dev = (
             target
-            if dev_str == "cuda"
+            if dev_str.lower() == "cuda"
             and target is not None
-            and target_str.startswith("cuda:")
+            and target_str.lower().startswith("cuda:")
             else dev
         )
         with contextlib.suppress(AttributeError, TypeError):
@@ -361,6 +368,13 @@ def setup_torchsim_model(  # pragma: no cover - requires MLIP stack / GPU
     if fc_ts_mod is not None and hasattr(fc_ts_mod, "_simstate_to_atomicdata_batch"):
         _ensure_fairchem_torchsim_07_compat(fc_ts_mod)
     _ensure_fairchem_torchsim_07_compat()
+    torch = _deps.torch
+    if torch is None:
+        raise DependencyMissingError(
+            "torch",
+            "setup_torchsim_model",
+            "Install PyTorch (e.g. pip install torch) to load TorchSim models",
+        )
     resolved_device = _resolve_device(device)
     assert resolved_device is not None
     device = resolved_device
@@ -373,13 +387,6 @@ def setup_torchsim_model(  # pragma: no cover - requires MLIP stack / GPU
         want_stress,
         device,
     )
-    torch = _deps.torch
-    if torch is None:
-        raise DependencyMissingError(
-            "torch",
-            "setup_torchsim_model",
-            "Install PyTorch (e.g. pip install torch) to load TorchSim models",
-        )
     # PyTorch 2.13+ removed torch.jit.script while fairchem-core still decorates
     # RadialMLP with @torch.jit.script; provide an eager no-op fallback.
     if hasattr(torch, "jit") and not hasattr(torch.jit, "script"):
@@ -535,7 +542,7 @@ class TorchSimCalculator(Calculator):
         model_name: str | None = None,
         device: str | None = None,
         task_name: str | None = None,
-        dispersion: str = "none",
+        dispersion: str = DEFAULT_DISPERSION,
         compute_stress: bool = False,
     ) -> "TorchSimCalculator":
         """Construct a calculator pre-populated with known results for *atoms*.
@@ -585,7 +592,7 @@ class TorchSimCalculator(Calculator):
         model_name: str,
         device: str,
         task_name: str,
-        dispersion: str = "none",
+        dispersion: str = DEFAULT_DISPERSION,
         *,
         require_stress: bool = False,
     ) -> bool:
@@ -694,9 +701,7 @@ class TorchSimCalculator(Calculator):
                 new_results["forces"] = forces
             stress_t = out.get("stress")
             if stress_t is not None:
-                stress_3x3 = np.asarray(
-                    stress_t.detach().cpu().numpy(), dtype=float
-                ).reshape(3, 3)
+                stress_3x3 = _to_numpy(stress_t, dtype=float).reshape(3, 3)
                 if not bool(np.all(np.isfinite(stress_3x3))):
                     raise OptimizationError(
                         "ML model returned non-finite stress. "
@@ -778,15 +783,15 @@ def setup_single_model(  # pragma: no cover - requires MLIP stack / GPU
     compute_stress
         Whether to enable stress tensor computation on the model.
     """
-    resolved_device = _resolve_device(device)
-    assert resolved_device is not None
     ts_model = setup_torchsim_model(
         model_name,
-        resolved_device,
+        device,
         task_name=task_name,
         dispersion=dispersion,
         compute_stress=compute_stress,
     )
+    resolved_device = _resolve_device(device)
+    assert resolved_device is not None
     calculator = TorchSimCalculator(
         ts_model,
         model_name=model_name,
