@@ -1262,7 +1262,8 @@ def _rank_alloy_variants(
                 if energy < best_energy:
                     best_energy = float(energy)
                     best_atoms = variants[v].copy()
-            return best_energy, best_atoms, None
+            if best_atoms is not None:
+                return best_energy, best_atoms, None
 
     for v, variant in enumerate(variants):
         best_energy, best_atoms, err = _consider_variant(

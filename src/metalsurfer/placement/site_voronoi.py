@@ -194,6 +194,10 @@ def generate_voronoi_void_sites(
                 all_c = np.concatenate([all_c, mid_clears[mid_ok]])
                 all_nn = np.concatenate([all_nn, mid_nn[mid_ok]])
 
+    order = np.argsort(-all_c, kind="stable")
+    all_v = all_v[order]
+    all_c = all_c[order]
+    all_nn = all_nn[order]
     tol = float(dedup_tolerance)
     dedup_offsets = _periodic_image_offsets(cell_arr, pbc_arr, tol)
     keep = _deduplicate_points(
