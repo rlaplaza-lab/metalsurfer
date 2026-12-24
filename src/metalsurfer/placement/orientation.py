@@ -69,6 +69,14 @@ def _parse_smiles_metadata(
     return symbols, n_aromatic, tuple(tagged), tuple(charged)
 
 
+def _smiles_tag_charge_indices(
+    smiles: str,
+) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    """Return ``(tagged_indices, charged_indices)`` for *smiles*, or ``None`` if invalid."""
+    meta = _parse_smiles_metadata(smiles)
+    return None if meta is None else (meta[2], meta[3])
+
+
 def _marked_binders(smiles: str | None) -> tuple[tuple[int, ...], bool]:
     """Return ``(marked_indices, exclusive_marked)`` in a single cached lookup."""
     if smiles is None:
