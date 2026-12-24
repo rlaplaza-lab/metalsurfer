@@ -246,3 +246,31 @@ def test_primitive_1x1_fcc100_preserves_fourfold_hollow_order(site_generator):
     assert len(hollows[0].slab_indices) == 4
     assert len(bridges) == 2
     assert all(len(b.slab_indices) == 2 for b in bridges)
+
+
+def test_voronoi_extension_margin_and_custom_void_min_clearance():
+    from ase import Atoms
+
+    from metalsurfer.placement.site_voronoi import generate_voronoi_void_sites
+
+    cell = np.diag([10.0, 10.0, 20.0])
+    pos = np.array([[0.0, 0.0, 0.0], [5.0, 5.0, 10.0]])
+    _, _, _, _, ext_margin = generate_voronoi_void_sites(
+        pos,
+        cell,
+        np.array([True, True, True]),
+        symbols=["Cu", "Cu"],
+        void_min_clearance=1.5,
+    )
+    assert ext_margin <= 5.1 + 1e-9
+
+    cage = Atoms(
+        "Cu4",
+        positions=[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [3.0, 3.0, 0.0]],
+        cell=[6.0, 6.0, 6.0],
+        pbc=[True, True, True],
+    )
+    sites = get_unified_sites(
+        cage, material_type="porous", site_generator="voronoi", void_min_clearance=1.2
+    )
+    assert sites and all(s.site_type == "pore" for s in sites)

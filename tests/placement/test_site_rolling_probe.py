@@ -358,3 +358,15 @@ def test_three_sphere_intersections_degenerate_h_zero_checks_y3():
     )
     assert len(sols_hit) == 1
     assert np.allclose(sols_hit[0], [1.0, 0.0, 0.0])
+
+    from metalsurfer.placement.site_rolling_probe import generate_rolling_probe_sites
+
+    slab = make_slab(nx=2, ny=2)
+    res = generate_rolling_probe_sites(
+        np.asarray(slab.get_positions(), dtype=float),
+        np.asarray(slab.get_cell(), dtype=float),
+        np.array([True, True, False]),
+        probe_radius=0.5,
+        symbols=list(slab.get_chemical_symbols()),
+    )
+    assert len(res.vertices) > 0

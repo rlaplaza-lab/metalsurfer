@@ -235,3 +235,42 @@ def test_resolve_rejects_mismatched_site_prefix_positions():
     )
     with pytest.raises(ValueError, match="must match"):
         resolve_saturation_slab_refs(covered, {"base_slab_for_sites": bad})
+
+
+def test_resolve_validates_freeze_override_numpy_int_and_fixatoms_bounds():
+    slab = make_slab(nx=2, ny=2)
+    refs = resolve_saturation_slab_refs(
+        slab, {"base_slab_for_sites_n": np.int64(len(slab) - 1)}
+    )
+    assert len(refs.site_base) == len(slab) - 1
+
+    bad_freeze = slab.copy() + Atoms("O", positions=[[0.0, 0.0, 12.0]])
+    with pytest.raises(ValueError, match=r"len\(base_slab_for_frozen\)"):
+        resolve_saturation_slab_refs(
+            slab,
+            {
+                "base_slab_for_sites_n": len(slab) - 1,
+                "base_slab_for_frozen": bad_freeze,
+            },
+        )
+
+    wrong_elem = slab[: len(slab) - 1].copy()
+    wrong_elem[0].symbol = "Au" if wrong_elem[0].symbol != "Au" else "Pt"
+    with pytest.raises(ValueError, match="base_slab_for_frozen atomic numbers"):
+        resolve_saturation_slab_refs(
+            slab,
+            {
+                "base_slab_for_sites_n": len(slab) - 1,
+                "base_slab_for_frozen": wrong_elem,
+            },
+        )
+
+    neg_ref = slab.copy()
+    neg_ref.set_constraint(FixAtoms(indices=[-1, 0]))
+    with pytest.raises(ValueError, match="negative index"):
+        resolve_saturation_slab_refs(slab, {"base_slab_for_frozen": neg_ref})
+
+    short_ref = slab[:4].copy()
+    short_ref.set_constraint(FixAtoms(indices=[0, 1, 5]))
+    with pytest.raises(ValueError, match=r"len\(base_slab_for_frozen\)"):
+        resolve_saturation_slab_refs(slab, {"base_slab_for_frozen": short_ref})

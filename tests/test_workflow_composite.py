@@ -774,3 +774,75 @@ def test_lateral_packing_helpers_none_quat_pbc_com_isotropic_species_and_rollbac
     )
     assert groups == []
     assert all(count == 0 for count in seen_snapshots)
+
+
+def test_unwrapped_com_frag_cache_identity_and_incomplete_pack_phase(monkeypatch):
+    from metalsurfer.workflow import composite as comp
+
+    cell = np.diag([10.0, 10.0, 20.0])
+    _, com = comp._unwrapped_positions_and_com(
+        np.array([[0.2, 5.0, 10.0], [9.8, 5.0, 10.0]]),
+        cell=cell,
+        pbc=np.array([True, True, False]),
+    )
+    assert np.allclose(com, [0.0, 5.0, 10.0], atol=1e-6) or np.allclose(
+        com, [10.0, 5.0, 10.0], atol=1e-6
+    )
+
+    slab = make_slab(nx=2, ny=2)
+    r1 = make_screening_result(
+        molecule="H",
+        placement_id=0,
+        energy_adsorption=-0.5,
+        atoms=slab + Atoms("H", positions=[[0.0, 0.0, 10.0]]),
+        slab_size=len(slab),
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=0, site_index=0),
+    )
+    r2 = make_screening_result(
+        molecule="O",
+        placement_id=1,
+        energy_adsorption=-0.5,
+        atoms=slab + Atoms("O", positions=[[1.0, 1.0, 10.0]]),
+        slab_size=len(slab),
+        distance=2.0,
+        placement_descriptor=make_placement_descriptor(placement_id=1, site_index=1),
+    )
+    # Forced id() collision with a different ScreeningResult must not return stale fragment.
+    fcache: comp._FragCache = {id(r2): (r1, r1.atoms[r1.slab_size :])}
+    assert comp._fragment_of(r2, fcache).get_chemical_symbols() == ["O"]
+
+    # Incomplete pack must not advance count_phase before retrying.
+    poses = [
+        r1,
+        r2,
+        make_screening_result(
+            molecule="H",
+            placement_id=2,
+            energy_adsorption=-0.5,
+            atoms=slab + Atoms("H", positions=[[2.0, 2.0, 10.0]]),
+            slab_size=len(slab),
+            distance=2.0,
+            placement_descriptor=make_placement_descriptor(
+                placement_id=2, site_index=2
+            ),
+        ),
+    ]
+    seen_phases: list[int] = []
+
+    def _fake_grow(_group, _candidates, **kwargs):
+        seen_phases.append(kwargs["count_phase"])
+        if len(seen_phases) == 1:
+            return [poses[0]], [0], kwargs["count_phase"] + 5
+        return [poses[1], poses[2]], [0, 1], kwargs["count_phase"] + 1
+
+    monkeypatch.setattr(comp, "_grow_packed_group", _fake_grow)
+    groups = comp.assemble_joint_config_groups(
+        poses,
+        n_per_config=2,
+        n_configs=1,
+        slab_atoms=slab,
+        config=AdsorptionConfig(),
+        material_type="slab",
+    )
+    assert len(groups) == 1 and seen_phases == [0, 0]

@@ -2085,3 +2085,46 @@ def test_principal_axis_rotation_prefers_identity_on_planar_tie():
     n_facet /= float(np.linalg.norm(n_facet))
     rot_f, _, _ = _principal_axis_rotation(canon, n_facet)
     assert float(np.ptp(rot_f @ n_facet)) < 1e-5
+
+
+def test_wall_height_blocks_close_roof_and_pose_cache_helpers():
+    from metalsurfer.placement.pose.context import (
+        _PoseBatchCache,
+        pose_cache_cell,
+        pose_cache_positions,
+    )
+    from metalsurfer.placement.pose.height import _feasible_height_interval
+
+    site = Site(
+        xyz=np.array([5.0, 5.0, 0.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="atop",
+        slab_indices=(0,),
+        site_source="test",
+        env_fingerprint="test",
+        material_type="porous",
+        kind="wall",
+    )
+    assert (
+        _feasible_height_interval(
+            np.zeros((1, 3), dtype=float),
+            ["C"],
+            site=site,
+            place_normal=np.array([0.0, 0.0, 1.0]),
+            slab_positions=np.array([[5.0, 5.0, 0.0], [5.0, 5.0, 1.6]], dtype=float),
+            slab_symbols=["Cu", "Cu"],
+            cell=np.diag([10.0, 10.0, 16.0]),
+            pbc=[True, True, True],
+            config=AdsorptionConfig(),
+        )
+        is None
+    )
+
+    slab = Atoms("Cu", positions=[[0, 0, 0]], cell=[[4, 0, 0], [0, 4, 0], [0, 0, 20]])
+    assert np.allclose(pose_cache_cell(None, slab), slab.get_cell())
+    assert np.allclose(pose_cache_positions(None, slab), slab.get_positions())
+    cell = np.eye(3) * 5.0
+    positions = np.array([[1.0, 2.0, 3.0]])
+    cache = _PoseBatchCache(cell=cell, positions=positions)
+    assert pose_cache_cell(cache, slab) is cell
+    assert pose_cache_positions(cache, slab) is positions

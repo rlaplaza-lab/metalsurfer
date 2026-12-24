@@ -1954,3 +1954,26 @@ def test_alloy_and_adatoms_skip_duplicate_subsets_when_exhausted(monkeypatch, tm
             config=AdsorptionConfig(),
         )
     assert len(relax_calls) == 1
+
+
+def test_ensure_slab_z_alignment_left_handed_cell_vacuum_warning(caplog):
+    slab = make_slab()
+    pos = slab.get_positions()
+    pos[:, 2] -= float(np.min(pos[:, 2]))
+    slab.set_positions(pos, apply_constraint=False)
+    cell = slab.get_cell().copy()
+    cell[2] = np.array([0.0, 0.0, float(np.max(pos[:, 2])) + 15.0])
+    cell[0], cell[1] = cell[1].copy(), cell[0].copy()  # flip handedness
+    slab.set_cell(cell)
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep._surfaces"):
+        ensure_slab_z_alignment(slab, min_top_vacuum=5.0)
+    assert not any("more vacuum below" in r.message for r in caplog.records)
+
+    caplog.clear()
+    inverted = slab.copy()
+    inv_pos = inverted.get_positions()
+    inv_pos[:, 2] += float(cell[2, 2]) - float(np.max(inv_pos[:, 2]))
+    inverted.set_positions(inv_pos, apply_constraint=False)
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep._surfaces"):
+        ensure_slab_z_alignment(inverted, min_top_vacuum=5.0)
+    assert any("more vacuum below" in r.message for r in caplog.records)

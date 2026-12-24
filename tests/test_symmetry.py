@@ -1069,3 +1069,61 @@ def test_cluster_alignment_skips_extra_probes_on_c1_and_recovers_large_oh_shell(
     oh_rot = Atoms("Au48", positions=np.asarray(oh_pts) @ (rz @ ry @ rx).T)
     an_oh = SymmetryAnalyzer(oh_rot, symmetry_tolerance=0.05, mode="cluster")
     assert len(an_oh._frac_ops_from_dataset()) == 48
+
+
+def test_symmetry_opposing_normals_asymmetric_sheet_and_prolate_d4h():
+    from scipy.spatial.transform import Rotation
+
+    from metalsurfer.placement.site_types import Site
+
+    atoms = Atoms(
+        "C4O",
+        positions=[
+            [0.0, 0.0, 6.0],
+            [2.0, 0.0, 6.0],
+            [0.0, 2.0, 6.0],
+            [2.0, 2.0, 6.0],
+            [1.0, 1.0, 7.5],
+        ],
+        cell=[4.0, 4.0, 14.0],
+        pbc=[True, True, False],
+    )
+    sites = [
+        Site(
+            xyz=np.array([0.0, 0.0, 6.0]),
+            normal=np.array([0.0, 0.0, sign]),
+            site_type="atop",
+            slab_indices=(0,),
+            material_type="slab",
+            site_source="test",
+            env_fingerprint=(("C",), (0.0,), int(sign)),
+            kind="wall",
+        )
+        for sign in (1.0, -1.0)
+    ]
+    assert (
+        len(
+            SymmetryAnalyzer(atoms, mode="periodic").analyze_site_symmetry(
+                sites, planar=False
+            )
+        )
+        == 2
+    )
+
+    pts = np.array(
+        [
+            [0.0, 0.0, 3.0],
+            [0.0, 0.0, -3.0],
+            [1.5, 0.0, 0.0],
+            [-1.5, 0.0, 0.0],
+            [0.0, 1.5, 0.0],
+            [0.0, -1.5, 0.0],
+        ],
+        dtype=float,
+    )
+    rot = Rotation.from_euler("xyz", [23.0, 41.0, 17.0], degrees=True).as_matrix()
+    an = SymmetryAnalyzer(
+        Atoms("Pt6", positions=(rot @ pts.T).T, pbc=False), mode="cluster"
+    )
+    assert an._dataset is not None
+    assert len(an._frac_ops_from_dataset()) == 16

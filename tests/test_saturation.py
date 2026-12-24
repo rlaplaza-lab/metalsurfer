@@ -3578,3 +3578,37 @@ def test_saturation_clears_earlier_failure_summary_on_later_success(monkeypatch)
     )
     assert len(out) == 1
     assert "A" not in failures
+
+
+def test_saturation_activity_and_multi_mol_joint_bo_preflight(monkeypatch):
+    from metalsurfer.workflow.shared import resolve_saturation_activities
+
+    for bad_act in (np.bool_(True), True, None, float("nan")):
+        with pytest.raises(ValueError, match="saturation_activities"):
+            resolve_saturation_activities(["water"], [bad_act])
+
+    called = False
+
+    def _boom(*_a, **_k):
+        nonlocal called
+        called = True
+        raise AssertionError("bootstrap should not run")
+
+    monkeypatch.setattr(
+        "metalsurfer.workflow.saturation._bootstrap_screening_run", _boom
+    )
+    slab = Substrate(make_slab(), material_type="slab")
+    cfg = AdsorptionConfig(
+        multi_molecule_saturation=True,
+        saturation_molecules_per_step=2,
+        bo=BOConfig(initial_random=2, batch_size=2, total_batches=1),
+    )
+    with pytest.raises(ValueError, match="single-species only"):
+        run_saturation_screening(
+            slab,
+            [("O", "water"), ("[H][H]", "h2")],
+            cfg,
+            bo_enabled=True,
+            skip_existing=False,
+        )
+    assert called is False

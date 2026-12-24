@@ -208,3 +208,42 @@ def test_pbc_pair_helpers_and_tree_shifts_match_periodic_geometry():
     for idx in (0, len(pts) + 1, len(data) - 1):
         expected = pts[idx % len(pts)] + shifts[idx // len(pts)] @ cell
         np.testing.assert_allclose(data[idx], expected, atol=1e-12)
+
+
+def test_batch_clearances_exact_and_hemisphere_dedup_nontransitive():
+    from scipy.spatial import KDTree
+
+    from metalsurfer.placement.site_coords import (
+        batch_clearances,
+        deduplicate_points_hemisphere_aware,
+    )
+
+    # Many tiny-radius atoms closer than one large-radius atom: exact fallback finds big atom.
+    tiny_pts = np.column_stack([np.linspace(0.0, 0.2, 20), np.zeros(20), np.zeros(20)])
+    all_pts = np.vstack([tiny_pts, np.array([[1.0, 0.0, 0.0]])])
+    radii = np.concatenate([np.full(20, 0.1), np.array([2.0])])
+    q = np.array([[0.0, 0.0, 0.0]])
+    clr = batch_clearances(q, KDTree(all_pts), radii, len(all_pts))
+    assert np.isclose(
+        clr[0], float(np.min(np.linalg.norm(all_pts - q, axis=1) - radii)), atol=1e-9
+    )
+
+    # Non-transitive dedup keeps representatives on both opposing hemispheres.
+    pts = np.column_stack([np.linspace(0.0, 0.2, 5), np.zeros(5), np.zeros(5)])
+    norms = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.7, 0.7, 0.0],
+            [0.0, 1.0, 0.0],
+            [-0.7, 0.7, 0.0],
+            [-1.0, 0.0, 0.0],
+        ]
+    )
+    keep = deduplicate_points_hemisphere_aware(
+        pts,
+        0.1,
+        cell=np.diag([10.0, 10.0, 10.0]),
+        pbc=np.array([False, False, False]),
+        normals=norms,
+    )
+    assert bool(keep[0]) and bool(np.any(norms[keep, 0] < -0.5))

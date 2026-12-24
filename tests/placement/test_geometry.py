@@ -676,3 +676,27 @@ def test_nearest_shell_graph_large_pbc_matches_direct():
     assert len(adj) == 144
     assert all(len(neigh) == 4 for neigh in adj.values())
     assert all(pytest.approx(1.0, abs=1e-6) == d for d in spacing.values())
+
+
+def test_site_neighbor_table_self_exclusion_and_singleton_type():
+    from metalsurfer.placement.geometry import (
+        build_site_neighbor_table,
+        occupied_neighbor_counts,
+    )
+
+    cell = np.diag([10.0, 10.0, 20.0])
+    pbc = [True, True, False]
+    positions = {
+        0: np.array([0.0, 0.0, 0.0]),
+        1: np.array([2.5, 0.0, 0.0]),
+        2: np.array([1.25, 0.0, 0.0]),
+    }
+    types = {0: "hollow", 1: "hollow", 2: "bridge"}
+    table = build_site_neighbor_table(positions, cell, pbc, types)
+    assert table.count(0, {0}) == 0
+    assert table.count(0, {0, 1}) == 1
+    assert (
+        table.count(2, {0})
+        == occupied_neighbor_counts(positions, {0}, cell, pbc, site_types=types)[2]
+        == 1
+    )

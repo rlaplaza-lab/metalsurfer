@@ -918,3 +918,24 @@ def test_void_max_distance_forwarded_through_adatom_and_symmetry_helpers():
     )
     assert sym_capped
     assert all(float(s.nn_distance or 0.0) <= 3.0 + 1e-6 for s in sym_capped)
+
+
+def test_cluster_equivalent_sites_preserves_opposing_porous_faces():
+    from metalsurfer.placement.site_types import Site
+
+    cell = np.diag([6.0, 6.0, 12.0])
+    sites = [
+        Site(
+            xyz=np.array([1.5, 1.5, 6.0]),
+            normal=np.array([0.0, 0.0, sign]),
+            site_type="atop",
+            slab_indices=(0,),
+            material_type="porous",
+            site_source="rolling_probe",
+            env_fingerprint=(("C",), (0.0,), 0),
+            kind="wall",
+        )
+        for sign in (1.0, -1.0)
+    ]
+    clustered = _cluster_equivalent_sites(sites, cell, tolerance=0.2)
+    assert sorted(int(np.sign(s.normal[2])) for s in clustered) == [-1, 1]

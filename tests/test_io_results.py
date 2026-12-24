@@ -823,3 +823,18 @@ def test_save_saturation_write_settings_false_and_zero_step_prunes_stale_rows(
         write_settings=False,
     )
     assert set(_read_csv_or_none(det_path)["molecule"]) == {"co"}
+
+
+def test_atomic_replace_write_respects_process_umask(tmp_path):
+    import os
+    import stat
+
+    from metalsurfer.io_results import _atomic_replace_write
+
+    old_umask = os.umask(0o077)
+    try:
+        target = tmp_path / "secret.txt"
+        _atomic_replace_write(target, lambda p: p.write_text("ok", encoding="utf-8"))
+        assert stat.S_IMODE(target.stat().st_mode) & 0o077 == 0
+    finally:
+        os.umask(old_umask)

@@ -167,3 +167,14 @@ def test_configure_logging_preserves_file_handlers(tmp_path, monkeypatch):
         finally:
             root.removeHandler(file_handler)
             file_handler.close()
+
+
+def test_log_prefix_context_sets_phase(caplog):
+    from metalsurfer._logging import log_prefix_context
+
+    caplog.set_level(logging.INFO)
+    logger = logging.getLogger("metalsurfer.test_log_prefix_ctx")
+    with log_prefix_context("Saturation for water | step 2 | "):
+        logger.info("slab saturated at step %d", 2)
+    prefixes = [getattr(r, "ctx_prefix", "") for r in caplog.records]
+    assert any("phase=Saturation for water" in p for p in prefixes)

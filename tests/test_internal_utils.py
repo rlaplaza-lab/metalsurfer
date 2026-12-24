@@ -222,7 +222,19 @@ def test_minimum_image_cartesian_delta_batched_tie_and_ase_parity():
 
 def test_validate_safe_path_label_and_union_find():
     assert validate_safe_path_label("Cu111_step-1") == "Cu111_step-1"
-    for bad in ("", "  ", ".", "..", "../escape", "a/b", r"a\b", "bad\x00name"):
+    for bad in (
+        "",
+        "  ",
+        ".",
+        "..",
+        "../escape",
+        "a/b",
+        r"a\b",
+        "bad\x00name",
+        "a\x1fb",
+        "a\x7fb",
+        "foo\nbar",
+    ):
         with pytest.raises(ValueError):
             validate_safe_path_label(bad, field_name="surface_type")
 
@@ -274,3 +286,35 @@ def test_log_stream_encoding_and_merge_bo_step_memories_guards():
     )
     with pytest.raises(ValueError, match="step_ages length mismatch"):
         merge_bo_step_memories([bad_ages])
+
+
+def test_reciprocal_plane_spacings_2d_result_paths_and_fifo_cache():
+    from metalsurfer._geom_pbc import reciprocal_plane_spacings
+    from metalsurfer.placement._cache_key import BoundedFifoCache
+    from metalsurfer.result_paths import (
+        FINAL_SATURATED_SLAB_XYZ,
+        conformer_adsorbate_xyz_name,
+        conformer_dir_name,
+        conformer_poscar_relpath,
+        conformer_xyz_name,
+        step_placements_dirname,
+    )
+
+    basis_2d = np.array([[4.0, 0.0, 0.0], [2.0, 2.0 * np.sqrt(3.0), 0.0]])
+    sp = reciprocal_plane_spacings(basis_2d)
+    assert sp.shape == (2,)
+    np.testing.assert_allclose(sp, 2.0 * np.sqrt(3.0))
+
+    assert conformer_xyz_name(7) == "conformer_007.xyz"
+    assert conformer_adsorbate_xyz_name(7) == "conformer_007_adsorbate.xyz"
+    assert conformer_dir_name(7) == "conformer_007"
+    assert conformer_poscar_relpath(7).as_posix() == "conformer_007/POSCAR"
+    assert step_placements_dirname(12) == "step_012_placements"
+    assert FINAL_SATURATED_SLAB_XYZ == "final_saturated_slab.xyz"
+
+    cache: BoundedFifoCache[int] = BoundedFifoCache(2)
+    cache.store("a", 1)
+    cache.store("b", 2)
+    cache.store("c", 3)
+    assert cache.get("a") is None
+    assert cache.get("b") == 2 and cache.get("c") == 3

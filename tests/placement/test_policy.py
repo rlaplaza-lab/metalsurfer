@@ -1194,3 +1194,36 @@ def test_bare_catalog_covers_all_unique_sites_before_repeating():
     # Every unique site gets multiple placements across a 16-pose draw.
     for site_idx in (0, 1, 2, 3):
         assert sum(1 for s in specs_16 if s.site_index == site_idx) >= 3
+
+
+def test_policy_small_pool_bounded_stream_flats_and_inf_ligand_key():
+    from metalsurfer.placement.policy import _bundle_sort_key
+
+    assert _bundle_sort_key((True, float("inf"), [1])) < _bundle_sort_key(
+        (True, 2.0, [0])
+    )
+
+    specs = [
+        PlacementSpec(0, "flat", False, None, 0, "atop", 0.0, 0.0, 0.0, 0.0, 0),
+        PlacementSpec(0, "flat", False, None, 0, "atop", 0.0, 0.0, 0.0, 1.0, 1),
+        PlacementSpec(0, "flat", False, None, 1, "bridge", 0.0, 0.0, 0.0, 0.5, 2),
+        PlacementSpec(0, "flat", False, None, 2, "hollow", 0.0, 0.0, 0.0, 0.5, 3),
+    ]
+    out = _stratified_sample(
+        specs, 10, seed=0, preferred_site_types=("hollow",), round_robin_sites=True
+    )
+    assert len(out) == 4 and out[0].site_type == "hollow"
+
+    built = build_batch_placement_specs(
+        n_conformers=3,
+        site_indices=list(range(300)),
+        site_type_for_index=lambda _i: "atop",
+        shape="round",
+        n_binders=1,
+        flat_aromatic=False,
+        parallel_fraction=0.5,
+        n_desired=20,
+        seed=42,
+        filter_spec=lambda s: s.site_index % 2 == 0,
+    )
+    assert len(built) == 20 and all(s.site_index % 2 == 0 for s in built)

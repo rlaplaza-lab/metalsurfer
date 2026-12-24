@@ -1771,3 +1771,75 @@ def test_backoff_uncached_floor_and_capacity_drain_and_stress_forwarding(
     assert relaxed[0] is not None
     assert isinstance(relaxed[0].calc, TorchSimCalculator)
     assert relaxed[0].calc._compute_stress is True
+
+
+def test_missing_torch_sim_cpu_capacity_backoff_cap_and_empty_static(monkeypatch):
+    err = _deps.missing_torch_sim("test_feature")
+    assert err.dependency == "torch-sim-atomistic"
+    assert "pip install torch-sim-atomistic" in str(err)
+
+    slab = _make_atoms_with_cell()
+    monkeypatch.setattr(_deps, "ts", SimpleNamespace())
+    monkeypatch.setattr(_deps, "ts_constraints", SimpleNamespace(FixAtoms=object))
+    monkeypatch.setattr(
+        _deps,
+        "determine_max_batch_size",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("no CPU probe")),
+    )
+    cap = estimate_parallel_relaxation_capacity(
+        SimpleNamespace(device="cpu"),
+        slab,
+        AdsorptionConfig(device="cpu"),
+        frozen_indices=[],
+    )
+    assert cap.n_systems == 1 and cap.max_memory_scaler is None
+
+    # Configured OOM backoff cap persists across subsequent batches.
+    model = SimpleNamespace(device="cuda")
+    cfg = AdsorptionConfig(autobatcher_max_memory_scaler=400.0)
+    seen_scalers: list[float | None] = []
+
+    class _FakeBatcher:
+        def __init__(self, _model, **kwargs):
+            self.max_memory_scaler = kwargs.get("max_memory_scaler")
+            seen_scalers.append(self.max_memory_scaler)
+
+    def _invoke(batcher):
+        if batcher.max_memory_scaler > 250.0:
+            raise RuntimeError("CUDA out of memory")
+        return "ok"
+
+    for _ in range(2):
+        ab, make_ab, key, seeded, max_n = _optimize._prepare_autobatcher(
+            _FakeBatcher,
+            ts_model=model,
+            items=[slab, slab],
+            device="cuda",
+            padding=0.8,
+            mode="optimize",
+            context="test",
+            config=cfg,
+        )
+        assert (
+            _optimize._invoke_with_autobatcher_backoff(
+                _invoke,
+                initial_batcher=ab,
+                make_retry_batcher=make_ab,
+                key=key,
+                seeded_scaler=seeded,
+                max_n_atoms=max_n,
+                ts_model=model,
+                record_cache=False,
+                context="test",
+            )
+            == "ok"
+        )
+    assert seen_scalers == [400.0, 200.0, 200.0]
+
+    # Empty ts.static result leaves TorchSimCalculator.atoms=None and results={}.
+    monkeypatch.setattr(_deps, "ts", SimpleNamespace(static=lambda **_k: []))
+    monkeypatch.setattr(_model, "_atoms_to_sim_state", lambda *_a, **_k: object())
+    calc = TorchSimCalculator(SimpleNamespace(device="cpu"))
+    with pytest.raises(OptimizationError, match="empty result list"):
+        calc.calculate(slab, ["energy"], ["positions"])
+    assert calc.atoms is None and calc.results == {}

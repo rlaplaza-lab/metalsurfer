@@ -1816,3 +1816,30 @@ def test_porous_wall_overhead_cone_and_void_3d_distance() -> None:
         sites_test, lat, np.array([0.7], dtype=float), incoming_radius=1.0
     )
     assert float(fp[1]) > 1.0
+
+
+def test_bound_adsorbate_cloud_retains_physisorbed_slab_guest():
+    from metalsurfer.placement.occupancy import bound_adsorbate_cloud
+
+    slab = make_slab(nx=2, ny=2)
+    top_idx = int(np.argmax(slab.positions[:, 2]))
+    phys_pos = np.array(
+        [
+            [
+                slab.positions[top_idx, 0],
+                slab.positions[top_idx, 1],
+                float(slab.positions[top_idx, 2]) + 3.2,
+            ]
+        ],
+        dtype=float,
+    )
+    kept_pos, kept_r = bound_adsorbate_cloud(
+        phys_pos,
+        np.array([0.76], dtype=float),
+        slab,
+        cell=np.asarray(slab.cell),
+        pbc=list(slab.pbc),
+        connectivity_multiplier=1.3,
+        material_type="slab",
+    )
+    assert len(kept_pos) == 1 and len(kept_r) == 1

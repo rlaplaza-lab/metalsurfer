@@ -1117,3 +1117,57 @@ def test_require_unit_quaternion_and_pose_scaler_column_alignment_and_weights():
     with pytest.raises(ValueError, match="length"):
         _sanitize_sample_weight(np.array([1.0, 2.0]), 3)
     assert _sanitize_sample_weight(np.array([0.0, -1.0, 0.0]), 3) is None
+
+
+def test_placeholder_record_and_pose_scaler_quats_floor_nan_parity():
+    from metalsurfer.ml.features import FEATURE_NAMES
+    from metalsurfer.models import PlacementSpec
+
+    spec = PlacementSpec(0, "round", False, None, 0, "atop", 0.0, 0.0, 0.0, 0.5, 0)
+    rec = PlacementRecord.from_spec(
+        spec, material_type="slab", molecule="water", smiles="O"
+    )
+    with pytest.raises(ValueError, match="spec_placeholder"):
+        rec.to_flat_dict(include_provenance=False)
+    assert rec.to_flat_dict(include_provenance=True)["initial_site_source"] == (
+        "spec_placeholder"
+    )
+
+    # Permuted quaternion columns retain antipodal invariance; smooth 0.01 scale floor.
+    rng = np.random.default_rng(1)
+    q = rng.normal(size=(10, 4))
+    q /= np.linalg.norm(q, axis=1, keepdims=True)
+    df = pd.DataFrame(
+        np.hstack([rng.uniform(0.0, 5.0, size=(10, 4)), q]), columns=list(FEATURE_NAMES)
+    )
+    f0, f1, f2, f3 = FEATURE_NAMES[:4]
+    df_perm = df[["quat_z", f0, "quat_w", f1, "quat_x", f2, "quat_y", f3]]
+    scaler = _PoseMetricScaler().fit(df_perm)
+    assert scaler.has_pose_quat_
+    df_flip = df_perm.copy()
+    for qcol in ("quat_w", "quat_x", "quat_y", "quat_z"):
+        df_flip[qcol] = -df_flip[qcol]
+    assert_allclose(scaler.transform(df_perm), scaler.transform(df_flip), atol=1e-12)
+    assert _PoseMetricScaler().fit(pd.DataFrame({"z": [0.0, 0.018]})).scale_[
+        0
+    ] == pytest.approx(0.01)
+    assert _PoseMetricScaler().fit(pd.DataFrame({"z": [0.0, 0.022]})).scale_[
+        0
+    ] == pytest.approx(0.011)
+
+    # NaN row in 8-column pose ndarray keeps 13-D quaternion embedding like DataFrame.
+    arr = np.array(
+        [
+            [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [1.0, 2.0, 3.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [np.nan, 0.0, 1.0, 0.0, np.nan, 0.0, 0.0, 0.0],
+        ],
+        dtype=float,
+    )
+    s_df = _PoseMetricScaler().fit(pd.DataFrame(arr, columns=list(FEATURE_NAMES)))
+    s_arr = _PoseMetricScaler().fit(arr)
+    assert s_df.has_pose_quat_ and s_arr.has_pose_quat_
+    assert (
+        s_arr.transform(arr[:2]).shape
+        == s_df.transform(pd.DataFrame(arr[:2], columns=list(FEATURE_NAMES))).shape
+    )

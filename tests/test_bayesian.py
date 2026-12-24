@@ -1273,8 +1273,12 @@ def test_transfer_gate_rejects_a_misleading_prior():
 
 def test_transfer_trust_gate_oof_failure_rejects_transfer(monkeypatch):
     """OOF gate failures must reject transfer, not fall back to in-sample MAE."""
-    from metalsurfer.ml.bayesian import build_transfer_surrogate
-    from metalsurfer.ml.bayesian import transfer as transfer_mod
+    from metalsurfer.ml.bayesian import (
+        build_transfer_surrogate,
+    )
+    from metalsurfer.ml.bayesian import (
+        transfer as transfer_mod,
+    )
 
     rng = np.random.default_rng(11)
     X_current = pd.DataFrame(
@@ -1311,8 +1315,12 @@ def test_transfer_trust_gate_oof_failure_rejects_transfer(monkeypatch):
 
 def test_transfer_trust_gate_oof_weights_use_train_anchors_only(monkeypatch):
     """Held-out current rows must not enter prior-weight similarity during OOF."""
-    from metalsurfer.ml.bayesian import build_transfer_surrogate
-    from metalsurfer.ml.bayesian import transfer as transfer_mod
+    from metalsurfer.ml.bayesian import (
+        build_transfer_surrogate,
+    )
+    from metalsurfer.ml.bayesian import (
+        transfer as transfer_mod,
+    )
 
     rng = np.random.default_rng(19)
     n_current = 8
@@ -1990,7 +1998,9 @@ def test_ensemble_unfitted_and_forwards_attach_uncertainty_and_penalty():
 def test_transfer_trust_gate_nan_mae_and_penalty_length_mismatch(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    from metalsurfer.ml.bayesian import transfer as transfer_mod
+    from metalsurfer.ml.bayesian import (
+        transfer as transfer_mod,
+    )
 
     X, y = _make_synthetic_training_data(12)
     X_c, y_c = X.iloc[:6].copy(), y.iloc[:6].to_numpy(dtype=float)
@@ -2219,3 +2229,170 @@ def test_transfer_validation_min_distances_column_alignment_and_patience():
     assert res.transfer_disabled
     assert res.transfer_disabled_reason == "trust_patience_non_positive"
     assert res.transfer_mae_delta is None
+
+    # weight_cap=0 short-circuits both similarity and cumulative refit before CV.
+    from metalsurfer.ml.bayesian import build_cumulative_refit_surrogate
+
+    X_cur = X_full.iloc[:6].reset_index(drop=True)
+    y_cur = y_full.iloc[:6].to_numpy(dtype=float)
+    X_prev = X_full.iloc[6:].reset_index(drop=True)
+    y_prev = y_full.iloc[6:].to_numpy(dtype=float)
+    for res_zero in (
+        build_transfer_surrogate(
+            X_cur, y_cur, X_prev, y_prev, n_estimators=5, weight_cap=0.0
+        ),
+        build_cumulative_refit_surrogate(
+            X_cur,
+            y_cur,
+            X_prev,
+            y_prev,
+            surrogate="random_forest",
+            n_estimators=5,
+            weight_cap=0.0,
+        ),
+    ):
+        assert not res_zero.transfer_used_this_round
+        assert res_zero.transfer_weight_share == 0.0
+
+
+def test_bo_nonfinite_seeds_diverse_tail_forest_and_gp_penalties(monkeypatch):
+    from sklearn.ensemble import RandomForestRegressor
+    from sklearn.pipeline import Pipeline
+
+    from metalsurfer.config import AdsorptionConfig, BOConfig, BOTransferConfig
+    from metalsurfer.ml.bayesian import (
+        build_cumulative_refit_surrogate,
+    )
+    from metalsurfer.ml.bayesian import (
+        transfer as transfer_mod,
+    )
+    from metalsurfer.ml.bayesian.acquisition import _greedy_farthest_fill
+    from metalsurfer.models import BOStepMemory
+    from metalsurfer.workflow.bayesian import (
+        _build_round_surrogate,
+        _TransferRoundState,
+    )
+
+    # Spread-xyz and greedy farthest fill skip non-finite seed rows.
+    df_nf = pd.DataFrame(
+        {
+            "x_abs": [np.nan, np.nan, 1.0, 4.0],
+            "y_abs": [0.0, np.inf, 2.0, 5.0],
+            "z_abs": [0.0, 0.0, 3.0, 6.0],
+        }
+    )
+    assert set(
+        select_initial_bo_indices(df_nf, 2, sampling="spread_xyz", random_state=0)
+    ) == {2, 3}
+    scaled = np.array([[np.nan], [0.0], [10.0], [0.1], [10.1]])
+    f_picks = _greedy_farthest_fill(scaled, [0], 4, np.random.RandomState(0))
+    assert abs(scaled[f_picks[1], 0] - scaled[f_picks[2], 0]) > 5.0
+
+    # Small EI scores preserve relative order; extreme scores do not overflow std.
+    feats = pd.DataFrame({"x": [0.0, 1.5, 3.0, 10.0]})
+    picks = select_candidates_batch_diverse(
+        np.array([1e-4, 1e-6, 9e-5, -5.0]),
+        feats,
+        batch_size=3,
+        higher_is_better=True,
+        mixed_log_tail=True,
+    )
+    assert picks[:2] == [0, 2]
+    extreme_picks = select_candidates_batch_diverse(
+        np.array([0.0, 1e200, 1.0, 2.0]),
+        feats,
+        batch_size=3,
+        higher_is_better=False,
+    )
+    assert 1 not in extreme_picks
+
+    # BaseForest fast path validates feature counts and n_jobs=0.
+    X_rf = np.arange(30, dtype=float).reshape(10, 3)
+    pipe = Pipeline(
+        [
+            (
+                "regressor",
+                RandomForestRegressor(n_estimators=4, random_state=0).fit(
+                    X_rf, np.linspace(0.0, 1.0, 10)
+                ),
+            )
+        ]
+    )
+    with pytest.raises(ValueError, match="features"):
+        predict_with_uncertainty(pipe, np.zeros((2, 2)))
+    mu, sigma = predict_with_uncertainty(pipe, X_rf, n_jobs=0)
+    assert mu.shape == (10,) and sigma.shape == (10,)
+
+    # Transfer filters NaN prior rows, propagates prior_is_penalty, rejects zero-fold CV,
+    # and GP penalty alpha preserves a healthy Matern length_scale.
+    X_all, y_all = _make_synthetic_training_data(16)
+    y_arr = y_all.to_numpy(dtype=float)
+    X_cur, y_cur = X_all.iloc[:8].reset_index(drop=True), y_arr[:8]
+    X_prev, y_prev = X_all.iloc[8:14].reset_index(drop=True), y_arr[8:14]
+    X_prev_nan = X_prev.copy()
+    X_prev_nan.iloc[0, 0] = np.nan
+    assert (
+        build_cumulative_refit_surrogate(
+            X_cur, y_cur, X_prev_nan, y_prev, surrogate="ridge", random_state=0
+        ).surrogate
+        is not None
+    )
+
+    y_prev_pen = y_prev.copy()
+    y_prev_pen[0] = 5.0
+    mem = BOStepMemory(
+        observed_X_rows=X_prev.to_dict(orient="records"),
+        observed_y=y_prev_pen.tolist(),
+        observed_is_penalty=[True] + [False] * (len(y_prev) - 1),
+    )
+    cfg = AdsorptionConfig(
+        bo=BOConfig(
+            surrogate="ridge",
+            transfer=BOTransferConfig(
+                enabled=True,
+                mode="cumulative_refit",
+                min_step_observations=4,
+                mae_tolerance=1e6,
+            ),
+        )
+    )
+    seen_pen: list[np.ndarray] = []
+    orig_train = transfer_mod.train_surrogate
+
+    def _spy_train(*args, **kwargs):
+        if kwargs.get("is_penalty") is not None:
+            seen_pen.append(np.asarray(kwargs["is_penalty"], dtype=bool).copy())
+        return orig_train(*args, **kwargs)
+
+    monkeypatch.setattr(transfer_mod, "train_surrogate", _spy_train)
+    _build_round_surrogate(
+        X_current=X_cur,
+        y_current=y_cur,
+        transfer_memory=mem,
+        state=_TransferRoundState(),
+        config=cfg,
+        current_is_penalty=[False] * len(y_cur),
+    )
+    assert any(
+        len(p) == len(y_cur) + len(y_prev) and bool(p[len(y_cur)]) for p in seen_pen
+    )
+
+    res_none = build_transfer_surrogate(
+        X_cur,
+        y_cur,
+        X_prev + 1e3,
+        y_prev,
+        surrogate="ridge",
+        min_similarity=0.999999,
+        random_state=0,
+    )
+    assert not res_none.transfer_used_this_round and res_none.transfer_bad_rounds == 0
+
+    is_pen = np.zeros(len(y_arr), dtype=bool)
+    is_pen[:2] = True
+    y_gp = y_arr.copy()
+    y_gp[is_pen] = 5.0
+    gp_model = train_surrogate(
+        X_all, y_gp, surrogate="gaussian_process", random_state=0, is_penalty=is_pen
+    )
+    assert float(gp_model.named_steps["regressor"].kernel_.k2.length_scale) >= 0.1

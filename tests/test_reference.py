@@ -415,3 +415,53 @@ def test_batched_opt_length_mismatch_logs_warning(monkeypatch, caplog):
         )
     assert "water" not in ref.molecule_energies
     assert any("mismatched batch" in rec.getMessage() for rec in caplog.records)
+
+
+def test_reference_filters_non_finite_coords_and_reports_single_atom_calc_error(
+    monkeypatch,
+):
+    from ase.calculators.calculator import Calculator
+
+    class _StubCalc(Calculator):
+        implemented_properties = ["energy"]
+
+        def calculate(self, atoms=None, properties=("energy",), system_changes=()):
+            super().calculate(atoms, properties, system_changes)
+            if atoms is not None and len(atoms) == 1:
+                raise RuntimeError("boom_calc")
+            self.results = {"energy": -50.0}
+
+    sub = Substrate(make_slab(), material_type="slab")
+    calc = _StubCalc()
+    bad_conf = _make_atoms(3)
+    bad_pos = bad_conf.get_positions()
+    bad_pos[0, 0] = np.nan
+    bad_conf.set_positions(bad_pos)
+
+    monkeypatch.setattr(
+        "metalsurfer.workflow.reference.create_conformers_from_smiles",
+        lambda *_a, **_k: ([bad_conf], [-10.0]),
+    )
+    with pytest.raises(OptimizationError, match="Failed to optimise"):
+        reference.calculate_reference_energies(
+            sub,
+            calc,
+            ["water"],
+            ["O"],
+            ts_model=None,
+            config=AdsorptionConfig(fail_on_conformer_failure=True),
+        )
+
+    monkeypatch.setattr(
+        "metalsurfer.workflow.reference.create_conformers_from_smiles",
+        lambda *_a, **_k: ([_make_atoms(1)], [0.0]),
+    )
+    with pytest.raises(OptimizationError, match="boom_calc"):
+        reference.calculate_reference_energies(
+            sub,
+            calc,
+            ["H"],
+            ["[H]"],
+            ts_model=None,
+            config=AdsorptionConfig(fail_on_conformer_failure=True),
+        )

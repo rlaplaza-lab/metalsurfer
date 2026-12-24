@@ -1982,3 +1982,47 @@ def test_bo_run_batch_penalizes_or_drops_decomposed_before_subsequent_batches(
         assert any(outcome.bo_memory.observed_is_penalty)
     else:
         assert outcome.bo_memory.observed_y == [pytest.approx(-0.8)]
+
+
+def test_charge_spin_forwarding_and_unconstrained_substrate_forces():
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from metalsurfer.workflow import composite as comp_mod
+    from metalsurfer.workflow.shared import _combine_slab_adsorbate
+
+    slab = make_slab(nx=2, ny=2)
+    slab.info["charge"] = 0
+    slab.info["spin"] = 1
+    o2 = Atoms("O2", positions=[[0.0, 0.0, 12.0], [0.0, 0.0, 13.21]])
+    o2.info["charge"], o2.info["spin"] = -1, 3
+    combined = _combine_slab_adsorbate(slab, o2)
+    assert combined.info["charge"] == -1 and combined.info["spin"] == 3
+
+    oh1 = Atoms("OH", positions=[[0.0, 0.0, 12.0], [0.0, 0.0, 12.97]])
+    oh1.info["charge"], oh1.info["spin"] = 0, 2
+    oh2 = Atoms("OH", positions=[[2.0, 0.0, 12.0], [2.0, 0.0, 12.97]])
+    oh2.info["charge"], oh2.info["spin"] = 1, 2
+    comp = comp_mod.build_composite_candidate(slab, [oh1, oh2])
+    assert comp.info["charge"] == 1 and comp.info["spin"] == 3
+
+    bare = make_slab(nx=2, ny=2)
+    bare.info.pop("charge", None)
+    bare.info.pop("spin", None)
+    ethene = Atoms("C2", positions=[[0.0, 0.0, 12.0], [1.33, 0.0, 12.0]])
+    ethene.info["charge"], ethene.info["spin"] = 0, 1
+    bare_comb = _combine_slab_adsorbate(bare, ethene)
+    assert "charge" not in bare_comb.info and "spin" not in bare_comb.info
+
+    # Unconstrained substrates enforce max_force_convergence on substrate atoms too.
+    slab.set_constraint([])
+    unc = slab + Atoms(
+        "H", positions=[[1.0, 1.0, float(np.max(slab.positions[:, 2])) + 1.8]]
+    )
+    unc.set_constraint([])
+    forces = np.zeros((len(unc), 3), dtype=float)
+    forces[0, 2] = 0.50
+    unc.calc = SinglePointCalculator(unc, energy=-10.0, forces=forces)
+    ok, reason = _validate_geometry(
+        unc, slab, AdsorptionConfig(max_force_convergence=0.05), material_type="slab"
+    )
+    assert not ok and "high unfrozen forces" in reason
