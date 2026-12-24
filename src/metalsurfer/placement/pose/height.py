@@ -421,7 +421,6 @@ def _wall_cleared_bounds_from_frame(
     frame: _ContactFrame,
     allowed: np.ndarray,
     *,
-    apply_anchor_floor: bool,
     support_plane_h: float | None = None,
     max_shift: float | None = None,
 ) -> tuple[float, float] | None:
@@ -437,38 +436,21 @@ def _wall_cleared_bounds_from_frame(
     if frame.empty:
         upper_empty = float("inf") if max_shift is None else frame.base_h + hi_bound
         return frame.base_h, upper_empty
-    floor_d = (
-        _com_floor_on_support_plane(frame.rotated, frame.n_hat, frame.base_h)
-        - frame.base_h
-        if apply_anchor_floor
-        else float("-inf")
+    rel_h = frame.rotated @ frame.n_hat
+    min_rel_h = float(np.min(rel_h))
+    plane_delta = (
+        float(support_plane_h) - frame.base_h if support_plane_h is not None else 0.0
     )
-    min_upper = (
-        max(0.0, float(support_plane_h) - frame.base_h)
-        if support_plane_h is not None
-        else 0.0
-    )
-    d_support = floor_d + min_upper if apply_anchor_floor else min_upper
+    # Anchor the search floor at min(site, support_plane) so curved NP hollows
+    # (plane_delta > 0) keep their lower window while lifted plugin sites
+    # (plane_delta < 0) can descend onto the support plane.
+    floor_d = min(0.0, plane_delta) - min_rel_h
+    d_support = plane_delta - min_rel_h
 
     work_allowed = np.asarray(allowed, dtype=float) + _CONTACT_CLEARANCE_PAD_ANGSTROM
     active = frame.lateral < work_allowed
-    any_active = bool(np.any(active))
-    if not any_active:
-        rel_h = frame.rotated @ frame.n_hat
-        if apply_anchor_floor:
-            plane_h = (
-                float(support_plane_h) if support_plane_h is not None else frame.base_h
-            )
-            h_needed = max(frame.base_h + floor_d, plane_h - float(np.min(rel_h)))
-        else:
-            i_low = int(np.argmin(rel_h))
-            j_near = int(np.argmin(frame.lateral[i_low]))
-            h_needed = (
-                frame.base_h
-                - float(frame.mic_n[i_low, j_near])
-                + float(allowed[i_low, j_near])
-            )
-        contact_h = float(h_needed) + _CONTACT_CLEARANCE_PAD_ANGSTROM
+    if not bool(np.any(active)):
+        contact_h = float(frame.base_h + d_support) + _CONTACT_CLEARANCE_PAD_ANGSTROM
         upper_h = float("inf") if max_shift is None else frame.base_h + hi_bound
         if max_shift is not None and contact_h > upper_h + _DISTANCE_ZERO_EPS:
             return None
@@ -478,13 +460,12 @@ def _wall_cleared_bounds_from_frame(
     act_lat = frame.lateral[active]
     act_n = frame.mic_n[active]
     act_vert = np.sqrt(np.maximum(0.0, act_allow * act_allow - act_lat * act_lat))
-    if apply_anchor_floor and max_shift is not None:
+    if max_shift is not None:
         # Per-atom overhead ceiling: classify framework atoms strictly by their
         # height above the support plane AND above the adsorbate atom at floor_d.
-        rel_h = frame.rotated @ frame.n_hat
         starts = np.full(frame.lateral.shape, float("inf"), dtype=float)
         starts[active] = -act_n - act_vert
-        fw_above_support = (rel_h[:, None] - frame.mic_n) - min_upper
+        fw_above_support = (rel_h[:, None] - frame.mic_n) - plane_delta
         overhead_pair = (
             active
             & (fw_above_support > _DISTANCE_ZERO_EPS)
@@ -503,13 +484,6 @@ def _wall_cleared_bounds_from_frame(
     cleared = _cleared_height_intervals_from_active(
         act_n, act_vert, window=(floor_d, hi_bound)
     )
-
-    if not apply_anchor_floor:
-        if not cleared:
-            return None
-        top_lo = cleared[-1][0]
-        upper_h = float("inf") if max_shift is None else frame.base_h + hi_bound
-        return float(frame.base_h + top_lo), upper_h
 
     # Never trap a wall pose in a sub-surface pocket beneath its own protruding
     # coordinating atom (e.g. curved nanoparticle hollows), while still capping
@@ -805,11 +779,14 @@ def _feasible_height_interval(
     shell_empty = rot_arr.size == 0 or shell_pos_arr.size == 0
 
     def _vdw_allowed_with_pre_ads(base_cov: np.ndarray) -> np.ndarray:
-        vdw_mat = _allowed_clearances(symbols, shell_syms, config, _vdw_pair_clearance)
-        if has_pre_ads and shell_n_sub is not None and shell_n_sub < vdw_mat.shape[1]:
-            vdw_mat = vdw_mat.copy()
-            vdw_mat[:, shell_n_sub:] = base_cov[:, shell_n_sub:]
-        return vdw_mat
+        if has_pre_ads and shell_n_sub is not None and shell_n_sub < len(shell_syms):
+            vdw_mat = base_cov.copy()
+            if shell_n_sub > 0:
+                vdw_mat[:, :shell_n_sub] = _allowed_clearances(
+                    symbols, shell_syms[:shell_n_sub], config, _vdw_pair_clearance
+                )
+            return vdw_mat
+        return _allowed_clearances(symbols, shell_syms, config, _vdw_pair_clearance)
 
     if is_void:
         if not shell_empty:
@@ -924,7 +901,6 @@ def _feasible_height_interval(
             contact_bounds = _wall_cleared_bounds_from_frame(
                 wall_frame,
                 wall_cov_allowed,
-                apply_anchor_floor=True,
                 support_plane_h=support_plane_h,
                 max_shift=wall_max_shift,
             )
@@ -937,7 +913,6 @@ def _feasible_height_interval(
                 vdw_bounds = _wall_cleared_bounds_from_frame(
                     wall_frame,
                     wall_vdw_allowed,
-                    apply_anchor_floor=True,
                     support_plane_h=support_plane_h,
                     max_shift=wall_max_shift,
                 )
@@ -1009,16 +984,6 @@ def _feasible_height_interval(
         com_hi=float(max(com_hi, com_lo)),
         contact_fail_reason=contact_fail_reason,
     )
-
-
-def _com_floor_on_support_plane(
-    rotated_pos: np.ndarray,
-    n_hat: np.ndarray,
-    base_h: float,
-) -> float:
-    """COM height that places the lowest adsorbate atom on the support plane."""
-    rel_h = np.asarray(rotated_pos, dtype=float) @ np.asarray(n_hat, dtype=float)
-    return float(base_h - np.min(rel_h))
 
 
 def _resolve_surface_ref(

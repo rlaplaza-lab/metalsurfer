@@ -322,6 +322,7 @@ def _materialize_pose_pool(
     pool_size: int,
     site_base: Atoms | None = None,
     slab_for_sites: Atoms | None = None,
+    resolved_site_context_out: list[SiteContext] | None = None,
 ) -> list[ScreeningResult]:
     site_ref = site_base if site_base is not None else base_slab
     ref_slab = (
@@ -342,6 +343,8 @@ def _materialize_pose_pool(
         material_type=slab.material_type,
         conformer_energies=conformer_energies,
     )
+    if resolved_site_context_out is not None and fill.site_context is not None:
+        resolved_site_context_out.append(fill.site_context)
     slab_size = len(slab.atoms)
     return [
         _unrelaxed_pose_stub(
@@ -551,7 +554,7 @@ def screen_joint_tuplet_multi(
     slab_for_sites = _build_surface_reference_slab(
         current_slab.atoms, site_ref, material_type=current_slab.material_type
     )
-    site_context = site_context_for_sampling(
+    resolved_ctx: SiteContext = site_context_for_sampling(
         slab_for_sites,
         config,
         site_context,
@@ -576,21 +579,13 @@ def screen_joint_tuplet_multi(
     pools: dict[str, list[ScreeningResult]] = {}
     missing_ref_failure: FailureSummary | None = None
     per_molecule_failures: dict[str, FailureSummary] = {}
-    for mol in active_molecules:
-        slots = slots_by_mol[mol]
-        if slots <= 0:
-            pools[mol] = []
-            continue
-        E_mol = ref_step.get_molecule_energy(mol)
-        if E_mol is None:
-            ref_fail = _missing_molecule_reference(mol, config)
-            missing_ref_failure = ref_fail
-            per_molecule_failures[mol] = ref_fail
-            pools[mol] = []
-            continue
+    untried_mols: list[str] = []
+
+    def _build_pool(mol: str, pool_size: int, e_mol: float) -> list[ScreeningResult]:
+        nonlocal resolved_ctx
         confs, conf_energies = conformer_cache[mol]
-        pool_size = max(1, int(math.ceil(slots * oversample)))
-        pools[mol] = _materialize_pose_pool(
+        resolved_ctx_out: list[SiteContext] = []
+        built = _materialize_pose_pool(
             smiles=active_smiles[mol],
             molecule_name=mol,
             slab=current_slab,
@@ -599,18 +594,61 @@ def screen_joint_tuplet_multi(
             conformers=confs,
             conformer_energies=conf_energies,
             config=config,
-            site_context=site_context,
+            site_context=resolved_ctx,
             E_slab=E_slab,
-            E_mol=E_mol,
+            E_mol=e_mol,
             pool_size=pool_size,
             site_base=site_ref,
             slab_for_sites=slab_for_sites,
+            resolved_site_context_out=resolved_ctx_out,
         )
+        if resolved_ctx_out and len(resolved_ctx_out[-1].sites) > len(
+            resolved_ctx.sites
+        ):
+            resolved_ctx = resolved_ctx_out[-1]
+        return built
+
+    def _materialize_species(mol: str, slots: int) -> None:
+        nonlocal missing_ref_failure
+        e_mol = ref_step.get_molecule_energy(mol)
+        if e_mol is None:
+            ref_fail = _missing_molecule_reference(mol, config)
+            missing_ref_failure = ref_fail
+            per_molecule_failures[mol] = ref_fail
+            pools[mol] = []
+            return
+        pool_size = max(1, int(math.ceil(slots * oversample)))
+        pools[mol] = _build_pool(mol, pool_size, e_mol)
         if not pools[mol]:
             per_molecule_failures[mol] = PlacementFailure(
                 n_placements_attempted=pool_size,
                 n_initial_placements=0,
             )
+
+    for mol in active_molecules:
+        slots = slots_by_mol[mol]
+        if slots <= 0:
+            pools[mol] = []
+            untried_mols.append(mol)
+            continue
+        _materialize_species(mol, slots)
+
+    def _is_viable(quotas: Mapping[str, int]) -> bool:
+        return all(
+            len(pools.get(mol, ())) >= int(count)
+            for mol, count in quotas.items()
+            if int(count) > 0
+        )
+
+    # When n_configs < len(active_molecules), unfunded species stayed untried.
+    # If funded budgets went unspent, try untried species before giving up.
+    if untried_mols and any(
+        per_comp_budgets[i] > 0 and not _is_viable(compositions[i])
+        for i in range(len(compositions))
+    ):
+        fallback_slots = max(1, int(n))
+        for mol in untried_mols:
+            _materialize_species(mol, fallback_slots)
 
     if empty_pool_failure and all(not pools.get(mol) for mol in active_molecules):
         return JointTupletScreenOutcome(
@@ -626,13 +664,6 @@ def screen_joint_tuplet_multi(
             ),
             slots_by_molecule=dict(slots_by_mol),
             per_molecule_failures=per_molecule_failures,
-        )
-
-    def _is_viable(quotas: Mapping[str, int]) -> bool:
-        return all(
-            len(pools.get(mol, ())) >= int(count)
-            for mol, count in quotas.items()
-            if int(count) > 0
         )
 
     unspent = sum(
@@ -663,32 +694,16 @@ def screen_joint_tuplet_multi(
             target_pool_size = max(1, int(math.ceil(new_slots * oversample)))
             if len(pools[mol]) >= target_pool_size:
                 continue
-            E_mol = ref_step.get_molecule_energy(mol)
-            if E_mol is None:
+            e_mol = ref_step.get_molecule_energy(mol)
+            if e_mol is None:
                 continue
-            confs, conf_energies = conformer_cache[mol]
-            topped = _materialize_pose_pool(
-                smiles=active_smiles[mol],
-                molecule_name=mol,
-                slab=current_slab,
-                base_slab=base_slab,
-                calculator=calculator,
-                conformers=confs,
-                conformer_energies=conf_energies,
-                config=config,
-                site_context=site_context,
-                E_slab=E_slab,
-                E_mol=E_mol,
-                pool_size=target_pool_size,
-                site_base=site_ref,
-                slab_for_sites=slab_for_sites,
-            )
+            topped = _build_pool(mol, target_pool_size, e_mol)
             if len(topped) > len(pools[mol]):
                 pools[mol] = topped
 
     all_pooled = [pose for pool in pools.values() for pose in pool]
     site_ids = [int(pose.placement_descriptor.site_index) for pose in all_pooled]
-    positions, types = _catalog_site_geometry(site_context, site_ids)
+    positions, types = _catalog_site_geometry(resolved_ctx, site_ids)
     neighbor_table = (
         _neighbor_table_for_poses(
             all_pooled,
@@ -717,7 +732,7 @@ def screen_joint_tuplet_multi(
             site_positions=positions,
             site_types=types,
             neighbor_table=neighbor_table,
-            site_context=site_context,
+            site_context=resolved_ctx,
         )
     else:
         groups = []
@@ -744,7 +759,7 @@ def screen_joint_tuplet_multi(
                 site_positions=positions,
                 site_types=types,
                 neighbor_table=neighbor_table,
-                site_context=site_context,
+                site_context=resolved_ctx,
                 frag_cache=shared_frag_cache,
                 frame_cache=shared_frame_cache,
                 seen_motifs=shared_seen_motifs,
@@ -934,6 +949,7 @@ def _assemble_bo_joint_groups_from_specs(
 
     n_pool = len(valid_spec_indices)
     resolved_positions = catalog
+    resolved_types = catalog_types
     resolved_table = catalog_table
     if resolved_positions is None:
         all_stubs: list[ScreeningResult] = []
@@ -947,11 +963,12 @@ def _assemble_bo_joint_groups_from_specs(
             all_stubs, material_type=slab.material_type
         )
         resolved_table = (
-            build_site_neighbor_table(
+            _neighbor_table_for_poses(
+                all_stubs,
+                slab.atoms,
+                slab.material_type,
                 resolved_positions,
-                cell=np.asarray(slab.atoms.get_cell(), dtype=float),
-                pbc=material_aware_pbc(slab.material_type),
-                site_types=catalog_types,
+                resolved_types,
             )
             if resolved_positions
             else None
@@ -994,8 +1011,10 @@ def _assemble_bo_joint_groups_from_specs(
         next_phase = count_phase
         pending_motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] = []
         for cand_slice in (non_anchor_cands, fallback_cands):
-            if len(group) >= n_per_config or not cand_slice:
+            if len(group) >= n_per_config:
                 break
+            if not cand_slice:
+                continue
             group, chosen, next_phase = _grow_packed_group(
                 group,
                 cand_slice,

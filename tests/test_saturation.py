@@ -2882,34 +2882,23 @@ def test_saturation_bo_n_tuplet_keeps_single_site_memory_labels(monkeypatch, wor
     assert call_count["n"] >= 2
 
 
-def test_run_saturation_screening_n_tuplet_composite_failure_stops_run(
-    monkeypatch, workdir
-):
-    """When composite validation fails outright the run stops with zero steps."""
+def test_joint_topology_check_returns_none_when_skip_topology_check_enabled():
+    """skip_topology_check=True short-circuits _joint_topology_check to None."""
+    from metalsurfer.workflow.saturation import _joint_topology_check
 
-    slab = make_slab()
-    _patch_saturation_mocks(
-        monkeypatch,
-        molecules=["A", "B"],
-        smiles_list=["OA", "OB"],
-        ref=DummyReferenceEnergies(constant_energy=REF_CONSTANT),
-        process_molecule=lambda *_a, **_kw: MoleculeScreenOutcome(results=[]),
+    assert (
+        _joint_topology_check(
+            base_slab=make_slab(),
+            reference_unit_smiles=[],
+            smiles_by_molecule={"water": "O"},
+            config=AdsorptionConfig(
+                skip_topology_check=True,
+                saturation_discard_topology_rearrangements=True,
+            ),
+            material_type="slab",
+        )
+        is None
     )
-    _patch_joint_screen(monkeypatch, [])
-
-    out = run_saturation_screening(
-        Substrate(slab, material_type="slab"),
-        molecules=[("OA", "A"), ("OB", "B")],
-        config=_mock_saturation_config(
-            multi_molecule_saturation=True,
-            saturation_molecules_per_step=2,
-        ),
-        surface_type="tuplet_failure",
-        skip_existing=False,
-    )
-
-    # Step-1 composite failure returns no run so skip_existing=True can retry.
-    assert out == []
 
 
 def test_reference_smiles_units_multi_molecule_pending_additions():

@@ -828,12 +828,6 @@ def _boltzmann_weights(
     if len(energies) < 2 or not finite:
         return None
     has_non_finite = len(finite) < len(energies)
-    if len(finite) == 1:
-        if not has_non_finite:
-            return None
-        weights = [0.0] * len(energies)
-        weights[finite[0][0]] = 1.0
-        return weights
 
     finite_values = [e for _i, e in finite]
     e_min = min(finite_values)
@@ -1058,7 +1052,8 @@ def _phased_axis_order(
             for k in keys
             if any(int(spec.site_index) not in ligand_sites for spec, _, _ in groups[k])
         ]
-        lig_keys = [k for k in keys if k not in set(sub_keys)]
+        sub_set = set(sub_keys)
+        lig_keys = [k for k in keys if k not in sub_set]
 
         def _rotate(part: list[_AxisKey]) -> list[_AxisKey]:
             n_part = len(part)
@@ -1369,7 +1364,7 @@ def build_batch_placement_specs(
     ``conformer_index=0``, so it is never weighted.
     """
     n_desired = min(max(0, int(n_desired)), _MAX_MATERIALIZED_SPECS_CAP)
-    if n_desired <= 0:
+    if n_desired <= 0 or (not dissociative and int(n_conformers) <= 0):
         return []
     normalized_sites = site_indices if site_indices else [-1]
     conformer_weights = (

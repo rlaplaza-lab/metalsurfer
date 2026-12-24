@@ -50,6 +50,7 @@ _REDUCED_BASIS_CACHE: dict[
 _REDUCED_BASIS_LOCK = threading.Lock()
 _GAUSS_REDUCE_MAX_ITERS: int = 32
 FRAC_WRAP_EPS: float = 1e-12
+_MINKOWSKI_REL_TOL: float = 1e-12
 
 
 def _reduce_periodic_basis(basis: np.ndarray) -> np.ndarray:
@@ -83,7 +84,7 @@ def _reduce_periodic_basis(basis: np.ndarray) -> np.ndarray:
             # 3D Minkowski body-diagonal step: replace the longest vector if
             # b0 ± b1 ± b2 is strictly shorter (necessary for obtuse triclinic cells).
             best_vec: np.ndarray | None = None
-            best_n2 = float(norms_sq[2]) * (1.0 - FRAC_WRAP_EPS)
+            best_n2 = float(norms_sq[2]) * (1.0 - _MINKOWSKI_REL_TOL)
             for s0, s1, s2 in body_signs:
                 cand = s0 * b[0] + s1 * b[1] + s2 * b[2]
                 c_n2 = float(np.dot(cand, cand))

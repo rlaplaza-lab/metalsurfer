@@ -59,6 +59,7 @@ _CLUSTER_DIR_ORTH_TOL: float = 1e-2
 _SYMMETRY_KDTREE_MAX_IMAGE_SHELLS: int = 4
 _SYMMETRY_OFFSET_DEDUP_DECIMALS: int = 9
 _INTRINSIC_TRANS_ATOL: float = 1e-6
+_MAX_CRYSTALLOGRAPHIC_ORDER: int = 6
 
 
 class _SymopKdtreeContext(NamedTuple):
@@ -432,8 +433,10 @@ class SymmetryAnalyzer:
         tol = self.symmetry_tolerance
         if not planar:
             return np.linalg.norm(arr, axis=-1) < tol
-        along = arr @ self._slab_normal()
-        return (self._separation_norms(arr, True) < tol) & (np.abs(along) < tol)
+        n = self._slab_normal()
+        along = arr @ n
+        in_plane = arr - along[..., None] * n
+        return (np.linalg.norm(in_plane, axis=-1) < tol) & (np.abs(along) < tol)
 
     def _apply_cart_rot_to_normals(
         self, normals: np.ndarray, R: np.ndarray
@@ -480,15 +483,17 @@ class SymmetryAnalyzer:
         src_normal = None if normals is None else normals[source]
         tgt_normals = None if normals is None else normals[target_idx]
         for R, t in frac_ops:
+            rem = np.nonzero(~connected)[0]
             moved = self._wrap_frac(self._apply_frac_symop(frac_source, R, t))
-            sep = self._mic_cart_sep(moved, frac_targets)
+            sep = self._mic_cart_sep(moved, frac_targets[rem])
             ok = self._within_match_tolerance(sep, planar)
             if src_normal is not None and tgt_normals is not None:
                 rot_n = self._apply_cart_rot_to_normals(src_normal, R)
+                rem_norms = tgt_normals[rem]
                 ok = ok & self._normals_compatible(
-                    np.broadcast_to(rot_n, tgt_normals.shape), tgt_normals
+                    np.broadcast_to(rot_n, rem_norms.shape), rem_norms
                 )
-            connected |= ok
+            connected[rem] |= ok
             if bool(connected.all()):
                 break
         return connected
@@ -822,7 +827,7 @@ class SymmetryAnalyzer:
         n = int(len(frac_pts))
         if n < 2:
             return []
-        per_col = n * 3 * 8
+        per_col = n * 3 * np.dtype(np.float64).itemsize
         chunk = max(1, min(n, _SYMMETRY_PAIR_CHUNK_BYTES // max(per_col, 1)))
         transformed = self._wrap_frac(self._apply_frac_symop(frac_pts, R, t))
         rot_n = None if normals is None else self._apply_cart_rot_to_normals(normals, R)
@@ -891,7 +896,7 @@ class SymmetryAnalyzer:
         eye = np.eye(3, dtype=float)
         power = eye.copy()
         op_sum = np.zeros((3, 3), dtype=float)
-        for _ in range(6):
+        for _ in range(_MAX_CRYSTALLOGRAPHIC_ORDER):
             op_sum += power
             power = power @ r_mat
             if np.allclose(power, eye, atol=_INTRINSIC_TRANS_ATOL):

@@ -89,7 +89,7 @@ _MODEL_FINALIZERS: dict[int, weakref.finalize] = {}
 
 def _valid_positive_scaler(value: Any) -> float | None:
     """Return ``float(value)`` when *value* is a positive finite non-bool number."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
         return None
     fval = float(value)
     if not math.isfinite(fval) or fval <= 0.0:
@@ -570,12 +570,8 @@ def estimate_parallel_relaxation_capacity(
                     )
             finally:
                 _drain_cuda()
-            if (
-                isinstance(probed, (bool, np.bool_))
-                or not isinstance(probed, numbers.Real)
-                or not math.isfinite(float(probed))
-                or float(probed) <= 0.0
-            ):
+            probed_val = _valid_positive_scaler(probed)
+            if probed_val is None:
                 logger.warning(
                     "TorchSim determine_max_batch_size returned invalid value %r; "
                     "using capacity=1 (not cached)",
@@ -584,7 +580,7 @@ def estimate_parallel_relaxation_capacity(
                 return ParallelCapacity(
                     n_systems=1, max_memory_scaler=float(max(1, max_n_atoms))
                 )
-            n_systems = max(1, int(float(probed) * padding))
+            n_systems = max(1, int(probed_val * padding))
             scaler = max(float(n_systems) * first_metric, first_metric)
             _record_scaler(key, scaler, ts_model=ts_model)
 
@@ -916,19 +912,18 @@ def _batch_energies_to_numpy(energies: Any) -> np.ndarray | None:
     """Convert batched or per-system energies to a 1-D float64 NumPy array."""
     if energies is None:
         return None
-    if callable(getattr(energies, "detach", None)):
-        try:
-            return _to_numpy(energies, dtype=float).reshape(-1)
-        except (TypeError, ValueError, AttributeError, RuntimeError):
-            pass
     try:
+        if callable(getattr(energies, "detach", None)):
+            return _to_numpy(energies, dtype=float).reshape(-1)
         out: list[float] = [
             float("nan") if e is None else float(_to_numpy(e).squeeze())
             for e in energies
         ]
         return np.asarray(out, dtype=float)
-    except (TypeError, ValueError, AttributeError, RuntimeError):
-        return None
+    except (TypeError, ValueError, AttributeError, RuntimeError) as exc:
+        raise OptimizationError(
+            f"Failed to convert TorchSim batch energies to NumPy: {exc}"
+        ) from exc
 
 
 def _unpack_per_system_forces(

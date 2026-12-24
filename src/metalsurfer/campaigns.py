@@ -195,7 +195,7 @@ def _early_exit_if_empty_worklist(
     """Return an empty campaign result if preflight shows zero molecules to run."""
     should_preflight = (
         skip_existing
-        or (isinstance(molecules, list) and len(molecules) == 0)
+        or (isinstance(molecules, (list, tuple)) and len(molecules) == 0)
         or (isinstance(molecules, str) and Path(molecules).is_file())
     )
     if should_preflight and _preflight_empty_worklist(

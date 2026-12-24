@@ -6,7 +6,7 @@ import logging
 from collections.abc import Sequence
 
 import numpy as np
-from scipy.spatial import KDTree, Voronoi
+from scipy.spatial import KDTree, QhullError, Voronoi
 
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
@@ -96,7 +96,7 @@ def generate_voronoi_void_sites(
 
     try:
         vor = Voronoi(extended)
-    except (ValueError, RuntimeError) as exc:
+    except QhullError as exc:
         logger.debug("Voronoi computation failed (%s); returning no void sites", exc)
         return empty
 

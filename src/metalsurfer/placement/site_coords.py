@@ -533,18 +533,14 @@ def mic_nn_distances(
     cell_arr = np.asarray(cell, dtype=float)
     pts = _wrap_cartesian(pts, cell_arr, pbc_arr)
     if n == 1:
-        min_pbc = (
-            float(np.min(np.linalg.norm(cell_arr[pbc_arr], axis=1)))
-            if margin is None
-            else float(margin)
-        )
-        offsets = _periodic_image_offsets(cell_arr, pbc_arr, min_pbc)
-        non_zero = [
-            float(np.linalg.norm(off))
-            for off in offsets
-            if float(np.dot(off, off)) > 1e-24
-        ]
-        return np.array([min(non_zero) if non_zero else np.inf], dtype=float)
+        basis_entry = _cached_reduced_periodic_basis(cell_arr, pbc_arr)
+        if basis_entry is None:
+            return np.array([np.inf], dtype=float)
+        _, _, _, corr_norm_sq = basis_entry
+        positive = corr_norm_sq[corr_norm_sq > _DISTANCE_ZERO_EPS * _DISTANCE_ZERO_EPS]
+        if positive.size == 0:
+            return np.array([np.inf], dtype=float)
+        return np.array([float(np.sqrt(np.min(positive)))], dtype=float)
 
     if margin is None and n <= _MIC_NN_DIRECT_MAX_POINTS:
         deltas = _minimum_image_cartesian_delta(
@@ -603,7 +599,10 @@ def median_nn_or_fallback(
     median MIC spacing of *reference_positions*.
     """
     if len(nn_dists) > 0:
-        return float(np.median(nn_dists))
+        arr = np.asarray(nn_dists, dtype=float)
+        valid = arr[np.isfinite(arr) & (arr > _DISTANCE_ZERO_EPS)]
+        if len(valid) > 0:
+            return float(np.median(valid))
     if (
         reference_positions is not None
         and len(reference_positions) >= 1
@@ -617,7 +616,7 @@ def median_nn_or_fallback(
             nn = mic_nn_distances(pts, cell_arr, pbc_arr)
         else:
             nn = mic_nn_distances(pts)
-        finite = nn[np.isfinite(nn)]
+        finite = nn[np.isfinite(nn) & (nn > _DISTANCE_ZERO_EPS)]
         if len(finite) > 0:
             return float(np.median(finite))
     return 2.0 * _SURFACE_COVALENT_RADIUS_FALLBACK
@@ -684,13 +683,29 @@ def periodic_accessibility_tree(
 # ---------------------------------------------------------------------------
 
 
+def _half_space_offsets(image_offsets: list[np.ndarray]) -> list[np.ndarray]:
+    """Drop redundant ``-off`` when ``+off`` is also present (undirected pairs)."""
+    out: list[np.ndarray] = []
+    seen: set[tuple[float, float, float]] = set()
+    for off in image_offsets:
+        v = np.asarray(off, dtype=float).reshape(3)
+        key = (round(float(v[0]), 9), round(float(v[1]), 9), round(float(v[2]), 9))
+        neg = (-key[0] + 0.0, -key[1] + 0.0, -key[2] + 0.0)
+        if neg in seen:
+            continue
+        seen.add(key)
+        out.append(v)
+    return out
+
+
 def _pbc_ball_hits(
     pts: np.ndarray,
     radius: float,
     image_offsets: list[np.ndarray],
 ) -> tuple[np.ndarray, list[list[int]]]:
     """Query primary points against periodic replica images within *radius*."""
-    all_pts = np.vstack([pts + off for off in image_offsets])
+    reduced = _half_space_offsets(image_offsets)
+    all_pts = np.vstack([pts + off for off in reduced])
     return all_pts, KDTree(pts).query_ball_tree(KDTree(all_pts), r=float(radius))
 
 
@@ -959,15 +974,65 @@ def ray_exposure_mask(
         return np.ones(n, dtype=bool)
     n_steps_i = int(n_steps)
     steps = np.arange(0, n_steps_i + 1, dtype=float)
-    max_pairs = 262_144
-    denom = max(1, (n_steps_i + 1) * len(framework_arr))
-    chunk_size = max(1, max_pairs // denom)
-    clear = np.empty((n, n_steps_i + 1), dtype=float)
+    n_fw = len(framework_arr)
     excluded = (
         None
         if exclude_indices is None
         else np.asarray(exclude_indices, dtype=int).reshape(n, -1)
     )
+    if n_fw > _MIC_NN_DIRECT_MAX_POINTS:
+        cell_arr = (
+            np.zeros((3, 3), dtype=float)
+            if cell is None
+            else np.asarray(cell, dtype=float)
+        )
+        pbc_arr = (
+            np.zeros(3, dtype=bool)
+            if pbc is None
+            else np.asarray(pbc, dtype=bool).reshape(3)
+        )
+        has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
+        max_r = float(np.max(radii_arr))
+        ray_span = float(n_steps_i) * float(step)
+        margin = max(2.0 * max_r + ray_span + 2.0, 6.0)
+        tree = periodic_accessibility_tree(framework_arr, cell_arr, pbc_arr, margin)
+        n_ex_cols = 0 if excluded is None else int(excluded.shape[1])
+        # Periodic self-images + heterogeneity buffer for excluded atoms.
+        k_query = min(
+            len(tree.data), k_for_radii(radii_arr, len(tree.data)) + n_ex_cols + 4
+        )
+        all_pts = (
+            origins_arr[:, None, :]
+            + steps[None, :, None] * float(step) * normals_arr[:, None, :]
+        )
+        flat_pts = (
+            wrap_if_periodic(all_pts.reshape(-1, 3), cell_arr, pbc_arr)
+            if has_pbc
+            else all_pts.reshape(-1, 3)
+        )
+        d_raw, i_raw = tree.query(np.asarray(flat_pts, dtype=np.float64), k=k_query)
+        d_arr = np.asarray(d_raw, dtype=float).reshape(n, n_steps_i + 1, k_query)
+        i_arr = np.asarray(i_raw, dtype=int).reshape(n, n_steps_i + 1, k_query)
+        base_idx = i_arr % n_fw
+        c_arr = d_arr - radii_arr[base_idx]
+        if excluded is not None:
+            for row_i in range(n):
+                ex_vals = [int(ex) for ex in excluded[row_i] if 0 <= int(ex) < n_fw]
+                if ex_vals:
+                    c_arr[row_i] = np.where(
+                        np.isin(base_idx[row_i], ex_vals), np.inf, c_arr[row_i]
+                    )
+        clear = np.min(c_arr, axis=-1)
+        if (
+            np.all(np.isfinite(clear))
+            and np.all(clear <= d_arr[..., -1] - max_r + _DISTANCE_ZERO_EPS)
+            and np.all(clear <= margin - max_r + _DISTANCE_ZERO_EPS)
+        ):
+            return clearance_monotonic_mask(clear, tolerance=tolerance)
+    max_pairs = 262_144
+    denom = max(1, (n_steps_i + 1) * n_fw)
+    chunk_size = max(1, max_pairs // denom)
+    clear = np.empty((n, n_steps_i + 1), dtype=float)
     for start in range(0, n, chunk_size):
         stop = min(start + chunk_size, n)
         pts = (
@@ -979,7 +1044,6 @@ def ray_exposure_mask(
         )
         dist = np.linalg.norm(delta, axis=-1) - radii_arr.reshape(1, 1, -1)
         if excluded is not None:
-            n_fw = dist.shape[-1]
             for local_i, row in enumerate(excluded[start:stop]):
                 for ex in row:
                     if 0 <= int(ex) < n_fw:

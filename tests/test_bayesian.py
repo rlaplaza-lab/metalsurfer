@@ -2455,3 +2455,45 @@ def test_transfer_empty_current_and_acquisition_nan_hardening():
     assert reg.bo_X_train_kdtree_ is not None
     sigma = _sigma_from_residual(reg, pd.DataFrame({"x_abs": [0.5, 1.5]}), np.zeros(2))
     assert np.all(np.isfinite(sigma)) and np.all(sigma > 0.0)
+
+
+def test_transfer_handles_nan_zero_quat_rows_and_penalty_in_trust_gate():
+    """Zero-norm/NaN quaternion prior rows drop cleanly and base_fold receives is_penalty."""
+    from metalsurfer.ml.bayesian.transfer import (
+        _min_feature_distances,
+        build_transfer_surrogate,
+    )
+
+    cols = ["x_abs", "y_abs", "z_abs", "quat_w", "quat_x", "quat_y", "quat_z"]
+    X_cur = pd.DataFrame(
+        [[float(i), 0.0, 2.0, 1.0, 0.0, 0.0, 0.0] for i in range(6)],
+        columns=cols,
+    )
+    y_cur = np.array([-1.0, -1.2, -1.1, -1.3, 10.0, -1.4])
+    is_pen = np.array([False, False, False, False, True, False])
+    # Non-finite row with zero-norm quaternion must return NaN rather than crash.
+    X_prior_nan = pd.DataFrame(
+        [
+            [float("nan"), 0.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+            [0.5, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0],
+        ],
+        columns=cols,
+    )
+    dists = _min_feature_distances(X_prior_nan, X_cur)
+    assert np.isnan(dists[0]) and np.isfinite(dists[1])
+
+    # Prior missing quat_* columns (zero-padded to zero norm) falls back cleanly to baseline.
+    X_prev_missing_quat = pd.DataFrame(
+        {"x_abs": [0.0, 1.0], "y_abs": [0.0, 0.0], "z_abs": [2.0, 2.0]}
+    )
+    res = build_transfer_surrogate(
+        X_cur,
+        y_cur,
+        X_prev_missing_quat,
+        np.array([-1.0, -1.2]),
+        surrogate="ensemble",
+        n_estimators=10,
+        random_state=0,
+        current_is_penalty=is_pen,
+    )
+    assert res.transfer_used_this_round is False and res.surrogate is not None

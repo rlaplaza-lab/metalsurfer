@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.data import atomic_numbers
 
 from ._logging import warn_once
 from ._numeric_defaults import (
@@ -41,7 +42,8 @@ def _estimate_spin_multiplicity(mol: Any) -> int:
     if (
         total_radicals == 0
         and len(atoms) == 2
-        and [int(a.GetAtomicNum()) for a in atoms] == [8, 8]
+        and [int(a.GetAtomicNum()) for a in atoms]
+        == [atomic_numbers["O"], atomic_numbers["O"]]
         and sum(int(a.GetFormalCharge()) for a in atoms) == 0
     ):
         return 3

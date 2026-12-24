@@ -98,6 +98,7 @@ class TestCreateConformers:
     def test_ethanol_conformer_geometry_windows(self, ethanol_conformers):
         """Tightened C–C / C–O bond and C–C–O angle windows for ethanol."""
         conformers, _energies = ethanol_conformers
+        assert conformers
         for c in conformers:
             syms = c.get_chemical_symbols()
             pos = c.get_positions()

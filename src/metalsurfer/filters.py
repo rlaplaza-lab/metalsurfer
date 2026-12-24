@@ -119,7 +119,11 @@ def _nonsurface_distance_and_threshold(
         )
         coords = atoms.get_positions()[mask]
         syms = syms[mask]
-    dist_matrix = _mic_pairwise_distances(coords, atoms, material_type=material_type)
+    dist_matrix = (
+        np.full((len(syms), len(syms)), np.nan, dtype=float)
+        if len(coords) > 0 and not np.all(np.isfinite(coords))
+        else _mic_pairwise_distances(coords, atoms, material_type=material_type)
+    )
     threshold = _covalent_threshold_matrix(syms, multiplier)
     return syms, dist_matrix, threshold
 
@@ -184,6 +188,15 @@ def _mol_from_smiles(smiles: str):
     if mol is None or mol.GetNumAtoms() == 0:
         return None
     return Chem.AddHs(mol)
+
+
+def compile_reference_fingerprint(
+    smiles: str, *, feature: str = "check_decomposition"
+) -> _ReferenceFingerprint | None:
+    """Parse *smiles* with RDKit and return its reference fingerprint, or ``None``."""
+    require_rdkit_chem(feature)
+    ref_mol = _mol_from_smiles(smiles)
+    return _fingerprint_from_mol(ref_mol) if ref_mol is not None else None
 
 
 def _bond_counts_from_mol(mol) -> Counter:
@@ -415,10 +428,12 @@ def occupancy_sigma_scale(
     if inner <= 0.0:
         raise ValueError(f"connectivity_multiplier must be positive, got {inner!r}")
     shell = float(_OCCUPANCY_SIGMA_SHELL_SCALE)
-    if not np.isfinite(s):
-        return 1.0
+    if math.isnan(s):
+        raise ValueError(f"covalent_ratio must not be NaN, got {covalent_ratio!r}")
     if s <= 0.0:
         return shell
+    if math.isinf(s):
+        return 1.0
     return float(min(shell, max(1.0, outer / s)))
 
 
@@ -563,6 +578,8 @@ def check_decomposition(
     )
     if len(syms) == 0:
         return False, "no adsorbate atoms found"
+    if not np.all(np.isfinite(dist_matrix)):
+        return False, "non-finite adsorbate positions"
 
     bonded = _bonded_matrix(dist_matrix, threshold)
     if not _is_molecule_connected_from_dist(syms, dist_matrix, threshold, bonded):
@@ -573,9 +590,7 @@ def check_decomposition(
 
     ref_fp: _ReferenceFingerprint | None
     if reference_fingerprint is _UNPARSED_REFERENCE:
-        require_rdkit_chem("check_decomposition")
-        ref_mol = _mol_from_smiles(reference_smiles)
-        ref_fp = _fingerprint_from_mol(ref_mol) if ref_mol is not None else None
+        ref_fp = compile_reference_fingerprint(reference_smiles)
     elif isinstance(reference_fingerprint, _ReferenceFingerprint):
         ref_fp = reference_fingerprint
     elif reference_fingerprint is None:
@@ -843,15 +858,13 @@ def _deduplicate_by_energy_and_rmsd(
 
     if (
         len(sorted_results) == 1
+        or prefix_atoms < 0
         or energy_dedup_threshold <= 0.0
         or rmsd_dedup_threshold <= 0.0
     ):
         return list(sorted_results), []
 
-    has_adsorbates = any(
-        len(entry.atoms) > prefix_atoms and prefix_atoms >= 0
-        for entry in sorted_results
-    )
+    has_adsorbates = any(len(entry.atoms) > prefix_atoms for entry in sorted_results)
     pbc = (
         _pbc_for_cell(material_type, ref_cell)
         if has_adsorbates
@@ -866,7 +879,7 @@ def _deduplicate_by_energy_and_rmsd(
         n_ads = len(entry.atoms) - prefix_atoms
         pose = (
             None
-            if n_ads <= 0 or prefix_atoms < 0
+            if n_ads <= 0
             else _prepare_cached_local_pose(
                 entry.atoms,
                 prefix_atoms=prefix_atoms,
@@ -882,7 +895,7 @@ def _deduplicate_by_energy_and_rmsd(
     ) -> bool:
         _, _, cand_n, cand_pose = cand
         _, _, kept_n, kept_pose = kept
-        if cand_n <= 0 or prefix_atoms < 0 or cand_n != kept_n:
+        if cand_n <= 0 or cand_n != kept_n:
             return False
         if cand_pose is None or kept_pose is None:
             return False
@@ -1005,16 +1018,14 @@ def filter_results(
         ref_fp: _ReferenceFingerprint | None = None
         decomp_pred: Callable[[ScreeningResult], tuple[bool, str]]
         if reference_smiles is not None:
-            require_rdkit_chem("check_decomposition")
-            ref_mol = _mol_from_smiles(reference_smiles)
-            if ref_mol is None:
+            ref_fp = compile_reference_fingerprint(reference_smiles)
+            if ref_fp is None:
                 unparseable_reason = (
                     f"unparseable reference SMILES {reference_smiles!r}; "
                     "cannot verify formula/bond/coordination fingerprint"
                 )
                 decomp_pred = lambda _entry: (False, unparseable_reason)  # noqa: E731
             else:
-                ref_fp = _fingerprint_from_mol(ref_mol)
                 expected_suffix = sum(ref_fp.formula.values())
                 for entry in results:
                     got = len(entry.atoms) - prefix

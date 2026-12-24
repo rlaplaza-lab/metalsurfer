@@ -1227,3 +1227,19 @@ def test_policy_small_pool_bounded_stream_flats_and_inf_ligand_key():
         filter_spec=lambda s: s.site_index % 2 == 0,
     )
     assert len(built) == 20 and all(s.site_index % 2 == 0 for s in built)
+
+    # Zero conformers with flat_aromatic=True must return [] instead of ZeroDivisionError.
+    assert (
+        build_batch_placement_specs(
+            n_conformers=0,
+            site_indices=[0, 1],
+            site_type_for_index=lambda _i: "atop",
+            shape="flat",
+            n_binders=1,
+            flat_aromatic=True,
+            parallel_fraction=0.5,
+            n_desired=5,
+            seed=0,
+        )
+        == []
+    )

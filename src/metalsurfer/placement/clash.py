@@ -130,7 +130,7 @@ def tuplet_clash_rescue_floor(
         )
     mov_r = atom_radii_for_symbols(moving_symbols)
     fix_r = atom_radii_for_symbols(fixed_symbols)
-    pair_min = float(np.min(mov_r[:, None] + fix_r[None, :]))
+    pair_min = float(np.min(mov_r)) + float(np.min(fix_r))
     return float(_TUPLET_CLASH_RESCUE_COVALENT_SCALE) * pair_min
 
 

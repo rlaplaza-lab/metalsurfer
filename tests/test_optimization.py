@@ -142,16 +142,6 @@ def _patch_capacity_probe(
         monkeypatch.setattr(_deps, "determine_max_batch_size", probe_fn)
 
 
-@pytest.fixture(autouse=True)
-def _restore_optimization_caches():
-    saved = dict(_optimize._SCALER_CACHE)
-    try:
-        yield
-    finally:
-        _optimize._SCALER_CACHE.clear()
-        _optimize._SCALER_CACHE.update(saved)
-
-
 # ---------------------------------------------------------------------------
 # Pure validation, device resolution, OOM classification & probe caps
 # ---------------------------------------------------------------------------
@@ -189,7 +179,7 @@ def test_resolve_ts_optimizer(monkeypatch: pytest.MonkeyPatch):
         _optimize._resolve_ts_optimizer("does-not-exist")
 
     monkeypatch.setattr(_deps, "ts", None)
-    with pytest.raises(DependencyMissingError):
+    with pytest.raises(DependencyMissingError, match="torch-sim"):
         _optimize._resolve_ts_optimizer("fire")
 
 
@@ -1890,3 +1880,16 @@ def test_estimate_parallel_capacity_rejects_non_positive_probe(monkeypatch):
     )
     assert cap.n_systems == 1
     assert not _optimize._SCALER_CACHE
+
+    # _valid_positive_scaler accepts NumPy numeric scalars and rejects np.bool_.
+    assert _optimize._valid_positive_scaler(np.int64(12)) == 12.0
+    assert _optimize._valid_positive_scaler(np.float32(2.5)) == pytest.approx(2.5)
+    assert _optimize._valid_positive_scaler(np.bool_(True)) is None
+
+    # _batch_energies_to_numpy raises OptimizationError instead of returning None on failure.
+    class _BadTensor:
+        def detach(self):
+            raise RuntimeError("cuda device-side assert")
+
+    with pytest.raises(OptimizationError, match="cuda device-side assert"):
+        _optimize._batch_energies_to_numpy(_BadTensor())

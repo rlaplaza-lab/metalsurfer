@@ -450,9 +450,9 @@ def test_clash_normalize_pair_scales_and_zero_width_bounds() -> None:
     out_0d = _normalize_pair_scales(np.array(1.15), 3)
     assert out_0d is not None
     np.testing.assert_allclose(out_0d, np.array([1.15, 1.15, 1.15], dtype=float))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="positive"):
         _normalize_pair_scales([0.0, 1.0], 2)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="finite|positive"):
         _normalize_pair_scales([float("nan"), 1.0], 2)
 
     # Zero lateral travel + zero z window + zero azimuth bound resolves cleanly without crash.

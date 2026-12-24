@@ -328,13 +328,20 @@ def test_site_contact_tolerance_allows_zero_and_rejects_negative():
 
 
 def test_adsorption_config_rejects_material_type_kwarg():
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match="material_type"):
         AdsorptionConfig(material_type="slab")
 
 
 def test_substrate_material_type_required():
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match="material_type"):
         Substrate(make_slab())
+
+
+def test_validate_site_generator_for_material_rejects_unknown():
+    from metalsurfer.config import validate_site_generator_for_material
+
+    with pytest.raises(ValueError, match="site_generator"):
+        validate_site_generator_for_material("bogus_plugin", "slab")
 
 
 @pytest.mark.parametrize("material_type", ["invalid", "bulk", "molecule"])

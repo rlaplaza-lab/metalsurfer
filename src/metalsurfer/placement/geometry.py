@@ -375,6 +375,36 @@ def _shell_tolerance(distance: float) -> float:
     )
 
 
+def _shell_tolerances(distances: np.ndarray) -> np.ndarray:
+    """Vectorized :func:`_shell_tolerance`."""
+    return np.maximum(
+        float(_SITE_NEIGHBOR_ABS_TOL_ANGSTROM),
+        float(_SITE_NEIGHBOR_REL_TOL) * np.asarray(distances, dtype=float),
+    )
+
+
+def _pbc_pair_dists_for_points(
+    coords: np.ndarray,
+    max_r: float,
+    cell_arr: np.ndarray,
+    pbc_list: Sequence[bool],
+) -> dict[tuple[int, int], float]:
+    """Undirected periodic minimum-image pair distances within *max_r*."""
+    from .site_coords import (
+        _pbc_pair_min_distances,
+        _periodic_image_offsets,
+        _wrap_cartesian,
+    )
+
+    pbc_arr = np.asarray(pbc_list, dtype=bool)
+    has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
+    work = _wrap_cartesian(coords, cell_arr, pbc_arr) if has_pbc else coords
+    offsets = _periodic_image_offsets(cell_arr, pbc_arr, max_r) if has_pbc else None
+    return _pbc_pair_min_distances(
+        work, max_r + _DISTANCE_ZERO_EPS, image_offsets=offsets
+    )
+
+
 def _type_groups(
     ids: Sequence[int],
     site_types: Mapping[int, str] | None,
@@ -445,12 +475,7 @@ def _nearest_shell_graph(
         )
         edges: list[tuple[int, int]] = []
         if m > _MIC_NN_DIRECT_MAX_POINTS:
-            from .site_coords import (
-                _pbc_pair_min_distances,
-                _periodic_image_offsets,
-                _wrap_cartesian,
-                mic_nn_distances,
-            )
+            from .site_coords import _wrap_cartesian, mic_nn_distances
 
             pbc_arr = np.asarray(pbc_list, dtype=bool)
             has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
@@ -458,20 +483,11 @@ def _nearest_shell_graph(
             nearest = mic_nn_distances(
                 work, cell_arr if has_pbc else None, pbc_arr if has_pbc else None
             )
-            windows = np.maximum(
-                float(_SITE_NEIGHBOR_ABS_TOL_ANGSTROM),
-                float(_SITE_NEIGHBOR_REL_TOL) * nearest,
-            )
+            windows = _shell_tolerances(nearest)
             upper = (nearest + windows)[np.isfinite(nearest)]
             if upper.size > 0:
-                max_r = float(np.max(upper))
-                offsets = (
-                    _periodic_image_offsets(cell_arr, pbc_arr, max_r)
-                    if has_pbc
-                    else None
-                )
-                for (r, c), dist in _pbc_pair_min_distances(
-                    work, max_r + _DISTANCE_ZERO_EPS, image_offsets=offsets
+                for (r, c), dist in _pbc_pair_dists_for_points(
+                    coords, float(np.max(upper)), cell_arr, pbc_list
                 ).items():
                     if abs(dist - float(nearest[r])) <= float(windows[r]) or abs(
                         dist - float(nearest[c])
@@ -481,10 +497,7 @@ def _nearest_shell_graph(
             dmat = _mol_slab_pairwise_distances(coords, coords, cell_arr, pbc_list)
             np.fill_diagonal(dmat, np.inf)
             nearest = np.min(dmat, axis=1)
-            windows = np.maximum(
-                float(_SITE_NEIGHBOR_ABS_TOL_ANGSTROM),
-                float(_SITE_NEIGHBOR_REL_TOL) * nearest,
-            )
+            windows = _shell_tolerances(nearest)
             rows, cols = np.nonzero(np.abs(dmat - nearest[:, None]) <= windows[:, None])
             edges = [(int(r), int(c)) for r, c in zip(rows, cols, strict=False)]
         for idx_i, sid in enumerate(group):
@@ -592,22 +605,9 @@ def build_site_neighbor_table(
         cell_arr = np.asarray(cell, dtype=float)
         pbc_list = [bool(f) for f in pbc]
         if len(all_ids) > _MIC_NN_DIRECT_MAX_POINTS:
-            from .site_coords import (
-                _pbc_pair_min_distances,
-                _periodic_image_offsets,
-                _wrap_cartesian,
-            )
-
-            pbc_arr = np.asarray(pbc_list, dtype=bool)
-            has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
-            work = _wrap_cartesian(all_xyz, cell_arr, pbc_arr) if has_pbc else all_xyz
-            max_r = float(np.max(windows))
-            offsets = (
-                _periodic_image_offsets(cell_arr, pbc_arr, max_r) if has_pbc else None
-            )
             cross_adj: dict[int, set[int]] = {}
-            for (i, j), dist in _pbc_pair_min_distances(
-                work, max_r + _DISTANCE_ZERO_EPS, image_offsets=offsets
+            for (i, j), dist in _pbc_pair_dists_for_points(
+                all_xyz, float(np.max(windows)), cell_arr, pbc_list
             ).items():
                 if a_types[i] == a_types[j]:
                     continue

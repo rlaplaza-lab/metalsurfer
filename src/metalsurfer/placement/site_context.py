@@ -278,6 +278,15 @@ def _base_context_digest(ctx: SiteContext) -> bytes:
                         np.asarray(vec, dtype=np.float64) + 0.0, dtype="<f8"
                     ).tobytes()
                 )
+            if s.tangent_basis is not None:
+                hasher.update(
+                    b"\x01"
+                    + np.ascontiguousarray(
+                        np.asarray(s.tangent_basis, dtype=np.float64) + 0.0, dtype="<f8"
+                    ).tobytes()
+                )
+            else:
+                hasher.update(b"\x00")
             hasher.update(
                 f"{s.site_type}\x00{s.material_type}\x00"
                 f"{s.site_source}\x00{s.kind}\x00".encode()
@@ -370,7 +379,11 @@ def attach_ligand_sites(
     )
     cached_lig = _LIGAND_CONTEXT_CACHE.get(cache_key)
     if cached_lig is not None:
-        return _clone_context(cached_lig)
+        return replace(
+            _clone_context(cached_lig),
+            raw_unclustered=base_ctx.raw_unclustered,
+            plugin_vertices=base_ctx.plugin_vertices,
+        )
 
     def _store_lig(out_ctx: SiteContext) -> SiteContext:
         return _clone_context(

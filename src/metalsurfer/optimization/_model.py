@@ -486,8 +486,6 @@ def _attach_d3(
             compute_stress=bool(compute_stress),
         )
         return SumModel(model, d3)
-    except DependencyMissingError:
-        raise
     except ImportError as exc:
         missing_pkg = getattr(exc, "name", None) or "nvalchemiops"
         raise DependencyMissingError(
@@ -689,7 +687,7 @@ class TorchSimCalculator(Calculator):
         try:
             sys_arg = _atoms_to_sim_state(
                 target,
-                device=getattr(self._model, "device", self._device),
+                device=getattr(self._model, "device", None) or self._device,
                 dtype=getattr(self._model, "dtype", None),
             )
             with torchsim_output_capture():

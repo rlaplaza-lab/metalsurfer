@@ -495,8 +495,10 @@ def test_parse_campaign_accepts_zero_alloy_and_adatom_coverage():
                 **_VALID_BASE["substrate"],
                 "alloy_fraction": 0.0,
                 "adatom_coverage": 0.0,
+                "freeze_symbols": [" Pt ", " Cu "],
             },
         }
     )
     assert parsed.substrate["alloy_fraction"] == 0.0
     assert parsed.substrate["adatom_coverage"] == 0.0
+    assert parsed.substrate["freeze_symbols"] == ["Pt", "Cu"]

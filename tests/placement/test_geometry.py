@@ -632,9 +632,9 @@ def test_negative_exclude_slab_atoms_cache_keys_and_parallel_guards() -> None:
         c_neg, "slab"
     )
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="n_jobs"):
         resolve_materialize_workers(0)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="n_jobs"):
         resolve_materialize_workers(True)
     assert parallel_map(lambda x: x + 1, [5], n_jobs=4) == [6]
 

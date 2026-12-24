@@ -22,6 +22,7 @@ from .._numeric_defaults import (
     DEFAULT_TOP_LAYER_TOLERANCE,
 )
 from .._utils import cell_has_volume
+from ..config import _check_positive
 from ..exceptions import GeometryValidationError
 from ..placement._material import material_aware_pbc, validate_material_type
 from ..placement.geometry import framework_radii_from_symbols
@@ -107,6 +108,9 @@ def identify_relaxable_surface_indices(
         Pore threshold for porous materials.
     """
     validate_material_type(material_type)
+    _check_positive("tolerance", tolerance)
+    if pore_threshold is not None:
+        _check_positive("pore_threshold", pore_threshold)
 
     positions = slab.get_positions()
     n_atoms = len(positions)
@@ -250,6 +254,9 @@ def compute_frozen_indices(
         Pore threshold for porous materials.
     """
     validate_material_type(material_type)
+    _check_positive("top_layer_tolerance", top_layer_tolerance)
+    if pore_threshold is not None:
+        _check_positive("pore_threshold", pore_threshold)
     if isinstance(freeze_symbols, (str, bytes)):
         raise ValueError(
             "freeze_symbols must be a sequence of element symbols, not a bare string"

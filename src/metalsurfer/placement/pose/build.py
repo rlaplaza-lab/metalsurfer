@@ -7,6 +7,7 @@ import logging
 import numpy as np
 from ase import Atoms
 
+from ..._utils import cell_has_volume
 from ...config import AdsorptionConfig
 from ...models import PlacementPose, PlacementSpec
 from .. import geometry as geom
@@ -15,7 +16,8 @@ from .._constants import _VECTOR_NORM_EPS
 from .._material import material_aware_pbc, material_type_for_placement
 from ..orientation import _marked_binders, orient_from_spec
 from ..site_context import SiteContext, site_context_for_sampling
-from ..site_coords import _slab_outward_normal
+from ..site_coords import _slab_normal, _slab_outward_normal
+from ..site_types import Site
 from .checks import _saturation_exclude_count
 from .context import (
     _HeightInterval,
@@ -107,7 +109,12 @@ def _resolve_placement_frame(
                 )
             )
     else:
-        normal = np.array([0.0, 0.0, 1.0], dtype=float)
+        cell_arr = pose_cache_cell(pose_cache, reference)
+        normal = (
+            geom.unit_normal(_slab_normal(cell_arr))
+            if cell_has_volume(cell_arr)
+            else np.array([0.0, 0.0, 1.0], dtype=float)
+        )
     surface_ref, _ = _resolve_surface_ref(
         site,
         reference,
@@ -117,6 +124,29 @@ def _resolve_placement_frame(
         normal=normal if site is not None else None,
     )
     return mat_type, float(surface_ref), normal
+
+
+def _resolve_site_frame_with_suffix(
+    *,
+    material_type: str,
+    site: Site | None,
+    slab: Atoms,
+    reference: Atoms,
+    has_ligand_suffix: bool,
+    pose_cache: _PoseBatchCache | None,
+) -> tuple[str, float, np.ndarray]:
+    """Resolve frame switching to *slab* only when *site* indexes ligand atoms."""
+    is_ligand_site = (
+        site is not None
+        and has_ligand_suffix
+        and any(int(idx) >= len(reference) for idx in site.slab_indices)
+    )
+    return _resolve_placement_frame(
+        material_type=material_type,
+        site=site,
+        reference=slab if is_ligand_site else reference,
+        pose_cache=None if is_ligand_site else pose_cache,
+    )
 
 
 def _pose_from_spec(
@@ -171,14 +201,13 @@ def _pose_from_spec(
     # slab only when the site itself touches pre-adsorbed ligand atoms (matching
     # _context_from_pose replay).
     has_ligand_suffix = _saturation_exclude_count(slab, slab_for_sites) is not None
-    is_ligand_site = has_ligand_suffix and any(
-        int(idx) >= len(reference) for idx in site.slab_indices
-    )
-    mat_type, surface_ref, place_normal = _resolve_placement_frame(
+    mat_type, surface_ref, place_normal = _resolve_site_frame_with_suffix(
         material_type=material_type,
         site=site,
-        reference=slab if is_ligand_site else reference,
-        pose_cache=None if is_ligand_site else pose_cache,
+        slab=slab,
+        reference=reference,
+        has_ligand_suffix=has_ligand_suffix,
+        pose_cache=pose_cache,
     )
 
     marked, exclusive = _marked_binders(smiles)
@@ -341,17 +370,15 @@ def _context_from_pose(
     site = None
     if ctx.use_sites and 0 <= pose.site_index < len(ctx.sites):
         site = ctx.sites[pose.site_index]
-    is_ligand_site = (
-        site is not None
-        and slab_for_sites is not None
-        and len(slab) > len(slab_for_sites)
-        and any(int(idx) >= len(slab_for_sites) for idx in site.slab_indices)
-    )
-    mat_type, surface_ref, normal = _resolve_placement_frame(
+    mat_type, surface_ref, normal = _resolve_site_frame_with_suffix(
         material_type=material_type,
         site=site,
-        reference=slab if is_ligand_site else reference,
-        pose_cache=None if is_ligand_site else pose_cache,
+        slab=slab,
+        reference=reference,
+        has_ligand_suffix=(
+            slab_for_sites is not None and len(slab) > len(slab_for_sites)
+        ),
+        pose_cache=pose_cache,
     )
 
     pose_normalized = dataclasses.replace(

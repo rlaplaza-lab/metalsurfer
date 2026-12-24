@@ -354,8 +354,8 @@ def test_dissociative_placement_supported_for_nanoparticle():
     assert descriptor.z_offset >= 0.0
 
 
-def test_np_dissociative_pairs_ignore_atop_and_bridge_in_mixed_catalog():
-    """A mixed raw catalog must not produce atop–atop or atop–hollow pairs."""
+def test_np_dissociative_pairs_ignore_atop_in_mixed_catalog():
+    """A mixed raw catalog must not produce atop sites or atop pairs."""
     nanoparticle = make_nanoparticle()
     config = AdsorptionConfig(
         enable_dissociative_placement=True,
@@ -363,7 +363,7 @@ def test_np_dissociative_pairs_ignore_atop_and_bridge_in_mixed_catalog():
     )
     all_sites = get_unified_sites(nanoparticle, material_type="nanoparticle")
     types = {s.site_type for s in all_sites}
-    assert "atop" in types or "bridge" in types
+    assert "atop" in types
     assert "hollow" in types
 
     cell = np.asarray(nanoparticle.get_cell(), dtype=float)
@@ -536,9 +536,8 @@ def test_dissociative_site_context_does_not_reenumerate(monkeypatch):
     def _boom(*_a, **_k):
         raise AssertionError("must not re-enumerate when site_context is provided")
 
-    monkeypatch.setattr("metalsurfer.placement.dissociative.get_unified_sites", _boom)
     monkeypatch.setattr(
-        "metalsurfer.placement.dissociative.get_hollow_sites_for_adatoms", _boom
+        "metalsurfer.placement.dissociative._get_clustered_sites", _boom
     )
     assert (
         _resolve_dissociative_site_entries(
@@ -546,6 +545,20 @@ def test_dissociative_site_context_does_not_reenumerate(monkeypatch):
         )
         == []
     )
+
+    # Without site_context, slab dissociative site catalog matches site_context.clustered_sites.
+    monkeypatch.undo()
+    from metalsurfer.placement.site_context import site_context_for_sampling
+
+    auto_ctx = site_context_for_sampling(slab, config, material_type="slab")
+    with_ctx = _resolve_dissociative_site_entries(
+        slab, config, site_context=auto_ctx, cell_arr=cell, material_type="slab"
+    )
+    without_ctx = _resolve_dissociative_site_entries(
+        slab, config, site_context=None, cell_arr=cell, material_type="slab"
+    )
+    assert len(with_ctx) == len(without_ctx)
+    assert {s.site_type for s in with_ctx} == {s.site_type for s in without_ctx}
 
 
 def test_porous_wall_hollows_pair_when_dissociative_enabled():

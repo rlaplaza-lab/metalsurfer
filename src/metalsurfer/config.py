@@ -52,6 +52,11 @@ from ._numeric_defaults import (
     DEFAULT_TRANSFER_EXPLORATION_FRACTION,
     DEFAULT_UCB_KAPPA,
     DEFAULT_VACUUM_BOX_SIZE_ANG,
+    DEFAULT_VASP_EDIFF,
+    DEFAULT_VASP_EDIFFG,
+    DEFAULT_VASP_ENCUT,
+    DEFAULT_VASP_KPOINTS,
+    DEFAULT_VASP_NSW,
     DEFAULT_VDW_OVERLAP_SCALE,
     ENERGY_DEDUP_THRESHOLD_DEFAULT_EV,
     MIN_ADSORBATE_SEPARATION_DEFAULT_ANGSTROM,
@@ -326,17 +331,19 @@ def _validate_relaxation_settings(
     steps: Any = None,
     *,
     prefix: str = "",
+    require_mode_opt_steps: bool = False,
+    require_fmax: bool = False,
 ) -> None:
-    """Validate any provided (non-None) slab/adatom relaxation settings."""
-    if mode is not None:
+    """Validate slab/adatom relaxation settings (requiring fields when requested)."""
+    if mode is not None or require_mode_opt_steps:
         _check_choice(f"{prefix}mode", mode, allowed=SLAB_RELAXATION_MODE_OPTIONS)
-    if optimizer is not None:
+    if optimizer is not None or require_mode_opt_steps:
         _check_choice(
             f"{prefix}optimizer", optimizer, allowed=SLAB_RELAXATION_OPTIMIZER_OPTIONS
         )
-    if fmax is not None:
+    if fmax is not None or require_fmax:
         _check_positive(f"{prefix}fmax", fmax)
-    if steps is not None:
+    if steps is not None or require_mode_opt_steps:
         _check_positive_int(f"{prefix}steps", steps)
 
 
@@ -433,8 +440,10 @@ def _check_device(value: str) -> None:
         )
     if value == "cpu" or value == "cuda":
         return
-    if value.startswith("cuda:") and value[5:].isascii() and value[5:].isdigit():
-        return
+    if value.startswith("cuda:"):
+        suffix = value.removeprefix("cuda:")
+        if suffix.isascii() and suffix.isdigit():
+            return
     raise ValueError(f"device must be 'cpu', 'cuda', or 'cuda:<int>', got {value!r}")
 
 
@@ -745,6 +754,7 @@ def validate_site_generator_for_material(
     """
     if site_generator == "auto":
         return
+    _check_choice("site_generator", site_generator, allowed=SITE_GENERATOR_OPTIONS)
     allowed = _SITE_GENERATOR_ALLOWED_MATERIALS[site_generator]
     if material_type not in allowed:
         raise ValueError(
@@ -764,19 +774,14 @@ def _validate_relaxation(root: "AdsorptionConfig") -> None:
 
     _check_positive("fmax", root.fmax)
     _check_choice("ts_optimizer", root.ts_optimizer, allowed=TS_OPTIMIZER_OPTIONS)
-    _check_choice(
-        "slab_relaxation_mode",
-        root.slab_relaxation_mode,
-        allowed=SLAB_RELAXATION_MODE_OPTIONS,
+    _validate_relaxation_settings(
+        mode=root.slab_relaxation_mode,
+        optimizer=root.slab_relaxation_optimizer,
+        fmax=root.slab_relaxation_fmax,
+        steps=root.slab_relaxation_steps,
+        prefix="slab_relaxation_",
+        require_mode_opt_steps=True,
     )
-    _check_choice(
-        "slab_relaxation_optimizer",
-        root.slab_relaxation_optimizer,
-        allowed=SLAB_RELAXATION_OPTIMIZER_OPTIONS,
-    )
-    _check_positive_int("slab_relaxation_steps", root.slab_relaxation_steps)
-    if root.slab_relaxation_fmax is not None:
-        _check_positive("slab_relaxation_fmax", root.slab_relaxation_fmax)
     _check_in_range(
         "autobatcher_max_memory_padding",
         root.autobatcher_max_memory_padding,
@@ -1044,11 +1049,11 @@ class AdsorptionConfig:
     boltzmann_temperature: float = DEFAULT_BOLTZMANN_TEMPERATURE_K
     min_pbc_image_separation: float = MIN_PBC_IMAGE_SEPARATION_DEFAULT_ANGSTROM
     vacuum_box_size: float = DEFAULT_VACUUM_BOX_SIZE_ANG
-    vasp_encut: int = 400
-    vasp_ediff: float = 1e-6
-    vasp_ediffg: float = -0.02
-    vasp_nsw: int = 100
-    vasp_kpoints: tuple[int, int, int] = (4, 4, 1)
+    vasp_encut: int = DEFAULT_VASP_ENCUT
+    vasp_ediff: float = DEFAULT_VASP_EDIFF
+    vasp_ediffg: float = DEFAULT_VASP_EDIFFG
+    vasp_nsw: int = DEFAULT_VASP_NSW
+    vasp_kpoints: tuple[int, int, int] = DEFAULT_VASP_KPOINTS
     write_vasp_inputs: bool = False
     multi_molecule_saturation: bool = False
     saturation_save_all_placements: bool = True

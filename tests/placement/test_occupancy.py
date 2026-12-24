@@ -48,6 +48,7 @@ from metalsurfer.workflow.shared import PlacementFailureEvent
 from ..conftest import (
     make_h2,
     make_placement_descriptor,
+    make_placement_spec,
     make_screening_result,
     make_slab,
     make_water,
@@ -57,7 +58,6 @@ from ._helpers import (
     MATERIAL_CASES,
     _generate_placements,
     _make_site,
-    _round_atop_placement_spec,
     dissoc_placement_spec,
 )
 
@@ -108,7 +108,7 @@ def _filter_specs(
 
 def _atop_specs(n_desired: int, filter_spec: _SpecFilter) -> list[PlacementSpec]:
     return _filter_specs(
-        [_round_atop_placement_spec(i) for i in range(n_desired)], filter_spec
+        [make_placement_spec(i) for i in range(n_desired)], filter_spec
     )
 
 
@@ -460,93 +460,41 @@ def _atop_site_z(xyz, idx):
     )
 
 
-def test_occupancy_ignores_far_side_adsorbate_behind_site():
-    """Atoms more than 2 Å behind the site must not prune or foul footprint."""
+@pytest.mark.parametrize(
+    ("existing_coords", "expected_avail", "expected_clearance"),
+    [
+        ([[0.0, 0.0, -5.0]], [0], float("inf")),
+        ([[0.0, 0.0, 2.0]], [], -2.0),
+        ([[0.0, 0.0, -5.0], [8.0, 0.0, 2.0]], [0], 6.0),
+        ([[1.0, 0.0, -0.5]], [], -1.0),
+    ],
+    ids=[
+        "far_behind_ignored",
+        "same_face_prunes",
+        "mixed_far_behind_ignored",
+        "slightly_behind_counts",
+    ],
+)
+def test_occupancy_normal_depth_window(
+    existing_coords, expected_avail, expected_clearance
+):
+    """Occupancy ignores atoms >2 Å behind the site while counting front & near-behind."""
     site = _atop_site_z([0.0, 0.0, 0.0], 0)
-    existing = np.array([[0.0, 0.0, -5.0]], dtype=float)
-    existing_radii = np.array([1.0], dtype=float)
-    cell = np.eye(3) * 30.0
-    pbc = [False, False, False]
-    assert available_site_indices(
-        [site], existing, cell=cell, pbc=pbc, min_separation=1.5
-    ) == [0]
-    clearances = _site_footprint_clearances(
-        [site],
-        existing,
-        existing_radii,
-        cell=cell,
-        pbc=pbc,
-        incoming_radius=1.0,
-    )
-    assert np.isposinf(clearances[0])
-
-
-def test_occupancy_same_face_adsorbate_still_prunes():
-    """In-front atoms on the normal line still occupy the site."""
-    site = _atop_site_z([0.0, 0.0, 0.0], 0)
-    existing = np.array([[0.0, 0.0, 2.0]], dtype=float)
-    existing_radii = np.array([1.0], dtype=float)
+    existing = np.array(existing_coords, dtype=float)
+    existing_radii = np.ones(len(existing), dtype=float)
     cell = np.eye(3) * 30.0
     pbc = [False, False, False]
     assert (
         available_site_indices([site], existing, cell=cell, pbc=pbc, min_separation=1.5)
-        == []
+        == expected_avail
     )
     clearances = _site_footprint_clearances(
-        [site],
-        existing,
-        existing_radii,
-        cell=cell,
-        pbc=pbc,
-        incoming_radius=1.0,
+        [site], existing, existing_radii, cell=cell, pbc=pbc, incoming_radius=1.0
     )
-    assert clearances[0] < 0.0
-
-
-def test_occupancy_mixed_cloud_far_side_does_not_drive_min_lateral():
-    """Far-side clash must not override a clear front-side neighbor."""
-    site = _atop_site_z([0.0, 0.0, 0.0], 0)
-    # Antipode on the normal line + a distant front atom (lateral clearance).
-    existing = np.array([[0.0, 0.0, -5.0], [8.0, 0.0, 2.0]], dtype=float)
-    existing_radii = np.array([1.0, 1.0], dtype=float)
-    cell = np.eye(3) * 30.0
-    pbc = [False, False, False]
-    assert available_site_indices(
-        [site], existing, cell=cell, pbc=pbc, min_separation=1.5
-    ) == [0]
-    clearances = _site_footprint_clearances(
-        [site],
-        existing,
-        existing_radii,
-        cell=cell,
-        pbc=pbc,
-        incoming_radius=1.0,
-    )
-    # Front atom at lateral 8 Å, r=1 → clearance 8 - 1 - 1 = 6; far-side ignored.
-    assert clearances[0] == pytest.approx(6.0)
-
-
-def test_occupancy_counts_atom_slightly_behind_tangent_plane():
-    """A neighbor 0.5 Å behind the plane at 1 Å lateral still occupies the site."""
-    site = _atop_site_z([0.0, 0.0, 0.0], 0)
-    existing = np.array([[1.0, 0.0, -0.5]], dtype=float)
-    existing_radii = np.array([1.0], dtype=float)
-    cell = np.eye(3) * 30.0
-    pbc = [False, False, False]
-    assert (
-        available_site_indices([site], existing, cell=cell, pbc=pbc, min_separation=1.5)
-        == []
-    )
-    clearances = _site_footprint_clearances(
-        [site],
-        existing,
-        existing_radii,
-        cell=cell,
-        pbc=pbc,
-        incoming_radius=1.0,
-    )
-    # Lateral 1 Å, r=1, incoming 1 → clearance -1. Depth cutoff is 2 Å.
-    assert clearances[0] == pytest.approx(-1.0)
+    if np.isposinf(expected_clearance):
+        assert np.isposinf(clearances[0])
+    else:
+        assert clearances[0] == pytest.approx(expected_clearance)
 
 
 def test_negative_footprint_clearance_ranks_without_dropping_site():
@@ -939,9 +887,7 @@ def test_fill_diversity_retry(monkeypatch):
     def make_specs(n_desired, filter_spec):
         base = 1000 * round_id["n"]
         round_id["n"] += 1
-        specs = [
-            _round_atop_placement_spec(i, site_index=base + i) for i in range(n_desired)
-        ]
+        specs = [make_placement_spec(i, site_index=base + i) for i in range(n_desired)]
         filtered = _filter_specs(specs, filter_spec)
         seen_keys.append({placement_spec_key(s) for s in filtered})
         return filtered
@@ -993,10 +939,10 @@ def test_fill_retry_keeps_same_fingerprint_on_too_close(monkeypatch):
         monkeypatch,
         ctx,
         [
-            [_round_atop_placement_spec(0, site_index=0)],
+            [make_placement_spec(0, site_index=0)],
             [
-                _round_atop_placement_spec(0, site_index=1),
-                _round_atop_placement_spec(1, site_index=2),
+                make_placement_spec(0, site_index=1),
+                make_placement_spec(1, site_index=2),
             ],
         ],
         reason="too_close",
@@ -1023,12 +969,12 @@ def test_fill_retry_bans_pose_family_after_too_close(monkeypatch):
         monkeypatch,
         ctx,
         [
-            [_round_atop_placement_spec(0, site_index=0, z_fraction=0.3)],
+            [make_placement_spec(0, site_index=0, z_fraction=0.3)],
             [
-                _round_atop_placement_spec(0, site_index=0, z_fraction=0.1),
-                _round_atop_placement_spec(0, site_index=0, z_fraction=0.3),
-                _round_atop_placement_spec(0, site_index=0, z_fraction=0.7),
-                _round_atop_placement_spec(0, site_index=1, z_fraction=0.5),
+                make_placement_spec(0, site_index=0, z_fraction=0.1),
+                make_placement_spec(0, site_index=0, z_fraction=0.3),
+                make_placement_spec(0, site_index=0, z_fraction=0.7),
+                make_placement_spec(0, site_index=1, z_fraction=0.5),
             ],
         ],
         reason="too_close",
@@ -1060,18 +1006,10 @@ def test_fill_retry_bans_azimuth_family_after_insufficient_contact(monkeypatch):
         monkeypatch,
         ctx,
         [
+            [make_placement_spec(0, site_index=0, azimuth_deg=0.0, z_fraction=0.5)],
             [
-                _round_atop_placement_spec(
-                    0, site_index=0, azimuth_deg=0.0, z_fraction=0.5
-                )
-            ],
-            [
-                _round_atop_placement_spec(
-                    0, site_index=0, azimuth_deg=0.0, z_fraction=0.5
-                ),
-                _round_atop_placement_spec(
-                    0, site_index=0, azimuth_deg=90.0, z_fraction=0.5
-                ),
+                make_placement_spec(0, site_index=0, azimuth_deg=0.0, z_fraction=0.5),
+                make_placement_spec(0, site_index=0, azimuth_deg=90.0, z_fraction=0.5),
             ],
         ],
         reason="insufficient_contact_atoms",
@@ -1099,11 +1037,11 @@ def test_fill_retry_bans_site_on_adsorbate_overlap(monkeypatch):
         monkeypatch,
         ctx,
         [
-            [_round_atop_placement_spec(0, site_index=0)],
+            [make_placement_spec(0, site_index=0)],
             [
-                _round_atop_placement_spec(0, site_index=0),
-                _round_atop_placement_spec(1, site_index=0),
-                _round_atop_placement_spec(0, site_index=1),
+                make_placement_spec(0, site_index=0),
+                make_placement_spec(1, site_index=0, conformer_index=1),
+                make_placement_spec(2, site_index=1, conformer_index=0),
             ],
         ],
         reason="adsorbate_overlap",
@@ -1114,7 +1052,8 @@ def test_fill_retry_bans_site_on_adsorbate_overlap(monkeypatch):
     seen_pairs = [[(s.conformer_index, s.site_index) for s in batch] for batch in seen]
     assert seen_pairs[0] == [(0, 0)]
     assert (0, 0) not in seen_pairs[1]
-    assert (1, 0) in seen_pairs[1] or (0, 1) in seen_pairs[1]
+    assert (1, 0) in seen_pairs[1]
+    assert (0, 1) in seen_pairs[1]
 
 
 def test_fill_chunked_stops_early(monkeypatch):
@@ -1124,7 +1063,7 @@ def test_fill_chunked_stops_early(monkeypatch):
     materialized_counts: list[int] = []
 
     def make_specs(n_desired, filter_spec):
-        specs = [_round_atop_placement_spec(i, site_index=i) for i in range(n_desired)]
+        specs = [make_placement_spec(i, site_index=i) for i in range(n_desired)]
         return _filter_specs(specs, filter_spec)
 
     def fake_materialize(**kwargs):
@@ -1188,8 +1127,8 @@ def test_fill_failure_sets_are_per_call(monkeypatch):
     def make_specs(n_desired, filter_spec):
         call_n["n"] += 1
         specs = [
-            _round_atop_placement_spec(0, site_index=0),
-            _round_atop_placement_spec(1, site_index=1),
+            make_placement_spec(0, site_index=0),
+            make_placement_spec(1, site_index=1),
         ]
         filtered = _filter_specs(specs, filter_spec)
         seen.append([s.site_index for s in filtered])
@@ -1304,7 +1243,7 @@ def test_placement_workers_inherit_global_n_jobs(monkeypatch):
     slab.set_cell([8.0, 8.0, 20.0])
     slab.set_pbc([True, True, False])
     adsorbate = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
-    specs = [_round_atop_placement_spec(i) for i in range(2)]
+    specs = [make_placement_spec(i) for i in range(2)]
     for i, spec in enumerate(specs):
         spec.placement_index = i
     results_a = gen_mod.generate_placements_from_specs(
@@ -1335,7 +1274,7 @@ def test_materialize_specs_trims_to_target(monkeypatch):
         fill_mod, "_materialize_spec_placements", _materialize_all_succeed()
     )
     result = fill_mod.materialize_specs(
-        specs=[_round_atop_placement_spec(i) for i in range(6)],
+        specs=[make_placement_spec(i) for i in range(6)],
         n_target=4,
         conformers=[make_water()],
         slab_atoms=make_slab(),
@@ -1410,8 +1349,7 @@ def test_fill_logs_site_sample_once(monkeypatch, caplog) -> None:
         # banned by the first wave's too_close keys.
         origin = 0 if calls["n"] == 1 else 100
         specs = [
-            _round_atop_placement_spec(i, site_index=origin + i)
-            for i in range(n_desired)
+            make_placement_spec(i, site_index=origin + i) for i in range(n_desired)
         ]
         return _filter_specs(specs, filter_spec)
 

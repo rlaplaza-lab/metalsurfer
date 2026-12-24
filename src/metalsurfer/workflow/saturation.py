@@ -19,11 +19,9 @@ from ..config import AdsorptionConfig
 from ..conformers import create_conformers_from_smiles
 from ..exceptions import OptimizationError
 from ..filters import (
-    _fingerprint_from_mol,
-    _mol_from_smiles,
     _ReferenceFingerprint,
     check_decomposition,
-    require_rdkit_chem,
+    compile_reference_fingerprint,
 )
 from ..models import (
     BOStepMemory,
@@ -696,41 +694,35 @@ def _joint_topology_check(
     material_type: str,
 ) -> Callable[[Atoms, list[str], list[tuple[int, int]]], tuple[bool, str]] | None:
     """Return a per-unit decomposition + cross-adsorbate connectivity guard, or ``None``."""
-    check_decomp = not config.skip_topology_check
-    check_rearrange = bool(config.saturation_discard_topology_rearrangements)
-    if not check_decomp and not check_rearrange:
+    if config.skip_topology_check:
         return None
+    check_rearrange = bool(config.saturation_discard_topology_rearrangements)
 
-    ref_fps: dict[str, _ReferenceFingerprint | None] = {}
-    if check_decomp:
-        require_rdkit_chem("check_decomposition")
-        for name, smi in smiles_by_molecule.items():
-            ref_mol = _mol_from_smiles(smi)
-            ref_fps[name] = (
-                _fingerprint_from_mol(ref_mol) if ref_mol is not None else None
-            )
+    ref_fps: dict[str, _ReferenceFingerprint | None] = {
+        name: compile_reference_fingerprint(smi)
+        for name, smi in smiles_by_molecule.items()
+    }
 
     def topology_check(
         opt_atoms: Atoms,
         pending_names: list[str],
         unit_ranges: list[tuple[int, int]],
     ) -> tuple[bool, str]:
-        if check_decomp:
-            for k, (name, (start, end)) in enumerate(
-                zip(pending_names, unit_ranges, strict=True)
-            ):
-                unit_atoms = opt_atoms[start:end]
-                ok, reason = check_decomposition(
-                    unit_atoms,
-                    reference_smiles=smiles_by_molecule.get(name),
-                    surface_symbols=None,
-                    connectivity_multiplier=float(config.connectivity_multiplier),
-                    adsorbate_prefix_atoms=0,
-                    material_type=material_type,
-                    reference_fingerprint=ref_fps.get(name),
-                )
-                if not ok:
-                    return False, f"unit {k} ({name}): {reason}"
+        for k, (name, (start, end)) in enumerate(
+            zip(pending_names, unit_ranges, strict=True)
+        ):
+            unit_atoms = opt_atoms[start:end]
+            ok, reason = check_decomposition(
+                unit_atoms,
+                reference_smiles=smiles_by_molecule.get(name),
+                surface_symbols=None,
+                connectivity_multiplier=float(config.connectivity_multiplier),
+                adsorbate_prefix_atoms=0,
+                material_type=material_type,
+                reference_fingerprint=ref_fps.get(name),
+            )
+            if not ok:
+                return False, f"unit {k} ({name}): {reason}"
         if check_rearrange:
             reference_units = [
                 *reference_unit_smiles,
@@ -932,12 +924,11 @@ def _resolve_conformer_packs_for_molecules(
     molecules: Sequence[str],
     *,
     config: AdsorptionConfig,
-    check_reference: bool = True,
 ) -> dict[str, tuple[list[Atoms], list[float]]]:
     """Resolve conformer packs for each molecule, recording missing refs/conformers."""
     packs: dict[str, tuple[list[Atoms], list[float]]] = {}
     for smi, mol in zip(smiles_list, molecules, strict=True):
-        if check_reference and ctx.ref.get_molecule_energy(mol) is None:
+        if ctx.ref.get_molecule_energy(mol) is None:
             _record_saturation_failure(
                 ctx.failure_summary_out, mol, _missing_molecule_reference(mol, config)
             )
@@ -1274,7 +1265,7 @@ def _run_single_molecule_saturation(
     temperature = config.saturation_temperature
     pressure = config.saturation_pressure
     packs = _resolve_conformer_packs_for_molecules(
-        ctx, [smiles], [molecule], config=config, check_reference=False
+        ctx, [smiles], [molecule], config=config
     )
     if molecule not in packs:
         return None
@@ -1437,7 +1428,7 @@ def _run_multi_molecule_saturation(
     temperature = config.saturation_temperature
     pressure = config.saturation_pressure
     conformer_cache = _resolve_conformer_packs_for_molecules(
-        ctx, smiles_list, molecules, config=config, check_reference=True
+        ctx, smiles_list, molecules, config=config
     )
     active_smiles = {
         mol: smi
@@ -1860,11 +1851,6 @@ def run_saturation_screening(
         else:
             single_results: list[SaturationRunResult] = []
             for smi, mol in zip(smiles_list, molecule_names, strict=True):
-                if bootstrap.ref.get_molecule_energy(mol) is None:
-                    failure = _missing_molecule_reference(mol, config)
-                    _record_saturation_failure(failure_summary_out, mol, failure)
-                    continue
-
                 run_result = _run_single_molecule_saturation(
                     run_ctx, smiles=smi, molecule=mol, config=config
                 )

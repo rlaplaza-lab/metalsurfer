@@ -62,9 +62,11 @@ def _side_label_from_normal(
     *,
     material_type: str,
     cell: np.ndarray,
+    slab_n: np.ndarray | None = None,
 ) -> int:
-    if material_type == "slab" and cell_has_volume(cell):
-        dot = float(np.dot(normal, _slab_normal(cell)))
+    if material_type == "slab" and (slab_n is not None or cell_has_volume(cell)):
+        n_ref = _slab_normal(cell) if slab_n is None else slab_n
+        dot = float(np.dot(normal, n_ref))
         if abs(dot) <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
             return 0
         return 1 if dot > 0.0 else -1
@@ -228,16 +230,27 @@ def build_site_records(
         accessibility_tree.query(final_xyz, k=1)[0], dtype=float
     ).ravel()
 
+    slab_n = (
+        _slab_normal(cell_arr)
+        if material_type == "slab" and cell_has_volume(cell_arr)
+        else None
+    )
+    tangent_cache: dict[bytes, np.ndarray] = {}
     sites: list[Site] = []
     for row_idx, ((i, _xyz, normal, site_type, support, dists), nn_val) in enumerate(
         zip(rows, nn_all, strict=True)
     ):
         nn_distance = float(nn_val)
         side = _side_label_from_normal(
-            normal, material_type=material_type, cell=cell_arr
+            normal, material_type=material_type, cell=cell_arr, slab_n=slab_n
         )
         env_fp = site_env_fingerprint(support, symbols, dists, side_label=side)
         clearance = None if clearances is None else float(clearances[i])
+        n_key = np.ascontiguousarray(normal + 0.0, dtype="<f8").tobytes()
+        tb = tangent_cache.get(n_key)
+        if tb is None:
+            tb = tangent_basis_from_normal(normal)
+            tangent_cache[n_key] = tb
         sites.append(
             Site(
                 xyz=final_xyz[row_idx],
@@ -252,7 +265,7 @@ def build_site_records(
                     len(support) if site_type == "hollow" and support else None
                 ),
                 clearance=clearance,
-                tangent_basis=tangent_basis_from_normal(normal),
+                tangent_basis=tb,
                 kind=site_kind_from_type_and_supports(site_type, support),
             )
         )

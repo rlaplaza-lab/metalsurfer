@@ -42,6 +42,10 @@ from ..config import (
     SLAB_RELAXATION_MODE,
     SLAB_RELAXATION_OPTIMIZER,
     AdsorptionConfig,
+    _check_in_range,
+    _check_non_negative,
+    _check_positive,
+    _check_positive_int,
     _validate_relaxation_settings,
     validate_site_generator_for_material,
 )
@@ -943,15 +947,34 @@ def _resolve_slab_relaxation_settings(
     return mode, opt, float(fmax), int(steps)
 
 
-def _has_valid_cached_energy(atoms: Atoms) -> bool:
-    """Return True when *atoms* already carries a valid cached calculator energy."""
+def _has_valid_cached_energy(
+    atoms: Atoms, *, allow_slab_pbc_flip: bool = False
+) -> bool:
+    """Return True when *atoms* already carries a valid finite cached calculator energy."""
     calc = atoms.calc
-    return (
-        calc is not None
-        and "energy" in getattr(calc, "results", {})
-        and callable(getattr(calc, "check_state", None))
-        and not calc.check_state(atoms)
-    )
+    if calc is None or not callable(getattr(calc, "check_state", None)):
+        return False
+    results = getattr(calc, "results", {})
+    if "energy" not in results:
+        return False
+    try:
+        energy = float(results["energy"])
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(energy):
+        return False
+    changes = calc.check_state(atoms)
+    if not changes:
+        return True
+    if allow_slab_pbc_flip and list(changes) == ["pbc"]:
+        calc_atoms = getattr(calc, "atoms", None)
+        if calc_atoms is not None:
+            pair = {
+                tuple(bool(x) for x in atoms.get_pbc()),
+                tuple(bool(x) for x in calc_atoms.get_pbc()),
+            }
+            return pair == {(True, True, True), (True, True, False)}
+    return False
 
 
 def _can_relax_with_torchsim(
@@ -1113,10 +1136,19 @@ def _relax_slab_structure(
     context: str = "slab",
 ) -> Atoms:
     """Relax a slab using the selected mode and optimizer preset."""
-    _validate_relaxation_settings(mode=mode)
+    _validate_relaxation_settings(mode=mode, require_mode_opt_steps=False)
+    if mode is None:
+        raise ValueError("mode must be a valid relaxation mode, got None")
     if mode == "none":
         return atoms
-    _validate_relaxation_settings(optimizer=optimizer_name, fmax=fmax, steps=steps)
+    _validate_relaxation_settings(
+        mode=mode,
+        optimizer=optimizer_name,
+        fmax=fmax,
+        steps=steps,
+        require_mode_opt_steps=True,
+        require_fmax=True,
+    )
     if calculator is None:
         raise ValueError(
             f"{context} relaxation mode={mode!r} requires a calculator, got None"
@@ -1199,6 +1231,17 @@ def _relax_slab_structure(
         raise OptimizationError(
             f"{context} relaxation produced non-finite positions or cell in mode={mode!r}"
         )
+    cached_results = getattr(calculator, "results", None)
+    if isinstance(cached_results, dict) and "energy" in cached_results:
+        try:
+            cached_e = float(cached_results["energy"])
+        except (TypeError, ValueError):
+            cached_e = float("nan")
+        if not math.isfinite(cached_e):
+            raise OptimizationError(
+                f"{context} relaxation produced non-finite energy {cached_results['energy']!r} "
+                f"in mode={mode!r}"
+            )
 
     return relaxed
 
@@ -1244,6 +1287,8 @@ def _rank_alloy_variants(
         for variant in variants:
             assert variant.calc is not None
             energy = float(variant.calc.results["energy"])
+            if not math.isfinite(energy):
+                continue
             if energy < best_energy:
                 best_energy = energy
                 best_atoms = variant.copy()
@@ -1264,7 +1309,7 @@ def _rank_alloy_variants(
                 require_energy=False,
                 require_finite_energy=False,
             )
-        except (RuntimeError, MemoryError, OSError) as exc:
+        except (RuntimeError, OSError) as exc:
             logger.warning("Batched %s scoring failed: %s", context.lower(), exc)
             ranking_failure = exc
         else:
@@ -1366,12 +1411,8 @@ def substitute_alloy(
     """
     slab = coerce_substrate(slab, material_type=material_type)
 
-    if isinstance(n_variants, bool) or n_variants < 1:
-        raise ValueError(f"n_variants must be >= 1, got {n_variants!r}")
-    if not 0.0 <= guest_fraction <= 1.0:
-        raise ValueError(
-            f"guest_fraction must be between 0 and 1, got {guest_fraction}"
-        )
+    _check_positive_int("n_variants", n_variants)
+    _check_in_range("guest_fraction", guest_fraction, 0.0, 1.0)
 
     if seed is None:
         seed = config.seed
@@ -1408,11 +1449,7 @@ def substitute_alloy(
             if top_layer_tolerance is not None
             else config.top_layer_tolerance
         )
-        if tol <= 0:
-            raise ValueError(
-                "top_layer_tolerance must be positive when enforcing top-layer "
-                f"composition, got {tol}"
-            )
+        _check_positive("top_layer_tolerance", tol)
 
         top_set = set(
             identify_relaxable_surface_indices(
@@ -1501,8 +1538,9 @@ def substitute_alloy(
                 config=config,
                 context="substitute_alloy",
             )
-            if _has_valid_cached_energy(best_atoms):
-                post_energy = float(best_atoms.get_potential_energy())
+            if _has_valid_cached_energy(best_atoms, allow_slab_pbc_flip=True):
+                assert best_atoms.calc is not None
+                post_energy = float(best_atoms.calc.results["energy"])
             else:
                 work_post = prepare_atoms_for_calculator(
                     best_atoms,
@@ -1604,12 +1642,13 @@ def deposit_adatoms(
 
     slab = coerce_substrate(slab, material_type=material_type)
 
-    if isinstance(n_variants, bool) or n_variants < 1:
-        raise ValueError(f"n_variants must be >= 1, got {n_variants!r}")
-    if not 0.0 <= coverage_fraction <= 1.0:
-        raise ValueError(
-            f"coverage_fraction must be between 0 and 1, got {coverage_fraction}"
-        )
+    _check_positive_int("n_variants", n_variants)
+    _check_in_range("coverage_fraction", coverage_fraction, 0.0, 1.0)
+    _check_non_negative("adsorption_height", adsorption_height)
+    if min_adatom_separation is not None:
+        _check_positive("min_adatom_separation", min_adatom_separation)
+    if top_layer_tolerance is not None:
+        _check_positive("top_layer_tolerance", top_layer_tolerance)
 
     if coverage_fraction == 0.0:
         logger.info(
@@ -1876,7 +1915,11 @@ def _molecule_diameter(conformers: list[Atoms]) -> float:
     """Maximum pairwise interatomic distance across all conformer geometries."""
     max_dist = 0.0
     for conf in conformers:
-        pos = conf.get_positions()
+        pos = np.asarray(conf.get_positions(), dtype=float)
+        if not np.all(np.isfinite(pos)):
+            raise GeometryValidationError(
+                "Conformer contains non-finite atomic positions"
+            )
         if len(pos) < 2:
             continue
         max_dist = max(max_dist, float(np.max(pdist(pos))))
@@ -1896,14 +1939,14 @@ def _perpendicular_heights_2d(cell: np.ndarray) -> tuple[float, float]:
     When the cell is repeated ``(nx, ny, 1)``, the new heights are
     ``ny * h_a`` and ``nx * h_b``.
     """
-    a = np.asarray(cell[0], dtype=float)
-    b = np.asarray(cell[1], dtype=float)
-    len_a = float(np.linalg.norm(a))
-    len_b = float(np.linalg.norm(b))
-    if len_a <= SURFACE_CELL_GEOM_DET_EPS or len_b <= SURFACE_CELL_GEOM_DET_EPS:
+    basis = np.asarray(cell[:2], dtype=float)
+    if (
+        float(np.linalg.norm(basis[0])) <= SURFACE_CELL_GEOM_DET_EPS
+        or float(np.linalg.norm(basis[1])) <= SURFACE_CELL_GEOM_DET_EPS
+    ):
         raise GeometryValidationError("2D cell vectors are degenerate or zero-length")
-    area = float(np.linalg.norm(np.cross(a, b)))
-    return area / len_a, area / len_b
+    spacings = reciprocal_plane_spacings(basis)
+    return float(spacings[1]), float(spacings[0])
 
 
 def _compute_minimum_supercell_3d(

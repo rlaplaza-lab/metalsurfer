@@ -5,12 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-from kaggle_log_common import dump_log_files, redact_text
+from kaggle_log_common import clear_stale_logs, dump_log_files, redact_text, run_cmd
 
 # A newly pushed GPU kernel moves through queued/running before COMPLETE.
 # Status that is already COMPLETE on the first polls is the previous run
@@ -18,26 +18,6 @@ from kaggle_log_common import dump_log_files, redact_text
 _ACTIVE_STATUS_MARKERS = ("queued", "running", "pending")
 _STALE_COMPLETE_SECONDS = 300
 _MAX_CONSECUTIVE_POLL_FAILURES = 10
-
-
-def run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    completed = subprocess.run(cmd, check=False, capture_output=True, text=True)
-    if completed.stdout:
-        print(
-            redact_text(completed.stdout),
-            end="" if completed.stdout.endswith("\n") else "\n",
-        )
-    if completed.stderr:
-        print(
-            redact_text(completed.stderr),
-            end="" if completed.stderr.endswith("\n") else "\n",
-            file=sys.stderr,
-        )
-    if check and completed.returncode != 0:
-        raise subprocess.CalledProcessError(
-            completed.returncode, cmd, output=completed.stdout, stderr=completed.stderr
-        )
-    return completed
 
 
 def write_kernel_metadata(
@@ -54,7 +34,7 @@ def write_kernel_metadata(
     metadata_path = staging_dir / "kernel-metadata.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     owner = str(metadata.get("id", slug)).split("/")[0]
-    metadata["id"] = f"{owner}/{slug}"
+    metadata["id"] = slug if "/" in slug else f"{owner}/{slug}"
     metadata["title"] = title
     metadata["code_file"] = str(code_file.resolve())
     metadata["language"] = "python"
@@ -115,6 +95,7 @@ def advance_kernel_wait(
 
 def download_and_dump_kernel_logs(slug: str, output_dir: Path) -> list[Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
+    clear_stale_logs(output_dir)
     run_cmd(["kaggle", "kernels", "output", slug, "-p", str(output_dir)], check=False)
     return dump_log_files(output_dir)
 
@@ -194,20 +175,20 @@ def main() -> int:
     if not code_file.is_file():
         raise SystemExit(f"Kernel code file not found: {code_file}")
 
-    staging = Path("/tmp/kaggle-kernel-push")
-    staging.mkdir(parents=True, exist_ok=True)
-    staged_code = staging / code_file.name
-    staged_code.write_text(code_file.read_text(encoding="utf-8"), encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="kaggle-kernel-push-") as staging_tmp:
+        staging = Path(staging_tmp)
+        staged_code = staging / code_file.name
+        staged_code.write_text(code_file.read_text(encoding="utf-8"), encoding="utf-8")
 
-    push_output = write_kernel_metadata(
-        staging_dir=staging,
-        slug=slug,
-        title=title,
-        code_file=staged_code,
-        dataset_sources=args.dataset or ["rlaplaza/metalsurfercisrc"],
-        timeout_seconds=args.timeout_seconds,
-        machine_shape=args.machine_shape,
-    )
+        push_output = write_kernel_metadata(
+            staging_dir=staging,
+            slug=slug,
+            title=title,
+            code_file=staged_code,
+            dataset_sources=args.dataset or ["rlaplaza/metalsurfercisrc"],
+            timeout_seconds=args.timeout_seconds,
+            machine_shape=args.machine_shape,
+        )
     if push_was_rejected(push_output):
         print(
             "Kaggle kernel push was rejected; "

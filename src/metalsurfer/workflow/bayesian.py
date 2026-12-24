@@ -23,14 +23,12 @@ from ..config import (
     resolved_bo_eval_budget,
 )
 from ..filters import (
-    _fingerprint_from_mol,
     _min_covalent_ratio_from_arrays,
-    _mol_from_smiles,
     _pbc_for_cell,
     _ReferenceFingerprint,
     check_decomposition,
+    compile_reference_fingerprint,
     occupancy_sigma_scale,
-    require_rdkit_chem,
 )
 from ..ml.bayesian import (
     build_cumulative_refit_surrogate,
@@ -948,9 +946,7 @@ def process_molecule_bayesian(
 
         ref_fp: _ReferenceFingerprint | None = None
         if not config.skip_topology_check and reference_smiles is not None:
-            require_rdkit_chem("check_decomposition")
-            ref_mol = _mol_from_smiles(reference_smiles)
-            ref_fp = _fingerprint_from_mol(ref_mol) if ref_mol is not None else None
+            ref_fp = compile_reference_fingerprint(reference_smiles)
 
         def _check_batch_topology(result: ScreeningResult) -> str | None:
             if config.skip_topology_check:

@@ -404,7 +404,7 @@ class TestEvaluateCompositeBatch:
         assert batch.failures
         assert batch.failures[0].startswith("energy_cap")
 
-    def test_empty_groups_short_circuits(self, monkeypatch):
+    def test_empty_groups_short_circuits(self):
         batch = evaluate_composite_batch(
             [],
             slab_atoms=make_slab(),

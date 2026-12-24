@@ -677,20 +677,12 @@ def test_decomposition_extra_atom():
 
 
 def test_decomposition_bond_mismatch_wrong_molecule():
-    """Bond-count check catches wrong molecule (CC vs CCO)."""
+    """Bond-count check catches constitutional isomers (COC dimethyl ether vs CCO ethanol)."""
+    from ase.build import molecule
+
     slab = _slab()
-    slab_z = max(slab.get_positions()[:, 2])
-    r_CC = covalent_radii[atomic_numbers["C"]] + covalent_radii[atomic_numbers["C"]]
-    mol = Atoms(
-        "CC",
-        positions=[
-            [5.0, 5.0, slab_z + 3.0],
-            [5.0 + r_CC * 0.9, 5.0, slab_z + 3.0],
-        ],
-    )
-    combined = slab + mol
-    combined.set_cell(slab.get_cell())
-    combined.set_pbc(slab.get_pbc())
+    dme = molecule("CH3OCH3")  # C2H6O: 2 C-O, 6 C-H, 0 C-C, 0 O-H (same formula as CCO)
+    combined = place_molecule_on_slab(slab, dme, z_offset=3.0)
     ok, reason = check_decomposition(
         combined,
         reference_smiles="CCO",
@@ -699,8 +691,30 @@ def test_decomposition_bond_mismatch_wrong_molecule():
         material_type="slab",
     )
     assert not ok
-    # formula check will fire first since CC vs CCO differs in atom count
-    assert "formula mismatch" in reason or "bond pattern mismatch" in reason
+    assert "bond pattern mismatch" in reason
+
+    # Single-atom adsorbate with non-finite coordinates must be rejected.
+    bad_atom = slab + Atoms("H", positions=[[float("nan"), 0.0, 5.0]])
+    bad_atom.set_cell(slab.get_cell())
+    bad_atom.set_pbc(slab.get_pbc())
+    ok_nan, reason_nan = check_decomposition(
+        bad_atom,
+        reference_smiles="[H]",
+        surface_symbols=None,
+        connectivity_multiplier=1.3,
+        adsorbate_prefix_atoms=len(slab),
+        material_type="slab",
+    )
+    assert not ok_nan
+    assert "non-finite" in reason_nan
+
+    # occupancy_sigma_scale maps only +inf to 1.0, -inf to peak shell, and rejects NaN.
+    from metalsurfer.filters import occupancy_sigma_scale
+
+    assert occupancy_sigma_scale(float("inf"), 1.3) == 1.0
+    assert occupancy_sigma_scale(float("-inf"), 1.3) > 1.0
+    with pytest.raises(ValueError, match="NaN"):
+        occupancy_sigma_scale(float("nan"), 1.3)
 
 
 def test_decomposition_oh_bond_break():

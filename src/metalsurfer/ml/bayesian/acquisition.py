@@ -41,20 +41,12 @@ _PENALTY_POSITIVE_FALLBACK_FRACTION: float = 0.5
 logger = logging.getLogger(__name__)
 
 
-def _as_feature_matrix(features: pd.DataFrame | np.ndarray) -> np.ndarray:
-    """Coerce a feature table or array to a 2-D float matrix."""
-    if isinstance(features, pd.DataFrame):
-        return features.to_numpy(dtype=float)
-    return np.asarray(features, dtype=float)
-
-
-def _as_scaled_matrix(
+def _resolve_scaled_features(
     features: pd.DataFrame | np.ndarray,
     scaled_features: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(raw_matrix, scaled_matrix)``, fitting ``_PoseMetricScaler`` when needed."""
-    matrix = _as_feature_matrix(features)
-    n_pool = matrix.shape[0]
+) -> np.ndarray:
+    """Validate precomputed *scaled_features* or fit ``_PoseMetricScaler``."""
+    n_pool = len(features)
     if scaled_features is not None:
         scaled = np.asarray(scaled_features, dtype=float)
         if (
@@ -65,10 +57,15 @@ def _as_scaled_matrix(
             raise ValueError(
                 f"scaled_features shape {scaled.shape} incompatible with pool size {n_pool}"
             )
-        return matrix, scaled
+        return scaled
     if n_pool == 0:
-        return matrix, np.empty((0, matrix.shape[1]), dtype=float)
-    return matrix, _PoseMetricScaler().fit_transform(features)
+        n_cols = (
+            features.shape[1]
+            if isinstance(features, pd.DataFrame)
+            else np.asarray(features, dtype=float).shape[1]
+        )
+        return np.empty((0, n_cols), dtype=float)
+    return _PoseMetricScaler().fit_transform(features)
 
 
 def _finite_sigma_z(
@@ -370,8 +367,8 @@ def _farthest_point_indices(
     scaled_features: np.ndarray | None = None,
 ) -> list[int]:
     """Greedy farthest-point sampling in pose-metric feature space."""
-    matrix, scaled = _as_scaled_matrix(features, scaled_features)
-    n_pool = matrix.shape[0]
+    scaled = _resolve_scaled_features(features, scaled_features)
+    n_pool = len(features)
     if n_pick >= n_pool:
         return list(range(n_pool))
     return _greedy_farthest_fill(scaled, [], n_pick, rng)
@@ -407,7 +404,7 @@ def _stratified_conformer_indices(
         chosen.append(int(pick))
 
     if len(chosen) < n_pick and len(chosen) < len(features):
-        _, scaled = _as_scaled_matrix(features, scaled_features)
+        scaled = _resolve_scaled_features(features, scaled_features)
         return _greedy_farthest_fill(scaled, chosen, n_pick, rng)
     return chosen
 
@@ -604,7 +601,7 @@ def select_candidates_batch_diverse(
     if not available or batch_size <= 0:
         return []
     if scaled_features is not None:
-        _, scaled = _as_scaled_matrix(features, scaled_features)
+        scaled = _resolve_scaled_features(features, scaled_features)
     else:
         scaled = None
     if batch_size == 1 or len(available) == 1:
@@ -616,8 +613,9 @@ def select_candidates_batch_diverse(
         )
 
     if scaled is None:
-        _, scaled = _as_scaled_matrix(features, None)
-    lengthscale = _median_nn_lengthscale(scaled[available])
+        scaled = _resolve_scaled_features(features, None)
+    scaled_avail = scaled if not blocked else scaled[available]
+    lengthscale = _median_nn_lengthscale(scaled_avail)
     s_avail = s[available]
     finite_avail = s_avail[np.isfinite(s_avail)]
     pos_vals = finite_avail[finite_avail > 0.0]
@@ -843,7 +841,7 @@ def score_and_select(
 
     scaled_arr: np.ndarray | None = None
     if scaled_features is not None:
-        _, scaled_arr = _as_scaled_matrix(candidate_features, scaled_features)
+        scaled_arr = _resolve_scaled_features(candidate_features, scaled_features)
 
     evaluated = set(evaluated_indices or ())
     unevaluated = [i for i in range(n_pool) if i not in evaluated]

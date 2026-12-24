@@ -83,7 +83,6 @@ def _pairwise_contact_com_height(
     pbc,
     config,
     clearance=None,
-    apply_anchor_floor=True,
 ):
     """Test helper mirroring production contact height via frame + clearances."""
     frame = _contact_frame(
@@ -97,9 +96,7 @@ def _pairwise_contact_com_height(
     if frame.empty:
         return frame.base_h
     allowed = _allowed_clearances(symbols, slab_symbols, config, clearance)
-    bounds = _wall_cleared_bounds_from_frame(
-        frame, allowed, apply_anchor_floor=apply_anchor_floor
-    )
+    bounds = _wall_cleared_bounds_from_frame(frame, allowed)
     assert bounds is not None
     return bounds[0]
 
@@ -1582,7 +1579,19 @@ def test_height_interval_cache_bypassed_with_ligand_suffix():
         slab_for_sites=slab,
     )
     assert fail is None and ctx is not None
-    assert float(ctx.pose.z_abs) != pytest.approx(stale.com_nominal, abs=1.0)
+    assert float(ctx.pose.z_abs) > float(np.max(slab.get_positions()[:, 2]))
+    uncached, u_fail = _pose_from_spec(
+        water,
+        spec,
+        grown,
+        config,
+        "O",
+        site_context=ctx_sites,
+        material_type="slab",
+        slab_for_sites=slab,
+    )
+    assert u_fail is None and uncached is not None
+    assert float(ctx.pose.z_abs) == pytest.approx(float(uncached.pose.z_abs), abs=1e-9)
 
 
 def test_degenerate_site_normal_uses_slab_outward_for_orientation():
@@ -1955,12 +1964,29 @@ def test_valid_wall_includes_floor_d_above_protruding_support():
     bounds = _wall_cleared_bounds_from_frame(
         frame,
         np.full((2, 1), 1.0, dtype=float),
-        apply_anchor_floor=True,
         support_plane_h=2.0,
     )
     assert bounds is not None
     # Lowest atom (contact_h - 0.6) must clear the protruding support plane.
     assert bounds[0] - 0.6 > 2.0
+
+    # Plugin-lifted site.xyz (z=2.0) above support_plane_h (z=0.0) descends to
+    # the support plane contact instead of clamping at site.xyz.
+    lifted_frame = _contact_frame(
+        np.zeros((1, 3), dtype=float),
+        site_xyz=np.array([0.0, 0.0, 2.0]),
+        place_normal=np.array([0.0, 0.0, 1.0]),
+        slab_positions=np.array([[0.0, 0.0, 0.0]], dtype=float),
+        cell=np.eye(3),
+        pbc=[False, False, False],
+    )
+    lifted_bounds = _wall_cleared_bounds_from_frame(
+        lifted_frame,
+        np.full((1, 1), 1.2, dtype=float),
+        support_plane_h=0.0,
+    )
+    assert lifted_bounds is not None
+    assert lifted_bounds[0] == pytest.approx(1.2, abs=1e-4)
 
 
 def test_3d_pbc_anisotropic_channel_large_upright_adsorbate():

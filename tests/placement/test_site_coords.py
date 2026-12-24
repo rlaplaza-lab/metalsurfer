@@ -269,3 +269,26 @@ def test_periodic_dedup_wraps_multi_cell_unwrapped_duplicates():
         )
         == 1
     )
+
+
+def test_mic_nn_1atom_skewed_cell_and_median_nn_zero_guard():
+    """Skewed 1-atom periodic cells find exact shortest lattice vector; 0/NaN ignored."""
+    from metalsurfer.placement.site_coords import (
+        median_nn_or_fallback,
+        mic_nn_distances,
+    )
+
+    skewed_cell = np.array(
+        [[10.0, 0.0, 0.0], [100.0, 1.0, 0.0], [0.0, 0.0, 10.0]], dtype=float
+    )
+    nn = mic_nn_distances(
+        np.array([[0.0, 0.0, 0.0]], dtype=float),
+        skewed_cell,
+        np.array([True, True, True], dtype=bool),
+    )
+    assert nn.shape == (1,) and float(nn[0]) == pytest.approx(1.0, abs=1e-12)
+
+    assert median_nn_or_fallback(
+        np.array([0.0, float("nan"), 2.5], dtype=float)
+    ) == pytest.approx(2.5)
+    assert median_nn_or_fallback(np.array([0.0, 0.0], dtype=float)) > 0.0

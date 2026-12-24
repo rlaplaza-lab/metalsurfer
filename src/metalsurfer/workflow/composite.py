@@ -378,6 +378,7 @@ def _append_to_packed_tuplet(
     n_substrate: int | None = None,
     site_context: SiteContext | None = None,
     frag_cache: _FragCache | None = None,
+    group_cleared: bool = False,
 ) -> ScreeningResult | None:
     """Validate (and optionally clash-rescue) *winner* against already-packed units."""
     substrate_n = len(slab_atoms) if n_substrate is None else int(n_substrate)
@@ -399,15 +400,20 @@ def _append_to_packed_tuplet(
         [*fragments, pre_ads_frag] if pre_ads_frag is not None else fragments
     )
 
-    def _is_clear(frag: Atoms) -> bool:
+    def _is_clear(frag: Atoms, *, targets: Sequence[Atoms] = clearance_frags) -> bool:
         return all(
             adsorbates_mutually_disconnected(
                 frag, other, adsorbate_scale, material_type=material_type, cell=cell
             )
-            for other in clearance_frags
+            for other in targets
         )
 
-    if _is_clear(cand_frag):
+    initial_targets = (
+        ([pre_ads_frag] if pre_ads_frag is not None else ())
+        if group_cleared
+        else clearance_frags
+    )
+    if _is_clear(cand_frag, targets=initial_targets):
         return winner
     if not config.placement_clash_descent:
         return None
@@ -549,6 +555,7 @@ def _accept_packed_pose(
     n_substrate: int | None,
     site_context: SiteContext | None = None,
     frag_cache: _FragCache | None = None,
+    group_cleared: bool = False,
 ) -> tuple[list[ScreeningResult], int] | None:
     """Materialize *index* and keep it when the exact pack is clash-free."""
     site = site_at(index)
@@ -567,6 +574,7 @@ def _accept_packed_pose(
             n_substrate=n_substrate,
             site_context=site_context,
             frag_cache=frag_cache,
+            group_cleared=group_cleared,
         )
         return ([*group, accepted], index) if accepted is not None else None
     packed = pack_exact_tuplet(
@@ -837,6 +845,11 @@ def _select_packing_partner(
 
     bins: dict[int, list[tuple[tuple[float, ...], int]]] = defaultdict(list)
     motifs_by_idx: dict[int, list[tuple[_SpeciesPairKey, _ContactMotif]]] = {}
+    cleared_indices: set[int] = set()
+    skip_clashing = (
+        not config.placement_clash_descent
+        and pack_exact_tuplet is _DEFAULT_PACK_EXACT_TUPLET
+    )
     for pos_i, index in enumerate(candidates):
         site = site_at(index)
         if site is None or int(site) in packed_sites:
@@ -859,6 +872,10 @@ def _select_packing_partner(
                 outer=outer,
                 seen_motifs=motifs_history,
             )
+            if n_lat < 0 and skip_clashing:
+                continue
+            if n_lat >= 0:
+                cleared_indices.add(index)
             motifs_by_idx[index] = cand_motifs
             if n_lat > 0:
                 shell_fit = max(0.0, 1.0 - abs(best_r - shell_mid) / shell_half)
@@ -913,6 +930,7 @@ def _select_packing_partner(
                 n_substrate=n_substrate,
                 site_context=site_context,
                 frag_cache=frag_cache,
+                group_cleared=(index in cleared_indices),
             )
             if picked is None:
                 continue
@@ -960,19 +978,9 @@ def _grow_packed_group(
     cache = frag_cache if frag_cache is not None else {}
     f_cache: _FrameCache = frame_cache if frame_cache is not None else {}
     group_motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] = []
+    _ = positions, site_types
     while len(packed) < n_target:
         live = [index for index in candidates if index not in blocked]
-        if table is None and packed:
-            pos_map = positions if positions is not None else {}
-            typed = _typed_catalog(
-                pos_map, site_types, packed, live, pose_at=pose_at, site_at=site_at
-            )
-            table = build_site_neighbor_table(
-                pos_map,
-                np.asarray(slab_atoms.get_cell(), dtype=float),
-                material_aware_pbc(material_type),
-                typed,
-            )
         picked = _select_packing_partner(
             packed,
             live,

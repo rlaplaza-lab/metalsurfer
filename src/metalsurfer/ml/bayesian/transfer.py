@@ -28,6 +28,8 @@ from ..._numeric_defaults import (
 )
 from ..._utils import is_finite_number
 from ...config import require_transfer_capable_surrogate
+from ...placement._constants import _QUATERNION_NORM_EPS
+from ..features import _QUAT_FEATURE_NAMES
 from ..regression import _PoseMetricScaler
 from .surrogate import (
     _residual_oof_kfold,
@@ -103,6 +105,15 @@ class TransferSurrogateResult:
     transfer_disabled_reason: str | None = None
 
 
+def _valid_pose_rows_mask(df: pd.DataFrame) -> np.ndarray:
+    """Return mask of rows with finite features and non-zero quaternion norm."""
+    mask = np.all(np.isfinite(df.to_numpy(dtype=float)), axis=1)
+    if all(col in df.columns for col in _QUAT_FEATURE_NAMES):
+        q = df[list(_QUAT_FEATURE_NAMES)].to_numpy(dtype=float)
+        mask &= np.linalg.norm(q, axis=1) >= _QUATERNION_NORM_EPS
+    return mask
+
+
 def _min_feature_distances(
     X_prior: pd.DataFrame,
     X_ref: pd.DataFrame,
@@ -125,26 +136,27 @@ def _min_feature_distances(
     p_df = X_prior.reindex(columns=cols, fill_value=0.0)
     r_df = X_ref.reindex(columns=cols, fill_value=0.0)
     combined = pd.concat([p_df, r_df], ignore_index=True)
-    finite_mask = np.all(np.isfinite(combined.to_numpy(dtype=float)), axis=1)
-    if not np.any(finite_mask):
+    valid_mask = _valid_pose_rows_mask(combined)
+    valid_r = valid_mask[n_prior:]
+    if not np.any(valid_r):
         return np.full(n_prior, np.nan, dtype=float)
-    scaler = _PoseMetricScaler(scale_floor=POSE_SCALER_STD_FLOOR).fit(
-        combined.iloc[np.flatnonzero(finite_mask)]
+    valid_idx = np.flatnonzero(valid_mask)
+    scaled_valid = _PoseMetricScaler(scale_floor=POSE_SCALER_STD_FLOOR).fit_transform(
+        combined.iloc[valid_idx]
     )
-    scaled_all = scaler.transform(combined)
-    p_arr = scaled_all[:n_prior]
-    r_arr = scaled_all[n_prior:]
-    finite_r = r_arr[np.all(np.isfinite(r_arr), axis=1)]
-    if len(finite_r) == 0:
-        return np.full(n_prior, np.nan, dtype=float)
-    tree = KDTree(finite_r)
-    finite_p = np.all(np.isfinite(p_arr), axis=1)
-    if bool(np.all(finite_p)):
-        return np.asarray(cast(Any, tree).query(p_arr, k=1)[0], dtype=float).ravel()
+    valid_p = valid_mask[:n_prior]
+    n_valid_p = int(np.sum(valid_p))
+    p_valid_arr = scaled_valid[:n_valid_p]
+    r_valid_arr = scaled_valid[n_valid_p:]
+    tree = KDTree(r_valid_arr)
+    if n_valid_p == n_prior:
+        return np.asarray(
+            cast(Any, tree).query(p_valid_arr, k=1)[0], dtype=float
+        ).ravel()
     out = np.full(n_prior, np.nan, dtype=float)
-    if bool(np.any(finite_p)):
-        out[finite_p] = np.asarray(
-            cast(Any, tree).query(p_arr[finite_p], k=1)[0], dtype=float
+    if n_valid_p > 0:
+        out[valid_p] = np.asarray(
+            cast(Any, tree).query(p_valid_arr, k=1)[0], dtype=float
         ).ravel()
     return out
 
@@ -421,6 +433,11 @@ def _transfer_trust_gate(
                 sample_weight=None,
                 attach_uncertainty=False,
                 n_jobs=n_jobs,
+                is_penalty=(
+                    None
+                    if current_is_penalty is None
+                    else current_is_penalty[train_idx]
+                ),
             )
             base_pred[test_idx] = np.asarray(base_fold.predict(X_te)).ravel()
 
@@ -472,8 +489,8 @@ def _transfer_trust_gate(
         return base_mae, base_mae, None, safe_base_oof, False
 
     base_mae = float(np.mean(np.abs((y_current - base_pred)[active_eval])))
-    transfer_oof_resid = (y_current - transfer_pred)[eval_mask]
-    transfer_mae = float(np.mean(np.abs((y_current - transfer_pred)[active_eval])))
+    transfer_oof_resid = (y_current - transfer_pred)[active_eval]
+    transfer_mae = float(np.mean(np.abs(transfer_oof_resid)))
     if (
         not (math.isfinite(base_mae) and math.isfinite(transfer_mae))
         or transfer_mae > base_mae + mae_tolerance
@@ -722,11 +739,9 @@ def _run_transfer_round(
             ", ".join(sorted(current_columns - raw_columns)),
         )
 
-    # Drop any non-finite prior rows before weighting/scaling so 0*NaN cannot
-    # corrupt _PoseMetricScaler or downstream tree/ridge fits.
-    finite_prior = np.isfinite(y_prev) & np.all(
-        np.isfinite(X_prev.to_numpy(dtype=float)), axis=1
-    )
+    # Drop any non-finite or zero-quaternion prior rows before weighting/scaling
+    # so 0*NaN or zero-padded missing quaternion columns cannot crash _PoseMetricScaler.
+    finite_prior = np.isfinite(y_prev) & _valid_pose_rows_mask(X_prev)
     recency_arr = prior_recency
     if not bool(np.all(finite_prior)):
         keep_finite = np.flatnonzero(finite_prior)

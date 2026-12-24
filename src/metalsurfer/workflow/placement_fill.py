@@ -246,6 +246,7 @@ class MaterializeFillResult:
     failures: list[PlacementFailureEvent]
     n_attempts: int = 0
     n_specs_attempted: int = 0
+    site_context: SiteContext | None = None
 
 
 def materialize_specs(
@@ -434,7 +435,9 @@ def fill_materialized_placements(
         material_type=material_type,
     )
     if grid_info is None:
-        return MaterializeFillResult([], [], [], [], n_attempts=0)
+        return MaterializeFillResult(
+            [], [], [], [], n_attempts=0, site_context=resolved_site_context
+        )
     effective_target = _clamp_target_to_capacity(
         n_target=n_target,
         conformers=conformers,
@@ -447,7 +450,9 @@ def fill_materialized_placements(
         capacity=capacity_int,
     )
     if effective_target <= 0:
-        return MaterializeFillResult([], [], [], [], n_attempts=0)
+        return MaterializeFillResult(
+            [], [], [], [], n_attempts=0, site_context=resolved_site_context
+        )
 
     pose_cache = build_pose_batch_cache(
         slab_for_sites,
@@ -569,4 +574,5 @@ def fill_materialized_placements(
         failures=failures,
         n_attempts=attempts_used,
         n_specs_attempted=specs_attempted,
+        site_context=resolved_site_context,
     )

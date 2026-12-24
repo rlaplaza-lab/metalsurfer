@@ -36,27 +36,10 @@ _RECOVERY_NORMAL_PENETRATION_WINDOW_FACTOR: float = 2.0
 _RECOVERY_INPLANE_PENETRATION_DOT: float = 0.5
 
 
-# Mean covalent radius of common framework (metal) elements from ASE data
-# (surface-radius fallback when a slab/framework exposes no recognised radii).
-_FRAMEWORK_FALLBACK_ELEMENTS: tuple[str, ...] = (
-    "Cu",
-    "Pt",
-    "Pd",
-    "Ag",
-    "Au",
-    "Ni",
-    "Fe",
-    "Al",
-    "Co",
-)
-
-
 def _compute_mean_framework_covalent_radius() -> float:
     """Mean covalent radius of common framework (metal) elements."""
-    radii = [
-        float(ase_covalent_radii[atomic_numbers[el]])
-        for el in _FRAMEWORK_FALLBACK_ELEMENTS
-    ]
+    elements = ("Cu", "Pt", "Pd", "Ag", "Au", "Ni", "Fe", "Al", "Co")
+    radii = [float(ase_covalent_radii[atomic_numbers[el]]) for el in elements]
     return float(sum(radii) / len(radii))
 
 

@@ -156,7 +156,7 @@ class _ModifierTestBase:
         slab = self._make_substrate()
         with pytest.raises(
             ValueError,
-            match=f"{self._FRACTION_KWARG} must be between 0 and 1",
+            match=rf"{self._FRACTION_KWARG} must be in \[0\.0, 1\.0\]",
         ):
             self._run(slab, fraction=bad_fraction, config=AdsorptionConfig())
 
@@ -603,10 +603,13 @@ class TestSubstituteAlloy(_ModifierTestBase):
         self, monkeypatch, tmp_path
     ):
         slab = self._make_substrate()
+        calls = 0
 
         class _GoodCalc:
             def get_potential_energy(self, atoms=None, force_consistent=False):
+                nonlocal calls
                 _ = atoms, force_consistent
+                calls += 1
                 return -3.5
 
             _model = object()
@@ -630,7 +633,10 @@ class TestSubstituteAlloy(_ModifierTestBase):
                 results_dir=tmpdir,
                 config=AdsorptionConfig(),
             )
-        assert result.atoms.get_chemical_symbols().count("Cu") > 0
+        assert calls == 2
+        assert result.atoms.get_chemical_symbols().count("Cu") == round(
+            len(slab.atoms) * 0.5
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1962,3 +1968,38 @@ def test_deposit_adatoms_forwards_binding_distance_threshold_as_void_max_distanc
             results_dir=str(tmp_path),
         )
     assert seen["void_max_distance"] == pytest.approx(6.25)
+
+    # Non-finite cached energies must not win ranking; NaN conformers and bad params raise.
+    bad_conf = Atoms("H2", positions=[[0.0, 0.0, 0.0], [float("nan"), 0.0, 1.0]])
+    with pytest.raises(GeometryValidationError, match="non-finite"):
+        surf_mod._molecule_diameter([bad_conf])
+    with pytest.raises(ValueError, match="min_adatom_separation"):
+        deposit_adatoms(
+            Substrate(make_slab(), material_type="slab"),
+            adatom_symbol="Sn",
+            coverage_fraction=0.1,
+            min_adatom_separation=-1.0,
+            config=cfg,
+            relaxation_mode="none",
+            results_dir=str(tmp_path),
+        )
+    v_inf = make_slab()
+    v_ok = make_slab()
+
+    class _CachedCalc:
+        def __init__(self, energy: float):
+            self.results = {"energy": energy}
+
+        def check_state(self, _atoms):
+            return []
+
+        def get_potential_energy(self, atoms=None, force_consistent=False):
+            _ = atoms, force_consistent
+            return self.results["energy"]
+
+    v_inf.calc = _CachedCalc(float("-inf"))
+    v_ok.calc = _CachedCalc(-2.0)
+    best_e, best_at, _err = surf_mod._rank_alloy_variants(
+        [v_inf, v_ok], calculator=_CachedCalc(-2.0)
+    )
+    assert best_at is not None and best_e == pytest.approx(-2.0)

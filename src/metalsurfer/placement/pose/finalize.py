@@ -232,8 +232,8 @@ def generate_placement_from_pose(
     if not _is_finite_number(pose.x_abs) or not _is_finite_number(pose.y_abs):
         logger.warning("Pose must provide finite x_abs and y_abs")
         return None
-    if pose.z_abs is not None and not _is_finite_number(pose.z_abs):
-        logger.warning("Pose z_abs must be finite when provided")
+    if pose.z_abs is None or not _is_finite_number(pose.z_abs):
+        logger.warning("Pose must provide a finite z_abs")
         return None
 
     adsorbate = conformers[pose.conformer_index].copy()

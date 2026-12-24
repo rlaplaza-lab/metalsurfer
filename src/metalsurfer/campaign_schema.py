@@ -168,6 +168,7 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
             raise ValueError(
                 "substrate.freeze_symbols entries must be non-empty strings"
             )
+        substrate["freeze_symbols"] = [sym.strip() for sym in fs]
     for bool_key in ("relax_top_layer", "enforce_top_layer_fraction"):
         if bool_key in substrate:
             _check_bool(f"substrate.{bool_key}", substrate[bool_key])

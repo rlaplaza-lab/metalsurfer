@@ -10,6 +10,7 @@ Modes (__GPU_MODE__):
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ DATASET_INPUT = Path("/kaggle/input") / DATASET_SLUG
 SOURCE_ARCHIVE = "metalsurfer-src.tar.gz"
 PYTORCH_CUDA_INDEX = "https://download.pytorch.org/whl/cu124"
 PYPI_INDEX = "https://pypi.org/simple"
+TORCH_PIN = "torch>=2.12.0,<2.13"
 
 
 def log(message: str) -> None:
@@ -60,10 +62,15 @@ def _conda_exe() -> str | None:
     for candidate in (
         os.environ.get("CONDA_EXE", ""),
         "/opt/conda/bin/conda",
-        shutil.which("conda") or "",
+        "conda",
     ):
-        if candidate and (candidate == "conda" or os.path.isfile(candidate)):
+        if not candidate:
+            continue
+        if os.path.isfile(candidate):
             return candidate
+        resolved = shutil.which(candidate)
+        if resolved:
+            return resolved
     return None
 
 
@@ -207,36 +214,20 @@ def _install_numpy(pip: list[str]) -> None:
 
 
 def _install_torch_stack(pip: list[str]) -> None:
-    """Install CUDA torch on Kaggle where cu124 wheels may be 2.4--2.6 only."""
-    attempts = (
+    """Install pinned CUDA torch and torchvision from the cu124 index."""
+    run(
         [
             *pip,
             "install",
             "--no-cache-dir",
-            "torch>=2.12.0,<2.13",
+            TORCH_PIN,
             "torchvision",
             "--index-url",
             PYTORCH_CUDA_INDEX,
             "--extra-index-url",
             PYPI_INDEX,
-        ],
-        [
-            *pip,
-            "install",
-            "--no-cache-dir",
-            "torch",
-            "torchvision",
-            "--index-url",
-            PYTORCH_CUDA_INDEX,
-        ],
+        ]
     )
-    for cmd in attempts:
-        log("+ " + " ".join(cmd))
-        completed = subprocess.run(cmd)
-        if completed.returncode == 0:
-            return
-        log(f"Torch install failed (exit {completed.returncode}); trying fallback")
-    raise subprocess.CalledProcessError(1, attempts[-1])
 
 
 def _install_metalsurfer_mlip(pip: list[str]) -> None:
@@ -245,8 +236,8 @@ def _install_metalsurfer_mlip(pip: list[str]) -> None:
     IMPORTANT: pip install -e .[mlip,dev] --no-deps only installs the package
     entry point; all dependencies (including torch-sim-atomistic, fairchem-core,
     e3nn, etc.) must be installed explicitly from the combined dependency list.
-    The filter must only strip bare torch (the package itself), never
-    torch-sim-atomistic or other torch-* packages.
+    The filter must only strip torch itself, never torch-sim-atomistic or other
+    torch-* packages.
     """
     data = tomllib.loads((WORKDIR / "pyproject.toml").read_text(encoding="utf-8"))
     deps = list(data["project"]["dependencies"])
@@ -257,16 +248,14 @@ def _install_metalsurfer_mlip(pip: list[str]) -> None:
         dep
         for dep in deps
         if not any(dep.startswith(prefix) for prefix in skip_prefixes)
-        # Drop bare 'torch' but keep torch-sim-atomistic, torch>=..., torch== ...
-        and dep.strip().rstrip(",;") != "torch"
+        and re.split(r"[<>=!~;\s\[]", dep.strip(), maxsplit=1)[0].lower() != "torch"
     ]
 
     run([*pip, "install", "--no-cache-dir", "-e", ".[mlip,dev]", "--no-deps"])
     run([*pip, "install", "--no-cache-dir", *install_deps])
     # FairChem >=2.26 declares torch~=2.13.0 and may upgrade torch during the
-    # dependency pass above. Pin back to >=2.12.0,<2.13 with only-if-needed so
-    # pip swaps torch (+ cuda-toolkit metadata) without re-downloading 2+ GB of
-    # already-satisfied nvidia-* wheels or force-upgrading fsspec on Kaggle.
+    # dependency pass above. Pin back with only-if-needed so pip swaps torch
+    # (+ cuda-toolkit metadata) without re-downloading already-satisfied wheels.
     run(
         [
             *pip,
@@ -274,7 +263,7 @@ def _install_metalsurfer_mlip(pip: list[str]) -> None:
             "--no-cache-dir",
             "--upgrade-strategy",
             "only-if-needed",
-            "torch>=2.12.0,<2.13",
+            TORCH_PIN,
             "--index-url",
             PYTORCH_CUDA_INDEX,
             "--extra-index-url",
@@ -290,22 +279,15 @@ def _assert_numpy_version(py: list[str]) -> None:
             *py,
             "-c",
             (
-                "import re\n"
                 "import numpy as np\n"
-                f"spec = {spec!r}\n"
-                "match = re.fullmatch(r'numpy>=(\\d+)\\.(\\d+)(?:,<(\\d+)\\.(\\d+))?', spec)\n"
-                "if match is None:\n"
-                "    raise SystemExit(f'Unsupported numpy spec: {spec!r}')\n"
-                "lo_major, lo_minor, hi_major, hi_minor = match.groups()\n"
-                "lo = (int(lo_major), int(lo_minor))\n"
-                "hi = (int(hi_major), int(hi_minor)) if hi_major else None\n"
-                "parts = [int(part) for part in np.__version__.split('.')[:2]]\n"
-                "version = (parts[0], parts[1])\n"
-                "if version < lo or (hi is not None and version >= hi):\n"
+                "from packaging.requirements import Requirement\n"
+                "from packaging.version import Version\n"
+                f"req = Requirement({spec!r})\n"
+                "if not req.specifier.contains(Version(np.__version__), prereleases=True):\n"
                 "    raise SystemExit(\n"
-                "        f'NumPy {np.__version__} does not satisfy {spec!r}'\n"
+                "        f'NumPy {np.__version__} does not satisfy {str(req)!r}'\n"
                 "    )\n"
-                "print(f'NumPy {np.__version__} satisfies {spec!r}')\n"
+                "print(f'NumPy {np.__version__} satisfies {str(req)!r}')\n"
             ),
         ]
     )

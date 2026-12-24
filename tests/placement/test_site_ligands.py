@@ -205,3 +205,24 @@ def test_ligand_local_sites_preserves_symmetric_1x1_periodic_bridges():
     assert len(bridges) == 2
     xs = sorted(round(float(b.xyz[0]), 2) for b in bridges)
     assert xs == [0.75, 2.25]
+
+    # Bare-substrate void (pore) sites must not suppress exposed ligand wall sites.
+    from metalsurfer.placement.site_types import Site
+
+    void_site = Site(
+        xyz=bridges[0].xyz.copy(),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="pore",
+        slab_indices=(),
+        material_type="porous",
+        site_source="voronoi",
+        env_fingerprint=((), (), 0),
+        kind="void",
+    )
+    kept = drop_sites_near_catalog(
+        [bridges[0]],
+        [void_site],
+        cell=cell,
+        pbc=np.array([True, True, True], dtype=bool),
+    )
+    assert len(kept) == 1

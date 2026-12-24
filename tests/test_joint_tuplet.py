@@ -1354,3 +1354,52 @@ def test_relax_groups_classifies_all_topology_failures_as_filter_failure(monkeyp
     assert isinstance(out.failure_summary, FilterFailure)
     assert out.failure_summary.n_before_filter == 2
     assert out.failure_summary.n_after_filter == 0
+
+
+def test_bo_joint_groups_tries_fallback_cands_when_non_anchor_cands_empty():
+    """Empty non_anchor_cands must continue to fallback_cands instead of breaking."""
+    from metalsurfer.workflow import joint_tuplet as jt_mod
+
+    from .conftest import make_placement_descriptor, make_placement_spec
+
+    slab = make_slab()
+    water = make_water()
+    s0 = make_placement_spec(0, site_index=0)
+    s1 = make_placement_spec(1, site_index=1)
+    a0 = water.copy()
+    a0.translate([0.0, 0.0, 8.0])
+    a1 = water.copy()
+    a1.translate([4.0, 0.0, 8.0])
+    mat_cache = {
+        0: (
+            a0,
+            make_placement_descriptor(
+                placement_index=0, site_index=0, site_type="atop"
+            ),
+        ),
+        1: (
+            a1,
+            make_placement_descriptor(
+                placement_index=1, site_index=1, site_type="atop"
+            ),
+        ),
+    }
+    groups, _committed = jt_mod._assemble_bo_joint_groups_from_specs(
+        [0, 1],
+        all_specs=[s0, s1],
+        valid_spec_indices=[0, 1],
+        materialization_cache=mat_cache,
+        conformers=[water],
+        slab=Substrate(slab, material_type="slab"),
+        calculator=None,
+        config=AdsorptionConfig(placement_clash_descent=False),
+        smiles="O",
+        molecule_name="water",
+        site_context=None,
+        slab_for_sites=slab,
+        E_slab=-10.0,
+        E_mol=-5.0,
+        n_per_config=2,
+        n_substrate=len(slab),
+    )
+    assert len(groups) == 1 and len(groups[0]) == 2

@@ -12,11 +12,10 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 
 import numpy as np
-from scipy.spatial import ConvexHull, Delaunay, KDTree
+from scipy.spatial import ConvexHull, Delaunay, KDTree, QhullError
 
 from .._geom_pbc import _cached_reduced_periodic_basis
 from .._numeric_defaults import (
-    AXIS_ALIGNMENT_SWITCH_DOT,
     CONTACT_COVALENT_SCALE_DEFAULT,
 )
 from ._constants import (
@@ -72,7 +71,7 @@ def _try_qhull[T](
         return None
     try:
         return builder(pts)
-    except (ValueError, RuntimeError) as exc:
+    except QhullError as exc:
         logger.debug("%s failed (%s)", builder.__name__, exc)
         return None
 
@@ -82,13 +81,9 @@ def _try_convex_hull(positions: np.ndarray) -> ConvexHull | None:
     return _try_qhull(positions, ConvexHull, min_points=4)
 
 
-def try_delaunay(
-    points: np.ndarray,
-    *,
-    delaunay_cls: type[Delaunay] = Delaunay,
-) -> Delaunay | None:
+def try_delaunay(points: np.ndarray) -> Delaunay | None:
     """Return a Delaunay triangulation, or ``None`` if Qhull cannot build one."""
-    return _try_qhull(points, delaunay_cls, min_points=3)
+    return _try_qhull(points, Delaunay, min_points=3)
 
 
 def _hull_signed_distances(points: np.ndarray, hull: ConvexHull) -> np.ndarray:
@@ -189,15 +184,9 @@ def _fallback_cluster_normals(positions: np.ndarray) -> np.ndarray:
     out = _normalize_rows(centered, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS)
     missing = np.linalg.norm(out, axis=1) < _SURFACE_NORMAL_FALLBACK_NORM_EPS
     if np.any(missing):
-        axis = np.asarray(eigvecs[:, 2], dtype=float)
-        ref = (
-            np.array([0.0, 0.0, 1.0], dtype=float)
-            if abs(float(axis[2])) <= AXIS_ALIGNMENT_SWITCH_DOT
-            else np.array([1.0, 0.0, 0.0], dtype=float)
-        )
-        perp = np.cross(axis, ref)
-        perp /= max(float(np.linalg.norm(perp)), _SURFACE_NORMAL_FALLBACK_NORM_EPS)
-        out[missing] = perp
+        out[missing] = tangent_basis_from_normal(
+            np.asarray(eigvecs[:, 2], dtype=float)
+        )[0]
     return out
 
 
@@ -334,24 +323,43 @@ def _chordless_planar_6rings(
         if occ_tree is not None
         else (KDTree(pts) if min_center_dist > 0.0 and len(pts) > 0 else None)
     )
-    for a in sorted(sorted_adj):
+    roots = (
+        sorted(u for u in primary_indices if u in sorted_adj)
+        if primary_indices is not None
+        else sorted(sorted_adj)
+    )
+    for a in roots:
         adj_a = adj[a]
         for b in sorted_adj[a]:
-            if b <= a:
+            if b == a or (b <= a and (primary_indices is None or b in primary_indices)):
                 continue
             adj_b = adj[b]
             for c in sorted_adj[b]:
-                if c <= a or c == b or c in adj_a:
+                if (
+                    c in (a, b)
+                    or (c <= a and (primary_indices is None or c in primary_indices))
+                    or c in adj_a
+                ):
                     continue
                 adj_c = adj[c]
                 for d in sorted_adj[c]:
-                    if d <= a or d in (b, c) or d in adj_a or d in adj_b:
+                    if (
+                        d in (a, b, c)
+                        or (
+                            d <= a and (primary_indices is None or d in primary_indices)
+                        )
+                        or d in adj_a
+                        or d in adj_b
+                    ):
                         continue
                     adj_d = adj[d]
                     for e in sorted_adj[d]:
                         if (
-                            e <= a
-                            or e in (b, c, d)
+                            e in (a, b, c, d)
+                            or (
+                                e <= a
+                                and (primary_indices is None or e in primary_indices)
+                            )
                             or e in adj_a
                             or e in adj_b
                             or e in adj_c
@@ -365,7 +373,13 @@ def _chordless_planar_6rings(
                         for f in sorted(adj_e & adj_a):
                             if (
                                 f <= b
-                                or f in (c, d, e)
+                                or f in (a, c, d, e)
+                                or (
+                                    f <= a
+                                    and (
+                                        primary_indices is None or f in primary_indices
+                                    )
+                                )
                                 or f in adj_b
                                 or f in adj_c
                                 or f in adj_d
@@ -374,10 +388,6 @@ def _chordless_planar_6rings(
                             if adj_b & adj_d & adj[f]:
                                 continue
                             cycle = (a, b, c, d, e, f)
-                            if primary_indices is not None and not any(
-                                v in primary_indices for v in cycle
-                            ):
-                                continue
                             key = frozenset(cycle)
                             if key in seen:
                                 continue
@@ -737,7 +747,7 @@ def _generate_slab_topology_sites(
         top_positions_3d=top_positions,
     )
     if exp3d is not None and len(exp2d) >= 3:
-        exp_tri = try_delaunay(exp2d, delaunay_cls=Delaunay)
+        exp_tri = try_delaunay(exp2d)
         if exp_tri is not None:
             bridge_points: list[np.ndarray] = []
             bridge_atoms: list[tuple[int, ...]] = []
@@ -1067,19 +1077,14 @@ def _generate_nanoparticle_topology_sites(
     probe_arr = np.asarray(pending_probes, dtype=np.float64).reshape(-1, 3)
     cand_normals = np.asarray(pending_normals, dtype=float)
     clears = batch_clearances(probe_arr, accessibility_tree, radii, len(positions))
-    if is_planar_2d:
-        # Preserve opposing normals on both faces of planar 2D clusters.
-        keep = deduplicate_points_hemisphere_aware(
-            cand_arr,
-            _VORONOI_DEDUP_TOLERANCE,
-            cell=cell,
-            pbc=pbc,
-            normals=cand_normals,
-        )
-    else:
-        keep = _deduplicate_points(
-            cand_arr, _VORONOI_DEDUP_TOLERANCE, cell=cell, pbc=pbc
-        )
+    # Preserve opposing normals on thin/planar 2D clusters and hollow cages.
+    keep = deduplicate_points_hemisphere_aware(
+        cand_arr,
+        _VORONOI_DEDUP_TOLERANCE,
+        cell=cell,
+        pbc=pbc,
+        normals=cand_normals,
+    )
     kept = np.nonzero(keep)[0]
     return SiteCandidateBatch(
         vertices=cand_arr[keep],

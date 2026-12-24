@@ -15,6 +15,7 @@ from ase import Atoms
 
 from .._numeric_defaults import CONTACT_COVALENT_SCALE_DEFAULT
 from ._constants import (
+    _DISTANCE_ZERO_EPS,
     _NP_NN_BOND_MAX_SCALE,
     _NP_NN_BOND_MIN_SCALE,
     _SURFACE_NORMAL_FALLBACK_NORM_EPS,
@@ -146,7 +147,11 @@ def ligand_local_sites(
                 _NP_NN_BOND_MAX_SCALE * float(median_nn),
                 CONTACT_COVALENT_SCALE_DEFAULT * cov_sum,
             )
-            if dist < min_pair_bond or dist > max_pair_bond:
+            if (
+                dist <= _DISTANCE_ZERO_EPS
+                or dist < min_pair_bond
+                or dist > max_pair_bond
+            ):
                 continue
             bond_hat = delta / dist
             if material_type == "slab":
@@ -314,6 +319,7 @@ def drop_sites_near_catalog(
             ],
             dtype=float,
         ).reshape(-1, 3)
+        exist_kinds = [site.kind for site in existing]
         exist_tree = periodic_accessibility_tree(exist_xyz, cell_arr, pbc_arr, tol)
         n_exist = len(exist_xyz)
         hits = cast(
@@ -323,8 +329,10 @@ def drop_sites_near_catalog(
         survive_idx: list[int] = []
         for idx, nbrs in enumerate(hits):
             e_nrm = extra_norms[idx]
+            e_kind = extra[idx].kind
             blocked = any(
-                not _normals_distinct(e_nrm, exist_norms[int(h) % n_exist])
+                exist_kinds[int(h) % n_exist] == e_kind
+                and not _normals_distinct(e_nrm, exist_norms[int(h) % n_exist])
                 for h in nbrs
             )
             if not blocked:

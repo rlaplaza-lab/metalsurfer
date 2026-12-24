@@ -81,15 +81,14 @@ def configure_from_env() -> None:
     username = normalize_token(os.environ.get("KAGGLE_USERNAME", ""))
     key = normalize_token(os.environ.get("KAGGLE_KEY", ""))
 
-    if api_token and not username and not key:
-        if api_token.startswith("{"):
-            api_token, username, key = parse_secret(api_token)
-        elif not api_token.startswith("KGAT_"):
-            raise SystemExit(
-                "KAGGLE_API_TOKEN must be a KGAT_* access token or JSON "
-                '{"username": "...", "key": "..."} for legacy credentials'
-            )
-    elif not api_token and not (username and key):
+    if api_token:
+        parsed_token, parsed_user, parsed_key = parse_secret(api_token)
+        api_token = parsed_token
+        if not username:
+            username = parsed_user
+        if not key:
+            key = parsed_key
+    elif not (username and key):
         raise SystemExit(
             "No Kaggle credentials: set KAGGLE_API_TOKEN or KAGGLE_USERNAME+KAGGLE_KEY"
         )

@@ -66,9 +66,10 @@ def test_auto_defaults_and_composition_by_material():
     ],
 )
 def test_resolve_plugin(name, material_type, cls):
-    assert isinstance(
-        resolve_site_generators(name, material_type, include_voids=False)[0], cls
-    )
+    assert [
+        type(g)
+        for g in resolve_site_generators(name, material_type, include_voids=False)
+    ] == [cls]
 
 
 def test_resolve_site_generators_composes_porous_auto():

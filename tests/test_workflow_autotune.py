@@ -62,7 +62,7 @@ def test_resolve_workload_config_fills_all_fields_from_probed_capacity(monkeypat
         bo_enabled=True,
     )
 
-    assert len(capacity_calls) == 1
+    assert capacity_calls == [(len(_REPRESENTATIVE), (0,))]
     assert resolved.num_placements == 7
     assert resolved.bo.initial_random == 7
     assert resolved.bo.batch_size == 7

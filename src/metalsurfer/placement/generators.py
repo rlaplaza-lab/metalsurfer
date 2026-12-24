@@ -28,6 +28,7 @@ from . import policy
 from ._constants import (
     _PARALLEL_MATERIALIZE_MIN_TASKS,
     _POLICY_BRANCH_SEED_STEP,
+    _POLICY_PRIOR_Z_FRACTION_TARGET,
     _PORE_SITE_CAP_FLOOR,
     _PORE_SITE_CAP_MULTIPLIER,
     _PORE_SITE_CAP_NUM_PLACEMENTS_DEFAULT,
@@ -66,6 +67,7 @@ from .site_context import (
     SiteContext,
     site_context_for_sampling,
 )
+from .site_plugins import resolved_site_generator_name
 from .site_types import Site
 from .spec_height_policy import _same_height_key
 
@@ -599,7 +601,11 @@ def _resolve_site_context_for_conformers(
         full_slab=full_slab,
     )
     allow_auto_void_relax = site_context is None or site_context.source in (
-        "clustered",
+        resolved_site_generator_name(
+            config.site_generator,
+            material_type,
+            include_voids=bool(config.site_include_voids),
+        ),
         "symmetry_aware",
         "no_sites",
     )
@@ -943,14 +949,10 @@ def _upright_contact_spec(
     placement_index: int,
     *,
     conformer_index: int = 0,
-    parallel_fraction: float = 0.5,
+    parallel_fraction: float = DEFAULT_FLAT_AROMATIC_PARALLEL_FRACTION,
 ) -> PlacementSpec:
     """One covalent-contact, upright pose on *site_idx*."""
     site_type = _site_type_for_grid(info, site_idx)
-    z_values = policy._kept_z_fractions(
-        site_type,
-        is_void=_site_is_void_for_grid(info, site_idx),
-    )
     orientation: Literal["parallel", "EN-down", "vertical", "round"] = "round"
     if info.flat_aromatic:
         orientation = (
@@ -978,7 +980,7 @@ def _upright_contact_spec(
         tilt_deg=0.0,
         azimuth_deg=0.0,
         azimuth_in_plane_deg=0.0,
-        z_fraction=float(z_values[0]),
+        z_fraction=float(_POLICY_PRIOR_Z_FRACTION_TARGET),
         placement_index=int(placement_index),
     )
 
@@ -1072,6 +1074,9 @@ def _enumerate_covered_specs(
     already emitted is skipped. A shortfall draws again with the next seed
     instead of repeating the same sample.
     """
+    n_desired = max(0, int(n_desired))
+    if n_desired <= 0:
+        return []
     contact_sites = _clearest_site_per_type(info)
     counts = info.occupied_neighbor_counts or {}
     has_edge = any(int(counts.get(int(index), 0)) > 0 for index in info.site_indices)
@@ -1212,7 +1217,7 @@ def enumerate_placement_specs(
     grid_info
         Optional precomputed :class:`_SpecGridInfo` (shared with estimate).
     """
-    if not conformers:
+    if not conformers or int(n_desired) <= 0:
         return []
 
     eff_seed = config.seed if seed is None else seed
@@ -1524,9 +1529,8 @@ def generate_placement_from_spec_with_reason(
             full_slab=slab if slab_for_sites is not None else None,
         )
     if spec.orientation_type == "dissociative":
-        adsorbate = conformers[spec.conformer_index].copy()
         return _generate_dissociative_placement_from_spec(
-            adsorbate,
+            conformers[spec.conformer_index],
             spec,
             slab,
             config,
@@ -1537,10 +1541,8 @@ def generate_placement_from_spec_with_reason(
             pairs=_dissociative_pairs,
         )
 
-    adsorbate = conformers[spec.conformer_index].copy()
-
     placement_ctx, pose_fail = _pose_from_spec(
-        adsorbate,
+        conformers[spec.conformer_index],
         spec,
         slab,
         config,
@@ -1553,6 +1555,7 @@ def generate_placement_from_spec_with_reason(
     if placement_ctx is None:
         return None, pose_fail
 
+    adsorbate = conformers[spec.conformer_index].copy()
     result, fail_reason = _finalize_placement(
         placement_ctx,
         adsorbate,

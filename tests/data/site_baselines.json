@@ -773,30 +773,30 @@
       "order": "disordered",
       "n_atoms": 440,
       "formula": "C192H96O128Zr24",
-      "clustered_total": 4169,
+      "clustered_total": 4170,
       "clustered_by_type": {
         "atop": 595,
         "bridge": 1168,
-        "hollow": 1150,
+        "hollow": 1151,
         "pore": 1256
       },
       "hollow_orders": {
         "3": 726,
-        "4": 341,
+        "4": 342,
         "5": 70,
         "6": 13
       },
-      "sym_total": 4169,
+      "sym_total": 4170,
       "sym_by_type": {
         "atop": 595,
         "bridge": 1168,
-        "hollow": 1150,
+        "hollow": 1151,
         "pore": 1256
       },
       "sym_mult_ok": true,
-      "clearance_outward_ok": 2913,
-      "clearance_outward_total": 2913,
-      "bare_outward_ok": 2813,
+      "clearance_outward_ok": 2914,
+      "clearance_outward_total": 2914,
+      "bare_outward_ok": 2814,
       "exposed_covered": 440,
       "exposed_total": 440,
       "wall_nn_median": 1.118,

@@ -567,8 +567,8 @@ def test_kdtree_matcher_agrees_with_dense_on_cell_images():
         frac = np.vstack([origin, partner, fillers])
         dense = an._symop_match_pairs_dense(frac, rotation, translation, False)
         kdtree = an._symop_match_pairs_kdtree(frac, rotation, translation, False)
-        assert (0, 1) in dense or (1, 0) in dense
-        assert (0, 1) in kdtree or (1, 0) in kdtree
+        assert {(0, 1), (1, 0)} <= set(dense)
+        assert set(kdtree) == set(dense)
 
 
 def test_planar_separation_distance_uses_slab_normal_not_cartesian_xy():

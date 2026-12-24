@@ -222,21 +222,6 @@ def _make_site(
     )
 
 
-def _round_atop_placement_spec(
-    placement_index: int = 0,
-    *,
-    site_index: int | None = None,
-    site_type: str = "atop",
-    **overrides: object,
-) -> PlacementSpec:
-    return make_placement_spec(
-        placement_index=placement_index,
-        site_index=site_index,
-        site_type=site_type,
-        **overrides,
-    )
-
-
 def dissoc_placement_spec(**overrides) -> PlacementSpec:
     return make_placement_spec(
         orientation_type="dissociative",

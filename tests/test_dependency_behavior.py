@@ -212,15 +212,30 @@ class TestMissingTorchSim:
 class TestCreateSlabFromBulkImportErrors:
     """``create_slab_from_bulk`` must report setuptools vs fairchem-data-oc accurately."""
 
-    def test_raises_setuptools_hint_when_pkg_resources_missing(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("exc", "match"),
+        [
+            (ModuleNotFoundError("pkg_resources"), "setuptools"),
+            (
+                ModuleNotFoundError("No module named 'fairchem.data.oc'"),
+                "fairchem-data-oc",
+            ),
+            (
+                ImportError("cannot import name 'foo' from 'fairchem.core'"),
+                "Underlying error:.*foo",
+            ),
+        ],
+        ids=["pkg_resources", "fairchem_data_oc", "underlying_import_error"],
+    )
+    def test_create_slab_from_bulk_import_errors(self, tmp_path, exc, match):
         def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
             if name == "fairchem.data.oc.core":
-                raise ModuleNotFoundError("pkg_resources")
+                raise exc
             return _real_import(name, globals, locals, fromlist, level)
 
         with (
             patch("builtins.__import__", side_effect=fake_import),
-            pytest.raises(DependencyMissingError, match="setuptools"),
+            pytest.raises(DependencyMissingError, match=match),
         ):
             create_slab_from_bulk(
                 "mp-23",
@@ -229,24 +244,7 @@ class TestCreateSlabFromBulkImportErrors:
                 config=AdsorptionConfig(),
             )
 
-    def test_raises_fairchem_data_oc_hint_when_fairchem_missing(self, tmp_path):
-        def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "fairchem.data.oc.core":
-                raise ModuleNotFoundError("No module named 'fairchem.data.oc'")
-            return _real_import(name, globals, locals, fromlist, level)
-
-        with (
-            patch("builtins.__import__", side_effect=fake_import),
-            pytest.raises(DependencyMissingError, match="fairchem-data-oc"),
-        ):
-            create_slab_from_bulk(
-                "mp-23",
-                results_dir=str(tmp_path / "results_test_dep"),
-                material_type="slab",
-                config=AdsorptionConfig(),
-            )
-
-    def test_bridges_relocated_download_large_files_in_fairchem_227(self, monkeypatch):
+    def test_bridges_relocated_download_large_files_in_fairchem_227(self):
         import sys
         import types
 
@@ -293,23 +291,6 @@ class TestCreateSlabFromBulkImportErrors:
         assert bulk_cls is sentinel_bulk
         assert slab_cls is sentinel_slab
         assert fake_scripts.download_large_files is fake_dlf  # type: ignore[attr-defined]
-
-    def test_preserves_underlying_import_error_inside_fairchem(self, tmp_path):
-        def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "fairchem.data.oc.core":
-                raise ImportError("cannot import name 'foo' from 'fairchem.core'")
-            return _real_import(name, globals, locals, fromlist, level)
-
-        with (
-            patch("builtins.__import__", side_effect=fake_import),
-            pytest.raises(DependencyMissingError, match="Underlying error:.*foo"),
-        ):
-            create_slab_from_bulk(
-                "mp-23",
-                results_dir=str(tmp_path / "results_test_dep"),
-                material_type="slab",
-                config=AdsorptionConfig(),
-            )
 
 
 # ---------------------------------------------------------------------------

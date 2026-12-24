@@ -308,7 +308,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       ``prepare_substrate`` / ``create_slab_from_bulk`` validate inputs upfront.
     - Kaggle GPU CI scripts fail on dataset-readiness timeout, fix ``--dataset``
       defaults, drop unused ``--emit-outputs`` secret export, share redacted log
-      dumping, and recognize unextracted dataset archives.
+      dumping, recognize unextracted dataset archives, validate
+      ``KAGGLE_API_TOKEN`` unconditionally, clear stale logs before download,
+      guard ``owner/slug`` formatting, use ``TemporaryDirectory`` staging,
+      validate NumPy via ``packaging``, and resolve ``conda`` via ``shutil.which``.
+    - Additional pre-v1.0 hardening and consolidation:
+      ``local_surface_normal`` preserves SO(3)-equivariant outward normals on
+      non-planar 3D support pockets (recovering an additional outward 4-fold
+      hollow on ``RUBTAK01``); ``drop_sites_near_catalog`` blocks only matching
+      ``kind`` (voids no longer suppress exposed ligand wall sites);
+      ``mic_nn_distances`` solves skewed 1-atom periodic cells exactly via the
+      reduced basis and ``median_nn_or_fallback`` filters zero/non-finite
+      spacings; ``_LIGAND_CONTEXT_CACHE`` preserves ``raw_unclustered`` /
+      ``plugin_vertices`` and hashes ``tangent_basis``; Qhull wrappers narrow
+      catches to ``QhullError``; ``build_wall_framework_setup`` rejects
+      mismatched ``symbols`` length; ``allow_auto_void_relax`` matches resolved
+      site-generator sources; ``_upright_contact_spec`` centers void poses at
+      ``z_fraction=0.5``; ``_wall_cleared_bounds_from_frame`` anchors lifted
+      plugin wall sites on ``support_plane_h`` and drops dead
+      ``apply_anchor_floor=False`` branches; slab dissociative pairing uses
+      ``_get_clustered_sites`` uniformly with MIC porous support normals;
+      ``build_batch_placement_specs`` / ``enumerate_placement_specs`` guard
+      zero/negative counts; ``transfer.py`` forwards ``is_penalty`` to
+      ``base_fold``, scores ``transfer_oof_resid`` on ``active_eval``, and
+      filters zero-norm/non-finite quaternion rows; ``_valid_positive_scaler``
+      accepts NumPy numeric scalars; ``_batch_energies_to_numpy`` raises
+      ``OptimizationError`` instead of swallowing conversion errors;
+      ``TorchSimCalculator.calculate`` honors ``self._device`` when
+      ``model.device is None``; ``joint_tuplet`` continues to ``fallback_cands``
+      when ``non_anchor_cands`` is empty, propagates auto-relaxed
+      ``SiteContext``, tries unfunded species on unspent budget, and preserves
+      pose ``site_type`` labels in BO fallback tables; ``filters`` compiles
+      reference fingerprints via shared ``compile_reference_fingerprint``,
+      rejects single-atom non-finite coordinates, and tightens
+      ``occupancy_sigma_scale`` on ``-inf``/``NaN``; ``surface_prep`` rejects
+      non-finite cached ASE energies, ``NaN`` conformer diameters, and invalid
+      numeric parameters; ``campaign_schema`` strips ``freeze_symbols``; and
+      hot paths in ``site_classify``, ``site_topology``, ``site_coords``,
+      ``acquisition``, ``symmetry``, and ``composite`` avoid redundant work.
 
 ### Performance
 

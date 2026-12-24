@@ -16,6 +16,7 @@ from ..config import (
     SLAB_RELAXATION_OPTIMIZER,
     AdsorptionConfig,
     _check_in_range,
+    _check_positive,
     validate_site_generator_for_material,
 )
 from ..exceptions import GeometryValidationError
@@ -253,6 +254,8 @@ def finalize_substrate(
     if material_type == "slab" and should_align:
         container.atoms = ensure_slab_z_alignment(container.atoms)
     apply_material_pbc(container.atoms, material_type)
+    if top_layer_tolerance is not None:
+        _check_positive("top_layer_tolerance", top_layer_tolerance)
     tol = (
         float(top_layer_tolerance)
         if top_layer_tolerance is not None
@@ -425,6 +428,8 @@ def prepare_substrate(
     )
     _check_in_range("alloy_fraction", alloy_fraction, 0.0, 1.0)
     _check_in_range("adatom_coverage", adatom_coverage, 0.0, 1.0)
+    if top_layer_tolerance is not None:
+        _check_positive("top_layer_tolerance", top_layer_tolerance)
     if alloy_fraction > 0.0 and not alloy_guest:
         raise ValueError("alloy_guest must be provided when alloy_fraction > 0")
     if adatom_coverage > 0.0 and not adatom_symbol:

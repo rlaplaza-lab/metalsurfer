@@ -26,10 +26,11 @@ from metalsurfer.surface_prep import Substrate, deposit_adatoms
 
 from ..conftest import (
     make_placement_descriptor,
+    make_placement_spec,
     make_slab,
     make_water,
 )
-from ._helpers import _make_site, _round_atop_placement_spec, dissoc_placement_spec
+from ._helpers import _make_site, dissoc_placement_spec
 
 
 def test_enumerate_specs_empty_sites_returns_empty():
@@ -113,7 +114,7 @@ def test_generate_placements_from_specs_preserves_order(monkeypatch, workers):
         gen_mod, "generate_placement_from_spec_with_reason", fake_generate
     )
 
-    specs = [_round_atop_placement_spec(i) for i in range(6)]
+    specs = [make_placement_spec(i) for i in range(6)]
     slab = make_slab()
     config = AdsorptionConfig(
         num_placements=6,
@@ -140,7 +141,7 @@ def test_generate_placements_from_specs_all_cached_skips_pose_cache(
 ):
     from metalsurfer.placement import generators as gen_mod
 
-    specs = [_round_atop_placement_spec(0), _round_atop_placement_spec(0)]
+    specs = [make_placement_spec(0), make_placement_spec(0)]
     cached_adsorbate = Atoms("H")
     descriptor = make_placement_descriptor(placement_id=0)
     cache = {0: (cached_adsorbate, descriptor)}
@@ -189,7 +190,7 @@ def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
 ):
     from metalsurfer.placement import generators as gen_mod
 
-    specs = [_round_atop_placement_spec(index) for index in range(4)]
+    specs = [make_placement_spec(index) for index in range(4)]
     slab = make_slab()
     site_slab = make_slab(nx=1, ny=1, n_layers=1)
     conformers = [make_water()]
@@ -261,7 +262,7 @@ def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
 def test_generate_placements_from_specs_without_cache_builds_pose_cache(monkeypatch):
     from metalsurfer.placement import generators as gen_mod
 
-    specs = [_round_atop_placement_spec(0)]
+    specs = [make_placement_spec(0)]
     slab = make_slab()
     conformers = [make_water()]
     config = AdsorptionConfig()
@@ -762,9 +763,9 @@ def test_log_site_sample_symmetry_reduced_breakdown(caplog) -> None:
         *[_orbit("atop", 2) for _ in range(3)],
     ]
     specs = [
-        *[_round_atop_placement_spec(i, site_type="hollow") for i in range(6)],
-        *[_round_atop_placement_spec(i, site_type="bridge") for i in range(6, 12)],
-        *[_round_atop_placement_spec(i, site_type="atop") for i in range(12, 16)],
+        *[make_placement_spec(i, site_type="hollow") for i in range(6)],
+        *[make_placement_spec(i, site_type="bridge") for i in range(6, 12)],
+        *[make_placement_spec(i, site_type="atop") for i in range(12, 16)],
     ]
     info = _sample_grid(
         unique_sites=sites,
@@ -807,3 +808,31 @@ def test_log_site_sample_open_subset_and_catalog_only(caplog) -> None:
         "Site catalog (clustered_under_coverage): 31 open, 48 catalog, "
         "hollow 20, bridge 11"
     ]
+
+
+def test_enumerate_placement_specs_non_positive_and_void_contact_z_fraction():
+    """n_desired <= 0 returns [] and opening void contact poses use z_fraction=0.5."""
+    from metalsurfer.placement.generators import _upright_contact_spec
+
+    slab = make_slab()
+    water = make_water()
+    cfg = AdsorptionConfig(seed=0)
+    assert (
+        enumerate_placement_specs([water], slab, cfg, "O", 0, material_type="slab")
+        == []
+    )
+    assert (
+        enumerate_placement_specs([water], slab, cfg, "O", -3, material_type="slab")
+        == []
+    )
+
+    pore_site = _make_site((1.0, 1.0, 5.0), site_type="pore")
+    info = _sample_grid(
+        unique_sites=[pore_site],
+        use_sites=True,
+        site_indices=[0],
+        site_source="voronoi",
+        n_clustered=1,
+    )
+    spec = _upright_contact_spec(info, 0, 0)
+    assert spec.z_fraction == pytest.approx(0.5)

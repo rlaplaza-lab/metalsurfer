@@ -235,7 +235,7 @@ def test_validate_safe_path_label_and_union_find():
         "a\x7fb",
         "foo\nbar",
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="surface_type"):
             validate_safe_path_label(bad, field_name="surface_type")
 
     clusters = union_find_cluster(4, [(0, 2), (2, 3)])

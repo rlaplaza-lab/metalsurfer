@@ -370,3 +370,34 @@ def test_three_sphere_intersections_degenerate_h_zero_checks_y3():
         symbols=list(slab.get_chemical_symbols()),
     )
     assert len(res.vertices) > 0
+
+
+def test_local_surface_normal_3d_tetrahedron_is_so3_equivariant_and_symbols_validated():
+    """Non-planar 3D pockets use outward normals (SO(3)-equivariant); bad symbols raise."""
+    from scipy.spatial.transform import Rotation
+
+    from metalsurfer.placement.site_rolling_probe import (
+        build_wall_framework_setup,
+        local_surface_normal,
+    )
+
+    # Regular tetrahedron (centered.T @ centered = c*I) has no support plane.
+    tet = np.array(
+        [[1.0, 1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0]],
+        dtype=float,
+    )
+    probe = np.array([0.0, 0.0, 2.5], dtype=float)
+    n0 = local_surface_normal(probe, tet)
+    np.testing.assert_allclose(n0, [0.0, 0.0, 1.0], atol=1e-12)
+    rot = Rotation.from_euler("xyz", [37.0, 61.0, 113.0], degrees=True).as_matrix()
+    n_rot = local_surface_normal(probe @ rot.T, tet @ rot.T)
+    np.testing.assert_allclose(n_rot, n0 @ rot.T, atol=1e-12)
+
+    with pytest.raises(ValueError, match="symbols length"):
+        build_wall_framework_setup(
+            tet,
+            np.diag([20.0, 20.0, 20.0]),
+            np.array([False, False, False]),
+            probe_radius=1.0,
+            symbols=["Cu", "Cu"],
+        )

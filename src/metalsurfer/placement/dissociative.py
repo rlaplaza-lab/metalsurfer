@@ -3,14 +3,12 @@
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 from ase import Atoms
 from scipy.spatial import KDTree
 
-from .._geom_pbc import minimum_image_cartesian_delta
-from .._numeric_defaults import DEFAULT_SITE_VOID_MIN_CLEARANCE
+from .._geom_pbc import minimum_image_cartesian_delta, project_out_normal
 from ..config import AdsorptionConfig
 from ..models import PlacementDescriptor, PlacementPose, PlacementSpec
 from . import geometry as geom
@@ -31,6 +29,7 @@ from ._constants import (
     _DISSOCIATIVE_PAIR_DIST_MIN_ANGSTROM,
     _DISSOCIATIVE_PAIR_DIST_TIE_TOL_ANGSTROM,
     _DISSOCIATIVE_PAIR_WINDOW_SPAN_ANGSTROM,
+    _GRID_AXIS_KEY_DECIMALS,
     _SITE_NEIGHBOR_REL_TOL,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
     _VECTOR_NORM_EPS,
@@ -57,13 +56,15 @@ from .site_coords import (
     _pbc_pair_min_distances,
     _periodic_image_offsets,
     _slab_normal,
+    _slab_outward_normal,
     mic_nn_distances,
+    mic_support_positions,
     top_layer_mask_by_normal,
 )
 from .site_enumeration import (
     _cluster_equivalent_sites,
-    get_hollow_sites_for_adatoms,
-    get_unified_sites,
+    _get_clustered_sites,
+    enumeration_options_from_config,
 )
 from .site_types import Site
 
@@ -97,6 +98,8 @@ def _site_outward_normal(
     material_type: str,
     reference_positions: np.ndarray,
     slab_normal: np.ndarray,
+    cell: np.ndarray | None = None,
+    pbc: Sequence[bool] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Return unit outward normal for dissociative fragment placement."""
     unit = geom.unit_normal(site.normal, fallback=None)
@@ -110,11 +113,15 @@ def _site_outward_normal(
         if np.linalg.norm(outward) > _VECTOR_NORM_EPS:
             return outward
     if material_type == "porous" and len(reference_positions) > 0 and site.slab_indices:
-        valid_idx = [
-            int(i) for i in site.slab_indices if 0 <= int(i) < len(reference_positions)
-        ]
-        if valid_idx:
-            support_com = np.mean(reference_positions[valid_idx], axis=0)
+        supp_pos = mic_support_positions(
+            np.asarray(site_xyz, dtype=float),
+            reference_positions,
+            site.slab_indices,
+            cell=cell,
+            pbc=pbc,
+        )
+        if len(supp_pos) > 0:
+            support_com = np.mean(supp_pos, axis=0)
             outward = geom.unit_normal(
                 np.asarray(site_xyz, dtype=float) - support_com, fallback=None
             )
@@ -176,13 +183,15 @@ def _filter_hollow_pore_sites(
     sites: Sequence[Site],
     *,
     n_substrate: int | None = None,
+    material_type: str | None = None,
 ) -> list[Site]:
     """Keep substrate wall hollow/bridge sites for dissociative pairing.
 
     Void sites and ligand sites (support index outside ``[0, n_substrate)``)
-    are never dissociation anchors.
+    are never dissociation anchors. On slabs, hollow sites are selected
+    exclusively when present (falling back to bridges only if no hollows exist).
     """
-    return [
+    wall = [
         s
         for s in sites
         if s.kind == "wall"
@@ -192,6 +201,11 @@ def _filter_hollow_pore_sites(
             or all(0 <= int(idx) < int(n_substrate) for idx in s.slab_indices)
         )
     ]
+    if material_type == "slab":
+        hollows = [s for s in wall if s.site_type == "hollow"]
+        if hollows:
+            return hollows
+    return wall
 
 
 def _resolve_dissociative_site_entries(
@@ -230,40 +244,12 @@ def _resolve_dissociative_site_entries(
         else:
             site_entries = list(site_context.sites or [])
     else:
-        site_kwargs: dict[str, Any] = {
-            "material_type": material_type,
-            "site_generator": config.site_generator,
-            "probe_radius": config.site_probe_radius,
-            "contact_tolerance": config.site_contact_tolerance,
-            "include_voids": config.site_include_voids,
-            "void_min_clearance": (
-                DEFAULT_SITE_VOID_MIN_CLEARANCE
-                if config.site_void_min_clearance is None
-                else float(config.site_void_min_clearance)
-            ),
-            "void_max_distance": config.binding_distance_threshold,
-            "top_layer_tolerance": config.top_layer_tolerance,
-            "side_policy": config.side_policy,
-            "n_jobs": config.n_jobs,
-        }
-        if material_type == "slab":
-            site_entries = get_hollow_sites_for_adatoms(
-                sites_slab,
-                site_equivalence_tolerance=config.site_equivalence_tolerance,
-                **site_kwargs,
-            )
-        else:
-            site_entries = _cluster_equivalent_sites(
-                get_unified_sites(
-                    sites_slab,
-                    equivalence_tolerance=config.site_equivalence_tolerance,
-                    **site_kwargs,
-                ),
-                cell_arr,
-                tolerance=config.site_equivalence_tolerance,
-            )
+        opts = enumeration_options_from_config(config, material_type=material_type)
+        site_entries = _get_clustered_sites(sites_slab, opts)
 
-    return _filter_hollow_pore_sites(site_entries, n_substrate=n_sub)
+    return _filter_hollow_pore_sites(
+        site_entries, n_substrate=n_sub, material_type=material_type
+    )
 
 
 def _get_dissociative_site_pairs(
@@ -317,7 +303,7 @@ def _get_dissociative_site_pairs(
     )
     ads_tag = (
         f"ads={','.join(str(s) for s in adsorbate_symbols)}|"
-        f"cm={round(float(config.connectivity_multiplier), 4)}"
+        f"cm={round(float(config.connectivity_multiplier), _GRID_AXIS_KEY_DECIMALS)}"
         if adsorbate_symbols
         else "ads=none"
     )
@@ -501,12 +487,29 @@ def _compute_dissociative_site_pairs(
         mic_deltas = np.asarray(
             minimum_image_cartesian_delta(raw_deltas, cell_arr, pbc), dtype=float
         )
+    slab_fallback_normal = (
+        _slab_outward_normal(top_positions, cell_arr)
+        if material_type == "slab"
+        else slab_normal
+    )
+    site_normals = [
+        _site_outward_normal(
+            site_3d[idx],
+            site_entries[idx],
+            material_type=material_type,
+            reference_positions=top_positions,
+            slab_normal=slab_fallback_normal,
+            cell=cell_arr,
+            pbc=pbc,
+        )
+        for idx in range(len(site_entries))
+    ]
     for k, ((i, j), d) in enumerate(sorted_pairs):
         # Slab: gate on in-plane MIC (shared height later). Else: full MIC length.
         if mic_deltas is not None:
             delta = mic_deltas[k]
             if slab_like:
-                d_gate = float(np.linalg.norm(delta - np.dot(delta, n_hat) * n_hat))
+                d_gate = float(np.linalg.norm(project_out_normal(delta, n_hat)))
             else:
                 d_gate = float(np.linalg.norm(delta))
             xyz2 = site_3d[i] + delta
@@ -515,20 +518,8 @@ def _compute_dissociative_site_pairs(
             xyz2 = site_3d[j].copy()
         if not (min_fragment_sep <= d_gate <= max_adjacent_sep):
             continue
-        normal_i = _site_outward_normal(
-            site_3d[i],
-            site_entries[i],
-            material_type=material_type,
-            reference_positions=top_positions,
-            slab_normal=slab_normal,
-        )
-        normal_j = _site_outward_normal(
-            site_3d[j],
-            site_entries[j],
-            material_type=material_type,
-            reference_positions=top_positions,
-            slab_normal=slab_normal,
-        )
+        normal_i = site_normals[i]
+        normal_j = site_normals[j]
         if float(np.dot(normal_i, normal_j)) <= 0.0:
             continue
         pairs.append(

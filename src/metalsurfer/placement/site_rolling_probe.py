@@ -114,6 +114,13 @@ class WallFrameworkSetup:
     tree_margin: float
     tree_image_shifts: np.ndarray
     empty: SiteCandidateBatch
+    max_framework_radius: float = -1.0
+
+    def __post_init__(self) -> None:
+        """Populate ``max_framework_radius`` when omitted by direct callers."""
+        if self.max_framework_radius < 0.0:
+            max_r = float(np.max(self.framework_radii)) if self.n_atoms else 0.0
+            object.__setattr__(self, "max_framework_radius", max_r)
 
 
 def build_wall_framework_setup(
@@ -142,7 +149,9 @@ def build_wall_framework_setup(
     n_atoms = len(pos)
     pos = wrap_if_periodic(pos, cell_arr, pbc_arr)
     if framework_radii is None:
-        if symbols is not None and len(symbols) == n_atoms:
+        if symbols is not None:
+            if len(symbols) != n_atoms:
+                raise ValueError(f"symbols length {len(symbols)} != n_atoms {n_atoms}")
             radii = framework_radii_from_symbols(symbols)
         else:
             radii = np.full(
@@ -184,6 +193,7 @@ def build_wall_framework_setup(
             accessibility_tree=tree,
             accessibility_tree_margin=float(tree_margin),
         ),
+        max_framework_radius=max_r,
     )
 
 
@@ -232,6 +242,10 @@ def local_surface_normal(
         hat = unit_normal(perp, fallback=None, eps=_VECTOR_NORM_EPS)
         if float(np.linalg.norm(hat)) >= _VECTOR_NORM_EPS:
             return hat
+        return unit_normal(outward, eps=_VECTOR_NORM_EPS)
+    # Non-planar 3D support pockets (e.g. tetrahedral MOF nooks) have no unique
+    # support plane; fall back to the SO(3)-equivariant outward vector.
+    if n >= 4 and float(eigvals[0]) > 0.5 * float(eigvals[1]):
         return unit_normal(outward, eps=_VECTOR_NORM_EPS)
     normal = np.asarray(eigvecs[:, 0], dtype=float)
     if float(np.dot(normal, outward)) < 0.0:
@@ -808,7 +822,7 @@ def _atom_contacts(
     tree_data = np.asarray(tree.data, dtype=float)
     pos_i = np.asarray(positions[atom_i], dtype=float)
     r_i = float(radii[atom_i]) + skin
-    max_r = float(np.max(radii)) if n_atoms else 0.0
+    max_r = setup.max_framework_radius
     ball_radius = float(radii[atom_i]) + max_r + 2.0 * skin + 1e-6
     ball_hits = tree.query_ball_point(pos_i, r=ball_radius)
 
@@ -1358,11 +1372,12 @@ def generate_rolling_probe_sites(
     # Use outward openness only to break ties among candidates sharing a support
     # motif in _best_per_support_key; keep base c.score unmutated so downstream
     # coincident-anchor deduplication compares motifs on an even scale.
-    support_counts = Counter(tuple(sorted(c.support_indices)) for c in candidates)
+    support_keys = [
+        _support_key(c.support_indices, c.support_image_shifts) for c in candidates
+    ]
+    support_counts = Counter(support_keys)
     rank_idx = [
-        idx
-        for idx, c in enumerate(candidates)
-        if support_counts[tuple(sorted(c.support_indices))] > 1
+        idx for idx, skey in enumerate(support_keys) if support_counts[skey] > 1
     ]
     rank_scores = [float(c.score) for c in candidates]
     if rank_idx:

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 _REDACT_PATTERNS = (
@@ -69,6 +71,33 @@ def parse_kaggle_log(text: str) -> str:
         if isinstance(data, str):
             chunks.append(data)
     return "".join(chunks) if chunks else text
+
+
+def run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run *cmd*, print redacted stdout/stderr, and optionally raise on failure."""
+    completed = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if completed.stdout:
+        print(
+            redact_text(completed.stdout),
+            end="" if completed.stdout.endswith("\n") else "\n",
+        )
+    if completed.stderr:
+        print(
+            redact_text(completed.stderr),
+            end="" if completed.stderr.endswith("\n") else "\n",
+            file=sys.stderr,
+        )
+    if check and completed.returncode != 0:
+        raise subprocess.CalledProcessError(
+            completed.returncode, cmd, output=completed.stdout, stderr=completed.stderr
+        )
+    return completed
+
+
+def clear_stale_logs(output_dir: Path) -> None:
+    """Remove pre-existing ``*.log`` files under *output_dir* before downloading."""
+    for old in output_dir.rglob("*.log"):
+        old.unlink(missing_ok=True)
 
 
 def dump_log_files(output_dir: Path) -> list[Path]:
