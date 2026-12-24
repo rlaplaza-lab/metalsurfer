@@ -51,6 +51,7 @@ def build_pose_batch_cache(
     cache.positions = positions
     cache.symbols = list(slab.get_chemical_symbols())
     if full_slab is not None and len(full_slab) > len(slab):
+        cache.full_slab = full_slab
         cache.full_positions = np.asarray(full_slab.get_positions(), dtype=float)
         cache.full_symbols = list(full_slab.get_chemical_symbols())
         cache.slab_suffix_tag = hashlib.blake2b(
@@ -185,27 +186,17 @@ def _pose_from_spec(
     base = np.asarray(site.xyz, dtype=float)
     base_h = float(np.dot(base, place_normal))
     if has_ligand_suffix:
-        use_full_cache = (
+        if (
             pose_cache is not None
+            and pose_cache.full_slab is slab
             and pose_cache.full_positions is not None
-            and len(pose_cache.full_positions) == len(slab)
             and pose_cache.full_symbols is not None
-            and len(pose_cache.full_symbols) == len(slab)
-        )
-        pos_for_support = (
-            pose_cache.full_positions
-            if use_full_cache
-            and pose_cache is not None
-            and pose_cache.full_positions is not None
-            else np.asarray(slab.get_positions(), dtype=float)
-        )
-        clear_symbols = (
-            pose_cache.full_symbols
-            if use_full_cache
-            and pose_cache is not None
-            and pose_cache.full_symbols is not None
-            else list(slab.get_chemical_symbols())
-        )
+        ):
+            pos_for_support = pose_cache.full_positions
+            clear_symbols = pose_cache.full_symbols
+        else:
+            pos_for_support = np.asarray(slab.get_positions(), dtype=float)
+            clear_symbols = list(slab.get_chemical_symbols())
     else:
         pos_for_support = pose_cache_positions(pose_cache, reference)
         clear_symbols = (
@@ -231,9 +222,8 @@ def _pose_from_spec(
     if has_ligand_suffix:
         if (
             pose_cache is not None
+            and pose_cache.full_slab is slab
             and pose_cache.slab_suffix_tag is not None
-            and pose_cache.full_positions is not None
-            and len(pose_cache.full_positions) == len(slab)
         ):
             slab_cache_tag: int | bytes = pose_cache.slab_suffix_tag
         else:

@@ -335,6 +335,8 @@ def _support_key(
 
 def _best_per_support_key(
     candidates: list[CandidateSite],
+    *,
+    rank_scores: Sequence[float] | None = None,
 ) -> list[CandidateSite]:
     """Keep the highest-score candidate per distinct open pocket on each support.
 
@@ -344,13 +346,16 @@ def _best_per_support_key(
     Continuous unblocked 360° bridge rings represent a single axisymmetric
     band, so only the most open direction (and its opposite if opposing) is kept.
     """
-    groups: dict[frozenset[tuple[int, tuple[int, int, int]]], list[CandidateSite]] = {}
-    for c in candidates:
+    groups: dict[
+        frozenset[tuple[int, tuple[int, int, int]]], list[tuple[CandidateSite, float]]
+    ] = {}
+    for idx, c in enumerate(candidates):
         key = _support_key(c.support_indices, c.support_image_shifts)
-        groups.setdefault(key, []).append(c)
+        r_score = float(rank_scores[idx]) if rank_scores is not None else float(c.score)
+        groups.setdefault(key, []).append((c, r_score))
     picked_all: list[CandidateSite] = []
     for group in groups.values():
-        group_sorted = sorted(group, key=lambda c: -float(c.score))
+        group_sorted = [c for c, _ in sorted(group, key=lambda item: -item[1])]
         is_atop = len(group_sorted[0].support_indices) == 1
         # Atop caps come from S^2 sampling; require >= 90° separation so
         # narrow single-face crevices never split into rotation-dependent twins
@@ -1350,14 +1355,16 @@ def generate_rolling_probe_sites(
     if not candidates:
         return setup.empty
 
-    # Rank candidates that compete in _best_per_support_key or coincident-anchor
-    # dedup by outward openness; skip ray queries for singleton support motifs.
+    # Use outward openness only to break ties among candidates sharing a support
+    # motif in _best_per_support_key; keep base c.score unmutated so downstream
+    # coincident-anchor deduplication compares motifs on an even scale.
     support_counts = Counter(tuple(sorted(c.support_indices)) for c in candidates)
     rank_idx = [
         idx
         for idx, c in enumerate(candidates)
         if support_counts[tuple(sorted(c.support_indices))] > 1
     ]
+    rank_scores = [float(c.score) for c in candidates]
     if rank_idx:
         rank_pos = np.asarray(
             [candidates[i].position for i in rank_idx], dtype=float
@@ -1386,14 +1393,9 @@ def generate_rolling_probe_sites(
             axis=1,
         )
         for local_i, cand_i in enumerate(rank_idx):
-            c = candidates[cand_i]
-            candidates[cand_i] = replace(
-                c,
-                score=float(c.score)
-                + _OPENNESS_SCORE_WEIGHT * float(openness[local_i]),
-            )
+            rank_scores[cand_i] += _OPENNESS_SCORE_WEIGHT * float(openness[local_i])
 
-    unique_contacts = _best_per_support_key(candidates)
+    unique_contacts = _best_per_support_key(candidates, rank_scores=rank_scores)
 
     raw_anchors: list[np.ndarray] = []
     raw_probes: list[np.ndarray] = []

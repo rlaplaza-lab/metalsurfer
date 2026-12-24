@@ -954,17 +954,24 @@ def test_topology_rejects_occupied_111_hexagons_and_handles_sheared_cell():
         slab, material_type="slab", site_generator="topology", n_jobs=1
     )
     assert not any(s.site_type == "hollow" and len(s.slab_indices) == 6 for s in sites)
+    # Buckled hollow anchors must sit on max(supp @ n_hat), not the 3D mean.
+    for s in sites:
+        if s.site_type == "hollow":
+            supp_z = pos[list(s.slab_indices), 2]
+            assert float(s.xyz[2]) == pytest.approx(float(np.max(supp_z)), abs=1e-5)
 
-    unit = fcc111("Cu", size=(1, 1, 3), vacuum=10.0, periodic=True)
-    apply_material_pbc(unit, "slab")
-    base_sites = get_unified_sites(
-        unit, material_type="slab", site_generator="topology", n_jobs=1
-    )
-    sheared = unit.copy()
-    cell = sheared.get_cell().array.copy()
-    cell[1] = cell[1] + 2.0 * cell[0]
-    sheared.set_cell(cell, scale_atoms=False)
-    sheared_sites = get_unified_sites(
-        sheared, material_type="slab", site_generator="topology", n_jobs=1
-    )
-    assert len(sheared_sites) == len(base_sites) == 6
+    for size, expected_n in (((1, 1, 3), 6), ((2, 2, 3), 24)):
+        unit = fcc111("Cu", size=size, vacuum=10.0, periodic=True)
+        apply_material_pbc(unit, "slab")
+        base_sites = get_unified_sites(
+            unit, material_type="slab", site_generator="topology", n_jobs=1
+        )
+        sheared = unit.copy()
+        cell = sheared.get_cell().array.copy()
+        cell[1] = cell[1] + 2.0 * cell[0]
+        sheared.set_cell(cell, scale_atoms=False)
+        sheared.wrap()
+        sheared_sites = get_unified_sites(
+            sheared, material_type="slab", site_generator="topology", n_jobs=1
+        )
+        assert len(sheared_sites) == len(base_sites) == expected_n

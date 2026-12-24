@@ -4,7 +4,7 @@
 Molecules: HMF, BHMF, BHMTHF, 5-MF, MFA, DMF, MTHFA, DMTHF.
 
 Uses BO pipeline: ~300 MLIP evaluations (100 initial random + 2 acquisition batches
-of 100); ``num_placements=250`` caps the placement pool per batch.
+of 100).
 Requires: ``pip install -e ".[mlip]"``. Run from the project root.
 """
 
@@ -33,7 +33,6 @@ def main() -> int:
     config = AdsorptionConfig(
         model_name="uma-s-1p1",
         task_name="oc20",
-        num_placements=250,
         bo=BOConfig(initial_random=100, batch_size=100, total_batches=2),
     )
 

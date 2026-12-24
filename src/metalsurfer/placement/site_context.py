@@ -183,11 +183,21 @@ def resolve_site_context_for_sampling(
     effective_broken = _sampling_symmetry_broken(
         config, symmetry_broken=symmetry_broken
     )
+    if effective_broken:
+        core_ctx = _get_unique_sites_for_specs(
+            slab_atoms, config, material_type=material_type
+        )
+        if core_ctx.use_sites and core_ctx.sites:
+            logger.debug("Site context: symmetry broken, using clustered site set")
+        # Already cached under the geometry key in _get_unique_sites_for_specs;
+        # avoid occupying a second slot in the bounded cache.
+        return core_ctx
+
     cache_key = _site_context_cache_key(
         slab_atoms,
         config,
         material_type=material_type,
-        symmetry_broken=symmetry_broken,
+        symmetry_broken=False,
     )
 
     cached = _SITE_CONTEXT_CACHE.get(cache_key)
@@ -197,11 +207,7 @@ def resolve_site_context_for_sampling(
     core_ctx = _get_unique_sites_for_specs(
         slab_atoms, config, material_type=material_type
     )
-    if not core_ctx.use_sites or not core_ctx.sites or effective_broken:
-        if core_ctx.use_sites and core_ctx.sites and effective_broken:
-            logger.debug("Site context: symmetry broken, using clustered site set")
-        # Already cached under the geometry key in _get_unique_sites_for_specs;
-        # avoid occupying a second slot in the bounded cache.
+    if not core_ctx.use_sites or not core_ctx.sites:
         return core_ctx
     try:
         symmetry_aware_sites = get_symmetry_aware_sites(
@@ -423,19 +429,12 @@ def site_context_for_sampling(
         config=config,
     )
     if skip and (site_context is None or site_context.source == "symmetry_aware"):
-        if site_context is not None and site_context.clustered_sites:
-            ctx = replace(
-                site_context,
-                sites=list(site_context.clustered_sites),
-                source="clustered",
-            )
-        else:
-            ctx = resolve_site_context_for_sampling(
-                slab,
-                config,
-                material_type=material_type,
-                symmetry_broken=True,
-            )
+        ctx = resolve_site_context_for_sampling(
+            slab,
+            config,
+            material_type=material_type,
+            symmetry_broken=True,
+        )
     elif site_context is not None:
         ctx = site_context
     else:

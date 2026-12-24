@@ -721,12 +721,13 @@ def create_slab_from_bulk(
         relaxation_fmax=relaxation_fmax,
         relaxation_steps=relaxation_steps,
     )
-    if mode != "none" and calculator is None:
-        raise ValueError(
-            f"calculator is required when slab relaxation mode is {mode!r}"
-        )
 
     Bulk, Slab = _import_fairchem_bulk_slab()
+    if mode != "none" and calculator is None:
+        raise ValueError(
+            f"Slab relaxation mode {mode!r} requires a calculator "
+            "(pass calculator=... or relaxation_mode='none')."
+        )
 
     logger.info(
         "Creating slab from %s, Miller %s, supercell %s",
@@ -1243,14 +1244,11 @@ def _rank_alloy_variants(
         and variants
         and all(_has_valid_cached_energy(v) for v in variants)
     ):
-        for v, variant in enumerate(variants):
+        for variant in variants:
             assert variant.calc is not None
-            energy = variant.calc.results.get("energy")
-            if energy is None or not np.isfinite(energy):
-                logger.warning("%s %d failed: non-finite energy %s", context, v, energy)
-                continue
-            if float(energy) < best_energy:
-                best_energy = float(energy)
+            energy = float(variant.calc.results["energy"])
+            if energy < best_energy:
+                best_energy = energy
                 best_atoms = variant.copy()
         if best_atoms is not None:
             return best_energy, best_atoms, None

@@ -1154,7 +1154,7 @@ def main() -> int:
         os.environ.get("METALSURFER_DEBUG", "").lower() in ("1", "true", "yes")
     )
     _configure_logging(debug=debug)
-    device = args.device if args.device in ("cuda", "cpu") else "cuda"
+    device = args.device or "cuda"
 
     if args.compare_geometries or args.export_overlays:
         return run_geometry_comparison(

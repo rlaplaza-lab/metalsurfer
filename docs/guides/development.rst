@@ -117,6 +117,8 @@ CI parity
 | ``mypy src/metalsurfer``         | ``lint``                                 |
 | ``vulture --min-confidence 80``  | ``lint``                                 |
 | ``pytest -m quick`` + coverage   | ``test-quick``                           |
+| ``pytest -m slow``               | ``test-slow`` (``slow.yml``, weekly/     |
+|                                  | manual dispatch)                         |
 | ``pytest -m dependency_behavior``| ``test-dependency-behavior``             |
 | ``pytest -m "cpu and mlip"``     | ``test-mlip-cpu`` (skipped if unset)     |
 | ``cd docs && make html``         | ``docs`` (Sphinx ``-W --keep-going``,    |

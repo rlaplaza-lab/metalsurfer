@@ -592,17 +592,20 @@ def _cumulative_refit_weights(
     proximity_floor: float,
 ) -> _TransferWeightResult | None:
     """Proximity-weight the cumulative prior+current training set."""
-    prior_weights = _cumulative_prior_weights(
+    if len(X_prior) == 0:
+        return None
+    prox = prior_proximity_weights(
         X_prior,
         X_current,
-        weight_cap=weight_cap,
-        proximity_lengthscale=proximity_lengthscale,
-        proximity_floor=proximity_floor,
+        lengthscale=proximity_lengthscale,
+        floor=proximity_floor,
     )
-    prior_sum = float(np.sum(prior_weights))
-    if prior_sum <= 0.0:
+    finalized = _finalize_prior_weights(
+        prox, n_current=len(X_current), weight_cap=weight_cap
+    )
+    if finalized is None:
         return None
-    transfer_weight_share = prior_sum / (prior_sum + float(len(X_current)))
+    prior_weights, transfer_weight_share = finalized
     return X_prior, y_prior, prior_weights, transfer_weight_share, None
 
 
@@ -713,7 +716,7 @@ def _run_transfer_round(
     current_columns = set(X_current.columns)
     if raw_columns != current_columns:
         logger.warning(
-            "Transfer surrogate: prior/current feature columns differ "
+            "Transfer surrogate: prior feature columns differ from current "
             "(extra_in_prior={%s}, zero_padded_missing={%s})",
             ", ".join(sorted(raw_columns - current_columns)),
             ", ".join(sorted(current_columns - raw_columns)),

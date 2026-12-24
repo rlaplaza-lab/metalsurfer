@@ -39,6 +39,7 @@ from .site_coords import (
     _slab_plane_projectors,
     batch_clearances,
     deduplicate_points_hemisphere_aware,
+    project_anchor_to_support_plane,
     ray_exposure_mask,
     wrap_if_periodic,
 )
@@ -282,13 +283,26 @@ def _expand_top_layer_ab_images(
         return np.empty((0, 2), dtype=float), [], empty_3d
     vec_a = np.asarray(cell[0], dtype=float)
     vec_b = np.asarray(cell[1], dtype=float)
+    _, ortho_basis = _slab_plane_projectors(cell)
+    pos3: np.ndarray | None = (
+        np.asarray(top_positions_3d, dtype=float).reshape(-1, 3)
+        if top_positions_3d is not None
+        else None
+    )
     if pbc_ab[0] and pbc_ab[1]:
-        # Use Gauss-reduced 2D basis so sheared/skewed cells keep the true
-        # first periodic neighbor ring within (-1, 0, 1)^2.
+        # Use Gauss-reduced 2D basis and wrap top-layer atoms into its
+        # fundamental domain so sheared/skewed >=2x2 cells keep the full
+        # first periodic neighbor ring inside (-1, 0, 1)^2.
         reduced = _cached_reduced_periodic_basis(np.asarray(cell, dtype=float), pbc_ab)
         if reduced is not None and len(reduced[0]) == 2:
             vec_a, vec_b = reduced[0][0], reduced[0][1]
-    _, ortho_basis = _slab_plane_projectors(cell)
+            b_red_3d = np.vstack([vec_a, vec_b])
+            b_red_2d = b_red_3d @ ortho_basis.T
+            if abs(float(np.linalg.det(b_red_2d))) > 1e-12:
+                shift_ab = np.floor(top_xy_arr @ np.linalg.inv(b_red_2d))
+                top_xy_arr = top_xy_arr - shift_ab @ b_red_2d
+                if pos3 is not None:
+                    pos3 = pos3 - shift_ab @ b_red_3d
     offsets_3d = np.array(
         [ia * vec_a + ib * vec_b for ia in ranges_a for ib in ranges_b],
         dtype=float,
@@ -297,8 +311,7 @@ def _expand_top_layer_ab_images(
     exp_xy_arr = (top_xy_arr[None, :, :] + offsets_2d[:, None, :]).reshape(-1, 2)
     origin_local = list(range(n_top)) * len(offsets_3d)
     exp3d_arr: np.ndarray | None = None
-    if top_positions_3d is not None:
-        pos3 = np.asarray(top_positions_3d, dtype=float).reshape(-1, 3)
+    if pos3 is not None:
         exp3d_arr = (pos3[None, :, :] + offsets_3d[:, None, :]).reshape(-1, 3)
     return exp_xy_arr, origin_local, exp3d_arr
 
@@ -749,9 +762,14 @@ def _generate_slab_topology_sites(
                     bridge_atoms.append(global_ids)
                     bridge_supports.append(np.asarray(supp_3d, dtype=float))
                 else:
-                    hollow_points.append(np.asarray(pt, dtype=float))
+                    supp_arr = np.asarray(supp_3d, dtype=float)
+                    hollow_points.append(
+                        project_anchor_to_support_plane(
+                            np.asarray(pt, dtype=float), n_hat, supp_arr
+                        )
+                    )
                     hollow_atoms.append(global_ids)
-                    hollow_supports.append(np.asarray(supp_3d, dtype=float))
+                    hollow_supports.append(supp_arr)
             if bridge_points:
                 _add_batch(
                     np.asarray(bridge_points, dtype=float),

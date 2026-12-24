@@ -291,6 +291,7 @@ def materialize_specs(
         build_pose_batch_cache(
             slab_for_sites if slab_for_sites is not None else slab_atoms,
             conformers,
+            full_slab=slab_atoms if slab_for_sites is not None else None,
         )
         if materialization_cache is None
         else None
@@ -448,7 +449,11 @@ def fill_materialized_placements(
     if effective_target <= 0:
         return MaterializeFillResult([], [], [], [], n_attempts=0)
 
-    pose_cache = build_pose_batch_cache(slab_for_sites, conformers)
+    pose_cache = build_pose_batch_cache(
+        slab_for_sites,
+        conformers,
+        full_slab=slab_atoms if len(slab_atoms) > len(slab_for_sites) else None,
+    )
     oversample_max = float(config.placement_retry_oversample_max)
     pool_capacity = capacity_int if config.placement_fill_clamp_to_capacity else None
 

@@ -14,7 +14,11 @@ import numpy as np
 from ase import Atoms
 from scipy.optimize import minimize
 
-from .._geom_pbc import _cached_reduced_periodic_basis, project_out_normal
+from .._geom_pbc import (
+    _apply_reduced_basis_mic,
+    _cached_reduced_periodic_basis,
+    project_out_normal,
+)
 from .._utils import cell_has_volume
 from ..config import AdsorptionConfig
 from . import geometry as geom
@@ -229,29 +233,17 @@ def _pairwise_mic_vectors_with_basis(
     deltas = mov[:, None, :] - fix[None, :, :]
     if basis is None or deltas.size == 0:
         return deltas
-    b_red, pinv_b, corr_cart, corr_norm_sq = basis
-    flat = deltas.reshape(-1, 3)
-    rem_cart = flat - np.rint(flat @ pinv_b) @ b_red
-    best = np.argmin(corr_norm_sq[None, :] - 2.0 * (rem_cart @ corr_cart.T), axis=1)
-    return (rem_cart - corr_cart[best]).reshape(deltas.shape)
+    return _apply_reduced_basis_mic(deltas.reshape(-1, 3), basis).reshape(deltas.shape)
 
 
 def _overlap_merit_and_grad(
     mov: np.ndarray,
     fix: np.ndarray,
     merit_sq: np.ndarray,
-    cell: np.ndarray,
-    pbc: list[bool],
-    *,
-    basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
-    use_basis: bool = False,
+    basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
 ) -> tuple[float, np.ndarray]:
     """Return Packmol ``(merit_f, df/dmov)`` for squared target matrix *merit_sq*."""
-    mic_vecs = (
-        _pairwise_mic_vectors_with_basis(mov, fix, basis)
-        if use_basis
-        else geom._mol_slab_pairwise_mic_vectors(mov, fix, cell, pbc)
-    )
+    mic_vecs = _pairwise_mic_vectors_with_basis(mov, fix, basis)
     dists_sq = np.einsum("ijk,ijk->ij", mic_vecs, mic_vecs)
     overlap = merit_sq - dists_sq
     active = overlap > 0.0
@@ -289,7 +281,8 @@ def _overlap_penalty_and_pos_grad(
         )
     acceptance = _acceptance_thresholds(r_m, r_f, pair_scales, thresholds)
     thresh = acceptance + _MERIT_CLEARANCE_PAD_ANGSTROM
-    return _overlap_merit_and_grad(mov, fix, thresh * thresh, cell, pbc)
+    basis = _resolve_periodic_basis(cell, pbc)
+    return _overlap_merit_and_grad(mov, fix, thresh * thresh, basis)
 
 
 def _overlap_f_and_max_violation(
@@ -298,20 +291,12 @@ def _overlap_f_and_max_violation(
     acceptance: np.ndarray,
     acceptance_sq: np.ndarray,
     merit_sq: np.ndarray,
-    *,
-    cell: np.ndarray,
-    pbc: list[bool],
-    basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
-    use_basis: bool = False,
+    basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
 ) -> tuple[float, float, bool]:
     """Return ``(overlap_penalty_f, max_pair_violation, all_clear)`` from one MIC."""
     if mov.size == 0 or fix.size == 0:
         return 0.0, 0.0, True
-    mic_vecs = (
-        _pairwise_mic_vectors_with_basis(mov, fix, basis)
-        if use_basis
-        else geom._mol_slab_pairwise_mic_vectors(mov, fix, cell, pbc)
-    )
+    mic_vecs = _pairwise_mic_vectors_with_basis(mov, fix, basis)
     dists_sq = np.einsum("ijk,ijk->ij", mic_vecs, mic_vecs)
     overlap = np.maximum(0.0, merit_sq - dists_sq)
     f = float(np.sum(overlap * overlap))
@@ -380,10 +365,7 @@ def resolve_rigid_clash(
         acceptance,
         acceptance_sq,
         merit_sq,
-        cell=cell,
-        pbc=pbc,
-        basis=periodic_basis,
-        use_basis=True,
+        periodic_basis,
     )
     if already_clear:
         return base_pos.copy(), 0.0 if rotate_azimuth else None, True
@@ -446,9 +428,7 @@ def resolve_rigid_clash(
 
     def objective(state: np.ndarray) -> tuple[float, np.ndarray]:
         pos, c_t, s_t = _positions_for_state(state)
-        f_val, pos_grad = _overlap_merit_and_grad(
-            pos, fix, merit_sq, cell, pbc, basis=periodic_basis, use_basis=True
-        )
+        f_val, pos_grad = _overlap_merit_and_grad(pos, fix, merit_sq, periodic_basis)
         if f_val == 0.0:
             return 0.0, np.zeros(4, dtype=float)
         jac = np.zeros(4, dtype=float)
@@ -481,10 +461,7 @@ def resolve_rigid_clash(
         acceptance,
         acceptance_sq,
         merit_sq,
-        cell=cell,
-        pbc=pbc,
-        basis=periodic_basis,
-        use_basis=True,
+        periodic_basis,
     )
     az_delta = best_az_deg if rotate_azimuth else None
     if not ok:

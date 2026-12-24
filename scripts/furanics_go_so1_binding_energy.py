@@ -7,7 +7,7 @@ Slab: Semi-ordered GO model SO1 from Mouhat et al., Nature Commun. 2020 (citable
 Loaded from https://github.com/fxcoudert/citable-data. Top GO layer is relaxed.
 
 Uses BO pipeline: ~300 MLIP evaluations (100 initial random + 2 acquisition batches
-of 100); ``num_placements=250`` caps the placement pool per batch.
+of 100).
 Requires: ``pip install -e ".[mlip]"``. Run from the project root.
 """
 
@@ -90,7 +90,6 @@ def main() -> int:
         slab_relaxation_mode="none",
         model_name="uma-s-1p1",
         task_name="oc20",
-        num_placements=250,
         bo=BOConfig(initial_random=100, batch_size=100, total_batches=2),
     )
 

@@ -41,6 +41,7 @@ from ..site_coords import _frac_to_cart, _slab_normal, _wrapped_slab_fractional
 from .checks import (
     _build_slab_distance_scratch,
     _saturation_exclude_count,
+    _scratch_pre_ads_syms,
     _validate_posed_adsorbate,
 )
 from .context import (
@@ -208,7 +209,7 @@ def _analytic_height_recovery(
         # in one nudge for both collinear and oblique contacts) and add clearance pad.
         denom = (
             max(abs(n_dot), _RECOVERY_INPLANE_PENETRATION_DOT)
-            if (n_dot is not None and abs(n_dot) > _DISTANCE_ZERO_EPS)
+            if n_dot is not None
             else 1.0
         )
         step = (max_pen / denom) + _CONTACT_CLEARANCE_PAD_ANGSTROM
@@ -418,6 +419,10 @@ def _recover_distance_failure(
         ):
             try_height = False
 
+    def _fail(reason: str | None) -> tuple[_PlacementContext, str | None]:
+        _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
+        return ctx, reason
+
     if try_height:
         height_shift = _analytic_height_recovery(
             ctx,
@@ -455,8 +460,7 @@ def _recover_distance_failure(
                     )
                     return dataclasses.replace(ctx, pose=new_pose), None
                 if last_reason not in RECOVERABLE_DISTANCE_REASONS:
-                    _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
-                    return ctx, last_reason
+                    return _fail(last_reason)
 
     ran_clash_descent = False
     if config.placement_clash_descent and last_reason in _CLASH_DESCENT_REASONS:
@@ -477,12 +481,10 @@ def _recover_distance_failure(
         if last_reason is None:
             return ctx_out, None
         if last_reason not in RECOVERABLE_DISTANCE_REASONS:
-            _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
-            return ctx, last_reason
+            return _fail(last_reason)
 
     if ran_clash_descent and last_reason in _CLASH_DESCENT_REASONS:
-        _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
-        return ctx, last_reason
+        return _fail(last_reason)
 
     for dx, dy in _xy_recovery_offsets(
         config,
@@ -517,11 +519,9 @@ def _recover_distance_failure(
             )
             return dataclasses.replace(ctx, pose=new_pose), None
         if last_reason not in RECOVERABLE_DISTANCE_REASONS:
-            _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
-            return ctx, last_reason
+            return _fail(last_reason)
 
-    _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
-    return ctx, last_reason
+    return _fail(last_reason)
 
 
 def _recovery_thresholds(
@@ -650,12 +650,7 @@ def _try_clash_descent_recovery(
     all_fixed_syms = list(slab_scratch.slab_syms)
     all_fixed_cov_r: np.ndarray | None = slab_scratch.slab_cov_r
     if slab_scratch.pre_ads_pos is not None and slab_scratch.pre_ads_pos.size > 0:
-        pre_syms = (
-            slab_scratch.pre_ads_syms
-            if slab_scratch.pre_ads_syms is not None
-            else list(slab.get_chemical_symbols()[len(slab_scratch.slab_pos) :])
-        )
-        all_fixed_syms.extend(pre_syms)
+        all_fixed_syms.extend(_scratch_pre_ads_syms(slab_scratch, slab))
         if (
             slab_scratch.slab_cov_r is not None
             and slab_scratch.pre_ads_cov_r is not None
@@ -824,11 +819,7 @@ def _clash_recovery_fixed_cloud(
         near_pre = _nearby_mask(slab_scratch.pre_ads_pos)
         if np.any(near_pre):
             fixed_chunks.append(slab_scratch.pre_ads_pos[near_pre])
-            pre_syms = (
-                slab_scratch.pre_ads_syms
-                if slab_scratch.pre_ads_syms is not None
-                else slab.get_chemical_symbols()[len(slab_scratch.slab_pos) :]
-            )
+            pre_syms = _scratch_pre_ads_syms(slab_scratch, slab)
             near_pre_syms = [s for s, k in zip(pre_syms, near_pre, strict=True) if k]
             radius_chunks.append(
                 _masked_radii(

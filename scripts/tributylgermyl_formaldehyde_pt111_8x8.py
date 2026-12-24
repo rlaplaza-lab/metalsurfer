@@ -145,10 +145,9 @@ def load_covered_slab(
 ) -> tuple[Substrate, Atoms]:
     """Load the DFT geometry and freeze every substrate atom.
 
-    The returned freeze reference contains only the Pt prefix, which is what
-    site enumeration uses. Its ``FixAtoms`` indices also cover the germyl, and
-    the optimizer clips those indices to the full substrate, so the DFT germyl
-    does not move while formaldehyde relaxes.
+    All atoms in ``covered.atoms`` (Pt + germyl) are frozen via ``FixAtoms``;
+    the returned ``site_reference`` contains only the Pt prefix for site
+    enumeration.
     """
     if not POSCAR_PATH.is_file():
         raise SystemExit(f"Missing DFT geometry: {POSCAR_PATH}")
@@ -165,13 +164,13 @@ def load_covered_slab(
         relax_top_layer=False,
     )
     _assert_pt_prefix(covered.atoms)
-    freeze_reference = covered.atoms[:N_PT].copy()
-    freeze_reference.set_constraint(FixAtoms(indices=list(range(len(covered.atoms)))))
-    return covered, freeze_reference
+    covered.atoms.set_constraint(FixAtoms(indices=list(range(len(covered.atoms)))))
+    site_reference = covered.atoms[:N_PT].copy()
+    return covered, site_reference
 
 
 def screen_formaldehyde(
-    slab: Substrate, config: AdsorptionConfig, freeze_reference: Atoms
+    slab: Substrate, config: AdsorptionConfig, site_reference: Atoms
 ) -> bool:
     """Place and relax formaldehyde. Return whether any configuration was saved."""
     detailed = RESULTS_ROOT / "adsorption_energies_detailed.csv"
@@ -183,7 +182,7 @@ def screen_formaldehyde(
         surface_type=SURFACE_TYPE,
         system_name=SYSTEM_NAME,
         skip_existing=True,
-        process_kwargs={"base_slab_for_frozen": freeze_reference},
+        process_kwargs={"base_slab_for_sites": site_reference},
     )
     print()
     print(
@@ -260,9 +259,9 @@ def run() -> int:
     _configure_script_logging()
     failed = False
     try:
-        covered, freeze_reference = load_covered_slab(probe_config())
+        covered, site_reference = load_covered_slab(probe_config())
         config = fit_image_separation(probe_config(), covered.atoms)
-        failed = not screen_formaldehyde(covered, config, freeze_reference)
+        failed = not screen_formaldehyde(covered, config, site_reference)
     finally:
         write_summary()
     return 1 if failed else 0

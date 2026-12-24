@@ -61,12 +61,13 @@ substrate (:doc:`surface_prep`). See :doc:`../guides/configuration`.
 ``min_pbc_image_separation``
    **Type:** ``float`` · **Default:** ``8.0`` (Å)
 
-   Minimum in-plane separation between periodic images. Used by
+   Minimum periodic-image separation (in-plane for 2D slabs, 3D for porous
+   frameworks). Used by
    :func:`~metalsurfer.surface_prep.auto_resize_substrate_for_molecule` and
    :func:`~metalsurfer.surface_prep.resize_substrate_for_molecule` during prep,
    and by :func:`~metalsurfer.surface_prep.validate_substrate` during campaign
-   molecule preamble checks (nanoparticle vacuum margins and in-plane supercell
-   sizing once conformer diameters are known).
+   molecule preamble checks (nanoparticle vacuum margins and supercell sizing
+   once conformer diameters are known).
 
 ``vacuum_box_size``
    **Type:** ``float`` · **Default:** ``20.0`` (Å)
@@ -213,10 +214,10 @@ Placement generation
 ``num_placements``
    **Type:** ``int | None`` · **Default:** ``None``
 
-   Target number of placement candidates evaluated per molecule (non-BO) or the
-   upper bound for BO candidate pools. When ``None``, autotunes at runtime from GPU
-   memory probing via TorchSim autobatcher settings. Set explicitly for reproducible
-   small demos or fixed budgets on CPU.
+   Target number of placement candidates evaluated per molecule (non-BO). For
+   BO candidate pool sizing, see ``bo.candidate_pool_size``. When ``None``,
+   autotunes at runtime from GPU memory probing via TorchSim autobatcher
+   settings. Set explicitly for reproducible small demos or fixed budgets on CPU.
 
 ``placement_x_range``, ``placement_y_range``
    **Type:** ``tuple[float, float] | None`` · **Default:** ``None`` (Å)
@@ -280,11 +281,12 @@ Placement generation
 
    When the first one-shot fill pass is short of ``num_placements`` and at
    least one spec failed materialization, run one diversity round that
-   re-enumerates excluding those exact failed-spec keys, ``site_index``
-   values that failed with ``adsorbate_overlap``, low ``z_fraction`` after
-   ``too_close`` / ``vdw_overlap``, high ``z_fraction`` after ``too_far``,
-   and orientation families after insufficient-contact failures (pose
-   failures do not ban sibling sites that share an ``env_fingerprint``).
+   re-enumerates excluding those exact failed-spec keys,
+   ``(conformer_index, site_index)`` pairs that failed with
+   ``adsorbate_overlap``, same-height ``z_fraction`` siblings after
+   ``too_close`` / ``vdw_overlap``, and orientation/tilt families after
+   ``insufficient_contact_*`` / ``infeasible_pose`` failures (pose failures do
+   not ban sibling sites that share an ``env_fingerprint``).
 
 ``placement_retry_oversample_max``
    **Type:** ``float`` · **Default:** ``2.0`` · **Valid range:** ``>= 1.0``
@@ -298,8 +300,8 @@ Placement generation
    **Type:** ``bool`` · **Default:** ``True``
 
    Clamp the effective placement target to the enumerable spec capacity
-    (``estimate_placement_spec_capacity``) so fill cannot request more successes
-    than occupancy-pruned enumeration can supply.
+   (``estimate_placement_spec_capacity``) so fill cannot request more successes
+   than occupancy-pruned enumeration can supply.
 
 ``n_jobs``
    **Type:** ``int`` · **Default:** ``-2``
@@ -389,6 +391,7 @@ Initial placement validation
    ``require_multiple_contact``, those contact distances must not spread too
    much. Independent of van der Waals rejection; use ``reject_vdw_overlaps``
    for that.
+
 ``reject_vdw_overlaps``
    **Type:** ``bool`` · **Default:** ``False``
 
@@ -474,8 +477,10 @@ Relaxation and MLIP
     **Type:** ``str`` · **Default:** ``"cuda"``
 
     Compute device for MLIP calculations. Accepts ``"cpu"``, ``"cuda"``, or
-    ``"cuda:<int>"`` (a specific GPU index). Use ``"cpu"`` when CUDA is
-    unavailable; autotuning still applies but batch sizes will be smaller.
+    ``"cuda:<int>"`` (a specific GPU index; bare ``"cuda"`` is canonicalized to
+    the active CUDA device index internally). On ``"cpu"``, the VRAM probe is
+    skipped and autotuning falls back to capacity ``1``, so set
+    ``num_placements`` / ``bo.initial_random`` / ``bo.batch_size`` explicitly.
 
 ``fmax``
    **Type:** ``float`` · **Default:** ``0.05`` (eV/Å)
@@ -504,7 +509,8 @@ Relaxation and MLIP
 ``steps_between_swaps``
    **Type:** ``int`` · **Default:** ``5``
 
-   Interval for optimizer swap steps inside TorchSim's multi-stage relaxation.
+   Optimizer step interval at which TorchSim's ``InFlightAutoBatcher`` checks
+   convergence and swaps finished systems out of the active batch.
 
 ``autobatcher_max_memory_padding``
    **Type:** ``float`` · **Default:** ``0.5`` · **Valid range:** ``[0.1, 1.0]``
@@ -548,8 +554,9 @@ Post-relaxation validation
 ``binding_distance_threshold``
    **Type:** ``float`` · **Default:** ``4.0`` (Å)
 
-   Post-optimization desorption check: reject if the adsorbate centroid is farther
-   than this from the surface. Skipped when ``skip_desorption_check=True``.
+   Post-optimization desorption check: reject if the minimum adsorbate–surface
+   interatomic distance exceeds this threshold. Skipped when
+   ``skip_desorption_check=True``.
 
 ``skip_desorption_check``
    **Type:** ``bool`` · **Default:** ``False``
@@ -641,7 +648,7 @@ Used by :func:`~metalsurfer.run_adsorption_bo` and
     field-by-field below (``bo.transfer.*``).
 
 ``bo.initial_random``
-    **Type:** ``int | None`` · **Default:** ``None``
+   **Type:** ``int | None`` · **Default:** ``None``
 
    Number of placements evaluated in the initial random batch before surrogate-guided
    acquisition. When ``None``, autotunes to GPU parallel capacity.
@@ -753,14 +760,15 @@ Used by :func:`~metalsurfer.run_adsorption_bo` and
 ``bo.transfer.weight_cap``
    **Type:** ``float`` · **Default:** ``0.35``
 
-   Maximum total weight contributed by transferred prior-step observations in
-   both weighted transfer and cumulative refit.
+   Maximum fraction (in ``[0, 1)``) of total training weight contributed by
+   transferred prior-step observations in both weighted transfer and cumulative
+   refit (small prior pools are never amplified).
 
 ``bo.transfer.similarity_lengthscale``
    **Type:** ``float`` · **Default:** ``4.0``
 
-   Length scale for gating prior rows by feature-space similarity to current
-   candidates.
+   Length scale for gating prior rows by feature-space similarity to
+   current-step observed placements.
 
 ``bo.transfer.min_similarity``
    **Type:** ``float`` · **Default:** ``0.05``
@@ -785,14 +793,15 @@ Used by :func:`~metalsurfer.run_adsorption_bo` and
 ``bo.transfer.exploration_fraction``
    **Type:** ``float`` · **Default:** ``0.2``
 
-   Fraction of each BO batch reserved for exploration (random or spread picks) rather
-   than pure acquisition.
+   Fraction of each transfer-active BO batch reserved for random unexplored
+   picks rather than pure acquisition.
 
 ``bo.transfer.proximity_lengthscale``
    **Type:** ``float`` · **Default:** ``1.0``
 
-   Feature-space decay length for downweighting prior rows near already-executed
-   placements in the current step.
+   Feature-space decay length for ``cumulative_refit`` proximity weighting:
+   prior rows close to already-executed current-step placements receive weights
+   near ``1.0``, while distant rows decay toward ``bo.transfer.proximity_floor``.
 
 ``bo.transfer.proximity_floor``
    **Type:** ``float`` · **Default:** ``0.0``
@@ -882,8 +891,10 @@ loop behavior, reservoir ranking, and I/O.
 
    Before advancing to the next step, discard candidates whose full adsorbate pool
    fails a connectivity-only fragment-count check (inter-adsorbate coupling or
-   unexpected splitting). Set ``False`` to rank by :math:`E_\mathrm{ads}` only. Also
-   skipped when ``skip_topology_check=True``.
+   unexpected splitting). Set ``False`` to disable only that cross-adsorbate
+   fragment-count check (per-adsorbate ``check_decomposition`` still runs unless
+   ``skip_topology_check=True``, and ranking still uses :math:`\Omega` /
+   :math:`\Omega_\mathrm{tuplet}`). Also skipped when ``skip_topology_check=True``.
 
 ``saturation_max_steps``
    **Type:** ``int | None`` · **Default:** ``None``

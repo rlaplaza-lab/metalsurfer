@@ -85,6 +85,7 @@ class _PoseBatchCache:
     n_hat: np.ndarray | None = None
     positions: np.ndarray | None = None
     symbols: list[str] | None = None
+    full_slab: Atoms | None = None
     full_positions: np.ndarray | None = None
     full_symbols: list[str] | None = None
     slab_suffix_tag: int | bytes | None = None

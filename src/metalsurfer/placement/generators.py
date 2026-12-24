@@ -223,6 +223,7 @@ def generate_placements_from_specs(
             slab_scratch=shared_scratch,
             material_type=material_type,
             _dissociative_pairs=precomputed_pairs,
+            _site_context_resolved=True,
         )
 
     return parallel_map(
@@ -1470,6 +1471,7 @@ def generate_placement_from_spec_with_reason(
     material_type: str,
     slab_scratch: geom._SlabDistanceScratch | None = None,
     _dissociative_pairs: list | None = None,
+    _site_context_resolved: bool = False,
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
     """Generate placement from spec and provide a failure reason when unavailable.
 
@@ -1508,14 +1510,19 @@ def generate_placement_from_spec_with_reason(
         return None, "invalid_conformer_index"
 
     reference = slab_for_sites if slab_for_sites is not None else slab
-    resolved_ctx, _ = _resolve_site_context_for_conformers(
-        reference,
-        conformers,
-        config,
-        site_context,
-        material_type=material_type,
-        full_slab=slab if slab_for_sites is not None else None,
-    )
+    if _site_context_resolved or (
+        int(spec.site_index) < 0 and spec.orientation_type != "dissociative"
+    ):
+        resolved_ctx = site_context
+    else:
+        resolved_ctx, _ = _resolve_site_context_for_conformers(
+            reference,
+            conformers,
+            config,
+            site_context,
+            material_type=material_type,
+            full_slab=slab if slab_for_sites is not None else None,
+        )
     if spec.orientation_type == "dissociative":
         adsorbate = conformers[spec.conformer_index].copy()
         return _generate_dissociative_placement_from_spec(

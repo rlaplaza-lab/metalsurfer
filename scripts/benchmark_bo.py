@@ -702,6 +702,7 @@ def _run_replay(
                 X,
                 batch_size=batch,
                 kappa=kappa,
+                xi=float(config.bo.acquisition_xi),
                 evaluated_indices=evaluated,
                 acquisition=acquisition,  # type: ignore[arg-type]
                 f_best=best if np.isfinite(best) else None,
@@ -1380,12 +1381,17 @@ def write_report(
     init_curves: pd.DataFrame,
 ) -> None:
     cfg = _cfg()
+    acq_param = (
+        f"κ={cfg.bo.ucb_kappa}"
+        if cfg.bo.acquisition == "lcb"
+        else f"ξ={cfg.bo.acquisition_xi}"
+    )
     lines = [
         "# BO Benchmark Report",
         "",
         f"Data directory: `{data_dir}`",
         f"Seeds: {seeds}",
-        f"Default BO: `{cfg.bo.surrogate}` / `{cfg.bo.acquisition}` (κ={cfg.bo.ucb_kappa}), "
+        f"Default BO: `{cfg.bo.surrogate}` / `{cfg.bo.acquisition}` ({acq_param}), "
         f"init=`{cfg.bo.initial_sampling}`",
         f"Transfer: `{cfg.bo.transfer.mode}`, window={cfg.bo.transfer.prior_step_window}, "
         f"recency_ls={cfg.bo.transfer.recency_lengthscale}",

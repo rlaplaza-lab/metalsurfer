@@ -197,7 +197,8 @@ Which *points* are proposed is controlled by `site_generator` (default
 - **`voronoi`** (composed into `auto` on porous frameworks when
   `site_include_voids=True`) computes 3D periodic Voronoi free-volume pore
   centres with per-element radius-subtracted clearance
-  `>= site_void_min_clearance` (default `1.5` Å), capped at
+  `>= site_void_min_clearance` (default `None`: auto-adapted to adsorbate
+  cross-section, with a `1.5` Å standalone baseline), capped at
   `binding_distance_threshold` so detached mesopore centres do not fail
   desorption checks, and subdividing long channel ridges automatically.
 - **`topology`** (optional fast path for `slab` and `nanoparticle`) builds 2D
@@ -245,8 +246,9 @@ Regardless of material type, two catalog steps run on the classified sites:
   label (which face of a slab). Classified `site_type` and `site_source` are
   **not** part of that fingerprint. Separation is the Cartesian minimum image;
   slabs also require matching height along the surface normal. Dissociative
-  pairs and adatom hollow placement use this full clustered list (hollow/pore
-  subset) so they see every translational copy.
+  pairs use this full clustered list's wall hollow/bridge subset (never void
+  `pore` sites), and adatom placement uses its hollow/pore subset, so both see
+  every translational copy.
 - **Symmetry reduction** uses spglib to keep one representative of each
   crystallographically equivalent site, cutting wasted work on a clean bare
   substrate. It runs after clustering. A match is the Cartesian minimum image
@@ -304,10 +306,10 @@ molecules (such as `CO` or `NO`) sample both poles by default.
 ### 4.2 Height / z-offset
 
 After orientation, height is **contact-solved** on slabs, nanoparticles, and
-wall-near porous sites (free-volume ``pore`` sites keep a fractional window
+wall-near porous sites (free-volume `pore` sites keep a fractional window
 without contact-solve).
 
-1. Fix the lateral seed at the catalog ``Site.xyz`` (support-plane anchor) and
+1. Fix the lateral seed at the catalog `Site.xyz` (support-plane anchor) and
    the oriented molecule frame.
 2. Solve the lowest cleared COM height interval along the site normal such that
    **every** nearby adsorbate–substrate atom pair meets the same clearance gate
@@ -315,16 +317,16 @@ without contact-solve).
    plus the VDW-sum floor when `reject_vdw_overlaps` is on), while remaining
    below any opposite pore wall in 3D periodic frameworks. A 1e-6 Å pad keeps
    rigid poses off the `dists < allowed` edge under MIC wrap noise.
-3. On walls and dissociative poses, ``z_fraction`` 0.5, 0.7, and 0.9 are the
+3. On walls and dissociative poses, `z_fraction` 0.5, 0.7, and 0.9 are the
    covalent contact, the halfway height, and the van der Waals standoff (at
    least 0.8 Å above the contact). Values below 0.5 repeat the contact. Void
    sites stay on the free-volume centre; a 0.2 step matches the wall step from
    0.5 to 0.7.
 
 The site-type label does not shift that height. A multi-support hollow sits
-closer only when the pairwise gate itself is higher. Inside free-volume pores
-the local normal is not a unique "away" direction, so contact-solve is skipped
-there.
+closer only when the vertical projection of the pairwise clearance gate is
+lower. Inside free-volume pores the local normal is not a unique "away"
+direction, so contact-solve is skipped there.
 
 ### 4.3 Validation and distance recovery
 
@@ -337,8 +339,9 @@ van-der-Waals clashes are also rejected.
 If a placement fails these checks, the code can **recover automatically**
 (`placement_distance_recovery`, on by default). It applies **one** analytic
 height nudge when the failure is along the surface normal (`too_close`,
-`too_far`, `contact_distance_too_large`, `vdw_overlap`; inside porous
-frameworks it moves toward the free-volume site centre instead). Mostly
+`too_far`, `contact_distance_too_large`, `vdw_overlap`; on free-volume `void`
+sites it moves away from a penetrating wall or toward the void centre instead,
+while porous `wall` sites nudge along the wall normal). Mostly
 in-plane penetrations skip the height nudge. Huge normal penetration (molecule
 clearly through the surface) fails cheaply before Packmol clash. When
 `placement_clash_descent` is on, a Packmol-style rigid-body clash descent
@@ -398,14 +401,15 @@ Two further behaviours:
 When molecules are already on the surface (saturation, or any retry round), the
 pipeline prunes sites that are *occupied*.
 
-**Occupancy pruning** keeps sites whose **in-plane** MIC distance from the
-catalog anchor (`Site.xyz`) to every existing adsorbate atom is at least
-`min_adsorbate_separation`. When `occupancy_use_footprint` is on
-(default), surviving sites are ranked by lateral footprint clearance (incoming
-in-plane disk scaled by `occupancy_footprint_scale`) so open sites are tried
-first — footprint is a sort key, not a second reject mask. Topology-sourced
-sites still come first. For porous frameworks open pore sites are still
-preferred after that ranking.
+**Occupancy pruning** filters bound pre-adsorbed atoms
+(`bound_existing_adsorbate_cloud`) and keeps sites that clear every existing
+adsorbate atom by at least `min_adsorbate_separation` (using a bounded overhead
+column tapering to 3D MIC on wall sites, and 3D Euclidean MIC on void sites).
+When `occupancy_use_footprint` is on (default), surviving sites are ranked by
+kind, coordination, and clearance (incoming lateral disk scaled by
+`occupancy_footprint_scale`, not `site_source`) so open sites are tried first —
+footprint is a sort key, not a second reject mask. For porous frameworks open
+pore sites are preferred in that ranking.
 
 If occupancy pruning removes *all* sites under coverage (mask empty),
 the capacity for that step is empty. The code does **not** fall back to
@@ -430,11 +434,12 @@ get close to `num_placements` valid structures:
 - **Optional diversity retry** (`placement_retry_enabled`, default `True`). If
   the first pass is short and at least one spec failed materialization, one
   extra round re-enumerates excluding those exact failed-spec keys, any
-  `site_index` that failed with `adsorbate_overlap`, low `z_fraction` siblings
-  after `too_close` / `vdw_overlap`, high `z_fraction` after `too_far`, and
-  orientation families after insufficient-contact failures. Pose failures
-  (`too_close`, etc.) do **not** ban other sites that share an
-  `env_fingerprint` — on a clean metal every atop can share one fingerprint.
+  `(conformer_index, site_index)` pair that failed with `adsorbate_overlap`,
+  same-height `z_fraction` siblings after `too_close` / `vdw_overlap`, and
+  orientation/tilt families after `insufficient_contact_*` / `infeasible_pose`
+  failures. Pose failures (`too_close`, etc.) do **not** ban other sites that
+  share an `env_fingerprint` — on a clean metal every atop can share one
+  fingerprint.
 
 ### 6.1 Saturation run modes
 
@@ -445,9 +450,9 @@ Three ways to grow the coverage, set on `AdsorptionConfig`:
   own best binder into the slab across its steps.
 - **Competitive multi-molecule** (`multi_molecule_saturation=True`, two or
   more molecules). All molecules compete at every step: the placement budget
-  is split across them in proportion to how many placements each can still
-  enumerate, every pool is screened on the same current slab, and the best
-  binder advances the surface. Each molecule keeps its own BO memory chain in
+  is split across them in proportion to each species' conformer count
+  (`estimate_conformer_count`), every pool is screened on the same current
+  slab, and the best binder advances the surface. Each molecule keeps its own BO memory chain in
   `run_saturation_bo`. A real example running water and hydroxide together on
   rutile TiO₂(110) lives at `examples/water_oh_rutile_saturation.py`.
 - **n-tuplet steps** (`saturation_molecules_per_step > 1`). Each screening

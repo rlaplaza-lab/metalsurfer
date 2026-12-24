@@ -48,9 +48,11 @@ def test_site_context_cache_keys_differ_by_symmetry_broken():
     ctx_intact = resolve_site_context_for_sampling(
         slab, config, symmetry_broken=False, material_type="slab"
     )
-    # Unique-sites + sym=True + sym=False.
-    assert len(_SITE_CONTEXT_CACHE) == 3
+    # Unique-sites (shared by sym=True) + sym=False.
+    assert len(_SITE_CONTEXT_CACHE) == 2
     assert ctx_broken is not ctx_intact
+    assert ctx_broken.source != "symmetry_aware"
+    assert ctx_intact.source == "symmetry_aware"
 
 
 def test_unique_sites_cache_key_includes_atoms_pbc():

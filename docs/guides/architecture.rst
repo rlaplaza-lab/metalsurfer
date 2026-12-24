@@ -182,15 +182,16 @@ Module layout
        ├── reference.py      # reference energy preparation
        └── shared.py         # bootstrap, outcomes, validation, autotune
 
-``ml/bayesian/`` holds ``surrogate``, ``acquisition``, and ``transfer``
-(same import path: ``metalsurfer.ml.bayesian``). ``placement/`` internals:
-``site_types``, ``site_coords``, ``site_voronoi``, ``site_topology``,
-``site_classify``, ``site_enumeration``, ``site_rolling_probe``,
-``site_plugins``,
-``site_context``, ``occupancy``, ``policy``, ``orientation``,
-``pose/`` (``build``, ``height``, ``checks``, ``recovery``,
-``finalize``), ``dissociative``, ``geometry``, ``_material``; public
-orchestration in ``generators.py``. Site APIs are imported from
+``ml/bayesian/`` holds ``surrogate``, ``acquisition``, ``transfer``, and
+``types`` (same import path: ``metalsurfer.ml.bayesian``). ``placement/``
+internals: ``site_types``, ``site_coords``, ``site_voronoi``,
+``site_topology``, ``site_classify``, ``site_enumeration``,
+``site_rolling_probe``, ``site_plugins``, ``site_ligands``, ``site_context``,
+``occupancy``, ``policy``, ``spec_height_policy``, ``orientation``, ``clash``,
+``cutoffs``, ``pose/`` (``context``, ``build``, ``height``, ``checks``,
+``recovery``, ``finalize``), ``dissociative``, ``geometry``, ``_material``;
+public orchestration in ``generators.py``. Top-level exceptions live in
+``exceptions.py``. Site APIs are imported from
 ``site_enumeration`` / ``site_coords`` (also re-exported from
 ``metalsurfer.placement``).
 
@@ -418,8 +419,9 @@ mask; voids and higher-coordination sites come first when clearances tie
 ``SiteContext.clustered_sites`` (wall hollow/bridge subset) and shares occupancy
 helpers in ``placement/occupancy.py``. Empty available sites yield no specs (no
 random-XY fallback). Multi-molecule saturation recomputes
-``estimate_conformer_count`` (conformer count) each step and skips zero-capacity
-species in ``distribute_placement_budget``.
+``estimate_conformer_count`` each step and weights species budgets by conformer
+count in ``distribute_placement_budget`` (species are only skipped when
+``num_placements < len(active_molecules)``).
 
 Enumeration / materialization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -514,7 +516,8 @@ current pool between chunks. When ``placement_retry_enabled``, the first pass
 is short, and at least one spec failed materialization, one diversity round
 re-enumerates excluding those exact failed-spec keys plus reason-aware bans:
 ``adsorbate_overlap`` bans ``(conformer_index, site_index)``;
-``insufficient_contact_*`` / ``infeasible_pose`` exclude the orientation
+``too_close`` / ``vdw_overlap`` ban same-height ``z_fraction`` siblings;
+``insufficient_contact_*`` / ``infeasible_pose`` exclude the orientation/tilt
 family. Height is clipped into the feasible interval (not redrawn). BO eval
 batches wrap pre-materialized cache hits (no generation backfill); the
 geometry-valid pool is built once when features are extracted.
@@ -661,10 +664,13 @@ Validation layers
    MIC path, subtracts its centroid, and matches atoms of one element with no
    rotation. The same binding pose on another terrace site or periodic image
    collapses, and the lowest energy inside ``energy_dedup_threshold`` is kept.
-3. **Saturation step** (``_filter_saturation_topology_results``): adsorbate
-   pool must have expected connected-fragment count. Disabled when
+3. **Saturation step** (``_filter_saturation_topology_results`` and joint
+   ``_joint_topology_check``): adsorbate pool must have expected
+   connected-fragment count (disabled when
    ``saturation_discard_topology_rearrangements=False`` or
-   ``skip_topology_check=True``.
+   ``skip_topology_check=True``). In joint n-tuplet mode,
+   ``_joint_topology_check`` also runs per-unit ``check_decomposition``
+   whenever ``skip_topology_check=False``.
 
 ``fmax`` is the optimizer stop; ``max_force_convergence`` is the post-relax
 reject threshold—raise both when accepting softer convergence.
@@ -684,15 +690,16 @@ after the initial batch.
 
 Surrogates (``bo.surrogate``): ``random_forest``, ``extra_trees``,
 ``gradient_boost`` (default), ``ridge``, ``gaussian_process``, ``ensemble``.
-Tree surrogates split directly on the 8-D pose features (with small-sample leaf
-clamping during early batches), whereas continuous Euclidean metrics
-(``gaussian_process``, ``ridge``, residual 1-NN uncertainty, and ``spread``
-diversity) embed unit quaternions via the antipodal-invariant chordal map
-:math:`\tfrac{1}{2}\operatorname{vec}(R(q))`. Transfer-capable models accept
+All surrogates wrap inputs in ``_PoseMetricScaler``, embedding unit quaternions
+via the antipodal-invariant chordal map
+:math:`\tfrac{1}{2}\operatorname{vec}(R(q))` (matching residual 1-NN
+uncertainty and ``spread`` diversity); tree/HGB surrogates also apply
+small-sample leaf clamping during early batches. Transfer-capable models accept
 per-sample weights; ``gaussian_process`` does not (and is omitted inside
-``ensemble`` when transfer weights are active). Decomposed or topologically
-rearranged poses are treated as penalty observations inside the BO loop so
-invalid structures cannot poison ``best_energy`` or ``BOStepMemory``.
+``ensemble`` when transfer weights are active, while OOF trust gating compares
+against the deployable unweighted 4-member baseline including GP). Decomposed or
+topologically rearranged poses are treated as penalty observations inside the
+BO loop so invalid structures cannot poison ``best_energy`` or ``BOStepMemory``.
 
 Eval budget once autotuned:
 ``bo.initial_random + bo.total_batches * bo.batch_size``.

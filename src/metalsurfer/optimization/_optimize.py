@@ -4,6 +4,7 @@ import contextlib
 import gc
 import logging
 import math
+import numbers
 import threading
 import warnings
 import weakref
@@ -570,8 +571,8 @@ def estimate_parallel_relaxation_capacity(
             finally:
                 _drain_cuda()
             if (
-                isinstance(probed, bool)
-                or not isinstance(probed, (int, float))
+                isinstance(probed, (bool, np.bool_))
+                or not isinstance(probed, numbers.Real)
                 or not math.isfinite(float(probed))
                 or float(probed) <= 0.0
             ):
@@ -583,7 +584,7 @@ def estimate_parallel_relaxation_capacity(
                 return ParallelCapacity(
                     n_systems=1, max_memory_scaler=float(max(1, max_n_atoms))
                 )
-            n_systems = max(1, int(probed * padding))
+            n_systems = max(1, int(float(probed) * padding))
             scaler = max(float(n_systems) * first_metric, first_metric)
             _record_scaler(key, scaler, ts_model=ts_model)
 

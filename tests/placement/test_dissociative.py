@@ -1,5 +1,7 @@
 """Dissociative (fragment) placement pathways."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -739,15 +741,24 @@ def test_dissociative_com_features_and_record_replay():
     # Absolute COM features distinguish lateral sites as well as height/orientation.
     assert len(set(feature_rows)) >= 2
     # Distinct z_fraction on the same hollow pair must change COM height features.
-    checked_pairs = 0
-    for _pair_idx, rows in by_pair.items():
-        z_to_feat = {}
-        for zf, row in rows:
-            z_to_feat.setdefault(zf, row)
-        if len(z_to_feat) >= 2:
-            checked_pairs += 1
-            assert len(set(z_to_feat.values())) == len(z_to_feat)
-    assert checked_pairs >= 1
+    pair_spec = specs[0]
+    z_feats: list[tuple[float, ...]] = []
+    for zf in (0.15, 0.85):
+        res_z, reason_z = generate_placement_from_spec_with_reason(
+            replace(pair_spec, z_fraction=zf),
+            [h2],
+            slab,
+            config,
+            material_type="slab",
+        )
+        assert res_z is not None, reason_z
+        _, desc_z = res_z
+        rec_z = PlacementRecord.from_descriptor(
+            desc_z, molecule="H2", smiles="[H][H]", material_type="slab"
+        )
+        feats_z = extract_features(rec_z)
+        z_feats.append(tuple(round(feats_z[name], 10) for name in FEATURE_NAMES))
+    assert z_feats[0] != z_feats[1]
 
 
 def test_fcc_catalog_has_atop_bridge_hollow():

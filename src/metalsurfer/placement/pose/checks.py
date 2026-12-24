@@ -6,7 +6,19 @@ from ase import Atoms
 from ...config import AdsorptionConfig
 from .. import geometry as geom
 from .._material import material_aware_pbc
-from ..cutoffs import pair_thresholds, radii_or_cached, tabulated_radii, within_cutoff
+from ..cutoffs import pair_thresholds, tabulated_radii, within_cutoff
+
+
+def _scratch_pre_ads_syms(
+    slab_scratch: geom._SlabDistanceScratch,
+    slab: Atoms,
+    exclude_n: int | None = None,
+) -> list[str]:
+    """Return cached pre-adsorbate symbols or slice them from *slab*."""
+    if slab_scratch.pre_ads_syms is not None:
+        return slab_scratch.pre_ads_syms
+    start = len(slab_scratch.slab_pos) if exclude_n is None else exclude_n
+    return list(slab.get_chemical_symbols()[start:])
 
 
 def _saturation_exclude_count(
@@ -131,11 +143,8 @@ def _validate_posed_adsorbate(
             slab_scratch.pre_ads_cov_r
             if slab_scratch.pre_ads_cov_r is not None
             and len(slab_scratch.pre_ads_cov_r) == len(slab_scratch.pre_ads_pos)
-            else radii_or_cached(
-                slab_scratch.pre_ads_syms
-                if slab_scratch.pre_ads_syms is not None
-                else list(slab.get_chemical_symbols()[exclude_n:]),
-                None,
+            else tabulated_radii(
+                _scratch_pre_ads_syms(slab_scratch, slab, exclude_n),
                 kind="covalent",
             )
         )

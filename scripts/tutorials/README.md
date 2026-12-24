@@ -87,7 +87,7 @@ own quantum-chemistry code (VASP, Quantum ESPRESSO, etc.), not as final answers.
 In each pH results folder (e.g. ``results_water_oh_pt4_ph14/``):
 
 - ``saturation_details.csv`` — which species won each step and the energies.  
-- ``xyz_structures/hydroxide_saturation/step_001_Eads_….xyz`` (and similar) —
+- ``xyz_structures/water_hydroxide_saturation/step_001_Eads_….xyz`` (and similar) —
   the relaxed cluster **plus adsorbate** for each committed step.
 
 Copy a file into your DFT workflow, or in Python:
@@ -96,7 +96,7 @@ Copy a file into your DFT workflow, or in Python:
 from ase.io import read, write
 
 atoms = read(
-    "results_water_oh_pt4_ph14/xyz_structures/hydroxide_saturation/step_001_Eads_-1.7933.xyz"
+    "results_water_oh_pt4_ph14/xyz_structures/water_hydroxide_saturation/step_001_Eads_-1.7933.xyz"
 )
 write("for_dft/POSCAR", atoms, format="vasp")
 ```
@@ -108,10 +108,11 @@ To have metalsurfer write VASP input folders directly, set
 
 By default the tutorial only keeps the best pose per step
 (``saturation_save_all_placements=False``). To save **all valid tries** —
-including worse binding energies — set:
+including worse binding energies — set ``saturation_save_all_placements=True``
+inside ``AdsorptionConfig(...)`` in ``make_config``:
 
 ```python
-make_config(
+return AdsorptionConfig(
     ...,
     saturation_save_all_placements=True,
 )

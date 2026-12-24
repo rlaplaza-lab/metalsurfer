@@ -2443,11 +2443,15 @@ def test_transfer_empty_current_and_acquisition_nan_hardening():
         np.array([float("nan"), float("inf"), 1.0]), 3, higher_is_better=False
     ) == [2, 1, 0]
 
-    # Non-finite residual anchor row must not poison predicted sigmas.
-    X_tr = pd.DataFrame({"x_abs": [0.0, 1.0, 2.0, 3.0, 4.0]})
+    # Non-finite residual anchor rows (e.g. HGB native NaN input) must be
+    # filtered out before KDTree build so predicted sigmas stay finite.
+    X_tr = pd.DataFrame({"x_abs": [float("nan"), 1.0, 2.0, 3.0, 4.0]})
     y_tr = np.array([-1.0, -1.2, -1.5, -1.1, -1.4])
-    model = train_surrogate(X_tr, y_tr, surrogate="ridge", random_state=0)
+    model = train_surrogate(
+        X_tr, y_tr, surrogate="gradient_boost", n_estimators=10, random_state=0
+    )
     reg = model.named_steps["regressor"]
-    reg.bo_X_train_scaled_ = np.array([[0.0], [1.0]], dtype=float)
+    assert len(reg.bo_X_train_scaled_) == len(X_tr) - 1
+    assert reg.bo_X_train_kdtree_ is not None
     sigma = _sigma_from_residual(reg, pd.DataFrame({"x_abs": [0.5, 1.5]}), np.zeros(2))
     assert np.all(np.isfinite(sigma)) and np.all(sigma > 0.0)

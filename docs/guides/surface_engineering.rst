@@ -265,9 +265,9 @@ adsorbate size yet. Once conformers are generated for a molecule,
 shared molecule preamble in ``workflow/shared.py``) re-validates the slab using
 the maximum pairwise distance across conformers (the **molecule diameter**) plus
 :attr:`~metalsurfer.AdsorptionConfig.min_pbc_image_separation` (default 8 Å).
-If the in-plane cell is too small, screening raises
+If the periodic cell is too small, screening raises
 :exc:`~metalsurfer.GeometryValidationError` with the minimum
-``(nx, ny)`` repeat factors needed.
+``(nx, ny, 1)`` (slab) or ``(nx, ny, nz)`` (porous) repeat factors needed.
 
 For periodic slabs and porous frameworks, expand the substrate **during prep**
 (after conformer generation, before ``run_*``) with

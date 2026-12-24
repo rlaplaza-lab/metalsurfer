@@ -70,7 +70,7 @@ CLUSTER_XYZ: str | None = None
 DEVICE = "cpu"
 
 # Boltzmann constant and SATP pressure used in Ω (same values as metalsurfer).
-K_B_EV_PER_K = 8.617e-5
+K_B_EV_PER_K = 8.617333262e-5
 STANDARD_PRESSURE_BAR = 1.0
 TEMPERATURE_K = 298.15
 

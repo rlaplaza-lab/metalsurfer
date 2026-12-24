@@ -197,6 +197,39 @@ class TestSubstrate:
         assert float(np.min(sc.atoms.get_positions()[:, 2])) == pytest.approx(0.0)
 
 
+def _install_fake_fairchem_oc(
+    monkeypatch,
+    *,
+    slab_factory,
+    bulk_src_id_override: str | None = None,
+) -> None:
+    """Install a minimal fake ``fairchem.data.oc.core`` module in ``sys.modules``."""
+    core: object = types.ModuleType("fairchem.data.oc.core")
+
+    class _FakeBulk:
+        def __init__(self, bulk_src_id_from_db):
+            self.bulk_src_id_from_db = bulk_src_id_from_db
+            self.src_id = (
+                bulk_src_id_override
+                if bulk_src_id_override is not None
+                else bulk_src_id_from_db
+            )
+
+    class _FakeSlab:
+        @staticmethod
+        def from_bulk_get_specific_millers(bulk, specific_millers):
+            return slab_factory(bulk, specific_millers)
+
+    core.Bulk = _FakeBulk  # type: ignore[attr-defined]
+    core.Slab = _FakeSlab  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fairchem", types.ModuleType("fairchem"))
+    monkeypatch.setitem(sys.modules, "fairchem.data", types.ModuleType("fairchem.data"))
+    monkeypatch.setitem(
+        sys.modules, "fairchem.data.oc", types.ModuleType("fairchem.data.oc")
+    )
+    monkeypatch.setitem(sys.modules, "fairchem.data.oc.core", core)
+
+
 class TestSlabZAlignment:
     def test_ensure_slab_z_alignment_bottom_anchors_fcc111(self):
         centered = fcc111("Al", size=(2, 2, 2), vacuum=7.0)
@@ -245,34 +278,12 @@ class TestSlabZAlignment:
         assert float(np.min(aligned.get_positions()[:, 2])) == pytest.approx(0.0)
 
     def test_create_slab_from_bulk_applies_alignment(self, monkeypatch, tmp_path):
-        core = types.ModuleType("fairchem.data.oc.core")
-
-        class _FakeBulk:
-            def __init__(self, bulk_src_id_from_db):
-                self.bulk_src_id_from_db = bulk_src_id_from_db
-                self.src_id = bulk_src_id_from_db
-
-        class _FakeSlab:
-            atoms: Atoms
-
-            @staticmethod
-            def from_bulk_get_specific_millers(bulk, specific_millers):
-                _ = (bulk, specific_millers)
-                atoms = fcc111("Al", size=(2, 2, 2), vacuum=8.0)
-                slab = types.SimpleNamespace()
-                slab.atoms = atoms
-                return [slab]
-
-        core.Bulk = _FakeBulk
-        core.Slab = _FakeSlab
-        monkeypatch.setitem(sys.modules, "fairchem", types.ModuleType("fairchem"))
-        monkeypatch.setitem(
-            sys.modules, "fairchem.data", types.ModuleType("fairchem.data")
+        _install_fake_fairchem_oc(
+            monkeypatch,
+            slab_factory=lambda _b, _m: [
+                types.SimpleNamespace(atoms=fcc111("Al", size=(2, 2, 2), vacuum=8.0))
+            ],
         )
-        monkeypatch.setitem(
-            sys.modules, "fairchem.data.oc", types.ModuleType("fairchem.data.oc")
-        )
-        monkeypatch.setitem(sys.modules, "fairchem.data.oc.core", core)
 
         slab = create_slab_from_bulk(
             bulk_id="mp-33",
@@ -286,29 +297,7 @@ class TestSlabZAlignment:
         assert float(np.min(slab.atoms.get_positions()[:, 2])) == pytest.approx(0.0)
 
     def test_create_slab_from_bulk_empty_candidates_raises(self, monkeypatch, tmp_path):
-        core = types.ModuleType("fairchem.data.oc.core")
-
-        class _FakeBulk:
-            def __init__(self, bulk_src_id_from_db):
-                self.bulk_src_id_from_db = bulk_src_id_from_db
-                self.src_id = bulk_src_id_from_db
-
-        class _FakeSlab:
-            @staticmethod
-            def from_bulk_get_specific_millers(bulk, specific_millers):
-                _ = (bulk, specific_millers)
-                return []
-
-        core.Bulk = _FakeBulk
-        core.Slab = _FakeSlab
-        monkeypatch.setitem(sys.modules, "fairchem", types.ModuleType("fairchem"))
-        monkeypatch.setitem(
-            sys.modules, "fairchem.data", types.ModuleType("fairchem.data")
-        )
-        monkeypatch.setitem(
-            sys.modules, "fairchem.data.oc", types.ModuleType("fairchem.data.oc")
-        )
-        monkeypatch.setitem(sys.modules, "fairchem.data.oc.core", core)
+        _install_fake_fairchem_oc(monkeypatch, slab_factory=lambda _b, _m: [])
 
         with (
             _scratch(tmp_path) as tmpdir,
@@ -319,6 +308,7 @@ class TestSlabZAlignment:
                 miller_indices=(1, 1, 1),
                 supercell=(1, 1, 1),
                 results_dir=tmpdir,
+                relaxation_mode="none",
                 material_type="slab",
                 config=AdsorptionConfig(),
             )
@@ -330,29 +320,13 @@ class TestSlabZAlignment:
         id is unknown; metalsurfer must not build a slab from the wrong
         material.
         """
-        core = types.ModuleType("fairchem.data.oc.core")
-
-        class _FakeBulk:
-            def __init__(self, bulk_src_id_from_db):
-                self.bulk_src_id_from_db = bulk_src_id_from_db
-                self.src_id = "mp-999-random-fallback"
-
-        class _FakeSlab:
-            @staticmethod
-            def from_bulk_get_specific_millers(bulk, specific_millers):
-                _ = (bulk, specific_millers)
-                raise AssertionError("must not be called after a src-id mismatch")
-
-        core.Bulk = _FakeBulk
-        core.Slab = _FakeSlab
-        monkeypatch.setitem(sys.modules, "fairchem", types.ModuleType("fairchem"))
-        monkeypatch.setitem(
-            sys.modules, "fairchem.data", types.ModuleType("fairchem.data")
+        _install_fake_fairchem_oc(
+            monkeypatch,
+            bulk_src_id_override="mp-999-random-fallback",
+            slab_factory=lambda _b, _m: pytest.fail(
+                "must not be called after a src-id mismatch"
+            ),
         )
-        monkeypatch.setitem(
-            sys.modules, "fairchem.data.oc", types.ModuleType("fairchem.data.oc")
-        )
-        monkeypatch.setitem(sys.modules, "fairchem.data.oc.core", core)
 
         with pytest.raises(GeometryValidationError, match="not found in the FairChem"):
             create_slab_from_bulk(
@@ -360,6 +334,7 @@ class TestSlabZAlignment:
                 miller_indices=(1, 1, 0),
                 supercell=(1, 1, 1),
                 results_dir=str(tmp_path),
+                relaxation_mode="none",
                 material_type="slab",
                 config=AdsorptionConfig(),
             )
@@ -367,33 +342,12 @@ class TestSlabZAlignment:
     def test_create_slab_from_bulk_relaxation_requires_calculator(
         self, monkeypatch, tmp_path
     ):
-        core = types.ModuleType("fairchem.data.oc.core")
-
-        class _FakeBulk:
-            def __init__(self, bulk_src_id_from_db):
-                self.bulk_src_id_from_db = bulk_src_id_from_db
-                self.src_id = bulk_src_id_from_db
-
-        class _FakeSlabObj:
-            def __init__(self):
-                self.atoms = make_slab(symbol="Ru")
-
-        class _FakeSlab:
-            @staticmethod
-            def from_bulk_get_specific_millers(bulk, specific_millers):
-                _ = (bulk, specific_millers)
-                return [_FakeSlabObj()]
-
-        core.Bulk = _FakeBulk
-        core.Slab = _FakeSlab
-        monkeypatch.setitem(sys.modules, "fairchem", types.ModuleType("fairchem"))
-        monkeypatch.setitem(
-            sys.modules, "fairchem.data", types.ModuleType("fairchem.data")
+        _install_fake_fairchem_oc(
+            monkeypatch,
+            slab_factory=lambda _b, _m: pytest.fail(
+                "must fail missing calculator before slab cleavage"
+            ),
         )
-        monkeypatch.setitem(
-            sys.modules, "fairchem.data.oc", types.ModuleType("fairchem.data.oc")
-        )
-        monkeypatch.setitem(sys.modules, "fairchem.data.oc.core", core)
 
         with (
             _scratch(tmp_path) as tmpdir,
@@ -1536,33 +1490,16 @@ def test_material_aware_sizing_nanoparticle_not_repeated_and_porous_3d():
 def test_create_slab_from_bulk_coerces_millers_and_checks_slab_supercell(
     monkeypatch, caplog, tmp_path
 ):
-    from typing import Any
-
-    core: Any = types.ModuleType("fairchem.data.oc.core")
     seen_millers: list[object] = []
 
-    class _FakeBulk:
-        def __init__(self, bulk_src_id_from_db):
-            self.src_id = bulk_src_id_from_db
+    def _make_slabs(_bulk, specific_millers):
+        assert isinstance(specific_millers, tuple)
+        seen_millers.append(specific_millers)
+        s1 = types.SimpleNamespace(atoms=fcc111("Al", size=(2, 2, 2), vacuum=5.0))
+        s2 = types.SimpleNamespace(atoms=fcc111("Al", size=(2, 2, 2), vacuum=5.0))
+        return [s1, s2]
 
-    class _FakeSlab:
-        @staticmethod
-        def from_bulk_get_specific_millers(bulk, specific_millers):
-            _ = bulk
-            assert isinstance(specific_millers, tuple)
-            seen_millers.append(specific_millers)
-            s1 = types.SimpleNamespace(atoms=fcc111("Al", size=(2, 2, 2), vacuum=5.0))
-            s2 = types.SimpleNamespace(atoms=fcc111("Al", size=(2, 2, 2), vacuum=5.0))
-            return [s1, s2]
-
-    core.Bulk = _FakeBulk
-    core.Slab = _FakeSlab
-    monkeypatch.setitem(sys.modules, "fairchem", types.ModuleType("fairchem"))
-    monkeypatch.setitem(sys.modules, "fairchem.data", types.ModuleType("fairchem.data"))
-    monkeypatch.setitem(
-        sys.modules, "fairchem.data.oc", types.ModuleType("fairchem.data.oc")
-    )
-    monkeypatch.setitem(sys.modules, "fairchem.data.oc.core", core)
+    _install_fake_fairchem_oc(monkeypatch, slab_factory=_make_slabs)
 
     with pytest.raises(GeometryValidationError, match=r"supercell\[2\] must be 1"):
         create_slab_from_bulk(
@@ -1812,28 +1749,12 @@ def test_create_slab_from_bulk_clears_fairchem_partial_constraints(
 ):
     from ase.constraints import FixAtoms
 
-    core = types.ModuleType("fairchem.data.oc.core")
+    def _make_constrained(_bulk, _millers):
+        atoms = fcc111("Al", size=(2, 2, 3), vacuum=8.0)
+        atoms.set_constraint(FixAtoms(indices=[0, 1, 2, 3]))
+        return [types.SimpleNamespace(atoms=atoms)]
 
-    class _FakeBulk:
-        def __init__(self, bulk_src_id_from_db):
-            self.src_id = bulk_src_id_from_db
-
-    class _FakeSlab:
-        @staticmethod
-        def from_bulk_get_specific_millers(bulk, specific_millers):
-            _ = (bulk, specific_millers)
-            atoms = fcc111("Al", size=(2, 2, 3), vacuum=8.0)
-            atoms.set_constraint(FixAtoms(indices=[0, 1, 2, 3]))
-            return [types.SimpleNamespace(atoms=atoms)]
-
-    core.Bulk = _FakeBulk
-    core.Slab = _FakeSlab
-    monkeypatch.setitem(sys.modules, "fairchem", types.ModuleType("fairchem"))
-    monkeypatch.setitem(sys.modules, "fairchem.data", types.ModuleType("fairchem.data"))
-    monkeypatch.setitem(
-        sys.modules, "fairchem.data.oc", types.ModuleType("fairchem.data.oc")
-    )
-    monkeypatch.setitem(sys.modules, "fairchem.data.oc.core", core)
+    _install_fake_fairchem_oc(monkeypatch, slab_factory=_make_constrained)
 
     sub = create_slab_from_bulk(
         bulk_id="mp-134",
@@ -1991,8 +1912,8 @@ def test_validate_substrate_and_alignment_reject_nan_positions():
         validate_substrate(slab, material_type="slab", config=AdsorptionConfig())
 
 
-def test_create_slab_from_bulk_validates_miller_and_calculator_upfront(monkeypatch):
-    """Zero Miller indices and missing relaxation calculator fail before FairChem import."""
+def test_create_slab_from_bulk_validates_miller_and_mode_upfront(monkeypatch):
+    """Zero Miller indices and invalid relaxation mode fail before FairChem import."""
     from metalsurfer.surface_prep import _surfaces as surf_mod
 
     monkeypatch.setattr(
@@ -2007,12 +1928,11 @@ def test_create_slab_from_bulk_validates_miller_and_calculator_upfront(monkeypat
             material_type="slab",
             config=AdsorptionConfig(),
         )
-    with pytest.raises(ValueError, match="calculator is required"):
+    with pytest.raises(ValueError, match="relaxation"):
         create_slab_from_bulk(
             "mp-30",
             miller_indices=(1, 1, 1),
             material_type="slab",
-            calculator=None,
-            relaxation_mode="ionic_only",
+            relaxation_mode="bogus_mode",  # type: ignore[arg-type]
             config=AdsorptionConfig(),
         )

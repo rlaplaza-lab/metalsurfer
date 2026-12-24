@@ -254,6 +254,17 @@ def wrap_cartesian(
     return wrapped
 
 
+def _apply_reduced_basis_mic(
+    flat: np.ndarray,
+    basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+) -> np.ndarray:
+    """Fold ``(N, 3)`` Cartesian deltas using a precomputed reduced periodic basis."""
+    b_red, pinv_b, corr_cart, corr_norm_sq = basis
+    rem_cart = flat - np.rint(flat @ pinv_b) @ b_red
+    best = np.argmin(corr_norm_sq[None, :] - 2.0 * (rem_cart @ corr_cart.T), axis=1)
+    return rem_cart - corr_cart[best]
+
+
 def minimum_image_cartesian_delta(
     delta: np.ndarray,
     cell: np.ndarray,
@@ -294,11 +305,7 @@ def minimum_image_cartesian_delta(
     basis_entry = _cached_reduced_periodic_basis(cell_arr, pbc_arr)
     if basis_entry is None:
         return arr.copy()
-    b_red, pinv_b, corr_cart, corr_norm_sq = basis_entry
-    rem_cart = flat - np.rint(flat @ pinv_b) @ b_red
-
-    best = np.argmin(corr_norm_sq[None, :] - 2.0 * (rem_cart @ corr_cart.T), axis=1)
-    out = rem_cart - corr_cart[best]
+    out = _apply_reduced_basis_mic(flat, basis_entry)
 
     if single:
         return out[0]

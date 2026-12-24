@@ -118,15 +118,21 @@ def generate_voronoi_void_sites(
     if not np.any(near_primary):
         return (*empty[:3], tree, extension_margin)
 
+    def _eval_void_gate(
+        raw_pts: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        wrapped_pts = wrap_if_periodic(raw_pts, cell_arr, pbc_arr, inv_cell=inv_cell)
+        cand_clears, cand_nn = batch_clearances(
+            wrapped_pts, tree, radii, len(pos), return_nn=True
+        )
+        ok = cand_clears >= min_clear - 1e-9
+        if void_max_distance is not None:
+            ok &= cand_nn <= float(void_max_distance) + 1e-9
+        return wrapped_pts, cand_clears, cand_nn, ok
+
     near_raw_idx = finite_idx[near_primary]
     near_frac = frac[near_primary]
-    wrapped = wrap_if_periodic(
-        finite_verts[near_primary], cell_arr, pbc_arr, inv_cell=inv_cell
-    )
-    clears, nn_cand = batch_clearances(wrapped, tree, radii, len(pos), return_nn=True)
-    acc = clears >= min_clear - 1e-9
-    if void_max_distance is not None:
-        acc &= nn_cand <= float(void_max_distance) + 1e-9
+    wrapped, clears, nn_cand, acc = _eval_void_gate(finite_verts[near_primary])
     if not np.any(acc):
         return (*empty[:3], tree, extension_margin)
 
@@ -180,15 +186,7 @@ def generate_voronoi_void_sites(
             {ep for edge in raw_edges for ep in edge if ep not in accepted_endpoints}
         )
         if extra_endpoints:
-            ep_wrapped = wrap_if_periodic(
-                raw_vertices[extra_endpoints], cell_arr, pbc_arr, inv_cell=inv_cell
-            )
-            ep_clears, ep_nn = batch_clearances(
-                ep_wrapped, tree, radii, len(pos), return_nn=True
-            )
-            ep_ok = ep_clears >= min_clear - 1e-9
-            if void_max_distance is not None:
-                ep_ok &= ep_nn <= float(void_max_distance) + 1e-9
+            _, _, _, ep_ok = _eval_void_gate(raw_vertices[extra_endpoints])
             for ep_idx, ok in zip(extra_endpoints, ep_ok, strict=True):
                 if bool(ok):
                     accepted_endpoints.add(ep_idx)
@@ -207,15 +205,9 @@ def generate_voronoi_void_sites(
                 t = s / (n_sub + 1)
                 mid_pts.append(v0 + t * edge_vec)
         if mid_pts:
-            mid_arr = wrap_if_periodic(
-                np.asarray(mid_pts, dtype=float), cell_arr, pbc_arr, inv_cell=inv_cell
+            mid_arr, mid_clears, mid_nn, mid_ok = _eval_void_gate(
+                np.asarray(mid_pts, dtype=float)
             )
-            mid_clears, mid_nn = batch_clearances(
-                mid_arr, tree, radii, len(pos), return_nn=True
-            )
-            mid_ok = mid_clears >= min_clear - 1e-9
-            if void_max_distance is not None:
-                mid_ok &= mid_nn <= float(void_max_distance) + 1e-9
             if np.any(mid_ok):
                 all_v = np.vstack([all_v, mid_arr[mid_ok]])
                 all_c = np.concatenate([all_c, mid_clears[mid_ok]])

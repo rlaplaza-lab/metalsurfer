@@ -2,7 +2,7 @@
 """Compute binding energy of vanillin on H-saturated Ni(111).
 
 Loads the saturated slab from H2 saturation run (e.g. scripts/h2_ni111_saturation.py)
-and runs vanillin adsorption using envelope placement for the non-planar H-covered surface.
+and runs vanillin adsorption on the H-covered surface.
 
 Requires: ``pip install -e ".[mlip]"``. Run from the project root.
 

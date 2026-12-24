@@ -485,7 +485,7 @@ def test_assemblers_span_close_and_far_partners() -> None:
     quota_ids = [[r.placement_id for r in group] for group in quota_groups]
     assert exact_ids == quota_ids
     assert len(exact_groups) == 2
-    positions = _site_positions(poses)
+    positions = _site_positions(poses, material_type="slab")
     counts = [
         _partner_occupancy_count(group, positions, cell=cell, pbc=pbc)
         for group in exact_groups
@@ -555,7 +555,7 @@ def test_bo_assemble_second_group_takes_a_separated_site(monkeypatch):
         n_substrate=len(slab),
     )
     assert len(groups) == 2
-    positions = _site_positions(list(stubs.values()))
+    positions = _site_positions(list(stubs.values()), material_type="slab")
     counts = [
         _partner_occupancy_count(group, positions, cell=cell, pbc=pbc)
         for group in groups
