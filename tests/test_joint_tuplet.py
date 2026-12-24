@@ -1,6 +1,7 @@
 """Unit tests for joint n-tuplet screening helpers."""
 
 import math
+from collections.abc import Sequence
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -9,7 +10,7 @@ from ase import Atoms
 
 from metalsurfer.config import AdsorptionConfig, BOConfig
 from metalsurfer.filters import min_interadsorbate_covalent_ratio
-from metalsurfer.models import BOTransferInfo, ReferenceEnergies
+from metalsurfer.models import BOTransferInfo, ReferenceEnergies, ScreeningResult
 from metalsurfer.placement.geometry import occupied_neighbor_counts
 from metalsurfer.placement.occupancy import lateral_contact_shell
 from metalsurfer.reporting import ConformerFailure, PlacementFailure
@@ -494,6 +495,86 @@ def test_assemblers_span_close_and_far_partners() -> None:
     assert any(count > 0 for count in counts)
 
 
+def _make_h2_stubs(
+    slab: Atoms,
+    x_shifts: Sequence[float],
+    *,
+    y_shift: float,
+    energy: float = 0.0,
+    with_site_index: bool = False,
+) -> dict[int, ScreeningResult]:
+    return {
+        i: make_screening_result(
+            molecule="h2",
+            placement_id=i,
+            energy_adsorption=energy,
+            atoms=place_molecule_on_slab(
+                slab, make_h2(), x_shift=float(x), y_shift=y_shift
+            ),
+            slab_size=len(slab),
+            distance=2.5,
+            placement_descriptor=make_placement_descriptor(
+                placement_id=i, **({"site_index": i} if with_site_index else {})
+            ),
+        )
+        for i, x in enumerate(x_shifts)
+    }
+
+
+def _assemble_bo_stubs(
+    monkeypatch,
+    slab: Atoms,
+    stubs: dict[int, ScreeningResult],
+    anchors: list[int],
+    *,
+    config: AdsorptionConfig,
+    molecule_name: str = "h2",
+    smiles: str = "O",
+    conformers: list[Atoms] | None = None,
+    E_mol: float = -1.0,
+    pack_fn=None,
+    blocked: set[int] | None = None,
+    packing_state=None,
+    pass_stubs_directly: bool = False,
+):
+    if not pass_stubs_directly:
+        monkeypatch.setattr(
+            "metalsurfer.workflow.joint_tuplet.materialize_specs",
+            lambda *, specs, **_k: MagicMock(
+                combined=[stubs[int(specs[0].placement_index)].atoms],
+                placement_ids=[int(specs[0].placement_index)],
+                descriptors=[stubs[int(specs[0].placement_index)].placement_descriptor],
+            ),
+        )
+    if pack_fn is not None:
+        monkeypatch.setattr(
+            "metalsurfer.workflow.composite.pack_exact_tuplet",
+            pack_fn,
+        )
+    specs = [MagicMock(placement_index=i, site_index=i) for i in range(len(stubs))]
+    return _assemble_bo_joint_groups_from_specs(
+        anchors,
+        all_specs=specs,
+        valid_spec_indices=list(range(len(stubs))),
+        materialization_cache={},
+        conformers=conformers if conformers is not None else [make_water()],
+        slab=Substrate(slab, material_type="slab"),
+        calculator=None,
+        config=config,
+        smiles=smiles,
+        molecule_name=molecule_name,
+        site_context=None,
+        slab_for_sites=slab,
+        E_slab=0.0,
+        E_mol=E_mol,
+        n_per_config=2,
+        n_substrate=len(slab),
+        blocked=blocked,
+        stubs=dict(stubs) if pass_stubs_directly else None,
+        packing_state=packing_state,
+    )
+
+
 def test_bo_assemble_second_group_takes_a_separated_site(monkeypatch):
     """Bayesian groups continue the occupancy-count round-robin."""
     slab = make_slab(nx=8)
@@ -503,56 +584,14 @@ def test_bo_assemble_second_group_takes_a_separated_site(monkeypatch):
         placement_clash_descent=False,
         saturation_molecules_per_step=2,
     )
-    y_shift = float(cell[1, 1]) / 2.0
-    stubs = {
-        placement_id: make_screening_result(
-            molecule="h2",
-            placement_id=placement_id,
-            energy_adsorption=-1.0,
-            atoms=place_molecule_on_slab(
-                slab,
-                make_h2(),
-                x_shift=2.0 + placement_id * 3.0,
-                y_shift=y_shift,
-            ),
-            slab_size=len(slab),
-            distance=2.5,
-            placement_descriptor=make_placement_descriptor(placement_id=placement_id),
-        )
-        for placement_id in range(5)
-    }
-
-    def _fake_materialize(*, specs, **_k):
-        pid = int(specs[0].placement_index)
-        stub = stubs[pid]
-        return MagicMock(
-            combined=[stub.atoms],
-            placement_ids=[pid],
-            descriptors=[stub.placement_descriptor],
-        )
-
-    monkeypatch.setattr(
-        "metalsurfer.workflow.joint_tuplet.materialize_specs",
-        _fake_materialize,
+    stubs = _make_h2_stubs(
+        slab,
+        [2.0 + i * 3.0 for i in range(5)],
+        y_shift=float(cell[1, 1]) / 2.0,
+        energy=-1.0,
     )
-    specs = [MagicMock(placement_index=i) for i in range(len(stubs))]
-    groups, _pool_sets = _assemble_bo_joint_groups_from_specs(
-        [0, 2],
-        all_specs=specs,
-        valid_spec_indices=list(range(len(stubs))),
-        materialization_cache={},
-        conformers=[make_water()],
-        slab=Substrate(slab, material_type="slab"),
-        calculator=None,
-        config=config,
-        smiles="O",
-        molecule_name="h2",
-        site_context=None,
-        slab_for_sites=slab,
-        E_slab=0.0,
-        E_mol=-1.0,
-        n_per_config=2,
-        n_substrate=len(slab),
+    groups, _pool_sets = _assemble_bo_stubs(
+        monkeypatch, slab, stubs, [0, 2], config=config
     )
     assert len(groups) == 2
     positions = _site_positions(list(stubs.values()), material_type="slab")
@@ -627,70 +666,29 @@ def test_bo_assemble_releases_incomplete_companions(monkeypatch):
     slab = make_slab(nx=8)
     config = AdsorptionConfig(saturation_molecules_per_step=2)
     cell, half_extent, gap = _h2_contact_layout(slab, config)
-    y_shift = float(cell[1, 1]) / 2.0
-    stubs = {
-        i: make_screening_result(
-            molecule="h2",
-            placement_id=i,
-            energy_adsorption=0.0,
-            atoms=place_molecule_on_slab(
-                slab, make_h2(), x_shift=half_extent + i * gap, y_shift=y_shift
-            ),
-            slab_size=len(slab),
-            distance=2.5,
-            placement_descriptor=make_placement_descriptor(placement_id=i),
-        )
-        for i in range(4)
-    }
-
-    def _fake_materialize(*, specs, **_k):
-        pid = int(specs[0].placement_index)
-        stub = stubs[pid]
-        return MagicMock(
-            combined=[stub.atoms],
-            placement_ids=[pid],
-            descriptors=[stub.placement_descriptor],
-        )
+    stubs = _make_h2_stubs(
+        slab,
+        [half_extent + i * gap for i in range(4)],
+        y_shift=float(cell[1, 1]) / 2.0,
+    )
 
     def _fake_pack(winners, _slab, _config, *, material_type="slab", n_substrate=None):
-        del material_type
+        del material_type, n_substrate
         ids = tuple(w.placement_id for w in winners)
-        if len(ids) == 1:
+        if len(ids) == 1 or ids == (1, 2):
             return list(winners)
         # Anchor 0 cannot pair with anyone; anchor 1 pairs with 2.
-        if ids[0] == 0:
-            return None
-        if ids == (1, 2):
-            return list(winners)
         return None
 
-    monkeypatch.setattr(
-        "metalsurfer.workflow.joint_tuplet.materialize_specs",
-        _fake_materialize,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.workflow.composite.pack_exact_tuplet",
-        _fake_pack,
-    )
-
-    specs = [MagicMock(placement_index=i) for i in range(4)]
-    groups, pool_sets = _assemble_bo_joint_groups_from_specs(
+    groups, pool_sets = _assemble_bo_stubs(
+        monkeypatch,
+        slab,
+        stubs,
         [0, 1],
-        all_specs=specs,
-        valid_spec_indices=list(range(4)),
-        materialization_cache={},
-        conformers=[make_water()],
-        slab=Substrate(slab, material_type="slab"),
-        calculator=None,
         config=config,
-        smiles="O",
         molecule_name="water",
-        site_context=None,
-        slab_for_sites=slab,
-        E_slab=0.0,
         E_mol=-14.0,
-        n_per_config=2,
-        n_substrate=len(slab),
+        pack_fn=_fake_pack,
     )
     assert len(groups) == 1
     assert [r.placement_id for r in groups[0]] == [1, 2]
@@ -701,64 +699,21 @@ def test_bo_assemble_respects_blocked_companions(monkeypatch):
     slab = make_slab(nx=8)
     config = AdsorptionConfig(saturation_molecules_per_step=2)
     cell, half_extent, gap = _h2_contact_layout(slab, config)
-    y0 = float(cell[1, 1]) / 2.0
     x0 = float(cell[0, 0]) / 2.0
-    shifts = (x0, x0 + gap, x0 - gap)
-    stubs = {
-        i: make_screening_result(
-            molecule="h2",
-            placement_id=i,
-            energy_adsorption=0.0,
-            atoms=place_molecule_on_slab(
-                slab, make_h2(), x_shift=half_extent + shifts[i], y_shift=y0
-            ),
-            slab_size=len(slab),
-            distance=2.5,
-            placement_descriptor=make_placement_descriptor(placement_id=i),
-        )
-        for i in range(3)
-    }
-
-    def _fake_materialize(*, specs, **_k):
-        pid = int(specs[0].placement_index)
-        stub = stubs[pid]
-        return MagicMock(
-            combined=[stub.atoms],
-            placement_ids=[pid],
-            descriptors=[stub.placement_descriptor],
-        )
-
-    def _fake_pack(winners, _slab, _config, *, material_type="slab", n_substrate=None):
-        del material_type
-        return list(winners)
-
-    monkeypatch.setattr(
-        "metalsurfer.workflow.joint_tuplet.materialize_specs",
-        _fake_materialize,
+    stubs = _make_h2_stubs(
+        slab,
+        [half_extent + x for x in (x0, x0 + gap, x0 - gap)],
+        y_shift=float(cell[1, 1]) / 2.0,
     )
-    monkeypatch.setattr(
-        "metalsurfer.workflow.composite.pack_exact_tuplet",
-        _fake_pack,
-    )
-
-    specs = [MagicMock(placement_index=i) for i in range(3)]
-    groups, pool_sets = _assemble_bo_joint_groups_from_specs(
+    groups, pool_sets = _assemble_bo_stubs(
+        monkeypatch,
+        slab,
+        stubs,
         [0],
-        all_specs=specs,
-        valid_spec_indices=list(range(3)),
-        materialization_cache={},
-        conformers=[make_water()],
-        slab=Substrate(slab, material_type="slab"),
-        calculator=None,
         config=config,
-        smiles="O",
         molecule_name="water",
-        site_context=None,
-        slab_for_sites=slab,
-        E_slab=0.0,
         E_mol=-14.0,
-        n_per_config=2,
-        n_substrate=len(slab),
+        pack_fn=lambda winners, *_a, **_k: list(winners),
         blocked={1},
     )
     assert len(groups) == 1
@@ -1079,54 +1034,10 @@ def test_bo_assemble_protects_pending_anchors_from_earlier_steal(monkeypatch):
         placement_clash_descent=False,
         saturation_molecules_per_step=2,
     )
-    y_shift = float(cell[1, 1]) / 2.0
-    stubs = {
-        i: make_screening_result(
-            molecule="h2",
-            placement_id=i,
-            energy_adsorption=0.0,
-            atoms=place_molecule_on_slab(
-                slab, make_h2(), x_shift=2.0 + i * 3.0, y_shift=y_shift
-            ),
-            slab_size=len(slab),
-            distance=2.5,
-            placement_descriptor=make_placement_descriptor(placement_id=i),
-        )
-        for i in range(4)
-    }
-
-    def _fake_materialize(*, specs, **_k):
-        pid = int(specs[0].placement_index)
-        stub = stubs[pid]
-        return MagicMock(
-            combined=[stub.atoms],
-            placement_ids=[pid],
-            descriptors=[stub.placement_descriptor],
-        )
-
-    monkeypatch.setattr(
-        "metalsurfer.workflow.joint_tuplet.materialize_specs",
-        _fake_materialize,
+    stubs = _make_h2_stubs(
+        slab, [2.0 + i * 3.0 for i in range(4)], y_shift=float(cell[1, 1]) / 2.0
     )
-    specs = [MagicMock(placement_index=i) for i in range(4)]
-    groups, _sets = _assemble_bo_joint_groups_from_specs(
-        [0, 1],
-        all_specs=specs,
-        valid_spec_indices=[0, 1, 2, 3],
-        materialization_cache={},
-        conformers=[make_water()],
-        slab=Substrate(slab, material_type="slab"),
-        calculator=None,
-        config=config,
-        smiles="O",
-        molecule_name="h2",
-        site_context=None,
-        slab_for_sites=slab,
-        E_slab=0.0,
-        E_mol=-1.0,
-        n_per_config=2,
-        n_substrate=len(slab),
-    )
+    groups, _sets = _assemble_bo_stubs(monkeypatch, slab, stubs, [0, 1], config=config)
     assert len(groups) == 2
     assert [g[0].placement_id for g in groups] == [0, 1]
 
@@ -1319,71 +1230,36 @@ def test_bo_joint_packing_state_persists_count_phase_across_batch_size_one(monke
 
     slab = make_slab(nx=8)
     config = AdsorptionConfig(saturation_molecules_per_step=2)
-    stubs = {
-        i: make_screening_result(
-            molecule="h2",
-            placement_id=i,
-            energy_adsorption=0.0,
-            atoms=place_molecule_on_slab(
-                slab, make_h2(), x_shift=1.5 + 3.0 * i, y_shift=2.0
-            ),
-            slab_size=len(slab),
-            distance=2.5,
-            placement_descriptor=make_placement_descriptor(
-                placement_id=i, site_index=i
-            ),
-        )
-        for i in range(4)
-    }
-    monkeypatch.setattr(
-        "metalsurfer.workflow.composite.pack_exact_tuplet",
-        lambda winners, *_a, **_k: list(winners),
+    stubs = _make_h2_stubs(
+        slab, [1.5 + 3.0 * i for i in range(4)], y_shift=2.0, with_site_index=True
     )
-    specs = [MagicMock(placement_index=i, site_index=i) for i in range(4)]
     p_state = _JointBOPackingState()
-    g1, s1 = _assemble_bo_joint_groups_from_specs(
+    g1, s1 = _assemble_bo_stubs(
+        monkeypatch,
+        slab,
+        stubs,
         [0],
-        all_specs=specs,
-        valid_spec_indices=list(range(4)),
-        materialization_cache={},
-        conformers=[make_h2()],
-        slab=Substrate(slab, material_type="slab"),
-        calculator=None,
         config=config,
         smiles="[H][H]",
-        molecule_name="h2",
-        site_context=None,
-        slab_for_sites=slab,
-        E_slab=0.0,
-        E_mol=-1.0,
-        n_per_config=2,
-        n_substrate=len(slab),
-        stubs=dict(stubs),
+        conformers=[make_h2()],
+        pack_fn=lambda winners, *_a, **_k: list(winners),
         packing_state=p_state,
+        pass_stubs_directly=True,
     )
     assert len(g1) == 1
     assert p_state.count_phase >= 1
     phase_after_1 = p_state.count_phase
-    g2, _ = _assemble_bo_joint_groups_from_specs(
+    g2, _ = _assemble_bo_stubs(
+        monkeypatch,
+        slab,
+        stubs,
         [2],
-        all_specs=specs,
-        valid_spec_indices=list(range(4)),
-        materialization_cache={},
-        conformers=[make_h2()],
-        slab=Substrate(slab, material_type="slab"),
-        calculator=None,
         config=config,
         smiles="[H][H]",
-        molecule_name="h2",
-        site_context=None,
-        slab_for_sites=slab,
-        E_slab=0.0,
-        E_mol=-1.0,
-        n_per_config=2,
-        n_substrate=len(slab),
+        conformers=[make_h2()],
         blocked=s1[0],
-        stubs=dict(stubs),
         packing_state=p_state,
+        pass_stubs_directly=True,
     )
     assert len(g2) == 1
     assert p_state.count_phase > phase_after_1

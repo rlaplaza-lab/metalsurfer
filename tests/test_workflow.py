@@ -53,6 +53,7 @@ from metalsurfer.workflow.shared import (
 from .conftest import (
     assert_lines_contain,
     make_placement_descriptor,
+    make_placement_spec,
     make_screening_result,
     make_slab,
     make_water,
@@ -60,6 +61,90 @@ from .conftest import (
     mock_calculator,
     place_molecule_on_slab,
 )
+
+
+def _run_stubbed_bo(
+    *,
+    specs: list[PlacementSpec],
+    config: AdsorptionConfig,
+    eval_return: object = None,
+    eval_side_effect=None,
+    filter_fn=None,
+    patch_filter: bool = True,
+    conformers: list[Atoms] | None = None,
+    capacity: int | None = None,
+    features: pd.DataFrame | None = None,
+    valid_indices: list[int] | None = None,
+):
+    """Run ``process_molecule_bayesian`` with standard placement/eval/feature patches."""
+    slab = Substrate(make_slab(), material_type="slab")
+    refs = ReferenceEnergies(slab_energy=-200.0, molecule_energies={"water": -10.0})
+    confs = conformers if conformers is not None else [Atoms("H")]
+    cap = len(specs) if capacity is None else capacity
+    feat_df = (
+        features
+        if features is not None
+        else pd.DataFrame(
+            [{"x": float(i), "y": 0.0, "z": 7.0} for i in range(len(specs))]
+        )
+    )
+    valid_idx = list(range(len(specs))) if valid_indices is None else valid_indices
+    eval_patch = (
+        patch(
+            "metalsurfer.workflow.bayesian._evaluate_placement_batch",
+            side_effect=eval_side_effect,
+        )
+        if eval_side_effect is not None
+        else patch(
+            "metalsurfer.workflow.bayesian._evaluate_placement_batch",
+            MagicMock(return_value=eval_return),
+        )
+    )
+    stack = [
+        patch(
+            "metalsurfer.workflow.shared.create_conformers_from_smiles",
+            MagicMock(return_value=(confs, [0.0] * len(confs))),
+        ),
+        patch(
+            "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
+            MagicMock(return_value=cap),
+        ),
+        patch(
+            "metalsurfer.workflow.bayesian.enumerate_placement_specs",
+            MagicMock(return_value=specs),
+        ),
+        eval_patch,
+        patch(
+            "metalsurfer.workflow.bayesian.build_spec_features_geometry_aware",
+            return_value=(feat_df, valid_idx),
+        ),
+    ]
+    if patch_filter:
+        stack.append(
+            patch(
+                "metalsurfer.workflow.shared.filter_results",
+                side_effect=(
+                    filter_fn
+                    if filter_fn is not None
+                    else (lambda results, **_: results)
+                ),
+            )
+        )
+    from contextlib import ExitStack
+
+    with ExitStack() as cm:
+        for p in stack:
+            cm.enter_context(p)
+        return process_molecule_bayesian(
+            "O",
+            "water",
+            slab,
+            MagicMock(),
+            refs,
+            ts_model=MagicMock(),
+            config=config,
+        )
+
 
 # ---------------------------------------------------------------------------
 # Placement retry diversity key
@@ -478,35 +563,18 @@ class TestProcessMolecule:
             )
 
     def test_bo_failure_events_emit_negative_records(self):
-        slab = Substrate(make_slab(), material_type="slab")
-        refs = ReferenceEnergies(slab_energy=-200.0, molecule_energies={"water": -10.0})
         config = AdsorptionConfig(
             bo=BOConfig(initial_random=1, batch_size=1, total_batches=1),
             num_placements=2,
             num_conformers=1,
             seed=7,
         )
-        specs = [
-            PlacementSpec(
-                conformer_index=0,
-                orientation_type="round",
-                face_flip=False,
-                en_atom_index=None,
-                site_index=-1,
-                site_type=None,
-                tilt_deg=0.0,
-                azimuth_deg=0.0,
-                azimuth_in_plane_deg=0.0,
-                z_fraction=0.5,
-                placement_index=0,
-            )
-        ]
+        specs = [make_placement_spec(0, site_index=-1, site_type=None)]
         success = make_screening_result(distance=2.0)
-        mock_conformers = MagicMock(return_value=([Atoms("H")], [0.0]))
-        mock_capacity = MagicMock(return_value=1)
-        mock_specs = MagicMock(return_value=specs)
-        mock_eval = MagicMock(
-            return_value=(
+        outcome = _run_stubbed_bo(
+            specs=specs,
+            config=config,
+            eval_return=(
                 [success],
                 [
                     PlacementFailureEvent(
@@ -516,42 +584,8 @@ class TestProcessMolecule:
                         descriptor=make_placement_descriptor(placement_id=0),
                     )
                 ],
-            )
+            ),
         )
-        with (
-            patch(
-                "metalsurfer.workflow.shared.create_conformers_from_smiles",
-                mock_conformers,
-            ),
-            patch(
-                "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
-                mock_capacity,
-            ),
-            patch(
-                "metalsurfer.workflow.bayesian.enumerate_placement_specs", mock_specs
-            ),
-            patch("metalsurfer.workflow.bayesian._evaluate_placement_batch", mock_eval),
-            patch(
-                "metalsurfer.workflow.shared.filter_results",
-                side_effect=lambda results, **_: results,
-            ),
-            patch(
-                "metalsurfer.workflow.bayesian.build_spec_features_geometry_aware",
-                return_value=(
-                    pd.DataFrame([{"x": 0.0, "y": 0.0, "z": 7.0}]),
-                    [0],
-                ),
-            ),
-        ):
-            outcome = process_molecule_bayesian(
-                "O",
-                "water",
-                slab,
-                MagicMock(),
-                refs,
-                ts_model=MagicMock(),
-                config=config,
-            )
         assert outcome.results is not None
         assert len(outcome.results) == 1
         assert outcome.bo_memory is not None
@@ -566,29 +600,13 @@ class TestProcessMolecule:
         )
 
     def test_bo_deduplicated_results_are_filtered_out(self):
-        slab = Substrate(make_slab(), material_type="slab")
-        refs = ReferenceEnergies(slab_energy=-200.0, molecule_energies={"water": -10.0})
         config = AdsorptionConfig(
             bo=BOConfig(initial_random=1, batch_size=1, total_batches=1),
             num_placements=2,
             num_conformers=1,
             seed=7,
         )
-        specs = [
-            PlacementSpec(
-                conformer_index=0,
-                orientation_type="round",
-                face_flip=False,
-                en_atom_index=None,
-                site_index=-1,
-                site_type=None,
-                tilt_deg=0.0,
-                azimuth_deg=0.0,
-                azimuth_in_plane_deg=0.0,
-                z_fraction=0.5,
-                placement_index=0,
-            )
-        ]
+        specs = [make_placement_spec(0, site_index=-1, site_type=None)]
         unique = make_screening_result(distance=2.0)
         duplicate = make_screening_result(
             placement_id=1,
@@ -596,48 +614,16 @@ class TestProcessMolecule:
             distance=2.0,
         )
 
-        mock_conformers = MagicMock(return_value=([Atoms("H")], [0.0]))
-        mock_capacity = MagicMock(return_value=1)
-        mock_specs = MagicMock(return_value=specs)
-        mock_eval = MagicMock(return_value=([unique, duplicate], []))
-
         def _mock_filter(results, **kwargs):
             kwargs["duplicate_results_out"].append(results[1])
             return [results[0]]
 
-        with (
-            patch(
-                "metalsurfer.workflow.shared.create_conformers_from_smiles",
-                mock_conformers,
-            ),
-            patch(
-                "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
-                mock_capacity,
-            ),
-            patch(
-                "metalsurfer.workflow.bayesian.enumerate_placement_specs", mock_specs
-            ),
-            patch("metalsurfer.workflow.bayesian._evaluate_placement_batch", mock_eval),
-            patch(
-                "metalsurfer.workflow.shared.filter_results", side_effect=_mock_filter
-            ),
-            patch(
-                "metalsurfer.workflow.bayesian.build_spec_features_geometry_aware",
-                return_value=(
-                    pd.DataFrame([{"x": 0.0, "y": 0.0, "z": 7.0}]),
-                    [0],
-                ),
-            ),
-        ):
-            outcome = process_molecule_bayesian(
-                "O",
-                "water",
-                slab,
-                MagicMock(),
-                refs,
-                ts_model=MagicMock(),
-                config=config,
-            )
+        outcome = _run_stubbed_bo(
+            specs=specs,
+            config=config,
+            eval_return=([unique, duplicate], []),
+            filter_fn=_mock_filter,
+        )
 
         assert outcome.results is not None
         assert len(outcome.results) == 1
@@ -650,8 +636,6 @@ class TestProcessMolecule:
         was first recorded as a real E_ads and then rejected as a non-duplicate
         must contribute exactly one (penalty) observation.
         """
-        slab = Substrate(make_slab(), material_type="slab")
-        refs = ReferenceEnergies(slab_energy=-200.0, molecule_energies={"water": -10.0})
         config = AdsorptionConfig(
             bo=BOConfig(initial_random=2, batch_size=2, total_batches=1),
             num_placements=2,
@@ -659,32 +643,10 @@ class TestProcessMolecule:
             seed=7,
         )
         specs = [
-            PlacementSpec(
-                conformer_index=0,
-                orientation_type="round",
-                face_flip=False,
-                en_atom_index=None,
-                site_index=-1,
-                site_type=None,
-                tilt_deg=0.0,
-                azimuth_deg=0.0,
-                azimuth_in_plane_deg=0.0,
-                z_fraction=0.5,
-                placement_index=0,
-            ),
-            PlacementSpec(
-                conformer_index=0,
-                orientation_type="round",
-                face_flip=False,
-                en_atom_index=None,
-                site_index=-1,
-                site_type=None,
-                tilt_deg=15.0,
-                azimuth_deg=0.0,
-                azimuth_in_plane_deg=0.0,
-                z_fraction=0.5,
-                placement_index=1,
-            ),
+            make_placement_spec(
+                i, site_index=-1, site_type=None, tilt_deg=float(i * 15)
+            )
+            for i in range(2)
         ]
         kept = make_screening_result(distance=2.0)
         bare = make_slab()
@@ -700,53 +662,13 @@ class TestProcessMolecule:
         )
         filter_penalty = float(config.bo.failure_penalty_overrides["filter"])
 
-        def _mock_filter(results, **kwargs):
+        outcome = _run_stubbed_bo(
+            specs=specs,
+            config=config,
+            eval_return=([kept, rejected], []),
             # Non-duplicate reject of placement 1 (no entry in duplicate_results_out).
-            return [results[0]]
-
-        with (
-            patch(
-                "metalsurfer.workflow.shared.create_conformers_from_smiles",
-                MagicMock(return_value=([Atoms("H")], [0.0])),
-            ),
-            patch(
-                "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
-                MagicMock(return_value=2),
-            ),
-            patch(
-                "metalsurfer.workflow.bayesian.enumerate_placement_specs",
-                MagicMock(return_value=specs),
-            ),
-            patch(
-                "metalsurfer.workflow.bayesian._evaluate_placement_batch",
-                MagicMock(return_value=([kept, rejected], [])),
-            ),
-            patch(
-                "metalsurfer.workflow.shared.filter_results",
-                side_effect=_mock_filter,
-            ),
-            patch(
-                "metalsurfer.workflow.bayesian.build_spec_features_geometry_aware",
-                return_value=(
-                    pd.DataFrame(
-                        [
-                            {"x": 0.0, "y": 0.0, "z": 7.0},
-                            {"x": 1.0, "y": 0.0, "z": 7.0},
-                        ]
-                    ),
-                    [0, 1],
-                ),
-            ),
-        ):
-            outcome = process_molecule_bayesian(
-                "O",
-                "water",
-                slab,
-                MagicMock(),
-                refs,
-                ts_model=MagicMock(),
-                config=config,
-            )
+            filter_fn=lambda results, **_: [results[0]],
+        )
 
         assert outcome.results is not None
         assert len(outcome.results) == 1
@@ -772,32 +694,8 @@ def test_bo_batches_reuse_upfront_capacity_for_clamping(monkeypatch, clamp_enabl
         placement_fill_clamp_to_capacity=clamp_enabled,
     )
     specs = [
-        PlacementSpec(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=0,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=0,
-        ),
-        PlacementSpec(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=1,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=90.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=1,
-        ),
+        make_placement_spec(0, site_index=0, azimuth_deg=0.0),
+        make_placement_spec(1, site_index=1, azimuth_deg=90.0),
     ]
     bo_capacity_calls = []
     batch_capacity_calls = []
@@ -1659,8 +1557,6 @@ def test_select_molecules_skips_nan_avoids_zero_warning_and_checks_multi_mol_com
 
 def test_bo_include_failure_negatives_false_removes_post_filter_rejects():
     """Post-filter rejects must be removed from bo_memory when include_failure_negatives=False."""
-    slab = Substrate(make_slab(), material_type="slab")
-    refs = ReferenceEnergies(slab_energy=-200.0, molecule_energies={"water": -10.0})
     config = AdsorptionConfig(
         bo=BOConfig(
             initial_random=2,
@@ -1673,19 +1569,7 @@ def test_bo_include_failure_negatives_false_removes_post_filter_rejects():
         seed=7,
     )
     specs = [
-        PlacementSpec(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=-1,
-            site_type=None,
-            tilt_deg=float(i * 15.0),
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=i,
-        )
+        make_placement_spec(i, site_index=-1, site_type=None, tilt_deg=float(i * 15.0))
         for i in range(2)
     ]
     kept = make_screening_result(placement_id=0, energy_adsorption=-0.5, distance=2.0)
@@ -1696,49 +1580,12 @@ def test_bo_include_failure_negatives_false_removes_post_filter_rejects():
         placement_descriptor=make_placement_descriptor(placement_id=1, tilt_deg=15.0),
     )
 
-    with (
-        patch(
-            "metalsurfer.workflow.shared.create_conformers_from_smiles",
-            MagicMock(return_value=([Atoms("H")], [0.0])),
-        ),
-        patch(
-            "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
-            MagicMock(return_value=2),
-        ),
-        patch(
-            "metalsurfer.workflow.bayesian.enumerate_placement_specs",
-            MagicMock(return_value=specs),
-        ),
-        patch(
-            "metalsurfer.workflow.bayesian._evaluate_placement_batch",
-            MagicMock(return_value=([kept, rejected], [])),
-        ),
-        patch(
-            "metalsurfer.workflow.shared.filter_results",
-            side_effect=lambda results, **_: [results[0]],
-        ),
-        patch(
-            "metalsurfer.workflow.bayesian.build_spec_features_geometry_aware",
-            return_value=(
-                pd.DataFrame(
-                    [
-                        {"x": 0.0, "y": 0.0, "z": 7.0},
-                        {"x": 1.0, "y": 0.0, "z": 7.0},
-                    ]
-                ),
-                [0, 1],
-            ),
-        ),
-    ):
-        outcome = process_molecule_bayesian(
-            "O",
-            "water",
-            slab,
-            MagicMock(),
-            refs,
-            ts_model=MagicMock(),
-            config=config,
-        )
+    outcome = _run_stubbed_bo(
+        specs=specs,
+        config=config,
+        eval_return=([kept, rejected], []),
+        filter_fn=lambda results, **_: [results[0]],
+    )
 
     assert outcome.bo_memory is not None
     assert outcome.bo_memory.observed_y == [-0.5]
@@ -1853,8 +1700,6 @@ def test_bo_run_batch_penalizes_or_drops_decomposed_before_subsequent_batches(
     include_negatives: bool,
 ):
     """Decomposed batch poses must not poison best_energy or observed_y before next batch."""
-    slab = Substrate(make_slab(), material_type="slab")
-    refs = ReferenceEnergies(slab_energy=-200.0, molecule_energies={"water": -10.0})
     config = AdsorptionConfig(
         bo=BOConfig(
             initial_random=1,
@@ -1867,19 +1712,7 @@ def test_bo_run_batch_penalizes_or_drops_decomposed_before_subsequent_batches(
         seed=7,
     )
     specs = [
-        PlacementSpec(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=-1,
-            site_type=None,
-            tilt_deg=float(i * 15.0),
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=i,
-        )
+        make_placement_spec(i, site_index=-1, site_type=None, tilt_deg=float(i * 15.0))
         for i in range(2)
     ]
     # Pose 0: decomposed water (H pulled 6 A away from O) with super-low bogus E_ads.
@@ -1906,48 +1739,16 @@ def test_bo_run_batch_penalizes_or_drops_decomposed_before_subsequent_batches(
     )
     by_pid = {0: decomposed, 1: intact}
 
-    def _fake_eval(batch_specs, *_a, **_k):
-        return [by_pid[s.placement_index] for s in batch_specs], []
-
-    with (
-        patch(
-            "metalsurfer.workflow.shared.create_conformers_from_smiles",
-            MagicMock(return_value=([make_water()], [0.0])),
+    outcome = _run_stubbed_bo(
+        specs=specs,
+        config=config,
+        conformers=[make_water()],
+        eval_side_effect=lambda batch_specs, *_a, **_k: (
+            [by_pid[s.placement_index] for s in batch_specs],
+            [],
         ),
-        patch(
-            "metalsurfer.workflow.bayesian.estimate_placement_spec_capacity",
-            MagicMock(return_value=2),
-        ),
-        patch(
-            "metalsurfer.workflow.bayesian.enumerate_placement_specs",
-            MagicMock(return_value=specs),
-        ),
-        patch(
-            "metalsurfer.workflow.bayesian._evaluate_placement_batch",
-            side_effect=_fake_eval,
-        ),
-        patch(
-            "metalsurfer.workflow.bayesian.build_spec_features_geometry_aware",
-            return_value=(
-                pd.DataFrame(
-                    [
-                        {"x": 0.0, "y": 0.0, "z": 7.0},
-                        {"x": 1.0, "y": 0.0, "z": 7.0},
-                    ]
-                ),
-                [0, 1],
-            ),
-        ),
-    ):
-        outcome = process_molecule_bayesian(
-            "O",
-            "water",
-            slab,
-            MagicMock(),
-            refs,
-            ts_model=MagicMock(),
-            config=config,
-        )
+        patch_filter=False,
+    )
 
     assert len(outcome.results) == 1
     assert outcome.results[0].placement_id == 1

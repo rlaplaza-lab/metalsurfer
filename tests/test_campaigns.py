@@ -97,6 +97,26 @@ def test_campaign_result_dataclasses():
     assert result.molecule_summaries[0].molecule == "ethane"
 
 
+def _patch_saturation_campaign(
+    monkeypatch,
+    *,
+    screening_fn,
+    save_fn=None,
+) -> None:
+    monkeypatch.setattr(
+        "metalsurfer.campaigns.run_saturation_screening",
+        screening_fn,
+    )
+    monkeypatch.setattr(
+        "metalsurfer.campaigns.setup_directories",
+        lambda surface_types, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "metalsurfer.campaigns.save_saturation_results",
+        save_fn if save_fn is not None else (lambda *args, **kwargs: None),
+    )
+
+
 def test_run_saturation_bo_passes_bo_enabled_and_preserves_multi_molecule(monkeypatch):
     captured: dict[str, object] = {}
 
@@ -112,18 +132,7 @@ def test_run_saturation_bo_passes_bo_enabled_and_preserves_multi_molecule(monkey
             )
         ]
 
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.run_saturation_screening",
-        _fake_run_saturation_screening,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.setup_directories",
-        lambda surface_types, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.save_saturation_results",
-        lambda *args, **kwargs: None,
-    )
+    _patch_saturation_campaign(monkeypatch, screening_fn=_fake_run_saturation_screening)
 
     campaign = run_saturation_bo(
         substrate=_dummy_substrate(),
@@ -162,24 +171,17 @@ def test_run_saturation_passes_config_to_save_saturation_results(monkeypatch):
         captured["surface_type"] = surface_type
         captured["n_results"] = len(results)
 
-    def fake_screening(**_kwargs):
-        return [
+    _patch_saturation_campaign(
+        monkeypatch,
+        screening_fn=lambda **_kwargs: [
             SaturationRunResult(
                 molecule="demo",
                 steps=[],
                 n_molecules_at_saturation=0,
                 final_slab_atoms=make_slab(),
             )
-        ]
-
-    monkeypatch.setattr("metalsurfer.campaigns.save_saturation_results", fake_save)
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.run_saturation_screening",
-        fake_screening,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.setup_directories",
-        lambda surface_types, **kwargs: None,
+        ],
+        save_fn=fake_save,
     )
 
     cfg = AdsorptionConfig(seed=999, saturation_save_all_placements=False)
@@ -216,22 +218,8 @@ def test_run_saturation_save_benchmark_dataset(monkeypatch, multi_mol, expected_
             return [make_multi_mol_saturation_run(molecules=["demo", "other"])]
         return [make_saturation_run(molecule="demo")]
 
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.save_summary_results",
-        fake_save_summary,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.save_saturation_results",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.run_saturation_screening",
-        fake_screening,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.setup_directories",
-        lambda surface_types, **kwargs: None,
-    )
+    monkeypatch.setattr("metalsurfer.campaigns.save_summary_results", fake_save_summary)
+    _patch_saturation_campaign(monkeypatch, screening_fn=fake_screening)
 
     cfg = AdsorptionConfig(save_benchmark_dataset=True)
     run_saturation(
@@ -265,18 +253,7 @@ def test_run_saturation_write_settings_persists_json(workdir, monkeypatch):
             )
         return [make_multi_mol_saturation_run(molecules=["demo", "other"])]
 
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.run_saturation_screening",
-        fake_screening,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.save_saturation_results",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.setup_directories",
-        lambda surface_types, **kwargs: None,
-    )
+    _patch_saturation_campaign(monkeypatch, screening_fn=fake_screening)
 
     campaign = run_saturation(
         substrate=_dummy_substrate(),
@@ -534,9 +511,9 @@ def test_run_saturation_write_settings_includes_campaign_metadata(monkeypatch):
         "metalsurfer.campaigns.write_run_settings",
         fake_write_settings,
     )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.run_saturation_screening",
-        lambda **kwargs: [
+    _patch_saturation_campaign(
+        monkeypatch,
+        screening_fn=lambda **kwargs: [
             SaturationRunResult(
                 molecule="demo",
                 steps=[],
@@ -544,14 +521,6 @@ def test_run_saturation_write_settings_includes_campaign_metadata(monkeypatch):
                 final_slab_atoms=make_slab(),
             )
         ],
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.setup_directories",
-        lambda surface_types, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.save_saturation_results",
-        lambda *args, **kwargs: None,
     )
 
     run_saturation(
@@ -642,111 +611,63 @@ def test_bootstrap_screening_run_validates_substrate_before_model(monkeypatch):
     assert model_called["value"] is False
 
 
-def test_bootstrap_screening_run_reuses_torchsim_calculator(monkeypatch):
-    """Reuse TorchSimCalculator when setup identity matches config."""
+@pytest.mark.parametrize(
+    ("cfg_model", "cfg_task", "expect_reload"),
+    [
+        pytest.param("uma-s-1p1", "oc20", False, id="matching_reuses_calculator"),
+        pytest.param("uma-s-1p2", "oc25", True, id="mismatch_reloads_calculator"),
+    ],
+)
+def test_bootstrap_screening_run_calculator_reuse_or_reload(
+    monkeypatch, cfg_model, cfg_task, expect_reload
+):
+    """Reuse attached TorchSimCalculator iff model/device/task match config."""
+    from metalsurfer.models import ReferenceEnergies
     from metalsurfer.optimization import TorchSimCalculator
     from metalsurfer.surface_prep import Substrate
     from metalsurfer.workflow.shared import _bootstrap_screening_run
-    from tests.conftest import make_slab
 
-    config = AdsorptionConfig(model_name="uma-s-1p1", device="cpu", task_name="oc20")
-    fake_model = object()
-    calc = TorchSimCalculator(
-        fake_model,
-        model_name=config.model_name,
-        device=config.device,
-        task_name=config.task_name,
-    )
-
-    slab = Substrate(make_slab(), material_type="slab")
-    slab.atoms.calc = calc
-    slab.finalized = True
-
-    setup_called = {"value": False}
-
-    def fake_setup(*_args, **_kwargs):
-        setup_called["value"] = True
-        return object(), object()
-
-    def fake_ref(*_args, **_kwargs):
-        from metalsurfer.models import ReferenceEnergies
-
-        return ReferenceEnergies(slab_energy=0.0)
-
-    monkeypatch.setattr(
-        "metalsurfer.workflow.shared.setup_single_model",
-        fake_setup,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.workflow.shared.accept_substrate_for_api",
-        lambda s, config=None: s,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.workflow.reference.calculate_reference_energies",
-        fake_ref,
-    )
-
-    bootstrap = _bootstrap_screening_run(slab, [("C", "demo")], config)
-    assert setup_called["value"] is False
-    assert bootstrap.calculator is calc
-    assert bootstrap.ts_model is fake_model
-
-
-def test_bootstrap_screening_run_reloads_on_model_mismatch(monkeypatch):
-    """Do not reuse a calculator built for a different model/device/task."""
-    from metalsurfer.optimization import TorchSimCalculator
-    from metalsurfer.surface_prep import Substrate
-    from metalsurfer.workflow.shared import _bootstrap_screening_run
-    from tests.conftest import make_slab
-
-    attached = TorchSimCalculator(
-        object(),
+    attached_model = object()
+    attached_calc = TorchSimCalculator(
+        attached_model,
         model_name="uma-s-1p1",
         device="cpu",
         task_name="oc20",
     )
     slab = Substrate(make_slab(), material_type="slab")
-    slab.atoms.calc = attached
+    slab.atoms.calc = attached_calc
     slab.finalized = True
 
-    fresh_calc = object()
-    fresh_model = object()
-    setup_called = {"value": False}
+    fresh_calc, fresh_model = object(), object()
+    setup_calls: list[tuple[str, str, str, str]] = []
 
     def fake_setup(model_name, device, task_name="oc25", *, dispersion="none"):
-        setup_called["value"] = True
-        assert model_name == "uma-s-1p2"
-        assert device == "cpu"
-        assert task_name == "oc25"
-        assert dispersion == "none"
+        setup_calls.append((model_name, device, task_name, dispersion))
         return fresh_calc, fresh_model
 
-    def fake_ref(*_args, **_kwargs):
-        from metalsurfer.models import ReferenceEnergies
-
-        return ReferenceEnergies(slab_energy=0.0)
-
-    monkeypatch.setattr(
-        "metalsurfer.workflow.shared.setup_single_model",
-        fake_setup,
-    )
+    monkeypatch.setattr("metalsurfer.workflow.shared.setup_single_model", fake_setup)
     monkeypatch.setattr(
         "metalsurfer.workflow.shared.accept_substrate_for_api",
         lambda s, config=None: s,
     )
     monkeypatch.setattr(
         "metalsurfer.workflow.reference.calculate_reference_energies",
-        fake_ref,
+        lambda *_a, **_kw: ReferenceEnergies(slab_energy=0.0),
     )
 
     bootstrap = _bootstrap_screening_run(
         slab,
         [("C", "demo")],
-        AdsorptionConfig(model_name="uma-s-1p2", device="cpu", task_name="oc25"),
+        AdsorptionConfig(model_name=cfg_model, device="cpu", task_name=cfg_task),
     )
-    assert setup_called["value"] is True
-    assert bootstrap.calculator is fresh_calc
-    assert bootstrap.ts_model is fresh_model
+    if expect_reload:
+        assert setup_calls == [(cfg_model, "cpu", cfg_task, "none")]
+        assert bootstrap.calculator is fresh_calc
+        assert bootstrap.ts_model is fresh_model
+    else:
+        assert setup_calls == []
+        assert bootstrap.calculator is attached_calc
+        assert bootstrap.ts_model is attached_model
 
 
 def test_write_settings_alone_writes_timing_metadata(workdir, monkeypatch):

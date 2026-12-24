@@ -286,7 +286,7 @@ def write_run_settings(
     """Persist run config and optional run info to ``run_metadata.json``.
 
     Merges with any existing metadata in the results directory (for example
-    timing blocks written by :func:`write_run_metadata`).
+    timing blocks written via :func:`_timing_extra_fields`).
 
     Parameters
     ----------
@@ -1175,43 +1175,6 @@ def _save_multi_mol_saturation_results_impl(
     )
 
 
-def save_multi_mol_saturation_results(
-    result: MultiMolSaturationRunResult,
-    surface_type: str = "manual",
-    *,
-    config: AdsorptionConfig,
-    material_type: str,
-) -> None:
-    """Write CSV summaries and per-step structures for a multi-molecule saturation run.
-
-    Output layout mirrors :func:`save_saturation_results` but uses a joined
-    molecule name (``mol1_mol2``) for directory names and adds
-    ``winning_molecule`` / ``per_molecule_budgets`` columns to the detail CSV.
-
-    When ``config.saturation_save_all_placements`` is true, writes
-    ``SATURATION_PLACEMENTS_DETAILED_CSV`` and per-step placement trees under
-    ``step_{NNN}_placements/{molecule}/`` for each molecule's result list.
-
-    Parameters
-    ----------
-    result
-        Multi-molecule saturation run result.
-    surface_type
-        Campaign surface type label.
-    config
-        Adsorption configuration.
-    material_type
-        ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
-    """
-    save_saturation_results(
-        [result],
-        surface_type=surface_type,
-        config=config,
-        material_type=material_type,
-        write_settings=True,
-    )
-
-
 def _timing_extra_fields(
     *,
     smiles_file: str,
@@ -1220,7 +1183,7 @@ def _timing_extra_fields(
     t_ref_s: float,
     t_total_s: float,
 ) -> dict[str, Any]:
-    """Build the input/timing/results block used by :func:`write_run_metadata`."""
+    """Build the input/timing/results block for :func:`write_run_settings`."""
     mol_per_s = n_molecules / t_total_s if t_total_s > 0 else 0.0
     cfg_per_s = total_configs / t_total_s if t_total_s > 0 else 0.0
     return {
@@ -1239,50 +1202,6 @@ def _timing_extra_fields(
             "total_configurations": total_configs,
         },
     }
-
-
-def write_run_metadata(
-    surface_type: str,
-    config: AdsorptionConfig,
-    smiles_file: str,
-    n_molecules: int,
-    total_configs: int,
-    t_ref_s: float,
-    t_total_s: float,
-) -> None:
-    """Persist reproducible run metadata as JSON in ``run_metadata.json``.
-
-    Merges with any existing metadata in the results directory (for example
-    campaign fields written by :func:`write_run_settings`).
-
-    Parameters
-    ----------
-    surface_type
-        Campaign surface type label.
-    config
-        Adsorption configuration.
-    smiles_file
-        Path to the SMILES input file or ``<inline-molecules>``.
-    n_molecules
-        Number of molecules processed.
-    total_configs
-        Total number of configurations evaluated.
-    t_ref_s
-        Reference energy computation time in seconds.
-    t_total_s
-        Total wall-clock time in seconds.
-    """
-    write_run_settings(
-        surface_type,
-        config,
-        **_timing_extra_fields(
-            smiles_file=smiles_file,
-            n_molecules=n_molecules,
-            total_configs=total_configs,
-            t_ref_s=t_ref_s,
-            t_total_s=t_total_s,
-        ),
-    )
 
 
 def _sanitize_vasp_system_label(text: str) -> str:

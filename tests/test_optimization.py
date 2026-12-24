@@ -81,6 +81,67 @@ def _fake_ts_result(energy_val: float, n_atoms: int) -> list[dict[str, _FakeTens
     ]
 
 
+def _fake_torch(
+    *, tensor_fn: Any = None, cuda_available: bool = False
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        long="int64",
+        tensor=tensor_fn or (lambda vals, dtype=None, device=None: list(vals)),
+        cuda=SimpleNamespace(is_available=lambda: cuda_available),
+    )
+
+
+def _make_fake_ts(
+    *,
+    static_fn: Any = None,
+    optimize_fn: Any = None,
+    atoms_to_state: Any = None,
+    convergence_fn: Any = None,
+    with_optimizer: bool = False,
+    with_cell_filter: bool = False,
+) -> SimpleNamespace:
+    ns: dict[str, Any] = {
+        "io": SimpleNamespace(
+            atoms_to_state=atoms_to_state or (lambda items, **_kw: items)
+        ),
+    }
+    if static_fn is not None:
+        ns["static"] = static_fn
+    if optimize_fn is not None:
+        ns["optimize"] = optimize_fn
+    if convergence_fn is not None:
+        ns["generate_force_convergence_fn"] = convergence_fn
+    elif optimize_fn is not None:
+        ns["generate_force_convergence_fn"] = lambda *_a, **_k: lambda *_x: True
+    if with_optimizer or optimize_fn is not None:
+        ns["Optimizer"] = MagicMock()
+    if with_cell_filter:
+        ns["CellFilter"] = SimpleNamespace(unit="unit_cell_filter")
+    return SimpleNamespace(**ns)
+
+
+def _patch_capacity_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    scalers_fn: Any = None,
+    probe_fn: Any = None,
+    fix_atoms: Any = None,
+    patch_torch: bool = False,
+) -> None:
+    monkeypatch.setattr(_deps, "ts", SimpleNamespace())
+    monkeypatch.setattr(
+        _deps,
+        "ts_constraints",
+        SimpleNamespace(FixAtoms=fix_atoms if fix_atoms is not None else MagicMock()),
+    )
+    if patch_torch:
+        monkeypatch.setattr(_deps, "torch", _fake_torch())
+    if scalers_fn is not None:
+        monkeypatch.setattr(_deps, "calculate_memory_scalers", scalers_fn)
+    if probe_fn is not None:
+        monkeypatch.setattr(_deps, "determine_max_batch_size", probe_fn)
+
+
 @pytest.fixture(autouse=True)
 def _restore_optimization_caches():
     saved = dict(_optimize._SCALER_CACHE)
@@ -540,16 +601,16 @@ def test_torchsim_calculator_ase_subclass_extras_and_pbc_cache(
         seen_extras.append(kwargs.get("system_extras_map"))
         return atoms_arg
 
-    class _FakeTs:
-        io = SimpleNamespace(atoms_to_state=_fake_atoms_to_state)
+    def _static(system: Any, model: Any) -> list[dict[str, _FakeTensor]]:
+        _ = (system, model)
+        static_calls["n"] += 1
+        return _fake_ts_result(-42.5, 6)
 
-        @staticmethod
-        def static(system: Any, model: Any) -> list[dict[str, _FakeTensor]]:
-            _ = (system, model)
-            static_calls["n"] += 1
-            return _fake_ts_result(-42.5, 6)
-
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(atoms_to_state=_fake_atoms_to_state, static_fn=_static),
+    )
     calc = TorchSimCalculator(object())
     atoms.calc = calc
     assert atoms.get_potential_energy() == pytest.approx(-42.5)
@@ -589,21 +650,19 @@ def test_voigt_6_mapping_off_diagonal_shear_order(monkeypatch):
         "Cu2", positions=[[0, 0, 0], [1.8, 1.8, 1.8]], cell=[3.6, 3.6, 3.6], pbc=True
     )
 
-    class _FakeTs:
-        io = SimpleNamespace(atoms_to_state=lambda a, **_k: a)
-
-        @staticmethod
-        def static(system: Any, model: Any) -> list[dict[str, _FakeTensor]]:
-            _ = (system, model)
-            return [
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda **_k: [
                 {
                     "potential_energy": _FakeTensor(np.array(-10.0)),
                     "forces": _FakeTensor(np.zeros((2, 3))),
                     "stress": _FakeTensor(stress_3x3),
                 }
             ]
-
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
+        ),
+    )
     calc = TorchSimCalculator(object())
     atoms.calc = calc
     # ASE Voigt-6 order: (xx=1, yy=2, zz=3, yz=4, xz=5, xy=6)
@@ -612,7 +671,7 @@ def test_voigt_6_mapping_off_diagonal_shear_order(monkeypatch):
 
 def test_estimate_parallel_capacity_respects_oom_backoff_cap(monkeypatch):
     """OOM backoff caps must constrain subsequent capacity estimates instead of re-probing uncapped."""
-    from metalsurfer.optimization import _deps, _optimize
+    from metalsurfer.optimization import _optimize
 
     atoms = Atoms(
         "Cu4",
@@ -635,17 +694,14 @@ def test_estimate_parallel_capacity_respects_oom_backoff_cap(monkeypatch):
     _optimize._BACKOFF_SCALER_CAPS.clear()
     _optimize._record_backoff_cap(key, 12.0, ts_model=model)
     probed_calls: list[int] = []
-    monkeypatch.setattr(_deps, "ts", object())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
+    _patch_capacity_probe(
+        monkeypatch,
+        scalers_fn=lambda *_a, **_k: [4.0],
+        probe_fn=lambda *_a, **_k: (probed_calls.append(1), 100)[1],
+    )
     monkeypatch.setattr(_optimize, "_device_is_cuda", lambda _d: True)
     monkeypatch.setattr(
         _optimize, "_build_constrained_sim_state", lambda *a, **k: object()
-    )
-    monkeypatch.setattr(_deps, "calculate_memory_scalers", lambda *_a, **_k: [4.0])
-    monkeypatch.setattr(
-        _deps,
-        "determine_max_batch_size",
-        lambda *_a, **_k: (probed_calls.append(1), 100)[1],
     )
     try:
         cap = _optimize.estimate_parallel_relaxation_capacity(
@@ -757,23 +813,23 @@ def test_torchsim_calculator_error_handling(monkeypatch: pytest.MonkeyPatch):
     with pytest.raises(DependencyMissingError, match="torch-sim"):
         empty_calc.calculate(_make_atoms_with_cell()[:3])
 
-    class _NanTs:
-        @staticmethod
-        def static(system: Any, model: Any) -> list[dict[str, _FakeTensor]]:
-            _ = (system, model)
-            return [{"potential_energy": _FakeTensor([[float("nan")]])}]
-
-    monkeypatch.setattr(_deps, "ts", _NanTs())
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda **_k: [{"potential_energy": _FakeTensor([[float("nan")]])}]
+        ),
+    )
     with pytest.raises(OptimizationError, match="non-finite energy"):
         TorchSimCalculator(object()).calculate(_make_atoms_with_cell()[:3])
 
-    class _NoForcesTs:
-        @staticmethod
-        def static(system: Any, model: Any) -> list[dict[str, _FakeTensor]]:
-            _ = (system, model)
-            return [{"potential_energy": _FakeTensor([[-5.0]])}]
-
-    monkeypatch.setattr(_deps, "ts", _NoForcesTs())
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda **_k: [{"potential_energy": _FakeTensor([[-5.0]])}]
+        ),
+    )
     calc = TorchSimCalculator(object())
     atoms = _make_atoms_with_cell()[:3]
     with pytest.raises(OptimizationError, match="no 'forces'"):
@@ -799,18 +855,18 @@ def test_batch_static_forwards_extras_and_uses_binning_autobatcher_on_cuda(
         seen["extras_map"] = kwargs.get("system_extras_map")
         return atoms_list
 
-    class _FakeTs:
-        io = SimpleNamespace(atoms_to_state=_fake_atoms_to_state)
+    def _static(
+        system: list[Atoms], model: Any, autobatcher: Any = False
+    ) -> list[dict[str, _FakeTensor]]:
+        _ = model
+        seen["autobatcher"] = autobatcher
+        return [_fake_ts_result(-1.0 - i, len(a))[0] for i, a in enumerate(system)]
 
-        @staticmethod
-        def static(
-            system: list[Atoms], model: Any, autobatcher: Any = False
-        ) -> list[dict[str, _FakeTensor]]:
-            _ = model
-            seen["autobatcher"] = autobatcher
-            return [_fake_ts_result(-1.0 - i, len(a))[0] for i, a in enumerate(system)]
-
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(atoms_to_state=_fake_atoms_to_state, static_fn=_static),
+    )
     monkeypatch.setattr(_deps, "BinningAutoBatcher", _FakeBinning)
 
     assert batch_static([], ts_model=object()) == []
@@ -870,18 +926,12 @@ def test_estimate_parallel_relaxation_capacity_caches_and_reuses_scaler(
         probe_calls["n"] += 1
         return 10
 
-    fake_torch = SimpleNamespace(
-        long="int64",
-        tensor=lambda vals, dtype=None, device=None: list(vals),
-        cuda=SimpleNamespace(is_available=lambda: False),
+    _patch_capacity_probe(
+        monkeypatch,
+        scalers_fn=lambda state, _metric: [float(len(state))],
+        probe_fn=_fake_probe,
+        patch_torch=True,
     )
-    monkeypatch.setattr(_deps, "ts", SimpleNamespace())
-    monkeypatch.setattr(_deps, "torch", fake_torch)
-    monkeypatch.setattr(_deps, "ts_constraints", SimpleNamespace(FixAtoms=MagicMock()))
-    monkeypatch.setattr(
-        _deps, "calculate_memory_scalers", lambda state, _metric: [float(len(state))]
-    )
-    monkeypatch.setattr(_deps, "determine_max_batch_size", _fake_probe)
 
     model = SimpleNamespace(device="cuda:0", dtype="float32")
     cap1 = estimate_parallel_relaxation_capacity(
@@ -996,17 +1046,16 @@ def test_make_convergence_fn_retires_nonfinite_states_early(
     torch = pytest.importorskip("torch")
     monkeypatch.setattr(_deps, "torch", torch)
 
-    class _FakeTs:
-        @staticmethod
-        def generate_force_convergence_fn(
-            force_tol: float, include_cell_forces: bool = False
-        ):
-            _ = (force_tol, include_cell_forces)
-            return lambda state, _last_e=None: torch.zeros(
-                state.energy.shape, dtype=torch.bool, device=state.energy.device
+    conv = _optimize._make_convergence_fn(
+        _make_fake_ts(
+            convergence_fn=lambda force_tol, include_cell_forces=False: (
+                lambda state, _last_e=None: torch.zeros(
+                    state.energy.shape, dtype=torch.bool, device=state.energy.device
+                )
             )
-
-    conv = _optimize._make_convergence_fn(_FakeTs(), fmax=0.05)
+        ),
+        fmax=0.05,
+    )
     state = SimpleNamespace(
         energy=torch.tensor([-10.0, float("nan"), -12.0], dtype=torch.float64),
         forces=torch.tensor(
@@ -1048,24 +1097,11 @@ def test_torchsim_calculator_pbc_check_state_and_atomic_results(
     assert "pbc" in calc.check_state(wire_z)
 
     # Non-finite forces must not leave self.results["energy"] poisoned.
-    class _FakeScalar:
-        def __init__(self, arr):
-            self._arr = np.asarray(arr, dtype=float)
-
-        def detach(self):
-            return self
-
-        def cpu(self):
-            return self
-
-        def numpy(self):
-            return self._arr
-
     fake_ts = SimpleNamespace(
         static=lambda **_k: [
             {
-                "potential_energy": _FakeScalar([-1.5]),
-                "forces": _FakeScalar([[0.0, float("nan"), 0.0]]),
+                "potential_energy": _FakeTensor([-1.5]),
+                "forces": _FakeTensor([[0.0, float("nan"), 0.0]]),
             }
         ]
     )
@@ -1118,33 +1154,26 @@ def test_optimize_adsorbate_slab_batched_oom_retry_and_fixatoms_restoration(
                 out.append(cp)
             return out
 
-    class _FakeTs:
-        Optimizer = MagicMock()
-        io = SimpleNamespace(atoms_to_state=_fake_atoms_to_state)
+    def _optimize_oom(**kwargs: Any) -> _FakeFinalBatch:
+        calls["n"] += 1
+        st: _TrackedState = kwargs["system"]
+        assert len(st.constraints) == 1
+        if calls["n"] == 1:
+            raise RuntimeError("CUDA out of memory")
+        return _FakeFinalBatch(st.items)
 
-        @staticmethod
-        def generate_force_convergence_fn(
-            force_tol: float, include_cell_forces: bool = False
-        ):
-            _ = (force_tol, include_cell_forces)
-            return lambda *_a: True
-
-        @staticmethod
-        def optimize(**kwargs: Any) -> _FakeFinalBatch:
-            calls["n"] += 1
-            st: _TrackedState = kwargs["system"]
-            assert len(st.constraints) == 1
-            if calls["n"] == 1:
-                raise RuntimeError("CUDA out of memory")
-            return _FakeFinalBatch(st.items)
-
-    fake_torch = SimpleNamespace(
-        long="int64",
-        tensor=lambda vals, dtype=None, device=None: (vals, dtype, device),
-        cuda=SimpleNamespace(is_available=lambda: False),
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(atoms_to_state=_fake_atoms_to_state, optimize_fn=_optimize_oom),
     )
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
-    monkeypatch.setattr(_deps, "torch", fake_torch)
+    monkeypatch.setattr(
+        _deps,
+        "torch",
+        _fake_torch(
+            tensor_fn=lambda vals, dtype=None, device=None: (vals, dtype, device)
+        ),
+    )
     monkeypatch.setattr(
         _deps,
         "ts_constraints",
@@ -1190,26 +1219,21 @@ def test_optimize_isolated_and_relax_structures_batched(
         def to_atoms(self) -> list[Atoms]:
             return [a.copy() for a in self._items]
 
-    class _FakeTs:
-        Optimizer = MagicMock()
-        CellFilter = SimpleNamespace(unit="unit_cell_filter")
-        io = SimpleNamespace(atoms_to_state=lambda items, **_kw: items)
+    def _conv(force_tol: float, include_cell_forces: bool = False):
+        captured_opt["include_cell_forces"] = include_cell_forces
+        _ = force_tol
+        return lambda *_a: True
 
-        @staticmethod
-        def generate_force_convergence_fn(
-            force_tol: float, include_cell_forces: bool = False
-        ):
-            captured_opt["include_cell_forces"] = include_cell_forces
-            _ = force_tol
-            return lambda *_a: True
+    def _opt(**kwargs: Any) -> _FakeFinal:
+        captured_opt.update(kwargs)
+        items = kwargs["system"]
+        return _FakeFinal([items] if isinstance(items, Atoms) else list(items))
 
-        @staticmethod
-        def optimize(**kwargs: Any) -> _FakeFinal:
-            captured_opt.update(kwargs)
-            items = kwargs["system"]
-            return _FakeFinal([items] if isinstance(items, Atoms) else list(items))
-
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(optimize_fn=_opt, convergence_fn=_conv, with_cell_filter=True),
+    )
     monkeypatch.setattr(_deps, "torch", None)
 
     c1 = Atoms("H2", positions=[[0, 0, 0], [0.75, 0, 0]], pbc=False)
@@ -1246,16 +1270,12 @@ def test_torchsim_calculator_check_state_invalidates_on_charge_and_spin(
     atoms.info["spin"] = 1
     calls = {"n": 0}
 
-    class _FakeTs:
-        io = SimpleNamespace(atoms_to_state=lambda a, **_kw: a)
+    def _static(system: Any, model: Any) -> list[dict[str, _FakeTensor]]:
+        _ = (system, model)
+        calls["n"] += 1
+        return _fake_ts_result(-10.0 - calls["n"], 4)
 
-        @staticmethod
-        def static(system: Any, model: Any) -> list[dict[str, _FakeTensor]]:
-            _ = (system, model)
-            calls["n"] += 1
-            return _fake_ts_result(-10.0 - calls["n"], 4)
-
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
+    monkeypatch.setattr(_deps, "ts", _make_fake_ts(static_fn=_static))
     calc = TorchSimCalculator(object())
     atoms.calc = calc
     assert atoms.get_potential_energy() == pytest.approx(-11.0)
@@ -1329,39 +1349,26 @@ def test_batched_optimize_preserves_info_clamps_stale_scaler_and_validates_mode(
 
     nan_second_flag = {"on": False}
 
-    class _FakeTs:
-        Optimizer = MagicMock()
-        CellFilter = SimpleNamespace(unit="unit_cell_filter")
-        io = SimpleNamespace(
+    def _opt_info(**kwargs: Any) -> _FakeFinal:
+        st: _FakeState = kwargs["system"]
+        seen_constraints.append(list(st.constraints))
+        return _FakeFinal(st.items, nan_second=nan_second_flag["on"])
+
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
             atoms_to_state=lambda items, **_kw: _FakeState(
                 [items] if isinstance(items, Atoms) else list(items)
-            )
-        )
-
-        @staticmethod
-        def generate_force_convergence_fn(**_kw: Any):
-            return lambda *_a: True
-
-        @staticmethod
-        def static(
-            system: _FakeState, model: Any, autobatcher: Any = False
-        ) -> list[dict[str, _FakeTensor]]:
-            _ = (model, autobatcher)
-            return [_fake_ts_result(-1.0, len(a))[0] for a in system.items]
-
-        @staticmethod
-        def optimize(**kwargs: Any) -> _FakeFinal:
-            st: _FakeState = kwargs["system"]
-            seen_constraints.append(list(st.constraints))
-            return _FakeFinal(st.items, nan_second=nan_second_flag["on"])
-
-    fake_torch = SimpleNamespace(
-        long="int64",
-        tensor=lambda vals, dtype=None, device=None: list(vals),
-        cuda=SimpleNamespace(is_available=lambda: False),
+            ),
+            static_fn=lambda system, model, autobatcher=False: [
+                _fake_ts_result(-1.0, len(a))[0] for a in system.items
+            ],
+            optimize_fn=_opt_info,
+            with_cell_filter=True,
+        ),
     )
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
-    monkeypatch.setattr(_deps, "torch", fake_torch)
+    monkeypatch.setattr(_deps, "torch", _fake_torch())
     monkeypatch.setattr(
         _deps,
         "ts_constraints",
@@ -1550,36 +1557,38 @@ def test_calculator_pbc_switch_nonfinite_forces_stress_and_missing_torch(
     assert "pbc" in calc.check_state(atoms_nonpbc)
 
     # Non-finite forces and non-finite stress both raise OptimizationError.
-    class _BadForcesTs:
-        @staticmethod
-        def static(**_kw: Any) -> list[dict[str, _FakeTensor]]:
-            bad_f = np.zeros((4, 3))
-            bad_f[1, 2] = float("nan")
-            return [
+    bad_f = np.zeros((4, 3))
+    bad_f[1, 2] = float("nan")
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda **_kw: [
                 {
                     "potential_energy": _FakeTensor([[-5.0]]),
                     "forces": _FakeTensor(bad_f),
                 }
             ]
-
-    monkeypatch.setattr(_deps, "ts", _BadForcesTs())
+        ),
+    )
     with pytest.raises(OptimizationError, match="non-finite forces"):
         TorchSimCalculator(object()).calculate(atoms)
 
-    class _BadStressTs:
-        @staticmethod
-        def static(**_kw: Any) -> list[dict[str, _FakeTensor]]:
-            bad_s = np.eye(3)
-            bad_s[0, 0] = float("inf")
-            return [
+    bad_s = np.eye(3)
+    bad_s[0, 0] = float("inf")
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda **_kw: [
                 {
                     "potential_energy": _FakeTensor([[-5.0]]),
                     "forces": _FakeTensor(np.zeros((4, 3))),
                     "stress": _FakeTensor(bad_s),
                 }
             ]
-
-    monkeypatch.setattr(_deps, "ts", _BadStressTs())
+        ),
+    )
     with pytest.raises(OptimizationError, match="non-finite stress"):
         TorchSimCalculator(object()).calculate(atoms)
 
@@ -1620,21 +1629,17 @@ def test_atoms_to_sim_state_none_extra_and_optimize_guards(
             self._system_extras: dict[str, Any] = {}
             self.n = n
 
-    class _FakeTs:
-        io = SimpleNamespace(
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
             atoms_to_state=lambda items, **kw: (
                 seen_extras_maps.append(kw.get("system_extras_map"))
                 or _FakeState(len(items) if isinstance(items, list) else 1)
             )
-        )
-
-    fake_torch = SimpleNamespace(
-        long="int64",
-        tensor=lambda vals, dtype=None, device=None: list(vals),
-        cuda=SimpleNamespace(is_available=lambda: False),
+        ),
     )
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
-    monkeypatch.setattr(_deps, "torch", fake_torch)
+    monkeypatch.setattr(_deps, "torch", _fake_torch())
     monkeypatch.setattr(
         _deps,
         "ts_constraints",
@@ -1735,10 +1740,11 @@ def test_backoff_uncached_floor_and_capacity_drain_and_stress_forwarding(
         "_drain_cuda",
         lambda: drain_calls.__setitem__("n", drain_calls["n"] + 1),
     )
-    monkeypatch.setattr(_deps, "ts", SimpleNamespace())
-    monkeypatch.setattr(_deps, "ts_constraints", SimpleNamespace(FixAtoms=MagicMock()))
-    monkeypatch.setattr(_deps, "calculate_memory_scalers", lambda *_a: [8.0])
-    monkeypatch.setattr(_deps, "determine_max_batch_size", lambda *_a, **_k: 4)
+    _patch_capacity_probe(
+        monkeypatch,
+        scalers_fn=lambda *_a: [8.0],
+        probe_fn=lambda *_a, **_k: 4,
+    )
     estimate_parallel_relaxation_capacity(
         SimpleNamespace(device="cuda:0", dtype="float32"),
         _make_atoms_with_cell(),
@@ -1869,12 +1875,11 @@ def test_estimate_parallel_capacity_rejects_non_positive_probe(monkeypatch):
     slab = make_slab()
     slab.set_pbc([True, True, True])
     model = SimpleNamespace(device="cuda:0", dtype=None)
-    monkeypatch.setattr(_deps, "ts", SimpleNamespace())
-    monkeypatch.setattr(_deps, "ts_constraints", SimpleNamespace())
-    monkeypatch.setattr(
-        _deps, "calculate_memory_scalers", lambda *_a, **_k: [float(len(slab))]
+    _patch_capacity_probe(
+        monkeypatch,
+        scalers_fn=lambda *_a, **_k: [float(len(slab))],
+        probe_fn=lambda *_a, **_k: 0,
     )
-    monkeypatch.setattr(_deps, "determine_max_batch_size", lambda *_a, **_k: 0)
     monkeypatch.setattr(
         _optimize, "_build_constrained_sim_state", lambda *_a, **_k: object()
     )

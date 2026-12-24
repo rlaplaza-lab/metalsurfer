@@ -13,6 +13,7 @@ The filter must NOT reject:
 - Intact molecules with multiple surface element types
 """
 
+from collections import Counter
 from typing import Any
 
 import numpy as np
@@ -23,9 +24,9 @@ from ase.data import atomic_numbers, covalent_radii
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.filters import (
     _adjacency_mask,
-    _adsorbate_assignment_rmsd,
     _bond_counts_from_dist,
     _bond_counts_from_mol,
+    _cached_pose_assignment_rmsd,
     _coordination_fingerprint_from_dist,
     _coordination_fingerprint_from_mol,
     _covalent_threshold_matrix,
@@ -34,6 +35,8 @@ from metalsurfer.filters import (
     _mic_pairwise_distances,
     _mol_from_smiles,
     _nonsurface_distance_and_threshold,
+    _pbc_for_cell,
+    _prepare_cached_local_pose,
     adsorbate_connected_components,
     adsorbates_mutually_disconnected,
     check_decomposition,
@@ -57,6 +60,34 @@ from .conftest import (
     make_water,
     place_molecule_on_slab,
 )
+
+
+def _adsorbate_assignment_rmsd(
+    a1: Atoms,
+    a2: Atoms,
+    *,
+    material_type: str,
+    prefix_atoms: int,
+) -> float:
+    n1 = len(a1) - prefix_atoms
+    n2 = len(a2) - prefix_atoms
+    if prefix_atoms < 0 or n1 != n2 or n1 <= 0:
+        return float("inf")
+    if Counter(a1.get_chemical_symbols()[prefix_atoms:]) != Counter(
+        a2.get_chemical_symbols()[prefix_atoms:]
+    ):
+        return float("inf")
+    cell = np.asarray(a1.get_cell(), dtype=float)
+    pbc = _pbc_for_cell(material_type, cell)
+    pose1 = _prepare_cached_local_pose(
+        a1, prefix_atoms=prefix_atoms, cell=cell, pbc=pbc
+    )
+    pose2 = _prepare_cached_local_pose(
+        a2, prefix_atoms=prefix_atoms, cell=cell, pbc=pbc
+    )
+    if pose1 is None or pose2 is None:
+        return float("inf")
+    return _cached_pose_assignment_rmsd(pose1, pose2)
 
 
 def _nonsurface_graph(atoms, surface_symbols, multiplier=1.3, *, material_type="slab"):

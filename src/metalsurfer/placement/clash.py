@@ -255,36 +255,6 @@ def _overlap_merit_and_grad(
     return f, grad
 
 
-def _overlap_penalty_and_pos_grad(
-    moving_pos: np.ndarray,
-    moving_radii: np.ndarray,
-    fixed_pos: np.ndarray,
-    fixed_radii: np.ndarray,
-    *,
-    cell: np.ndarray,
-    pbc: list[bool],
-    pair_scales: np.ndarray | Sequence[float] | float | None,
-    thresholds: np.ndarray | None = None,
-) -> tuple[float, np.ndarray]:
-    """Return ``(f, df/dp)`` with ``df/dp`` shape ``(n_moving, 3)``."""
-    mov = np.asarray(moving_pos, dtype=float)
-    fix = np.asarray(fixed_pos, dtype=float)
-    if mov.size == 0 or fix.size == 0:
-        return 0.0, np.zeros_like(mov)
-    r_m = np.asarray(moving_radii, dtype=float).reshape(-1)
-    r_f = np.asarray(fixed_radii, dtype=float).reshape(-1)
-    if r_m.shape[0] != mov.shape[0] or r_f.shape[0] != fix.shape[0]:
-        raise ValueError(
-            "radii length must match positions: "
-            f"moving {r_m.shape[0]} vs {mov.shape[0]}, "
-            f"fixed {r_f.shape[0]} vs {fix.shape[0]}"
-        )
-    acceptance = _acceptance_thresholds(r_m, r_f, pair_scales, thresholds)
-    thresh = acceptance + _MERIT_CLEARANCE_PAD_ANGSTROM
-    basis = _resolve_periodic_basis(cell, pbc)
-    return _overlap_merit_and_grad(mov, fix, thresh * thresh, basis)
-
-
 def _overlap_f_and_max_violation(
     mov: np.ndarray,
     fix: np.ndarray,

@@ -1936,3 +1936,29 @@ def test_create_slab_from_bulk_validates_miller_and_mode_upfront(monkeypatch):
             relaxation_mode="bogus_mode",  # type: ignore[arg-type]
             config=AdsorptionConfig(),
         )
+
+
+def test_deposit_adatoms_forwards_binding_distance_threshold_as_void_max_distance(
+    monkeypatch, tmp_path
+):
+    """deposit_adatoms passes config.binding_distance_threshold into site detection."""
+    from metalsurfer.surface_prep import _surfaces as surf_mod
+
+    seen: dict[str, object] = {}
+
+    def _capture(*_args, **kwargs):
+        seen.update(kwargs)
+        return []
+
+    monkeypatch.setattr(surf_mod, "get_hollow_sites_for_adatoms", _capture)
+    cfg = AdsorptionConfig(binding_distance_threshold=6.25)
+    with pytest.raises(GeometryValidationError, match="No candidate hollow sites"):
+        deposit_adatoms(
+            Substrate(make_slab(), material_type="slab"),
+            adatom_symbol="Sn",
+            coverage_fraction=0.1,
+            config=cfg,
+            relaxation_mode="none",
+            results_dir=str(tmp_path),
+        )
+    assert seen["void_max_distance"] == pytest.approx(6.25)

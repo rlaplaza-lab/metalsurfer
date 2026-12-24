@@ -77,29 +77,56 @@ def test_clamp_target_to_capacity_caps_at_enumerable_capacity(monkeypatch):
     )
 
 
-def test_materialize_specs_uses_supplied_capacity_without_estimating(monkeypatch):
+@pytest.mark.parametrize(
+    (
+        "capacity",
+        "estimated_capacity",
+        "clamp_enabled",
+        "expected_len",
+        "expect_estimated",
+        "expected_attempts",
+    ),
+    [
+        pytest.param(7, None, True, 7, False, 1, id="supplied_capacity_skips_estimate"),
+        pytest.param(None, 3, True, 3, True, 1, id="missing_capacity_estimates"),
+        pytest.param(7, None, False, 10, False, 1, id="disabled_clamping_ignores_cap"),
+        pytest.param(0, None, True, 0, False, 0, id="supplied_zero_empty"),
+        pytest.param(-1, None, True, 0, False, 0, id="supplied_negative_empty"),
+        pytest.param(None, 0, True, 0, True, 0, id="estimated_zero_empty"),
+        pytest.param(None, -1, True, 0, True, 0, id="estimated_negative_empty"),
+    ],
+)
+def test_materialize_specs_capacity_clamping(
+    monkeypatch,
+    capacity,
+    estimated_capacity,
+    clamp_enabled,
+    expected_len,
+    expect_estimated,
+    expected_attempts,
+):
     from metalsurfer.workflow import placement_fill as fill_mod
 
     slab = make_slab()
     water = make_water()
-    estimator_called = False
+    estimate_calls: list[int] = []
+    materialize_calls: list[int] = []
 
-    def fail_if_estimated(*_args, **_kwargs):
-        nonlocal estimator_called
-        estimator_called = True
-        raise AssertionError("capacity was estimated")
+    def _estimate(*_args, **_kwargs):
+        estimate_calls.append(1)
+        if not expect_estimated:
+            raise AssertionError("capacity should not have been estimated")
+        return estimated_capacity
 
-    def materialize_all(*, specs, **_kwargs):
+    def _materialize(*, specs, **_kwargs):
+        if expected_attempts == 0:
+            raise AssertionError("materialization should not have run")
+        materialize_calls.append(len(specs))
         count = len(specs)
-        return (
-            [water.copy() for _ in range(count)],
-            list(range(count)),
-            [],
-            [],
-        )
+        return ([water.copy() for _ in range(count)], list(range(count)), [], [])
 
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", fail_if_estimated)
-    monkeypatch.setattr(fill_mod, "_materialize_spec_placements", materialize_all)
+    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", _estimate)
+    monkeypatch.setattr(fill_mod, "_materialize_spec_placements", _materialize)
 
     result = fill_mod.materialize_specs(
         specs=[object() for _ in range(10)],
@@ -107,183 +134,17 @@ def test_materialize_specs_uses_supplied_capacity_without_estimating(monkeypatch
         conformers=[water],
         slab_atoms=slab,
         calculator=None,
-        config=AdsorptionConfig(),
-        smiles="O",
-        site_context=None,
-        capacity=7,
-        material_type="slab",
-    )
-
-    assert not estimator_called
-    assert len(result.combined) == 7
-    assert result.placement_ids == list(range(7))
-    assert result.n_attempts == 1
-
-
-def test_materialize_specs_without_capacity_estimates_capacity(monkeypatch):
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    slab = make_slab()
-    water = make_water()
-    calls = []
-
-    def estimate_capacity(*_args, **_kwargs):
-        calls.append(1)
-        return 3
-
-    def materialize_all(*, specs, **_kwargs):
-        count = len(specs)
-        return (
-            [water.copy() for _ in range(count)],
-            list(range(count)),
-            [],
-            [],
-        )
-
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", estimate_capacity)
-    monkeypatch.setattr(fill_mod, "_materialize_spec_placements", materialize_all)
-
-    result = fill_mod.materialize_specs(
-        specs=[object() for _ in range(10)],
-        n_target=10,
-        conformers=[water],
-        slab_atoms=slab,
-        calculator=None,
-        config=AdsorptionConfig(),
-        smiles="O",
-        site_context=None,
-        material_type="slab",
-    )
-
-    assert calls == [1]
-    assert len(result.combined) == 3
-    assert result.n_attempts == 1
-
-
-def test_materialize_specs_disabled_clamping_ignores_capacity(monkeypatch):
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    slab = make_slab()
-    water = make_water()
-    estimator_called = False
-
-    def fail_if_estimated(*_args, **_kwargs):
-        nonlocal estimator_called
-        estimator_called = True
-        raise AssertionError("capacity was estimated")
-
-    def materialize_all(*, specs, **_kwargs):
-        count = len(specs)
-        return (
-            [water.copy() for _ in range(count)],
-            list(range(count)),
-            [],
-            [],
-        )
-
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", fail_if_estimated)
-    monkeypatch.setattr(fill_mod, "_materialize_spec_placements", materialize_all)
-
-    result = fill_mod.materialize_specs(
-        specs=[object() for _ in range(10)],
-        n_target=10,
-        conformers=[water],
-        slab_atoms=slab,
-        calculator=None,
-        config=AdsorptionConfig(
-            placement_fill_clamp_to_capacity=False,
-        ),
-        smiles="O",
-        site_context=None,
-        capacity=7,
-        material_type="slab",
-    )
-
-    assert not estimator_called
-    assert len(result.combined) == 10
-    assert result.n_attempts == 1
-
-
-@pytest.mark.parametrize("capacity", [0, -1])
-def test_materialize_specs_nonpositive_capacity_returns_empty(monkeypatch, capacity):
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    slab = make_slab()
-    water = make_water()
-    estimator_called = False
-    materializer_called = False
-
-    def fail_if_estimated(*_args, **_kwargs):
-        nonlocal estimator_called
-        estimator_called = True
-        raise AssertionError("capacity was estimated")
-
-    def fail_if_materialized(**_kwargs):
-        nonlocal materializer_called
-        materializer_called = True
-        raise AssertionError("materialization ran")
-
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", fail_if_estimated)
-    monkeypatch.setattr(fill_mod, "_materialize_spec_placements", fail_if_materialized)
-
-    result = fill_mod.materialize_specs(
-        specs=[object()],
-        n_target=10,
-        conformers=[water],
-        slab_atoms=slab,
-        calculator=None,
-        config=AdsorptionConfig(),
+        config=AdsorptionConfig(placement_fill_clamp_to_capacity=clamp_enabled),
         smiles="O",
         site_context=None,
         capacity=capacity,
         material_type="slab",
     )
 
-    assert not estimator_called
-    assert not materializer_called
-    assert result.combined == []
-    assert result.placement_ids == []
+    assert estimate_calls == ([1] if expect_estimated else [])
+    assert len(materialize_calls) == expected_attempts
+    assert len(result.combined) == expected_len
+    assert result.placement_ids == list(range(expected_len))
     assert result.descriptors == []
     assert result.failures == []
-    assert result.n_attempts == 0
-
-
-@pytest.mark.parametrize("estimated_capacity", [0, -1])
-def test_materialize_specs_nonpositive_estimated_capacity_returns_empty(
-    monkeypatch, estimated_capacity
-):
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    slab = make_slab()
-    water = make_water()
-    calls = []
-    materializer_called = False
-
-    def estimate_capacity(*_args, **_kwargs):
-        calls.append(1)
-        return estimated_capacity
-
-    def fail_if_materialized(**_kwargs):
-        nonlocal materializer_called
-        materializer_called = True
-        raise AssertionError("materialization ran")
-
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", estimate_capacity)
-    monkeypatch.setattr(fill_mod, "_materialize_spec_placements", fail_if_materialized)
-
-    result = fill_mod.materialize_specs(
-        specs=[object()],
-        n_target=10,
-        conformers=[water],
-        slab_atoms=slab,
-        calculator=None,
-        config=AdsorptionConfig(),
-        smiles="O",
-        site_context=None,
-        material_type="slab",
-    )
-
-    assert calls == [1]
-    assert not materializer_called
-    assert result.combined == []
-    assert result.n_attempts == 0
+    assert result.n_attempts == expected_attempts

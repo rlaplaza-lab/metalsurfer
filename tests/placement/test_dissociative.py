@@ -35,7 +35,7 @@ from ..conftest import (
     make_porous_framework,
     make_slab,
 )
-from ._helpers import dissoc_placement_spec
+from ._helpers import _make_site, dissoc_placement_spec
 
 
 def test_dissociative_heights_are_evenly_spaced_contact_to_vdw():
@@ -103,18 +103,18 @@ def test_porous_dissociative_places_fragment2_on_mic_image():
     )
     config = AdsorptionConfig(skip_topology_check=True)
 
-    def _site(xyz: list[float]) -> Site:
-        return Site(
-            xyz=np.array(xyz, dtype=float),
-            normal=np.array([1.0, 0.0, 0.0]),
+    sites = [
+        _make_site(
+            xyz,
+            normal=(1.0, 0.0, 0.0),
             site_type="hollow",
             slab_indices=(0,),
             material_type="porous",
-            site_source="test",
+            source="test",
             env_fingerprint=(("C",), (0,), 0),
         )
-
-    sites = [_site([0.5, 5.0, 5.0]), _site([8.5, 5.0, 5.0])]
+        for xyz in ([0.5, 5.0, 5.0], [8.5, 5.0, 5.0])
+    ]
     pairs = _compute_dissociative_site_pairs(
         framework,
         config,
@@ -145,23 +145,17 @@ def test_dissociative_pairs_ignore_calculator_ttt_on_slabs():
         skip_topology_check=True,
     )
 
-    def _site(xyz: list[float]) -> Site:
-        return Site(
-            xyz=np.array(xyz, dtype=float),
-            normal=np.array([0.0, 0.0, 1.0]),
-            site_type="hollow",
-            slab_indices=(0,),
-            material_type="slab",
-            site_source="test",
-            env_fingerprint=(("H",), (0,), 1),
-        )
-
     # C sits under A. With z-periodic MIC the gap wraps to ~2.4 Å and would
     # be paired; xy-only MIC keeps the in-plane gap at 0 and rejects it.
     stacked = [
-        _site([2.0, 2.0, 8.0]),
-        _site([4.0, 2.0, 8.0]),
-        _site([2.0, 2.0, 0.4]),
+        _make_site(
+            xyz,
+            site_type="hollow",
+            slab_indices=(0,),
+            source="test",
+            env_fingerprint=(("H",), (0,), 1),
+        )
+        for xyz in ([2.0, 2.0, 8.0], [4.0, 2.0, 8.0], [2.0, 2.0, 0.4])
     ]
     pairs = _compute_dissociative_site_pairs(
         slab, config, pre_resolved_sites=stacked, material_type="slab"

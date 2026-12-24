@@ -809,41 +809,6 @@ def _cached_pose_assignment_rmsd(
     return float(np.sqrt(total / pose1.n_local))
 
 
-def _adsorbate_assignment_rmsd(
-    a1: Atoms,
-    a2: Atoms,
-    *,
-    material_type: str,
-    prefix_atoms: int,
-) -> float:
-    """Element-matched RMSD of the centered local pose. No rotation.
-
-    Each adsorbate is unwrapped contiguously via Prim's MST over pairwise MIC
-    displacements, then its Cartesian centroid is subtracted. That removes a
-    site-to-site or periodic-image translation, including one longer than half
-    a cell vector, and is strictly invariant to atom ordering.
-    """
-    n1 = len(a1) - prefix_atoms
-    n2 = len(a2) - prefix_atoms
-    if prefix_atoms < 0 or n1 != n2 or n1 <= 0:
-        return float("inf")
-    sym1 = list(a1.get_chemical_symbols()[prefix_atoms:])
-    sym2 = list(a2.get_chemical_symbols()[prefix_atoms:])
-    if Counter(sym1) != Counter(sym2):
-        return float("inf")
-    cell = np.asarray(a1.get_cell(), dtype=float)
-    pbc = _pbc_for_cell(material_type, cell)
-    pose1 = _prepare_cached_local_pose(
-        a1, prefix_atoms=prefix_atoms, cell=cell, pbc=pbc
-    )
-    pose2 = _prepare_cached_local_pose(
-        a2, prefix_atoms=prefix_atoms, cell=cell, pbc=pbc
-    )
-    if pose1 is None or pose2 is None:
-        return float("inf")
-    return _cached_pose_assignment_rmsd(pose1, pose2)
-
-
 def _deduplicate_by_energy_and_rmsd(
     results: list[ScreeningResult],
     *,

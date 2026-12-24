@@ -5,7 +5,7 @@ Units: Å, degrees, eV, eV/Å (forces).
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal, cast, get_args
 
 import numpy as np
@@ -279,13 +279,9 @@ def _normalized_descriptor(
         if descriptor.fragment_positions is not None
         else None
     )
-    return PlacementDescriptor(
+    return replace(
+        descriptor,
         conformer_index=conformer_index,
-        orientation_type=descriptor.orientation_type,
-        face_flip=descriptor.face_flip,
-        en_atom_index=descriptor.en_atom_index,
-        site_index=descriptor.site_index,
-        site_type=descriptor.site_type,
         tilt_deg=tilt_deg,
         azimuth_deg=azimuth_deg,
         azimuth_in_plane_deg=azimuth_in_plane_deg,
@@ -300,11 +296,6 @@ def _normalized_descriptor(
         y_abs=y_abs,
         surface_ref_z_abs=surface_ref_z_abs,
         z_abs=z_abs,
-        shape=descriptor.shape,
-        slab_indices=descriptor.slab_indices,
-        placement_mode_resolved=descriptor.placement_mode_resolved,
-        site_source=descriptor.site_source,
-        site_reference_frame=descriptor.site_reference_frame,
         site_xy_frac_a=site_xy_frac_a,
         site_xy_frac_b=site_xy_frac_b,
         quat_w=quat_w,

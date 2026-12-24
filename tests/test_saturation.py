@@ -20,7 +20,6 @@ from metalsurfer._numeric_defaults import (
 )
 from metalsurfer.config import AdsorptionConfig, BOConfig, BOTransferConfig
 from metalsurfer.io_results import (
-    save_multi_mol_saturation_results,
     save_saturation_results,
     setup_directories,
 )
@@ -227,106 +226,146 @@ def _patch_saturation_mocks(
 # ---------------------------------------------------------------------------
 
 
-def test_load_molecules_skip_saturation_file(workdir):
-    """When skip_saturation_file=True, skip molecules in saturation_summary.csv."""
+@pytest.mark.parametrize(
+    (
+        "smiles_csv",
+        "summary_file",
+        "summary_data",
+        "skip_existing",
+        "skip_saturation_file",
+        "expected_mols",
+        "expected_smiles",
+        "expected_status",
+    ),
+    [
+        pytest.param(
+            "O,water\nCCO,ethanol\n",
+            "saturation_summary.csv",
+            {"molecule": ["water"], "n_molecules_at_saturation": [3]},
+            False,
+            True,
+            ["ethanol"],
+            ["CCO"],
+            "ok",
+            id="singular_column_skips_completed",
+        ),
+        pytest.param(
+            "O,water_CO2\nO,water\nC,CO2\nO,Water_CO2\nO,water_CO2_extra\nCCO,ethanol\n",
+            "saturation_summary.csv",
+            {"molecules": ["water_CO2"]},
+            True,
+            True,
+            ["water", "CO2", "Water_CO2", "water_CO2_extra", "ethanol"],
+            ["O", "C", "O", "O", "CCO"],
+            "ok",
+            id="plural_opaque_label",
+        ),
+        pytest.param(
+            "O,water_CO2\nO,water\nCCO,ethanol\n",
+            "saturation_summary.csv",
+            {"molecules": ["water_CO2"], "molecule": ["water"]},
+            True,
+            True,
+            ["ethanol"],
+            ["CCO"],
+            "ok",
+            id="unions_key_columns",
+        ),
+        pytest.param(
+            "O,water\nCCO,ethanol\n",
+            "adsorption_energies_detailed.csv",
+            {"molecules": ["water"]},
+            True,
+            False,
+            ["water", "ethanol"],
+            ["O", "CCO"],
+            "ok",
+            id="binding_ignores_plural_column",
+        ),
+        pytest.param(
+            "O,water\nCCO,ethanol\n",
+            "saturation_summary.csv",
+            {"other": ["water"]},
+            True,
+            True,
+            ["water", "ethanol"],
+            ["O", "CCO"],
+            "ok",
+            id="unknown_schema_fails_open",
+        ),
+        pytest.param(
+            "",
+            "saturation_summary.csv",
+            {"molecules": ["water"]},
+            True,
+            True,
+            [],
+            [],
+            "empty_file",
+            id="empty_input_returns_empty_file",
+        ),
+        pytest.param(
+            "O,water\nCCO,ethanol\n",
+            "saturation_summary.csv",
+            {"molecules": ["water", "ethanol"]},
+            True,
+            True,
+            [],
+            [],
+            "all_skipped",
+            id="all_skipped",
+        ),
+        pytest.param(
+            "O,water\nCCO,ethanol\n",
+            "saturation_summary.csv",
+            {"molecules": ["methanol"]},
+            True,
+            True,
+            ["water", "ethanol"],
+            ["O", "CCO"],
+            "ok",
+            id="no_matches_keeps_order",
+        ),
+        pytest.param(
+            "O,water\nCCO,ethanol\n",
+            "saturation_summary.csv",
+            {"molecules": ["water"]},
+            False,
+            False,
+            ["water", "ethanol"],
+            ["O", "CCO"],
+            "ok",
+            id="skip_flags_disabled_ignores_summary",
+        ),
+    ],
+)
+def test_load_molecules_skip_saturation_file_cases(
+    workdir,
+    smiles_csv,
+    summary_file,
+    summary_data,
+    skip_existing,
+    skip_saturation_file,
+    expected_mols,
+    expected_smiles,
+    expected_status,
+):
     csv_path = workdir / "smiles.csv"
-    csv_path.write_text("O,water\nCCO,ethanol\n")
+    csv_path.write_text(smiles_csv)
     results_dir = workdir / "results_manual"
     results_dir.mkdir(exist_ok=True)
-    summary = pd.DataFrame({"molecule": ["water"], "n_molecules_at_saturation": [3]})
-    summary.to_csv(results_dir / "saturation_summary.csv", index=False)
+    pd.DataFrame(summary_data).to_csv(results_dir / summary_file, index=False)
+
     molecules, smiles, status = load_molecules(
         str(csv_path),
-        skip_existing=False,
-        skip_saturation_file=True,
-        surface_type="manual",
-    )
-    assert molecules == ["ethanol"]
-    assert smiles == ["CCO"]
-    assert status == "ok"
-
-
-def test_load_molecules_skip_saturation_file_plural_opaque_label(workdir):
-    csv_path = workdir / "smiles.csv"
-    csv_path.write_text(
-        "O,water_CO2\nO,water\nC,CO2\nO,Water_CO2\nO,water_CO2_extra\nCCO,ethanol\n"
-    )
-    results_dir = workdir / "results_manual"
-    results_dir.mkdir(exist_ok=True)
-    pd.DataFrame({"molecules": ["water_CO2"]}).to_csv(
-        results_dir / "saturation_summary.csv", index=False
-    )
-
-    molecules, smiles, status = load_molecules(
-        str(csv_path),
-        skip_existing=True,
-        skip_saturation_file=True,
+        skip_existing=skip_existing,
+        skip_saturation_file=skip_saturation_file,
         surface_type="manual",
     )
 
-    assert molecules == ["water", "CO2", "Water_CO2", "water_CO2_extra", "ethanol"]
-    assert smiles == ["O", "C", "O", "O", "CCO"]
-    assert status == "ok"
-
-
-def test_load_molecules_skip_saturation_file_unions_key_columns(workdir):
-    csv_path = workdir / "smiles.csv"
-    csv_path.write_text("O,water_CO2\nO,water\nCCO,ethanol\n")
-    results_dir = workdir / "results_manual"
-    results_dir.mkdir(exist_ok=True)
-    pd.DataFrame({"molecules": ["water_CO2"], "molecule": ["water"]}).to_csv(
-        results_dir / "saturation_summary.csv", index=False
-    )
-
-    molecules, smiles, status = load_molecules(
-        str(csv_path),
-        skip_existing=True,
-        skip_saturation_file=True,
-        surface_type="manual",
-    )
-
-    assert molecules == ["ethanol"]
-    assert smiles == ["CCO"]
-    assert status == "ok"
-
-
-def test_load_molecules_skip_existing_ignores_plural_binding_summary(workdir):
-    csv_path = workdir / "smiles.csv"
-    csv_path.write_text("O,water\nCCO,ethanol\n")
-    results_dir = workdir / "results_manual"
-    results_dir.mkdir(exist_ok=True)
-    pd.DataFrame({"molecules": ["water"]}).to_csv(
-        results_dir / "adsorption_energies_detailed.csv", index=False
-    )
-
-    molecules, smiles, status = load_molecules(
-        str(csv_path), skip_existing=True, surface_type="manual"
-    )
-
-    assert molecules == ["water", "ethanol"]
-    assert smiles == ["O", "CCO"]
-    assert status == "ok"
-
-
-def test_load_molecules_skip_saturation_file_unknown_schema_fails_open(workdir):
-    csv_path = workdir / "smiles.csv"
-    csv_path.write_text("O,water\nCCO,ethanol\n")
-    results_dir = workdir / "results_manual"
-    results_dir.mkdir(exist_ok=True)
-    pd.DataFrame({"other": ["water"]}).to_csv(
-        results_dir / "saturation_summary.csv", index=False
-    )
-
-    molecules, smiles, status = load_molecules(
-        str(csv_path),
-        skip_existing=True,
-        skip_saturation_file=True,
-        surface_type="manual",
-    )
-
-    assert molecules == ["water", "ethanol"]
-    assert smiles == ["O", "CCO"]
-    assert status == "ok"
+    assert molecules == expected_mols
+    assert smiles == expected_smiles
+    assert status == expected_status
 
 
 def test_load_molecules_skip_unreadable_summary_raises(workdir):
@@ -344,90 +383,6 @@ def test_load_molecules_skip_unreadable_summary_raises(workdir):
             skip_saturation_file=True,
             surface_type="manual",
         )
-
-
-def test_load_molecules_empty_input_with_skip_returns_empty_file(workdir):
-    csv_path = workdir / "smiles.csv"
-    csv_path.write_text("")
-    results_dir = workdir / "results_manual"
-    results_dir.mkdir(exist_ok=True)
-    pd.DataFrame({"molecules": ["water"]}).to_csv(
-        results_dir / "saturation_summary.csv", index=False
-    )
-
-    molecules, smiles, status = load_molecules(
-        str(csv_path),
-        skip_existing=True,
-        skip_saturation_file=True,
-        surface_type="manual",
-    )
-
-    assert molecules == []
-    assert smiles == []
-    assert status == "empty_file"
-
-
-def test_load_molecules_skip_saturation_file_all_skipped(workdir):
-    csv_path = workdir / "smiles.csv"
-    csv_path.write_text("O,water\nCCO,ethanol\n")
-    results_dir = workdir / "results_manual"
-    results_dir.mkdir(exist_ok=True)
-    pd.DataFrame({"molecules": ["water", "ethanol"]}).to_csv(
-        results_dir / "saturation_summary.csv", index=False
-    )
-
-    molecules, smiles, status = load_molecules(
-        str(csv_path),
-        skip_existing=True,
-        skip_saturation_file=True,
-        surface_type="manual",
-    )
-
-    assert molecules == []
-    assert smiles == []
-    assert status == "all_skipped"
-
-
-def test_load_molecules_skip_saturation_file_no_matches_keeps_order(workdir):
-    csv_path = workdir / "smiles.csv"
-    csv_path.write_text("O,water\nCCO,ethanol\n")
-    results_dir = workdir / "results_manual"
-    results_dir.mkdir(exist_ok=True)
-    pd.DataFrame({"molecules": ["methanol"]}).to_csv(
-        results_dir / "saturation_summary.csv", index=False
-    )
-
-    molecules, smiles, status = load_molecules(
-        str(csv_path),
-        skip_existing=True,
-        skip_saturation_file=True,
-        surface_type="manual",
-    )
-
-    assert molecules == ["water", "ethanol"]
-    assert smiles == ["O", "CCO"]
-    assert status == "ok"
-
-
-def test_load_molecules_without_skip_flags_ignores_summary(workdir):
-    csv_path = workdir / "smiles.csv"
-    csv_path.write_text("O,water\nCCO,ethanol\n")
-    results_dir = workdir / "results_manual"
-    results_dir.mkdir(exist_ok=True)
-    pd.DataFrame({"molecules": ["water"]}).to_csv(
-        results_dir / "saturation_summary.csv", index=False
-    )
-
-    molecules, smiles, status = load_molecules(
-        str(csv_path),
-        skip_existing=False,
-        skip_saturation_file=False,
-        surface_type="manual",
-    )
-
-    assert molecules == ["water", "ethanol"]
-    assert smiles == ["O", "CCO"]
-    assert status == "ok"
 
 
 @pytest.mark.parametrize("break_summary", ["truncated", "directory"])
@@ -1936,11 +1891,12 @@ def test_save_multi_mol_saturation_results_writes_csv(workdir):
     )
 
     setup_directories(["multi_mol_io_test"])
-    save_multi_mol_saturation_results(
-        result,
+    save_saturation_results(
+        [result],
         surface_type="multi_mol_io_test",
         config=AdsorptionConfig(),
         material_type="slab",
+        write_settings=True,
     )
 
     output_dir = workdir / "results_multi_mol_io_test"
@@ -2012,11 +1968,12 @@ def test_save_multi_mol_saturation_results_writes_csv(workdir):
         final_slab_atoms=other_atoms.copy(),
         molecule_counts={"ethanol": 1, "methanol": 0},
     )
-    save_multi_mol_saturation_results(
-        other,
+    save_saturation_results(
+        [other],
         surface_type="multi_mol_io_test",
         config=AdsorptionConfig(),
         material_type="slab",
+        write_settings=True,
     )
     summary_after = pd.read_csv(summary_path)
     labels = set(summary_after["molecules"].astype(str))
@@ -3022,11 +2979,12 @@ def test_save_multi_mol_saturation_details_one_row_per_tuplet_winner(workdir):
     )
 
     setup_directories(["tuplet_io_test"])
-    save_multi_mol_saturation_results(
-        result,
+    save_saturation_results(
+        [result],
         surface_type="tuplet_io_test",
         config=AdsorptionConfig(),
         material_type="slab",
+        write_settings=True,
     )
 
     details_df = pd.read_csv(

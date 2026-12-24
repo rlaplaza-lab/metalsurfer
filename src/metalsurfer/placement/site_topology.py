@@ -986,6 +986,25 @@ def _generate_nanoparticle_topology_sites(
             normal=n_hat,
         )
 
+    def _add_hollow_polygon(
+        idxs: Sequence[int],
+        raw_normal: np.ndarray,
+        centroid: np.ndarray,
+        *,
+        sort_global: bool = False,
+    ) -> None:
+        nrm = float(np.linalg.norm(raw_normal))
+        if nrm < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+            return
+        ref_out = np.sum(atom_out[list(idxs)], axis=0)
+        if float(np.linalg.norm(ref_out)) < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+            ref_out = centroid - com
+        n_hat = _flip_outward(raw_normal / nrm, ref_out)
+        global_ids = tuple(local_to_global[m] for m in idxs)
+        if sort_global:
+            global_ids = tuple(sorted(global_ids))
+        _add(centroid, "topology_hollow", global_ids, normal=n_hat)
+
     seen_tris: set[tuple[int, ...]] = set()
     for i, j in edges:
         for k in sorted(adj[i] & adj[j]):
@@ -994,20 +1013,10 @@ def _generate_nanoparticle_topology_sites(
                 continue
             seen_tris.add(tri)
             pts = surf_pos[list(tri)]
-            centroid = np.mean(pts, axis=0)
-            n_hat = np.cross(pts[1] - pts[0], pts[2] - pts[0])
-            nrm = float(np.linalg.norm(n_hat))
-            if nrm < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
-                continue
-            ref_out = np.sum(atom_out[list(tri)], axis=0)
-            if float(np.linalg.norm(ref_out)) < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
-                ref_out = centroid - com
-            n_hat = _flip_outward(n_hat / nrm, ref_out)
-            _add(
-                centroid,
-                "topology_hollow",
-                tuple(local_to_global[m] for m in tri),
-                normal=n_hat,
+            _add_hollow_polygon(
+                tri,
+                np.cross(pts[1] - pts[0], pts[2] - pts[0]),
+                np.mean(pts, axis=0),
             )
 
     seen_quads: set[tuple[int, ...]] = set()
@@ -1028,20 +1037,10 @@ def _generate_nanoparticle_topology_sites(
                 if not _is_planar_quad(pts, tol=planar_tol):
                     continue
                 seen_quads.add(quad)
-                centroid = np.mean(pts, axis=0)
-                n_hat = np.cross(pts[1] - pts[0], pts[3] - pts[0])
-                nrm = float(np.linalg.norm(n_hat))
-                if nrm < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
-                    continue
-                ref_out = np.sum(atom_out[list(ordered)], axis=0)
-                if float(np.linalg.norm(ref_out)) < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
-                    ref_out = centroid - com
-                n_hat = _flip_outward(n_hat / nrm, ref_out)
-                _add(
-                    centroid,
-                    "topology_hollow",
-                    tuple(local_to_global[m] for m in ordered),
-                    normal=n_hat,
+                _add_hollow_polygon(
+                    ordered,
+                    np.cross(pts[1] - pts[0], pts[3] - pts[0]),
+                    np.mean(pts, axis=0),
                 )
 
     for ring in _chordless_planar_6rings(
@@ -1054,16 +1053,11 @@ def _generate_nanoparticle_topology_sites(
         centroid = np.mean(pts, axis=0)
         centered = pts - centroid
         _, eigvecs = np.linalg.eigh(centered.T @ centered)
-        n_hat = np.asarray(eigvecs[:, 0], dtype=float)
-        ref_out = np.sum(atom_out[list(ring)], axis=0)
-        if float(np.linalg.norm(ref_out)) < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
-            ref_out = centroid - com
-        n_hat = _flip_outward(n_hat, ref_out)
-        _add(
+        _add_hollow_polygon(
+            ring,
+            np.asarray(eigvecs[:, 0], dtype=float),
             centroid,
-            "topology_hollow",
-            tuple(sorted(local_to_global[m] for m in ring)),
-            normal=n_hat,
+            sort_global=True,
         )
 
     if not pending_pts:

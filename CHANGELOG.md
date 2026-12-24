@@ -263,7 +263,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       symmetric 1×1 periodic bridges and ``drop_sites_near_catalog`` zeroes
       void normals; ``VoronoiGenerator`` uses ``query_ball_point`` fallback on
       >12-atom cages; ``site_voronoi`` requires both ridge endpoints to pass
-      void gates; ``rolling_probe`` covers full 3-step openness reach.
+      void gates; ``rolling_probe`` covers full 3-step openness reach;
+      ``deposit_adatoms`` forwards ``binding_distance_threshold`` as
+      ``void_max_distance``; and zero-caller wrappers
+      (``save_multi_mol_saturation_results``, ``write_run_metadata``) were
+      removed in favor of ``save_saturation_results`` / ``write_run_settings``.
     - ``_analytic_height_recovery`` projects oblique ``too_close`` shortfalls
       onto ``n_hat`` with clearance padding; ``_feasible_height_interval``
       evaluates nominal distances against the full substrate slice for

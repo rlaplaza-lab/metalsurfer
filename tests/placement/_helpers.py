@@ -1,7 +1,5 @@
 """Shared helpers and golden constants for the placement test package."""
 
-from dataclasses import replace
-
 import numpy as np
 from ase import Atoms
 
@@ -21,6 +19,7 @@ from metalsurfer.site_plugin_ids import PLUGIN_ALLOWED_MATERIALS
 
 from ..conftest import (
     make_nanoparticle,
+    make_placement_spec,
     make_porous_framework,
     make_slab,
 )
@@ -223,35 +222,6 @@ def _make_site(
     )
 
 
-_DISSOC_PLACEMENT_SPEC = PlacementSpec(
-    conformer_index=0,
-    orientation_type="dissociative",
-    face_flip=False,
-    en_atom_index=None,
-    site_index=0,
-    site_type="hollow",
-    tilt_deg=0.0,
-    azimuth_deg=0.0,
-    azimuth_in_plane_deg=0.0,
-    z_fraction=0.5,
-    placement_index=0,
-)
-
-_ROUND_ATOP_PLACEMENT_SPEC = PlacementSpec(
-    conformer_index=0,
-    orientation_type="round",
-    face_flip=False,
-    en_atom_index=None,
-    site_index=0,
-    site_type="atop",
-    tilt_deg=0.0,
-    azimuth_deg=0.0,
-    azimuth_in_plane_deg=0.0,
-    z_fraction=0.5,
-    placement_index=0,
-)
-
-
 def _round_atop_placement_spec(
     placement_index: int = 0,
     *,
@@ -259,10 +229,7 @@ def _round_atop_placement_spec(
     site_type: str = "atop",
     **overrides: object,
 ) -> PlacementSpec:
-    if site_index is None:
-        site_index = placement_index
-    return replace(
-        _ROUND_ATOP_PLACEMENT_SPEC,
+    return make_placement_spec(
         placement_index=placement_index,
         site_index=site_index,
         site_type=site_type,
@@ -271,7 +238,11 @@ def _round_atop_placement_spec(
 
 
 def dissoc_placement_spec(**overrides) -> PlacementSpec:
-    return replace(_DISSOC_PLACEMENT_SPEC, **overrides)
+    return make_placement_spec(
+        orientation_type="dissociative",
+        site_type="hollow",
+        **overrides,
+    )
 
 
 def _tilted_make_slab():

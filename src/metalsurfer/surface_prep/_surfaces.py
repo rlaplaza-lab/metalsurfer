@@ -1165,13 +1165,10 @@ def _relax_slab_structure(
     )
     if mode == "ionic_only":
         dyn = opt_cls(relaxed, logfile=None)
-    elif mode == "cell_only":
-        relaxed.set_constraint(FixAtoms(indices=list(range(len(relaxed)))))
-        dyn = opt_cls(UnitCellFilter(relaxed, mask=cell_mask), logfile=None)
-    elif mode == "full":
-        dyn = opt_cls(UnitCellFilter(relaxed, mask=cell_mask), logfile=None)
     else:
-        raise ValueError(f"Unsupported slab relaxation mode: {mode!r}")
+        if mode == "cell_only":
+            relaxed.set_constraint(FixAtoms(indices=list(range(len(relaxed)))))
+        dyn = opt_cls(UnitCellFilter(relaxed, mask=cell_mask), logfile=None)
 
     try:
         converged = dyn.run(fmax=fmax, steps=steps)
@@ -1668,6 +1665,7 @@ def deposit_adatoms(
             if config.site_void_min_clearance is None
             else float(config.site_void_min_clearance)
         ),
+        void_max_distance=float(config.binding_distance_threshold),
         site_equivalence_tolerance=config.site_equivalence_tolerance,
         side_policy=config.side_policy,
         n_jobs=config.n_jobs,

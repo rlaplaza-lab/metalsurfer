@@ -18,7 +18,7 @@ from ase.io import read
 from metalsurfer._geom_pbc import minimum_image_cartesian_delta
 from metalsurfer._logging import reset_warned_once
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.models import PlacementDescriptor, ScreeningResult
+from metalsurfer.models import PlacementDescriptor, PlacementSpec, ScreeningResult
 from metalsurfer.placement.dissociative import _DISSOCIATIVE_PAIR_CACHE
 from metalsurfer.placement.geometry import _SHELL_GRAPH_CACHE
 from metalsurfer.placement.site_context import (
@@ -367,6 +367,33 @@ def make_placement_descriptor(
     }
     defaults.update(kwargs)
     return PlacementDescriptor(**defaults)
+
+
+def make_placement_spec(
+    placement_index: int = 0,
+    *,
+    site_index: int | None = None,
+    site_type: str = "atop",
+    orientation_type: str = "round",
+    conformer_index: int = 0,
+    **kwargs: Any,
+) -> PlacementSpec:
+    """Build a compact PlacementSpec with sensible defaults."""
+    defaults: dict[str, Any] = {
+        "conformer_index": conformer_index,
+        "orientation_type": orientation_type,
+        "face_flip": False,
+        "en_atom_index": None,
+        "site_index": placement_index if site_index is None else site_index,
+        "site_type": site_type,
+        "tilt_deg": 0.0,
+        "azimuth_deg": 0.0,
+        "azimuth_in_plane_deg": 0.0,
+        "z_fraction": 0.5,
+        "placement_index": placement_index,
+    }
+    defaults.update(kwargs)
+    return PlacementSpec(**defaults)
 
 
 @functools.lru_cache(maxsize=1)

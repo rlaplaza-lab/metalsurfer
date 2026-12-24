@@ -12,7 +12,9 @@ from metalsurfer.config import AdsorptionConfig
 from metalsurfer.placement import geometry as geom
 from metalsurfer.placement.clash import (
     _MERIT_CLEARANCE_PAD_ANGSTROM,
-    _overlap_penalty_and_pos_grad,
+    _acceptance_thresholds,
+    _overlap_merit_and_grad,
+    _resolve_periodic_basis,
     atom_radii_for_symbols,
     resolve_rigid_clash,
     tuplet_clash_rescue_floor,
@@ -24,6 +26,32 @@ from metalsurfer.placement.cutoffs import (
 from metalsurfer.placement.geometry import compute_surface_site_frame
 
 from ..conftest import make_water
+
+
+def _overlap_penalty_and_pos_grad(
+    moving_pos,
+    moving_radii,
+    fixed_pos,
+    fixed_radii,
+    *,
+    cell,
+    pbc,
+    pair_scales=None,
+    thresholds=None,
+):
+    mov = np.asarray(moving_pos, dtype=float)
+    fix = np.asarray(fixed_pos, dtype=float)
+    if mov.size == 0 or fix.size == 0:
+        return 0.0, np.zeros_like(mov)
+    r_m = np.asarray(moving_radii, dtype=float).reshape(-1)
+    r_f = np.asarray(fixed_radii, dtype=float).reshape(-1)
+    if r_m.shape[0] != mov.shape[0] or r_f.shape[0] != fix.shape[0]:
+        raise ValueError("radii length must match positions")
+    acc = _acceptance_thresholds(r_m, r_f, pair_scales, thresholds)
+    thresh = acc + _MERIT_CLEARANCE_PAD_ANGSTROM
+    return _overlap_merit_and_grad(
+        mov, fix, thresh * thresh, _resolve_periodic_basis(cell, pbc)
+    )
 
 
 def _penalty_val(

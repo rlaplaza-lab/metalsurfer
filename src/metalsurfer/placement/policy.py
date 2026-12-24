@@ -1561,6 +1561,62 @@ def build_batch_placement_specs(
         else:
             subsample_site_order = site_list
 
+        def _build_cartesian_pool(
+            *,
+            orient: str,
+            tilts: tuple[float, ...],
+            azimuths: tuple[float, ...],
+            face_flips: tuple[bool, ...],
+            n_bind: int,
+            pool_seed: int,
+            cap: int,
+        ) -> list[PlacementSpec]:
+            n_pairs = len(site_z_pairs)
+            n_ff = len(face_flips)
+            n_tilt = len(tilts)
+            n_az = len(azimuths)
+            n_leading = n_conformers * n_bind * n_ff * n_tilt * n_az
+            n_total = n_leading * n_pairs
+            pool_rng = random.Random(pool_seed)
+            flat_indices = _weighted_or_round_robin_flats(
+                leading_size=n_leading,
+                n_pairs=n_pairs,
+                n_conformers=n_conformers,
+                conformer_fastest=conformer_fastest,
+                cap=cap,
+                rng=pool_rng,
+                best_conformer_index=best_ci,
+                **pair_meta,
+            )
+            # Under weighting, conformer varies fastest so a full walk is not
+            # conformer 0 first.
+            shape_axes = (
+                (n_bind, n_ff, n_tilt, n_az, n_pairs, n_conformers)
+                if conformer_fastest
+                else (n_conformers, n_bind, n_ff, n_tilt, n_az, n_pairs)
+            )
+
+            def _items():
+                for flat in _stream_flats(flat_indices, n_total, pool_rng, cap):
+                    coords = _unravel_product_index(flat, shape_axes)
+                    if conformer_fastest:
+                        ei, ff_i, tl_i, az_i, pair_i, ci = coords
+                    else:
+                        ci, ei, ff_i, tl_i, az_i, pair_i = coords
+                    site, z_fraction = site_z_pairs[pair_i]
+                    yield _fields(
+                        conformer_index=ci,
+                        orientation_type=orient,
+                        face_flip=face_flips[ff_i],
+                        en_atom_index=ei if n_bind > 1 else None,
+                        site_index=site,
+                        tilt_deg=tilts[tl_i],
+                        azimuth_deg=azimuths[az_i],
+                        z_fraction=z_fraction,
+                    )
+
+            return _collect(_items(), cap=cap)
+
         if flat_aromatic:
             n_par = _parallel_quota(n_desired, parallel_fraction)
             n_en = n_desired - n_par
@@ -1617,58 +1673,15 @@ def build_batch_placement_specs(
             en_seed = seed + _POLICY_BRANCH_SEED_STEP
 
             def _build_en_pool() -> list[PlacementSpec]:
-                en_leading = n_conformers * n_bind * len(_TILT_FULL) * len(_AZIMUTH)
-                n_en_total = en_leading * n_pairs
-                en_rng = random.Random(en_seed)
-                en_flats = _weighted_or_round_robin_flats(
-                    leading_size=en_leading,
-                    n_pairs=n_pairs,
-                    n_conformers=n_conformers,
-                    conformer_fastest=conformer_fastest,
+                return _build_cartesian_pool(
+                    orient="EN-down",
+                    tilts=_TILT_FULL,
+                    azimuths=_AZIMUTH,
+                    face_flips=(False,),
+                    n_bind=n_bind,
+                    pool_seed=en_seed,
                     cap=shared_cap,
-                    rng=en_rng,
-                    best_conformer_index=best_ci,
-                    **pair_meta,
                 )
-                # Under weighting, conformer varies fastest so a full walk is not
-                # conformer 0 first.
-                en_shape = (
-                    (
-                        n_bind,
-                        len(_TILT_FULL),
-                        len(_AZIMUTH),
-                        n_pairs,
-                        n_conformers,
-                    )
-                    if conformer_fastest
-                    else (
-                        n_conformers,
-                        n_bind,
-                        len(_TILT_FULL),
-                        len(_AZIMUTH),
-                        n_pairs,
-                    )
-                )
-
-                def _en_items():
-                    for flat in _stream_flats(en_flats, n_en_total, en_rng, shared_cap):
-                        coords = _unravel_product_index(flat, en_shape)
-                        if conformer_fastest:
-                            ei, tl_i, az_i, pair_i, ci = coords
-                        else:
-                            ci, ei, tl_i, az_i, pair_i = coords
-                        site, z_fraction = site_z_pairs[pair_i]
-                        yield _fields(
-                            conformer_index=ci,
-                            orientation_type="EN-down",
-                            en_atom_index=ei if n_binders > 1 else None,
-                            site_index=site,
-                            tilt_deg=_TILT_FULL[tl_i],
-                            azimuth_deg=_AZIMUTH[az_i],
-                            z_fraction=z_fraction,
-                        )
-
-                return _collect(_en_items(), cap=shared_cap)
 
             # Build a 0-quota branch lazily only if the active branch falls short.
             par_pool: list[PlacementSpec] | None = (
@@ -1702,57 +1715,30 @@ def build_batch_placement_specs(
             specs = par_specs + en_specs
         else:
             orient = "vertical" if shape == "linear" else "round"
-            n_pairs = len(site_z_pairs)
             tilts = (0.0,) if shape == "atomic" else _TILT_FULL
             azimuths = (0.0,) if shape == "atomic" else _AZIMUTH
             face_flips = (
                 (False, True) if (shape == "linear" and asymmetric_linear) else (False,)
             )
             n_bind = 1 if shape in ("atomic", "linear") else max(n_binders, 1)
-            n_ff = len(face_flips)
-            n_tilt = len(tilts)
-            n_az = len(azimuths)
-            n_leading = n_conformers * n_bind * n_ff * n_tilt * n_az
-            n_total = n_leading * n_pairs
+            n_total = (
+                n_conformers
+                * n_bind
+                * len(face_flips)
+                * len(tilts)
+                * len(azimuths)
+                * len(site_z_pairs)
+            )
             working_cap = _working_set_cap(n_desired, n_total)
-            else_rng = random.Random(seed)
-            flat_indices = _weighted_or_round_robin_flats(
-                leading_size=n_leading,
-                n_pairs=n_pairs,
-                n_conformers=n_conformers,
-                conformer_fastest=conformer_fastest,
+            pool = _build_cartesian_pool(
+                orient=orient,
+                tilts=tilts,
+                azimuths=azimuths,
+                face_flips=face_flips,
+                n_bind=n_bind,
+                pool_seed=seed,
                 cap=working_cap,
-                rng=else_rng,
-                best_conformer_index=best_ci,
-                **pair_meta,
             )
-
-            shape_axes = (
-                (n_bind, n_ff, n_tilt, n_az, n_pairs, n_conformers)
-                if conformer_fastest
-                else (n_conformers, n_bind, n_ff, n_tilt, n_az, n_pairs)
-            )
-
-            def _else_items():
-                for flat in _stream_flats(flat_indices, n_total, else_rng, working_cap):
-                    coords = _unravel_product_index(flat, shape_axes)
-                    if conformer_fastest:
-                        ei, ff_i, tl_i, az_i, pair_i, ci = coords
-                    else:
-                        ci, ei, ff_i, tl_i, az_i, pair_i = coords
-                    site, z_fraction = site_z_pairs[pair_i]
-                    yield _fields(
-                        conformer_index=ci,
-                        orientation_type=orient,
-                        face_flip=face_flips[ff_i],
-                        en_atom_index=ei if n_bind > 1 else None,
-                        site_index=site,
-                        tilt_deg=tilts[tl_i],
-                        azimuth_deg=azimuths[az_i],
-                        z_fraction=z_fraction,
-                    )
-
-            pool = _collect(_else_items(), cap=working_cap)
             specs = _subsample(pool, n_desired, seed, subsample_site_order)
 
     for i, spec in enumerate(specs):

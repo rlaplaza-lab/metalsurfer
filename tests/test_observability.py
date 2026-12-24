@@ -23,7 +23,7 @@ from metalsurfer._logging import (
     torchsim_output_capture,
 )
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.io_results import write_run_metadata
+from metalsurfer.io_results import _timing_extra_fields, write_run_settings
 from metalsurfer.workflow import load_molecules
 
 from ._logging_helpers import CaptureHandler, configured_logger, isolated_root_logger
@@ -106,10 +106,33 @@ class TestLoadMoleculesCaching:
 
 
 class TestRunMetadata:
+    def _write_timed(
+        self,
+        surface_type: str,
+        config: AdsorptionConfig,
+        *,
+        smiles_file: str,
+        n_molecules: int,
+        total_configs: int,
+        t_ref_s: float,
+        t_total_s: float,
+    ) -> None:
+        write_run_settings(
+            surface_type,
+            config,
+            **_timing_extra_fields(
+                smiles_file=smiles_file,
+                n_molecules=n_molecules,
+                total_configs=total_configs,
+                t_ref_s=t_ref_s,
+                t_total_s=t_total_s,
+            ),
+        )
+
     def test_writes_valid_json(self, workdir):
         config = AdsorptionConfig(seed=123)
 
-        write_run_metadata(
+        self._write_timed(
             surface_type="test",
             config=config,
             smiles_file="smiles.csv",
@@ -134,9 +157,7 @@ class TestRunMetadata:
         assert "timestamp" in meta
 
     def test_write_settings_and_metadata_merge(self, workdir):
-        """write_run_settings and write_run_metadata merge into one file."""
-        from metalsurfer.io_results import write_run_settings
-
+        """Repeated write_run_settings calls merge into one run_metadata.json file."""
         config = AdsorptionConfig(seed=7)
 
         write_run_settings(
@@ -146,7 +167,7 @@ class TestRunMetadata:
             mode="non_bo",
             n_molecules=2,
         )
-        write_run_metadata(
+        self._write_timed(
             surface_type="merge_test",
             config=config,
             smiles_file="demo.csv",
@@ -167,7 +188,7 @@ class TestRunMetadata:
 
     def test_metadata_contains_throughput(self, workdir):
         config = AdsorptionConfig()
-        write_run_metadata(
+        self._write_timed(
             surface_type="bench",
             config=config,
             smiles_file="s.csv",
@@ -187,7 +208,7 @@ class TestRunMetadata:
         """placement_filter (callable) is omitted from JSON, not stringified."""
         config = AdsorptionConfig(seed=42, placement_filter=lambda s: True)
 
-        write_run_metadata(
+        self._write_timed(
             surface_type="test",
             config=config,
             smiles_file="s.csv",

@@ -279,6 +279,18 @@ def _get_unified_sites_with_plugin_vertices(
     return sites, plugin_vertices
 
 
+def _get_clustered_sites(slab: Atoms, opts: _EnumerationOptions) -> list[Site]:
+    """Run unified site detection and fingerprint-aware geometric clustering."""
+    raw, _ = _get_unified_sites_with_plugin_vertices(slab, opts)
+    if not raw:
+        return []
+    return _cluster_equivalent_sites(
+        raw,
+        np.asarray(slab.get_cell(), dtype=float),
+        tolerance=opts.equivalence_tolerance,
+    )
+
+
 def get_hollow_sites_for_adatoms(
     slab: Atoms,
     top_layer_tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE,
@@ -295,8 +307,7 @@ def get_hollow_sites_for_adatoms(
     n_jobs: int = DEFAULT_N_JOBS,
 ) -> list[Site]:
     """Return hollow/pore sites for adatom placement from the clustered catalog."""
-    raw = get_unified_sites(
-        slab,
+    opts = _EnumerationOptions(
         material_type=material_type,
         site_generator=site_generator,
         probe_radius=probe_radius,
@@ -306,17 +317,10 @@ def get_hollow_sites_for_adatoms(
         void_max_distance=void_max_distance,
         top_layer_tolerance=top_layer_tolerance,
         equivalence_tolerance=site_equivalence_tolerance,
-        side_policy=side_policy,
         n_jobs=n_jobs,
+        side_policy=side_policy,
     )
-    if not raw:
-        return []
-    cell = np.asarray(slab.get_cell(), dtype=float)
-    clustered = _cluster_equivalent_sites(
-        raw,
-        cell,
-        tolerance=site_equivalence_tolerance,
-    )
+    clustered = _get_clustered_sites(slab, opts)
     return [s for s in clustered if s.site_type in ("hollow", "pore")]
 
 
@@ -484,8 +488,7 @@ def get_symmetry_aware_sites(
     if raw_sites is not None:
         site_list = raw_sites
     else:
-        raw = get_unified_sites(
-            slab,
+        opts = _EnumerationOptions(
             material_type=material_type,
             site_generator=site_generator,
             probe_radius=probe_radius,
@@ -495,18 +498,10 @@ def get_symmetry_aware_sites(
             void_max_distance=void_max_distance,
             top_layer_tolerance=top_layer_tolerance,
             equivalence_tolerance=equivalence_tolerance,
-            side_policy=side_policy,
             n_jobs=n_jobs,
+            side_policy=side_policy,
         )
-        site_list = (
-            _cluster_equivalent_sites(
-                raw,
-                np.asarray(slab.get_cell(), dtype=float),
-                tolerance=equivalence_tolerance,
-            )
-            if raw
-            else []
-        )
+        site_list = _get_clustered_sites(slab, opts)
     if not site_list:
         return []
 

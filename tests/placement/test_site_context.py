@@ -814,7 +814,55 @@ def test_debug_write_sites_writes_plugin_and_final_overlays(tmp_path, monkeypatc
     assert np.all(final_atoms.get_atomic_numbers()[n_sub:] == 0)
 
 
-def test_debug_write_sites_step_suffix_from_prepare(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    (
+        "surface_type",
+        "debug_write_sites",
+        "presupply_context",
+        "debug_sites_step",
+        "expected_present",
+        "expected_absent",
+    ),
+    [
+        pytest.param(
+            "debug_sites_step",
+            True,
+            False,
+            3,
+            ("sites_plugin_step003.xyz", "sites_final_step003.xyz"),
+            ("sites_plugin.xyz",),
+            id="step_suffix_written",
+        ),
+        pytest.param(
+            "debug_sites_presupplied",
+            True,
+            True,
+            1,
+            (),
+            ("sites_plugin_step001.xyz", "sites_plugin.xyz"),
+            id="presupplied_context_skips_write",
+        ),
+        pytest.param(
+            "debug_sites_off",
+            False,
+            False,
+            None,
+            (),
+            ("sites_plugin.xyz", "sites_final.xyz"),
+            id="disabled_writes_nothing",
+        ),
+    ],
+)
+def test_debug_write_sites_from_prepare(
+    tmp_path,
+    monkeypatch,
+    surface_type,
+    debug_write_sites,
+    presupply_context,
+    debug_sites_step,
+    expected_present,
+    expected_absent,
+):
     from metalsurfer.surface_prep import Substrate
     from metalsurfer.workflow.shared import (
         ScreeningPrepareRequest,
@@ -825,58 +873,18 @@ def test_debug_write_sites_step_suffix_from_prepare(tmp_path, monkeypatch):
 
     _SITE_CONTEXT_CACHE.clear()
     monkeypatch.chdir(tmp_path)
-    surface_type = "debug_sites_step"
-    water = make_water()
-    config = AdsorptionConfig(
-        debug_write_sites=True,
-        num_placements=2,
-        num_conformers=1,
-    )
-    ctx, failure, _ = _prepare_molecule_screening(
-        ScreeningPrepareRequest(
-            smiles="O",
-            molecule_name="water",
-            slab=Substrate(make_slab(nx=4, ny=4), material_type="slab"),
-            calculator=None,
-            reference_energies=DummyReferenceEnergies(
-                molecule_energies={"water": -10.0},
-                conformer_packs={"water": ([water], [0.0])},
-            ),
-            ts_model=None,
-            config=config,
-            skip_workload_autotune=True,
-            surface_type=surface_type,
-            debug_sites_step=3,
-        )
-    )
-    assert failure is None
-    assert ctx is not None
-    xyz_dir = tmp_path / f"results_{surface_type}" / "xyz_structures"
-    assert (xyz_dir / "sites_plugin_step003.xyz").exists()
-    assert (xyz_dir / "sites_final_step003.xyz").exists()
-    assert not (xyz_dir / "sites_plugin.xyz").exists()
-
-
-def test_debug_write_sites_skips_when_site_context_pre_supplied(tmp_path, monkeypatch):
-    from metalsurfer.surface_prep import Substrate
-    from metalsurfer.workflow.shared import (
-        ScreeningPrepareRequest,
-        _prepare_molecule_screening,
-    )
-
-    from ..conftest import DummyReferenceEnergies
-
-    _SITE_CONTEXT_CACHE.clear()
-    monkeypatch.chdir(tmp_path)
-    surface_type = "debug_sites_presupplied"
-    water = make_water()
     slab = make_slab(nx=4, ny=4)
+    water = make_water()
     config = AdsorptionConfig(
-        debug_write_sites=True,
+        debug_write_sites=debug_write_sites,
         num_placements=2,
         num_conformers=1,
     )
-    pre = _get_unique_sites_for_specs(slab, config, material_type="slab")
+    pre = (
+        _get_unique_sites_for_specs(slab, config, material_type="slab")
+        if presupply_context
+        else None
+    )
     ctx, failure, _ = _prepare_molecule_screening(
         ScreeningPrepareRequest(
             smiles="O",
@@ -892,55 +900,16 @@ def test_debug_write_sites_skips_when_site_context_pre_supplied(tmp_path, monkey
             skip_workload_autotune=True,
             surface_type=surface_type,
             site_context=pre,
-            debug_sites_step=1,
+            debug_sites_step=debug_sites_step,
         )
     )
     assert failure is None
     assert ctx is not None
     xyz_dir = tmp_path / f"results_{surface_type}" / "xyz_structures"
-    assert not (xyz_dir / "sites_plugin_step001.xyz").exists()
-    assert not (xyz_dir / "sites_plugin.xyz").exists()
-
-
-def test_debug_write_sites_off_writes_nothing(tmp_path, monkeypatch):
-    from metalsurfer.surface_prep import Substrate
-    from metalsurfer.workflow.shared import (
-        ScreeningPrepareRequest,
-        _prepare_molecule_screening,
-    )
-
-    from ..conftest import DummyReferenceEnergies
-
-    _SITE_CONTEXT_CACHE.clear()
-    monkeypatch.chdir(tmp_path)
-    surface_type = "debug_sites_off"
-    config = AdsorptionConfig(
-        debug_write_sites=False,
-        num_placements=2,
-        num_conformers=1,
-    )
-    water = make_water()
-    ctx, failure, _ = _prepare_molecule_screening(
-        ScreeningPrepareRequest(
-            smiles="O",
-            molecule_name="water",
-            slab=Substrate(make_slab(nx=4, ny=4), material_type="slab"),
-            calculator=None,
-            reference_energies=DummyReferenceEnergies(
-                molecule_energies={"water": -10.0},
-                conformer_packs={"water": ([water], [0.0])},
-            ),
-            ts_model=None,
-            config=config,
-            skip_workload_autotune=True,
-            surface_type=surface_type,
-        )
-    )
-    assert failure is None
-    assert ctx is not None
-    xyz_dir = tmp_path / f"results_{surface_type}" / "xyz_structures"
-    assert not (xyz_dir / "sites_plugin.xyz").exists()
-    assert not (xyz_dir / "sites_final.xyz").exists()
+    for name in expected_present:
+        assert (xyz_dir / name).exists()
+    for name in expected_absent:
+        assert not (xyz_dir / name).exists()
 
 
 def test_attach_ligand_sites_content_key_caches_empty_extra():

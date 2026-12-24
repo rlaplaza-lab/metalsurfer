@@ -588,16 +588,17 @@ def test_vasp_incar_system_sanitization_and_invalid_cell_guards(tmp_path):
 
 
 def test_public_io_and_reporting_entrypoints(tmp_path, monkeypatch):
-    """Exercise setup_directories, save_single_molecule_results, save_multi_mol_saturation_results, write_run_metadata, and reporting helpers."""
+    """Exercise setup_directories, save_single_molecule_results, save_saturation_results, write_run_settings, and reporting helpers."""
     from ase.calculators.emt import EMT
 
     from metalsurfer.config import AdsorptionConfig
     from metalsurfer.io_results import (
         _clean_atoms_for_xyz,
-        save_multi_mol_saturation_results,
+        _timing_extra_fields,
+        save_saturation_results,
         save_single_molecule_results,
         setup_directories,
-        write_run_metadata,
+        write_run_settings,
     )
     from metalsurfer.models import (
         MultiMolSaturationRunResult,
@@ -645,14 +646,16 @@ def test_public_io_and_reporting_entrypoints(tmp_path, monkeypatch):
         config=cfg,
         material_type="slab",
     )
-    write_run_metadata(
+    write_run_settings(
         "pub_test",
         cfg,
-        "molecules.smi",
-        n_molecules=1,
-        total_configs=1,
-        t_ref_s=0.1,
-        t_total_s=0.5,
+        **_timing_extra_fields(
+            smiles_file="molecules.smi",
+            n_molecules=1,
+            total_configs=1,
+            t_ref_s=0.1,
+            t_total_s=0.5,
+        ),
     )
     assert (tmp_path / "results_pub_test/run_metadata.json").is_file()
 
@@ -672,11 +675,12 @@ def test_public_io_and_reporting_entrypoints(tmp_path, monkeypatch):
         final_slab_atoms=adslab,
         molecule_counts={"water": 1},
     )
-    save_multi_mol_saturation_results(
-        mm_run,
+    save_saturation_results(
+        [mm_run],
         surface_type="pub_test",
         config=cfg,
         material_type="slab",
+        write_settings=True,
     )
 
     assert "filter" in BO_FAILURE_PENALTY_STAGES

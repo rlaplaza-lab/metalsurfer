@@ -103,23 +103,6 @@ def test_generate_placements_from_specs_preserves_order(monkeypatch, workers):
     from metalsurfer.placement import generators as gen_mod
     from metalsurfer.workflow.shared import _materialize_spec_placements
 
-    from ..conftest import make_placement_descriptor
-
-    def _spec(i: int) -> PlacementSpec:
-        return PlacementSpec(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=i,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=i,
-        )
-
     def fake_generate(spec, *args, **kwargs):
         if spec.placement_index % 2 == 1:
             return None, "too_close"
@@ -130,7 +113,7 @@ def test_generate_placements_from_specs_preserves_order(monkeypatch, workers):
         gen_mod, "generate_placement_from_spec_with_reason", fake_generate
     )
 
-    specs = [_spec(i) for i in range(6)]
+    specs = [_round_atop_placement_spec(i) for i in range(6)]
     slab = make_slab()
     config = AdsorptionConfig(
         num_placements=6,
@@ -157,24 +140,7 @@ def test_generate_placements_from_specs_all_cached_skips_pose_cache(
 ):
     from metalsurfer.placement import generators as gen_mod
 
-    from ..conftest import make_placement_descriptor
-
-    def _spec(index: int) -> PlacementSpec:
-        return PlacementSpec(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=index,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=index,
-        )
-
-    specs = [_spec(0), _spec(0)]
+    specs = [_round_atop_placement_spec(0), _round_atop_placement_spec(0)]
     cached_adsorbate = Atoms("H")
     descriptor = make_placement_descriptor(placement_id=0)
     cache = {0: (cached_adsorbate, descriptor)}
@@ -223,24 +189,7 @@ def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
 ):
     from metalsurfer.placement import generators as gen_mod
 
-    from ..conftest import make_placement_descriptor
-
-    def _spec(index: int) -> PlacementSpec:
-        return PlacementSpec(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=index,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=index,
-        )
-
-    specs = [_spec(index) for index in range(4)]
+    specs = [_round_atop_placement_spec(index) for index in range(4)]
     slab = make_slab()
     site_slab = make_slab(nx=1, ny=1, n_layers=1)
     conformers = [make_water()]
@@ -312,22 +261,7 @@ def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
 def test_generate_placements_from_specs_without_cache_builds_pose_cache(monkeypatch):
     from metalsurfer.placement import generators as gen_mod
 
-    def _spec(index: int) -> PlacementSpec:
-        return PlacementSpec(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=index,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=index,
-        )
-
-    specs = [_spec(0)]
+    specs = [_round_atop_placement_spec(0)]
     slab = make_slab()
     conformers = [make_water()]
     config = AdsorptionConfig()
