@@ -5,7 +5,12 @@ import numpy as np
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.surface_prep import Substrate
 from metalsurfer.workflow import calculate_reference_energies, process_molecule
-from tests.conftest import E_ADS_MLIP_CPU_TOL, assert_energy_identity, make_slab
+from tests.conftest import (
+    E_ADS_MLIP_CPU_TOL,
+    assert_energy_identity,
+    assert_water_oh_hh_geometry,
+    make_slab,
+)
 from tests.mlip_marks import MLIP_CPU_MARKS, load_uma
 
 pytestmark = MLIP_CPU_MARKS
@@ -54,4 +59,7 @@ def test_process_molecule_water_on_small_slab_cpu():
 
     for r in results:
         assert np.isfinite(r.energy_adsorption)
+        assert -5.0 <= r.energy_adsorption <= 2.0
+        assert 1.0 <= r.distance <= config.binding_distance_threshold
         assert_energy_identity(r, tol=E_ADS_MLIP_CPU_TOL)
+        assert_water_oh_hh_geometry(r.atoms[len(slab.atoms) :])

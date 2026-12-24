@@ -488,6 +488,54 @@ def place_adsorbate_above_slab(
     return mol
 
 
+class StubCalculator:
+    """Configurable lightweight ASE calculator stub for unit tests."""
+
+    def __init__(
+        self,
+        *,
+        energy: float = -10.0,
+        energy_fn=None,
+        forces_fn=None,
+        stress: np.ndarray | None = None,
+        fail_exc: Exception | None = None,
+    ) -> None:
+        self.energy = float(energy)
+        self.energy_fn = energy_fn
+        self.forces_fn = forces_fn
+        self.stress = stress
+        self.fail_exc = fail_exc
+        self.calls: int = 0
+        self.results: dict[str, object] = {}
+
+    def get_potential_energy(self, atoms=None, **_kwargs) -> float:
+        self.calls += 1
+        if self.fail_exc is not None:
+            raise self.fail_exc
+        return float(
+            self.energy_fn(atoms) if self.energy_fn is not None else self.energy
+        )
+
+    def get_forces(self, atoms=None, **_kwargs) -> np.ndarray:
+        if self.fail_exc is not None:
+            raise self.fail_exc
+        if self.forces_fn is not None:
+            return np.asarray(self.forces_fn(atoms), dtype=float)
+        n = len(atoms) if atoms is not None else 0
+        return np.zeros((n, 3), dtype=float)
+
+    def check_state(self, _atoms=None) -> list[str]:
+        return []
+
+    def get_stress(self, atoms=None, **_kwargs) -> np.ndarray:
+        _ = atoms
+        return (
+            np.asarray(self.stress, dtype=float)
+            if self.stress is not None
+            else np.zeros(6, dtype=float)
+        )
+
+
 def mock_calculator(*, energy: float, n_atoms: int) -> MagicMock:
     """Stub ASE calculator returning fixed energy and zero forces."""
     calc = MagicMock()

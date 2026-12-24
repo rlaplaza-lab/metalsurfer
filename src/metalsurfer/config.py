@@ -4,12 +4,13 @@ import difflib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from math import isfinite
-from numbers import Real
+from numbers import Integral, Real
 from typing import Any, Literal, cast, get_args
 
 from ._numeric_defaults import (
     ACQUISITION_XI_DEFAULT,
     AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT,
+    AUTOBATCHER_MEMORY_PADDING_BOUNDS,
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
     BO_TRANSFER_MAE_TOLERANCE_DEFAULT,
     BO_TRANSFER_MIN_SIMILARITY_DEFAULT,
@@ -17,10 +18,13 @@ from ._numeric_defaults import (
     BO_TRANSFER_RECENCY_LENGTHSCALE_DEFAULT,
     BO_TRANSFER_TRUST_PATIENCE_DEFAULT,
     BO_TRANSFER_WEIGHT_CAP_DEFAULT,
+    CONFIG_KEY_SUGGESTION_CUTOFF,
+    CONTACT_COVALENT_SCALE_BOUNDS,
     CONTACT_COVALENT_SCALE_DEFAULT,
     CONTACT_MAX_CLOSEST_APPROACH_ANGSTROM,
     DEFAULT_BO_ACQUISITION,
     DEFAULT_BO_FAILURE_PENALTY,
+    DEFAULT_BO_FAILURE_PENALTY_OVERRIDES,
     DEFAULT_BO_MIN_STEP_OBSERVATIONS,
     DEFAULT_BO_N_ESTIMATORS,
     DEFAULT_BO_PRIOR_STEP_WINDOW,
@@ -60,10 +64,12 @@ from ._numeric_defaults import (
     DEFAULT_VDW_OVERLAP_SCALE,
     ENERGY_DEDUP_THRESHOLD_DEFAULT_EV,
     MIN_ADSORBATE_SEPARATION_DEFAULT_ANGSTROM,
+    MIN_CONTACT_RATIO_BOUNDS,
     MIN_CONTACT_RATIO_DEFAULT,
     MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
     MIN_PBC_IMAGE_SEPARATION_DEFAULT_ANGSTROM,
     OCCUPANCY_FOOTPRINT_SCALE_DEFAULT,
+    OCCUPANCY_FOOTPRINT_SCALE_MAX,
     RMSD_DEDUP_THRESHOLD_DEFAULT_ANGSTROM,
     STANDARD_PRESSURE_BAR,
     STANDARD_TEMPERATURE_K,
@@ -143,16 +149,9 @@ SLAB_RELAXATION_OPTIMIZER_OPTIONS: tuple[str, ...] = _choice_options(
     SLAB_RELAXATION_OPTIMIZER
 )
 
-_DEFAULT_BO_FAILURE_PENALTY_OVERRIDES: dict[str, float] = {
-    "generation": 18.0,
-    "optimization": 20.0,
-    "validation": 14.0,
-    "energy_cap": 12.0,
-    "filter": 11.0,
-}
-if set(_DEFAULT_BO_FAILURE_PENALTY_OVERRIDES) != set(BO_FAILURE_PENALTY_STAGES):
+if set(DEFAULT_BO_FAILURE_PENALTY_OVERRIDES) != set(BO_FAILURE_PENALTY_STAGES):
     raise RuntimeError(
-        "_DEFAULT_BO_FAILURE_PENALTY_OVERRIDES keys must match BO_FAILURE_PENALTY_STAGES"
+        "DEFAULT_BO_FAILURE_PENALTY_OVERRIDES keys must match BO_FAILURE_PENALTY_STAGES"
     )
 
 
@@ -196,7 +195,7 @@ class BOConfig:
     include_failure_negatives: bool = True
     failure_penalty_default: float = DEFAULT_BO_FAILURE_PENALTY
     failure_penalty_overrides: dict[str, float] = field(
-        default_factory=lambda: dict(_DEFAULT_BO_FAILURE_PENALTY_OVERRIDES)
+        default_factory=lambda: dict(DEFAULT_BO_FAILURE_PENALTY_OVERRIDES)
     )
     transfer: BOTransferConfig = field(default_factory=BOTransferConfig)
 
@@ -219,7 +218,9 @@ def _format_unknown_key(
 ) -> str:
     """Format one unknown key with a close-match hint."""
     if allowed:
-        suggestion = difflib.get_close_matches(key, sorted(allowed), n=1, cutoff=0.6)
+        suggestion = difflib.get_close_matches(
+            key, sorted(allowed), n=1, cutoff=CONFIG_KEY_SUGGESTION_CUTOFF
+        )
         if suggestion:
             return f"{key!r} (did you mean {suggestion[0]!r}?)"
     return repr(key)
@@ -267,7 +268,9 @@ def _bo_config_from_mapping(data: Mapping[str, Any] | None) -> BOConfig:
         payload,
         _BO_TOP_FIELDS,
         context="bo",
-        format_unknown=lambda key: _format_unknown_key(key, _BO_TOP_FIELDS),
+        format_unknown=lambda key: _format_unknown_key(
+            key, _BO_TOP_FIELDS | {"transfer"}
+        ),
         transfer=transfer,
     )
 
@@ -633,10 +636,80 @@ def _validate_strict_contact_window(root: "AdsorptionConfig") -> None:
     )
 
 
+def _validate_int_triple(
+    value: Any, *, name: str, allow_integral_float: bool = False
+) -> tuple[int, int, int]:
+    """Validate a 3-element integer sequence into ``tuple[int, int, int]``."""
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ValueError(f"{name} must be a 3-element integer sequence, got {value!r}")
+    out: list[int] = []
+    for i, item in enumerate(value):
+        ok_int = not isinstance(item, bool) and (
+            isinstance(item, Integral)
+            or (
+                allow_integral_float
+                and isinstance(item, float)
+                and isfinite(item)
+                and item.is_integer()
+            )
+        )
+        if not ok_int:
+            raise ValueError(f"{name}[{i}] must be an exact integer, got {item!r}")
+        out.append(int(item))
+    return (out[0], out[1], out[2])
+
+
+def _validate_miller_and_supercell(
+    miller_indices: Any = None,
+    supercell: Any = None,
+    *,
+    material_type: str | None = None,
+    prefix: str = "",
+    allow_integral_float: bool = False,
+    slab_c_error_cls: type[Exception] = ValueError,
+) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None]:
+    """Validate optional 3-int ``miller_indices`` and positive ``supercell``."""
+    miller_tuple = (
+        _validate_int_triple(
+            miller_indices,
+            name=f"{prefix}miller_indices",
+            allow_integral_float=allow_integral_float,
+        )
+        if miller_indices is not None
+        else None
+    )
+    if miller_tuple is not None and not any(miller_tuple):
+        raise ValueError(f"{prefix}miller_indices must not be all zeros (0, 0, 0)")
+    supercell_tuple = (
+        _validate_int_triple(
+            supercell,
+            name=f"{prefix}supercell",
+            allow_integral_float=allow_integral_float,
+        )
+        if supercell is not None
+        else None
+    )
+    if supercell_tuple is not None:
+        if any(x <= 0 for x in supercell_tuple):
+            raise ValueError(
+                f"{prefix}supercell entries must be positive, got {supercell_tuple!r}"
+            )
+        if material_type == "slab" and supercell_tuple[2] != 1:
+            raise slab_c_error_cls(
+                f"{prefix}supercell[2] must be 1 for material_type='slab', "
+                f"got {supercell_tuple!r}"
+            )
+    return miller_tuple, supercell_tuple
+
+
 def _validate_placement(root: "AdsorptionConfig") -> None:
     _check_positive("max_closest_approach", root.max_closest_approach)
     _check_positive_int("min_contact_atoms", root.min_contact_atoms)
-    _check_in_range("contact_covalent_scale", root.contact_covalent_scale, 0.5, 2.0)
+    _check_in_range(
+        "contact_covalent_scale",
+        root.contact_covalent_scale,
+        *CONTACT_COVALENT_SCALE_BOUNDS,
+    )
 
     if root.num_placements is not None:
         _check_positive_int("num_placements", root.num_placements)
@@ -694,7 +767,9 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
             "placement_y_range", root.placement_y_range, allow_equal=True
         )
 
-    _check_in_range("min_contact_ratio", root.min_contact_ratio, 0.5, 1.2)
+    _check_in_range(
+        "min_contact_ratio", root.min_contact_ratio, *MIN_CONTACT_RATIO_BOUNDS
+    )
     if root.max_initial_distance is not None:
         _check_positive("max_initial_distance", root.max_initial_distance)
     if (
@@ -730,7 +805,7 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
         "occupancy_footprint_scale",
         root.occupancy_footprint_scale,
         0.0,
-        2.0,
+        OCCUPANCY_FOOTPRINT_SCALE_MAX,
         low_inclusive=False,
     )
     _check_choice(
@@ -785,8 +860,7 @@ def _validate_relaxation(root: "AdsorptionConfig") -> None:
     _check_in_range(
         "autobatcher_max_memory_padding",
         root.autobatcher_max_memory_padding,
-        0.1,
-        1.0,
+        *AUTOBATCHER_MEMORY_PADDING_BOUNDS,
     )
     if root.autobatcher_max_memory_scaler is not None:
         _check_positive(

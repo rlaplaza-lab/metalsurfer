@@ -65,6 +65,65 @@ def _fake_batch_forces(
     return forces, system_idx
 
 
+class _FakeSimState:
+    def __init__(self, items: list[Atoms], *, device: str = "cuda:0") -> None:
+        self.items = items
+        self.positions = SimpleNamespace(dtype="float32", device=device)
+        self.constraints: list[Any] = []
+        self._system_extras: dict[str, Any] = {}
+
+
+class _FakeFinalBatch:
+    def __init__(
+        self,
+        items: list[Atoms],
+        *,
+        energies: list[float] | None = None,
+        clear_constraints: bool = False,
+        clear_info: bool = False,
+    ) -> None:
+        self._items = items
+        self._clear_constraints = clear_constraints
+        self._clear_info = clear_info
+        vals = (
+            energies if energies is not None else [-5.0 - i for i in range(len(items))]
+        )
+        self.energy = [_FakeTensor([e]) for e in vals]
+        self.forces, self.system_idx = _fake_batch_forces(len(items), len(items[0]))
+
+    def to_atoms(self) -> list[Atoms]:
+        out = []
+        for a in self._items:
+            cp = a.copy()
+            if self._clear_constraints:
+                cp.set_constraint()
+            if self._clear_info:
+                cp.info.clear()
+            out.append(cp)
+        return out
+
+
+def _make_recording_batcher(
+    seen_kwargs: dict[str, Any] | None = None,
+    seen_scalers: list[float | None] | None = None,
+    *,
+    default_scaler: float | None = None,
+) -> type:
+    class _RecordedBatcher:
+        def __init__(self, model: Any, **kwargs: Any) -> None:
+            self.model = model
+            if seen_kwargs is not None:
+                seen_kwargs.update(kwargs)
+            raw = kwargs.get("max_memory_scaler")
+            if seen_scalers is not None:
+                seen_scalers.append(raw)
+            self.max_memory_scaler = (
+                default_scaler if raw is None and default_scaler is not None else raw
+            )
+
+    return _RecordedBatcher
+
+
 def _make_atoms_with_cell() -> Atoms:
     slab = make_slab(nx=2, ny=2, n_layers=2)
     slab.set_pbc([True, True, True])
@@ -834,12 +893,9 @@ def test_batch_static_forwards_extras_and_uses_binning_autobatcher_on_cuda(
         batch_static([_make_atoms_with_cell()[:3]], ts_model=object())
 
     seen: dict[str, Any] = {}
-
-    class _FakeBinning:
-        def __init__(self, model: Any, **kwargs: Any) -> None:
-            seen["binning_kwargs"] = kwargs
-            self.max_memory_scaler = 512.0
-            self.model = model
+    fake_binning = _make_recording_batcher(
+        seen_kwargs=seen.setdefault("binning_kwargs", {}), default_scaler=512.0
+    )
 
     def _fake_atoms_to_state(atoms_list: list[Atoms], **kwargs: Any) -> list[Atoms]:
         seen["extras_map"] = kwargs.get("system_extras_map")
@@ -857,7 +913,7 @@ def test_batch_static_forwards_extras_and_uses_binning_autobatcher_on_cuda(
         "ts",
         _make_fake_ts(atoms_to_state=_fake_atoms_to_state, static_fn=_static),
     )
-    monkeypatch.setattr(_deps, "BinningAutoBatcher", _FakeBinning)
+    monkeypatch.setattr(_deps, "BinningAutoBatcher", fake_binning)
 
     assert batch_static([], ts_model=object()) == []
 
@@ -872,7 +928,7 @@ def test_batch_static_forwards_extras_and_uses_binning_autobatcher_on_cuda(
     assert out[0][0] == pytest.approx(-1.0)
     assert out[1][1] is not None and out[1][1].shape == (4, 3)
     assert seen["extras_map"] == {"charge": "charge", "spin": "spin"}
-    assert isinstance(seen["autobatcher"], _FakeBinning)
+    assert isinstance(seen["autobatcher"], fake_binning)
     key = _optimize._scaler_key(
         cuda_model,
         device="cuda:0",
@@ -1113,44 +1169,20 @@ def test_optimize_adsorbate_slab_batched_oom_retry_and_fixatoms_restoration(
     state_refs: list[weakref.ref[Any]] = []
     calls = {"n": 0}
 
-    class _TrackedState:
-        def __init__(self, items: list[Atoms]) -> None:
-            self.items = items
-            self.positions = SimpleNamespace(device="cuda:0")
-            self.constraints: list[Any] = []
-
-    def _fake_atoms_to_state(items: Any, **_kwargs: Any) -> _TrackedState:
-        st = _TrackedState([items] if isinstance(items, Atoms) else list(items))
+    def _fake_atoms_to_state(items: Any, **_kwargs: Any) -> _FakeSimState:
+        st = _FakeSimState([items] if isinstance(items, Atoms) else list(items))
         state_refs.append(weakref.ref(st))
         return st
 
-    class _FakeBatcher:
-        def __init__(self, _model: Any, **kwargs: Any) -> None:
-            seen_scalers.append(kwargs.get("max_memory_scaler"))
-            self.max_memory_scaler = kwargs.get("max_memory_scaler") or 320.0
-
-    class _FakeFinalBatch:
-        def __init__(self, items: list[Atoms]) -> None:
-            self._items = items
-            # System 0 finite, system 1 NaN -> system 1 maps to None.
-            self.energy = [_FakeTensor([-12.0]), _FakeTensor([float("nan")])]
-            self.forces, self.system_idx = _fake_batch_forces(2, len(items[0]))
-
-        def to_atoms(self) -> list[Atoms]:
-            out = []
-            for a in self._items:
-                cp = a.copy()
-                cp.set_constraint()
-                out.append(cp)
-            return out
-
     def _optimize_oom(**kwargs: Any) -> _FakeFinalBatch:
         calls["n"] += 1
-        st: _TrackedState = kwargs["system"]
+        st: _FakeSimState = kwargs["system"]
         assert len(st.constraints) == 1
         if calls["n"] == 1:
             raise RuntimeError("CUDA out of memory")
-        return _FakeFinalBatch(st.items)
+        return _FakeFinalBatch(
+            st.items, energies=[-12.0, float("nan")], clear_constraints=True
+        )
 
     monkeypatch.setattr(
         _deps,
@@ -1169,7 +1201,11 @@ def test_optimize_adsorbate_slab_batched_oom_retry_and_fixatoms_restoration(
         "ts_constraints",
         SimpleNamespace(FixAtoms=lambda atom_idx=None: ("FixAtoms", atom_idx)),
     )
-    monkeypatch.setattr(_deps, "InFlightAutoBatcher", _FakeBatcher)
+    monkeypatch.setattr(
+        _deps,
+        "InFlightAutoBatcher",
+        _make_recording_batcher(seen_scalers=seen_scalers, default_scaler=320.0),
+    )
 
     slab = _make_atoms_with_cell()
     slab.set_constraint(FixAtoms(indices=[0, 2, 4]))
@@ -1200,24 +1236,18 @@ def test_optimize_isolated_and_relax_structures_batched(
 ):
     captured_opt: dict[str, Any] = {}
 
-    class _FakeFinal:
-        def __init__(self, items: list[Atoms]) -> None:
-            self._items = items
-            self.energy = [_FakeTensor([-3.0 - i]) for i in range(len(items))]
-            self.forces, self.system_idx = _fake_batch_forces(len(items), len(items[0]))
-
-        def to_atoms(self) -> list[Atoms]:
-            return [a.copy() for a in self._items]
-
     def _conv(force_tol: float, include_cell_forces: bool = False):
         captured_opt["include_cell_forces"] = include_cell_forces
         _ = force_tol
         return lambda *_a: True
 
-    def _opt(**kwargs: Any) -> _FakeFinal:
+    def _opt(**kwargs: Any) -> _FakeFinalBatch:
         captured_opt.update(kwargs)
         items = kwargs["system"]
-        return _FakeFinal([items] if isinstance(items, Atoms) else list(items))
+        item_list = [items] if isinstance(items, Atoms) else list(items)
+        return _FakeFinalBatch(
+            item_list, energies=[-3.0 - i for i in range(len(item_list))]
+        )
 
     monkeypatch.setattr(
         _deps,
@@ -1302,53 +1332,21 @@ def test_batched_optimize_preserves_info_clamps_stale_scaler_and_validates_mode(
     seen_binning: dict[str, Any] = {}
     seen_inflight: dict[str, Any] = {}
     seen_constraints: list[Any] = []
-
-    class _FakeBinning:
-        def __init__(self, _model: Any, **kwargs: Any) -> None:
-            seen_binning.update(kwargs)
-            self.max_memory_scaler = kwargs.get("max_memory_scaler")
-
-    class _FakeInFlight:
-        def __init__(self, _model: Any, **kwargs: Any) -> None:
-            seen_inflight.update(kwargs)
-            self.max_memory_scaler = kwargs.get("max_memory_scaler")
-
-    class _FakeState:
-        def __init__(self, items: list[Atoms]) -> None:
-            self.items = items
-            self.positions = SimpleNamespace(device="cuda:0")
-            self.constraints: list[Any] = []
-
-    class _FakeFinal:
-        def __init__(self, items: list[Atoms], *, nan_second: bool = False) -> None:
-            self._items = items
-            energies = [-5.0 - i for i in range(len(items))]
-            if nan_second and len(energies) > 1:
-                energies[1] = float("nan")
-            self.energy = [_FakeTensor([e]) for e in energies]
-            self.forces, self.system_idx = _fake_batch_forces(len(items), len(items[0]))
-
-        def to_atoms(self) -> list[Atoms]:
-            # Simulate TorchSim dropping Atoms.info on output.
-            out = []
-            for a in self._items:
-                cp = a.copy()
-                cp.info.clear()
-                out.append(cp)
-            return out
-
     nan_second_flag = {"on": False}
 
-    def _opt_info(**kwargs: Any) -> _FakeFinal:
-        st: _FakeState = kwargs["system"]
+    def _opt_info(**kwargs: Any) -> _FakeFinalBatch:
+        st: _FakeSimState = kwargs["system"]
         seen_constraints.append(list(st.constraints))
-        return _FakeFinal(st.items, nan_second=nan_second_flag["on"])
+        energies = [-5.0 - i for i in range(len(st.items))]
+        if nan_second_flag["on"] and len(energies) > 1:
+            energies[1] = float("nan")
+        return _FakeFinalBatch(st.items, energies=energies, clear_info=True)
 
     monkeypatch.setattr(
         _deps,
         "ts",
         _make_fake_ts(
-            atoms_to_state=lambda items, **_kw: _FakeState(
+            atoms_to_state=lambda items, **_kw: _FakeSimState(
                 [items] if isinstance(items, Atoms) else list(items)
             ),
             static_fn=lambda system, model, autobatcher=False: [
@@ -1364,8 +1362,14 @@ def test_batched_optimize_preserves_info_clamps_stale_scaler_and_validates_mode(
         "ts_constraints",
         SimpleNamespace(FixAtoms=lambda atom_idx=None: ("FixAtoms", atom_idx)),
     )
-    monkeypatch.setattr(_deps, "BinningAutoBatcher", _FakeBinning)
-    monkeypatch.setattr(_deps, "InFlightAutoBatcher", _FakeInFlight)
+    monkeypatch.setattr(
+        _deps, "BinningAutoBatcher", _make_recording_batcher(seen_kwargs=seen_binning)
+    )
+    monkeypatch.setattr(
+        _deps,
+        "InFlightAutoBatcher",
+        _make_recording_batcher(seen_kwargs=seen_inflight),
+    )
 
     cuda_model = SimpleNamespace(device="cuda:0", dtype="float32")
     slab = _make_atoms_with_cell()
@@ -1613,19 +1617,15 @@ def test_atoms_to_sim_state_none_extra_and_optimize_guards(
 ):
     seen_extras_maps: list[Any] = []
 
-    class _FakeState:
-        def __init__(self, n: int) -> None:
-            self.positions = SimpleNamespace(dtype="float32", device="cpu")
-            self._system_extras: dict[str, Any] = {}
-            self.n = n
-
     monkeypatch.setattr(
         _deps,
         "ts",
         _make_fake_ts(
             atoms_to_state=lambda items, **kw: (
                 seen_extras_maps.append(kw.get("system_extras_map"))
-                or _FakeState(len(items) if isinstance(items, list) else 1)
+                or _FakeSimState(
+                    [items] if isinstance(items, Atoms) else list(items), device="cpu"
+                )
             )
         ),
     )
@@ -1794,11 +1794,7 @@ def test_missing_torch_sim_cpu_capacity_backoff_cap_and_empty_static(monkeypatch
     model = SimpleNamespace(device="cuda")
     cfg = AdsorptionConfig(autobatcher_max_memory_scaler=400.0)
     seen_scalers: list[float | None] = []
-
-    class _FakeBatcher:
-        def __init__(self, _model, **kwargs):
-            self.max_memory_scaler = kwargs.get("max_memory_scaler")
-            seen_scalers.append(self.max_memory_scaler)
+    fake_batcher = _make_recording_batcher(seen_scalers=seen_scalers)
 
     def _invoke(batcher):
         if batcher.max_memory_scaler > 250.0:
@@ -1807,7 +1803,7 @@ def test_missing_torch_sim_cpu_capacity_backoff_cap_and_empty_static(monkeypatch
 
     for _ in range(2):
         ab, make_ab, key, seeded, max_n = _optimize._prepare_autobatcher(
-            _FakeBatcher,
+            fake_batcher,
             ts_model=model,
             items=[slab, slab],
             device="cuda",
@@ -1893,3 +1889,15 @@ def test_estimate_parallel_capacity_rejects_non_positive_probe(monkeypatch):
 
     with pytest.raises(OptimizationError, match="cuda device-side assert"):
         _optimize._batch_energies_to_numpy(_BadTensor())
+
+    # clear_autobatcher_cache detaches and clears weakref finalizers.
+    class _TrackedModel:
+        device = "cuda:0"
+        dtype = "float32"
+
+    tracked = _TrackedModel()
+    k_fin = _optimize._scaler_key(tracked, device="cuda:0", padding=0.5)
+    _optimize._record_scaler(k_fin, 256.0, ts_model=tracked)
+    assert id(tracked) in _optimize._MODEL_FINALIZERS
+    _optimize.clear_autobatcher_cache()
+    assert not _optimize._MODEL_FINALIZERS

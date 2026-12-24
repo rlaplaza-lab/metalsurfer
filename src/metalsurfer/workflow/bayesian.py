@@ -15,6 +15,7 @@ from .._numeric_defaults import (
     DEFAULT_BO_AUTO_POOL_CAP,
     DEFAULT_BO_POOL_EVAL_OVERSAMPLE,
     DEFAULT_BO_SURROGATE_WARMUP_TRIALS,
+    RESIDUAL_OOF_MIN_SAMPLES,
 )
 from ..config import (
     AdsorptionConfig,
@@ -472,6 +473,7 @@ def _build_round_surrogate(
     state: _TransferRoundState,
     config: AdsorptionConfig,
     current_is_penalty: Sequence[bool] | None = None,
+    expected_label_kind: str | None = None,
 ) -> tuple[Any, bool]:
     """Fit one acquisition round's surrogate with optional cross-step transfer.
 
@@ -485,15 +487,24 @@ def _build_round_surrogate(
     random exploration within the batch even on rounds where the trust gate
     rejected the prior (domain-shift rounds still explore).
     """
-    surrogate = None
     transfer = config.bo.transfer
+    if (
+        expected_label_kind is not None
+        and transfer_memory is not None
+        and transfer_memory.label_kind != expected_label_kind
+    ):
+        raise ValueError(
+            f"transfer_memory.label_kind ({transfer_memory.label_kind!r}) does not "
+            f"match active BO objective ({expected_label_kind!r})"
+        )
+    min_obs = max(int(transfer.min_step_observations), RESIDUAL_OOF_MIN_SAMPLES)
     can_try = (
         transfer.enabled
         and transfer_memory is not None
         and len(transfer_memory.observed_X_rows) > 0
         and len(transfer_memory.observed_y) > 0
         and not state.disabled
-        and len(X_current) >= transfer.min_step_observations
+        and len(X_current) >= min_obs
         and transfer.mode in ("cumulative_refit", "weighted")
     )
     if can_try and transfer_memory is not None:
@@ -538,16 +549,15 @@ def _build_round_surrogate(
                 **common_kwargs,
             )
         surrogate = _apply_transfer_result(state, transfer_result)
+        return surrogate, not state.disabled
 
-    transfer_active = can_try and not state.disabled
-    if surrogate is None:
-        surrogate = _train_surrogate_for_bo(
-            X_current,
-            y_current,
-            config=config,
-            is_penalty=current_is_penalty,
-        )
-    return surrogate, transfer_active
+    surrogate = _train_surrogate_for_bo(
+        X_current,
+        y_current,
+        config=config,
+        is_penalty=current_is_penalty,
+    )
+    return surrogate, False
 
 
 @dataclass
@@ -631,6 +641,7 @@ def run_bo_acquisition_loop(
     sigma_scale: np.ndarray | None = None,
     log_acquisition_fallback: bool = False,
     log_empty_selection: bool = False,
+    expected_label_kind: str = "e_ads",
 ) -> int:
     """Select pool indices; *evaluate_batch* owns labels and eval counts.
 
@@ -643,12 +654,7 @@ def run_bo_acquisition_loop(
     bo_eval_budget = initial_random + config.bo.total_batches * bo_batch_size
     n_slab = len(slab_atoms)
     rng = bo_exploration_rng(config.seed, n_slab, molecule=molecule_name)
-    # Separate stream from *rng* so initial sampling does not advance exploration.
-    initial_seed = int(
-        bo_exploration_rng(config.seed, n_slab, molecule=molecule_name).randint(
-            0, _INT32_SEED_MODULUS - 1
-        )
-    )
+    initial_seed = int(rng.randint(0, _INT32_SEED_MODULUS - 1))
     n_initial = min(initial_random, n_pool)
     initial_positions = select_initial_bo_indices(
         candidate_features,
@@ -687,6 +693,7 @@ def run_bo_acquisition_loop(
                 state=transfer_state,
                 config=config,
                 current_is_penalty=cur_pen,
+                expected_label_kind=expected_label_kind,
             )
             batch_size = min(bo_batch_size, len(unevaluated), room)
             acquisition = config.bo.acquisition
@@ -872,9 +879,6 @@ def process_molecule_bayesian(
 
         surface_prefix_atoms = len(ctx.slab_for_sites)
         all_results: list[ScreeningResult] = []
-        # Maps placement_id → index in observed_* for valid batch hits so a later
-        # filter rejection can replace (not double-append) the y label.
-        observed_result_index_by_pid: dict[int, int] = {}
         bo_failure_events: list[PlacementFailureEvent] = []
         n_topo_rejected = 0
         transfer_state = _TransferRoundState()
@@ -895,27 +899,7 @@ def process_molecule_bayesian(
                 for k, v in pool.candidate_features.iloc[pool_pos].to_dict().items()
             }
 
-        def _recompute_best_from_observations() -> None:
-            acq_state.best_energy = float("inf")
-            acq_state.best_X_row = None
-            for i, (features, y) in enumerate(
-                zip(acq_state.observed_X_rows, acq_state.observed_y, strict=True)
-            ):
-                is_pen = (
-                    acq_state.observed_is_penalty[i]
-                    if i < len(acq_state.observed_is_penalty)
-                    else False
-                )
-                if not is_pen and y < acq_state.best_energy:
-                    acq_state.best_energy = float(y)
-                    acq_state.best_X_row = dict(features)
-
-        def _record_failure_penalties(
-            events: Sequence[PlacementFailureEvent],
-            *,
-            replace_existing: bool = False,
-        ) -> None:
-            replaced = False
+        def _record_failure_penalties(events: Sequence[PlacementFailureEvent]) -> None:
             for event in events:
                 pool_pos = pool.pid_to_pool_position.get(event.placement_id)
                 if pool_pos is not None:
@@ -925,24 +909,10 @@ def process_molecule_bayesian(
                 else:
                     continue
                 penalty = _bo_failure_penalty(config, event.stage, event.reason)
-                idx = (
-                    observed_result_index_by_pid.pop(event.placement_id, None)
-                    if replace_existing
-                    else None
-                )
-                if idx is not None:
-                    acq_state.observed_X_rows[idx] = fail_features
-                    acq_state.observed_y[idx] = penalty
-                    if idx < len(acq_state.observed_is_penalty):
-                        acq_state.observed_is_penalty[idx] = True
-                    replaced = True
-                else:
-                    acq_state.observed_X_rows.append(fail_features)
-                    acq_state.observed_y.append(penalty)
-                    acq_state.observed_is_penalty.append(True)
-                    acq_state.n_independent_trials += 1
-            if replaced:
-                _recompute_best_from_observations()
+                acq_state.observed_X_rows.append(fail_features)
+                acq_state.observed_y.append(penalty)
+                acq_state.observed_is_penalty.append(True)
+                acq_state.n_independent_trials += 1
 
         ref_fp: _ReferenceFingerprint | None = None
         if not config.skip_topology_check and reference_smiles is not None:
@@ -1033,9 +1003,6 @@ def process_molecule_bayesian(
                     if pool_pos is not None
                     else extract_descriptor_features(r.placement_descriptor)
                 )
-                observed_result_index_by_pid[r.placement_id] = len(
-                    acq_state.observed_X_rows
-                )
                 acq_state.observed_X_rows.append(features)
                 acq_state.observed_y.append(r.energy_adsorption)
                 acq_state.observed_is_penalty.append(False)
@@ -1111,7 +1078,8 @@ def process_molecule_bayesian(
                 )
             )
 
-        # BO also builds failure-penalty negatives for rejected non-duplicates.
+        # Decomposition and desorption were already checked per batch, so
+        # _finalize_screen_results runs duplicate removal only.
         filtered, _, filter_failure, bo_duplicate_results = _finalize_screen_results(
             all_results,
             slab_atoms=slab.atoms,
@@ -1124,51 +1092,6 @@ def process_molecule_bayesian(
             already_desorption_checked=True,
             already_topology_checked=True,
         )
-        duplicate_result_ids = {id(result) for result in bo_duplicate_results}
-        kept_result_ids = {id(result) for result in filtered}
-        rejected_after_filter = [r for r in all_results if id(r) not in kept_result_ids]
-        rejected_non_duplicate = [
-            r for r in rejected_after_filter if id(r) not in duplicate_result_ids
-        ]
-        if rejected_non_duplicate:
-            filter_failures = [
-                PlacementFailureEvent(
-                    placement_id=r.placement_id,
-                    stage="filter",
-                    reason="filtered_out_postprocessing",
-                    descriptor=r.placement_descriptor,
-                )
-                for r in rejected_non_duplicate
-            ]
-            _summarize_failure_events(
-                filter_failures, label=f"{molecule_name} BO post-filter"
-            )
-            if config.bo.include_failure_negatives:
-                _record_failure_penalties(filter_failures, replace_existing=True)
-            else:
-                drop_indices = {
-                    idx
-                    for r in rejected_non_duplicate
-                    if (idx := observed_result_index_by_pid.pop(r.placement_id, None))
-                    is not None
-                }
-                if drop_indices:
-                    acq_state.observed_X_rows = [
-                        row
-                        for i, row in enumerate(acq_state.observed_X_rows)
-                        if i not in drop_indices
-                    ]
-                    acq_state.observed_y = [
-                        y
-                        for i, y in enumerate(acq_state.observed_y)
-                        if i not in drop_indices
-                    ]
-                    acq_state.observed_is_penalty = [
-                        p
-                        for i, p in enumerate(acq_state.observed_is_penalty)
-                        if i not in drop_indices
-                    ]
-                    _recompute_best_from_observations()
 
         uniqueness = _unique_relaxed_message(
             n_unique=len(filtered),

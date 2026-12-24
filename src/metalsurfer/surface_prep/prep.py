@@ -23,6 +23,7 @@ from ..exceptions import GeometryValidationError
 from ..placement._material import material_aware_pbc, validate_material_type
 from ._surfaces import (
     Substrate,
+    _reference_slab_stem,
     _relax_slab_structure,
     _resolve_slab_relaxation_settings,
     _save_reference_slab_artifacts,
@@ -500,10 +501,6 @@ def prepare_substrate(
             config=config,
             **slab_relax.as_kwargs(),
         )
-        # Clear any FairChem auto-attached partial FixAtoms so default
-        # finalize_substrate applies the configured freeze policy instead of
-        # treating them as caller-supplied constraints.
-        slab_container.atoms.set_constraint()
 
     geometry_modified = False
     if from_loaded and slab_relax_mode != "none":
@@ -516,7 +513,7 @@ def prepare_substrate(
         )
         geometry_modified = True
 
-    ref_stem: str | None = None if from_loaded else "clean_slab"
+    ref_stem: str | None = None if from_loaded else _reference_slab_stem("clean")
     if has_alloy:
         assert alloy_guest is not None
         host = alloy_host
@@ -543,7 +540,9 @@ def prepare_substrate(
             **slab_relax.as_kwargs(),
         )
         geometry_modified = True
-        ref_stem = f"clean_{host}_{alloy_guest}_{int(round(alloy_fraction * 100))}_slab"
+        ref_stem = _reference_slab_stem(
+            "alloy", host=host, guest=alloy_guest, fraction=alloy_fraction
+        )
 
     if has_adatoms:
         assert adatom_symbol is not None
@@ -558,7 +557,9 @@ def prepare_substrate(
             **adatom_relax.as_kwargs(),
         )
         geometry_modified = True
-        ref_stem = f"clean_slab_{adatom_symbol}{int(round(adatom_coverage * 100))}"
+        ref_stem = _reference_slab_stem(
+            "adatom", symbol=adatom_symbol, fraction=adatom_coverage
+        )
 
     if material_type == "slab" and should_align and geometry_modified:
         slab_container.atoms = ensure_slab_z_alignment(slab_container.atoms)

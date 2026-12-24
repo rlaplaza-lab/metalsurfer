@@ -33,7 +33,7 @@ from functools import lru_cache
 import numpy as np
 from scipy.spatial import KDTree
 
-from .._geom_pbc import slab_normal, slab_outward_normal
+from .._geom_pbc import slab_normal
 from .._numeric_defaults import (
     AXIS_ALIGNMENT_SWITCH_DOT,
     DEFAULT_SITE_CONTACT_TOLERANCE,
@@ -55,6 +55,8 @@ from .site_coords import (
     _is_3d_pbc,
     _periodic_axis_count,
     _require_side_policy,
+    _slab_cell_for_2d_pbc,
+    _slab_side_policy_mask,
     batch_clearances,
     clearance_monotonic_mask,
     deduplicate_points_hemisphere_aware,
@@ -280,18 +282,14 @@ def _side_policy_mask(
     if n_periodic == 2 and cell_has_volume(cell):
         if positions is None:
             raise ValueError("slab side_policy requires framework positions")
-        if side_policy in ("external", "all"):
-            return keep
-        non_p = next(i for i in range(3) if not bool(pbc_arr[i]))
-        perm = [(non_p + 1) % 3, (non_p + 2) % 3, non_p]
-        n_hat = slab_outward_normal(positions, np.asarray(cell, dtype=float)[perm])
-        dots = np.zeros(n, dtype=float)
-        dots[valid_normals] = np.einsum("ij,j->i", unit_normals[valid_normals], n_hat)
-        tol = -_VECTOR_NORM_EPS
-        if side_policy == "positive":
-            keep &= dots >= tol
-        elif side_policy == "negative":
-            keep &= dots <= -tol
+        return _slab_side_policy_mask(
+            unit_normals,
+            valid_normals,
+            positions=positions,
+            cell=cell,
+            pbc=pbc_arr,
+            side_policy=side_policy,
+        )
     return keep
 
 
@@ -847,11 +845,19 @@ def _atom_contacts(
             nbrs_raw.append((d, img_n, base, shift, img_pos.copy(), r_m))
 
     nbrs_raw.sort(key=lambda item: (item[0], item[2], item[3], item[1]))
-    self_img = min(self_imgs) if self_imgs else atom_i
+    if self_imgs:
+        self_img = min(self_imgs)
+    else:
+        zero_shift_rows = np.flatnonzero(np.all(setup.tree_image_shifts == 0, axis=1))
+        self_img = (
+            int(zero_shift_rows[0]) * n_atoms + atom_i
+            if len(zero_shift_rows) > 0
+            else atom_i
+        )
 
     def _unblocked_atop_contacts() -> list[_Contact]:
         if _periodic_axis_count(setup.pbc) == 2 and cell_has_volume(setup.cell):
-            n_slab = slab_normal(setup.cell)
+            n_slab = slab_normal(_slab_cell_for_2d_pbc(setup.cell, setup.pbc))
             return [
                 _Contact(position=pos_i + r_i * n_slab, support_images=(self_img,)),
                 _Contact(position=pos_i - r_i * n_slab, support_images=(self_img,)),
@@ -1093,30 +1099,23 @@ def _contacts_to_candidates(
                 hit_eff = (
                     np.linalg.norm(tree_data[hit_arr] - vert, axis=1) - radii[hit_bases]
                 )
-                for img_id, base, eff in zip(
-                    hit_arr.tolist(),
-                    hit_bases.tolist(),
-                    hit_eff.tolist(),
-                    strict=True,
-                ):
-                    if eff > shell_cutoff:
-                        continue
-                    row_sh = shifts_table[img_id // n_atoms]
-                    key_bs = (base, (int(row_sh[0]), int(row_sh[1]), int(row_sh[2])))
-                    prev = shell_by_key.get(key_bs)
-                    if prev is None or eff < prev:
-                        shell_by_key[key_bs] = eff
+                keep_h = hit_eff <= shell_cutoff
+                cand_imgs = hit_arr[keep_h].tolist()
+                cand_bases = hit_bases[keep_h].tolist()
+                cand_effs = hit_eff[keep_h].tolist()
+            else:
+                cand_imgs, cand_bases, cand_effs = [], [], []
         else:
             hit_cols = np.flatnonzero(in_shell[c_idx])
-            for col in hit_cols:
-                img_id = int(imgs_mat[c_idx, col])
-                base = int(bases_mat[c_idx, col])
-                row_sh = shifts_table[img_id // n_atoms]
-                key_bs = (base, (int(row_sh[0]), int(row_sh[1]), int(row_sh[2])))
-                eff = float(eff_mat[c_idx, col])
-                prev = shell_by_key.get(key_bs)
-                if prev is None or eff < prev:
-                    shell_by_key[key_bs] = eff
+            cand_imgs = imgs_mat[c_idx, hit_cols].astype(int).tolist()
+            cand_bases = bases_mat[c_idx, hit_cols].astype(int).tolist()
+            cand_effs = eff_mat[c_idx, hit_cols].astype(float).tolist()
+        for img_id, base, eff in zip(cand_imgs, cand_bases, cand_effs, strict=True):
+            row_sh = shifts_table[img_id // n_atoms]
+            key_bs = (base, (int(row_sh[0]), int(row_sh[1]), int(row_sh[2])))
+            prev = shell_by_key.get(key_bs)
+            if prev is None or eff < prev:
+                shell_by_key[key_bs] = eff
 
         for seed_img in contact.support_images:
             s_img = int(seed_img)

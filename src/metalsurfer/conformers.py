@@ -314,7 +314,9 @@ def create_conformers_from_smiles(
         # Lazy: importing metalsurfer.optimization pulls torch via _deps.
         from .optimization import batch_static
 
-        results = batch_static(conformers, score_model, require_finite_energy=False)
+        results = batch_static(
+            conformers, score_model, config=config, require_finite_energy=False
+        )
         energies = [e for e, _f in results]
     elif calculator is not None and not score_single_atom:
         energies = []

@@ -35,7 +35,6 @@ from ._numeric_defaults import (
     DEFAULT_CONNECTIVITY_MULTIPLIER,
 )
 from ._rdkit import (
-    Chem,
     parse_smiles_preserving_mapped_hs,
     require_rdkit_chem,
 )
@@ -180,22 +179,20 @@ def _fingerprint_from_mol(mol) -> _ReferenceFingerprint:
     )
 
 
-def _mol_from_smiles(smiles: str):
-    """Parse SMILES to an RDKit mol with Hs; ``None`` only if missing/unparseable."""
-    if Chem is None:
-        return None
-    mol = parse_smiles_preserving_mapped_hs(smiles, feature="_mol_from_smiles")
+def _mol_from_smiles(smiles: str, *, feature: str = "_mol_from_smiles"):
+    """Parse SMILES to an RDKit mol with Hs; ``None`` only if unparseable/empty."""
+    chem = require_rdkit_chem(feature)
+    mol = parse_smiles_preserving_mapped_hs(smiles, feature=feature)
     if mol is None or mol.GetNumAtoms() == 0:
         return None
-    return Chem.AddHs(mol)
+    return chem.AddHs(mol)
 
 
 def compile_reference_fingerprint(
     smiles: str, *, feature: str = "check_decomposition"
 ) -> _ReferenceFingerprint | None:
     """Parse *smiles* with RDKit and return its reference fingerprint, or ``None``."""
-    require_rdkit_chem(feature)
-    ref_mol = _mol_from_smiles(smiles)
+    ref_mol = _mol_from_smiles(smiles, feature=feature)
     return _fingerprint_from_mol(ref_mol) if ref_mol is not None else None
 
 
@@ -262,21 +259,6 @@ def _adsorbate_component_labels(
     bonded = _bonded_matrix(dist_matrix, threshold)
     n_components, labels = connected_components(bonded, directed=False)
     return int(n_components), labels
-
-
-def _connected_components_from_coords(
-    coords: np.ndarray,
-    syms: np.ndarray,
-    atoms: Atoms,
-    multiplier: float,
-    *,
-    material_type: str,
-) -> list[np.ndarray]:
-    """Return boolean masks (one per fragment) for bonded clusters in *coords*."""
-    n_components, labels = _adsorbate_component_labels(
-        coords, syms, atoms, multiplier, material_type=material_type
-    )
-    return [labels == label for label in range(n_components)]
 
 
 def _validate_base_slab_len(atoms: Atoms, base_slab_len: int) -> None:
@@ -356,14 +338,14 @@ def adsorbate_connected_components(
     ads = atoms[base_slab_len:]
     syms = np.array(ads.get_chemical_symbols())
     coords = ads.get_positions()
-    masks = _connected_components_from_coords(
+    n_components, labels = _adsorbate_component_labels(
         coords,
         syms,
         atoms,
         connectivity_multiplier,
         material_type=material_type,
     )
-    return [ads[mask] for mask in masks]
+    return [ads[labels == label] for label in range(n_components)]
 
 
 def _min_covalent_ratio_from_arrays(

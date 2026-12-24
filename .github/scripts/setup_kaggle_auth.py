@@ -31,6 +31,10 @@ def parse_secret(raw: str) -> tuple[str, str, str]:
         if token.startswith("KGAT_"):
             return token, "", ""
         if token:
+            if not username:
+                raise SystemExit(
+                    "KAGGLE_API_TOKEN legacy JSON missing 'username' field"
+                )
             return "", username, token
         raise SystemExit("KAGGLE_API_TOKEN JSON missing token/key field")
 
@@ -49,6 +53,18 @@ def credentials_exist(kaggle_dir: Path) -> bool:
     ).is_file()
 
 
+def _write_secret_file(path: Path, content: str) -> None:
+    """Create *path* with mode ``0o600`` before writing secret content."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    path.chmod(0o600)
+
+
 def write_credential_files(api_token: str, username: str, key: str) -> None:
     kaggle_dir = Path.home() / ".kaggle"
     kaggle_dir.mkdir(parents=True, exist_ok=True)
@@ -59,16 +75,11 @@ def write_credential_files(api_token: str, username: str, key: str) -> None:
     legacy_file.unlink(missing_ok=True)
 
     if api_token:
-        access_token.write_text(api_token, encoding="utf-8")
-        access_token.chmod(0o600)
+        _write_secret_file(access_token, api_token)
         return
 
     if username and key:
-        legacy_file.write_text(
-            json.dumps({"username": username, "key": key}),
-            encoding="utf-8",
-        )
-        legacy_file.chmod(0o600)
+        _write_secret_file(legacy_file, json.dumps({"username": username, "key": key}))
         return
 
     raise SystemExit(

@@ -2,6 +2,7 @@
 
 import functools
 import logging
+import types
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -419,7 +420,7 @@ def _type_groups(
 
 _SHELL_GRAPH_CACHE_MAX_ENTRIES = 16
 _SHELL_GRAPH_CACHE: BoundedFifoCache[
-    tuple[dict[int, frozenset[int]], dict[int, float]]
+    tuple[Mapping[int, frozenset[int]], Mapping[int, float]]
 ] = BoundedFifoCache(_SHELL_GRAPH_CACHE_MAX_ENTRIES)
 
 
@@ -428,7 +429,7 @@ def _nearest_shell_graph(
     cell: np.ndarray,
     pbc: Sequence[bool],
     site_types: Mapping[int, str] | None = None,
-) -> tuple[dict[int, frozenset[int]], dict[int, float]]:
+) -> tuple[Mapping[int, frozenset[int]], Mapping[int, float]]:
     """Undirected same-type neighbour graph, and each id's shell length.
 
     Bridges are not edges of the hollow graph, so two steps is the next
@@ -475,13 +476,12 @@ def _nearest_shell_graph(
         )
         edges: list[tuple[int, int]] = []
         if m > _MIC_NN_DIRECT_MAX_POINTS:
-            from .site_coords import _wrap_cartesian, mic_nn_distances
+            from .site_coords import mic_nn_distances
 
             pbc_arr = np.asarray(pbc_list, dtype=bool)
             has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
-            work = _wrap_cartesian(coords, cell_arr, pbc_arr) if has_pbc else coords
             nearest = mic_nn_distances(
-                work, cell_arr if has_pbc else None, pbc_arr if has_pbc else None
+                coords, cell_arr if has_pbc else None, pbc_arr if has_pbc else None
             )
             windows = _shell_tolerances(nearest)
             upper = (nearest + windows)[np.isfinite(nearest)]
@@ -511,8 +511,10 @@ def _nearest_shell_graph(
     return _SHELL_GRAPH_CACHE.store(
         cache_key,
         (
-            {sid: frozenset(neigh) for sid, neigh in adjacent.items()},
-            spacing,
+            types.MappingProxyType(
+                {sid: frozenset(neigh) for sid, neigh in adjacent.items()}
+            ),
+            types.MappingProxyType(spacing),
         ),
     )
 
@@ -1037,8 +1039,16 @@ def _vertical_orientation_from_principal_axis(
         if symbols
         else []
     )
-    if binders and any(
-        float(np.linalg.norm(pos[idx])) > _BINDER_VECTOR_MIN_NORM for idx in binders
+    selected_binder = (
+        binders[en_binder_index]
+        if binders
+        and en_binder_index is not None
+        and 0 <= en_binder_index < len(binders)
+        else (binders[0] if binders else None)
+    )
+    if (
+        selected_binder is not None
+        and float(np.linalg.norm(pos[selected_binder])) > _BINDER_VECTOR_MIN_NORM
     ):
         pos_aligned, R_aligned = _surface_aligned_rotation(
             pos,
@@ -1188,6 +1198,22 @@ def _mol_slab_contact_arrays(
     return mol_pos, slab_pos, mol_syms, slab_syms, cell, pbc, dists
 
 
+def _vdw_thresholds(
+    mol_syms: Sequence[str],
+    slab_syms: Sequence[str],
+    slab_scratch: _SlabDistanceScratch | None,
+    vdw_scale: float,
+) -> np.ndarray:
+    """Pairwise VdW overlap thresholds reusing cached slab radii when present."""
+    mol_vdw = tabulated_radii(mol_syms, kind="vdw")
+    slab_vdw = radii_or_cached(
+        slab_syms,
+        None if slab_scratch is None else slab_scratch.slab_vdw_r,
+        kind="vdw",
+    )
+    return pair_thresholds(mol_vdw, slab_vdw, float(vdw_scale))
+
+
 def detect_vdw_overlaps(
     molecule_atoms: Atoms,
     slab: Atoms,
@@ -1240,13 +1266,7 @@ def detect_vdw_overlaps(
         return [], float("inf")
 
     min_distance = float(np.min(dists))
-    mol_radii = tabulated_radii(mol_syms, kind="vdw")
-    slab_radii = radii_or_cached(
-        slab_syms,
-        None if slab_scratch is None else slab_scratch.slab_vdw_r,
-        kind="vdw",
-    )
-    vdw_sum = pair_thresholds(mol_radii, slab_radii, vdw_scale)
+    vdw_sum = _vdw_thresholds(mol_syms, slab_syms, slab_scratch, vdw_scale)
     overlap_amount = vdw_sum - dists
     mask = within_cutoff(dists, vdw_sum)
     rows, cols = np.nonzero(mask)
@@ -1431,20 +1451,18 @@ def covalent_floor_contact_metrics(
     max_pen = float(np.max(penetration))
     if normal is None:
         return clears, actual_min, max_pen, -1.0
-    pair_idx = (
-        int(np.argmax(penetration))
-        if max_pen > _DISTANCE_ZERO_EPS
-        else int(np.argmin(dists))
-    )
+    if max_pen > _DISTANCE_ZERO_EPS:
+        pair_idx = int(np.argmax(penetration))
+    elif not clears:
+        pair_idx = int(np.argmax(short))
+    else:
+        pair_idx = int(np.argmin(dists))
     mi, si = np.unravel_index(pair_idx, dists.shape)
     pair_vec = np.asarray(slab_pos[si], dtype=float) - np.asarray(
         mol_pos[mi], dtype=float
     )
     if cell is not None and pbc is not None:
-        cell_arr = np.asarray(cell, dtype=float)
-        pbc_arr = np.asarray(pbc, dtype=bool)
-        if cell_has_volume(cell_arr) and np.any(pbc_arr):
-            pair_vec = minimum_image_cartesian_delta(pair_vec, cell_arr, pbc_arr)
+        pair_vec = minimum_image_cartesian_delta(pair_vec, cell, pbc)
     pair_hat = unit_normal(pair_vec, fallback=None)
     n_hat = unit_normal(normal, fallback=None)
     if (
@@ -1504,7 +1522,7 @@ def check_initial_placement_distance(
     material_type
         Material type for PBC flags.
     """
-    mol_pos, slab_pos, mol_syms, slab_syms, _cell, _pbc, dists = (
+    _mol_pos, _slab_pos, mol_syms, slab_syms, _cell, _pbc, dists = (
         _mol_slab_contact_arrays(
             molecule_atoms,
             slab,
@@ -1536,13 +1554,9 @@ def check_initial_placement_distance(
         return False, actual_min, "too_far"
 
     if reject_vdw_overlaps:
-        mol_vdw = tabulated_radii(mol_syms, kind="vdw")
-        slab_vdw = radii_or_cached(
-            slab_syms,
-            None if slab_scratch is None else slab_scratch.slab_vdw_r,
-            kind="vdw",
+        vdw_thresh = _vdw_thresholds(
+            mol_syms, slab_syms, slab_scratch, vdw_overlap_scale
         )
-        vdw_thresh = pair_thresholds(mol_vdw, slab_vdw, float(vdw_overlap_scale))
         if bool(np.any(within_cutoff(dists, vdw_thresh))):
             return False, actual_min, "vdw_overlap"
 

@@ -161,7 +161,9 @@ def _reference_orbits(analyzer, sites, planar):
     tol = float(analyzer.symmetry_tolerance)
     n_hat = analyzer._slab_normal() if planar else None
     cluster_com = getattr(analyzer, "_cluster_com", None)
-    cluster_half = getattr(analyzer, "_cluster_half", None)
+    cluster_half = (
+        0.5 * np.diag(cell) if getattr(analyzer, "_mode", None) == "cluster" else None
+    )
     for i in range(n):
         for R, t in frac_ops:
             moved_frac = analyzer._wrap_frac(analyzer._apply_frac_symop(frac[i], R, t))

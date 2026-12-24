@@ -625,6 +625,7 @@ def _iter_unique_simplex_sites(
         seen_edges.add(edge_key)
         yield "bridge", pair, mid, supp_pts
 
+    hollow_polys: list[tuple[int, ...]] = []
     for t_idx, (u, v, w) in enumerate(valid_tris):
         if t_idx in merged_tris or not _touches_primary(u, v, w):
             continue
@@ -633,46 +634,24 @@ def _iter_unique_simplex_sites(
             for a, b in ((u, v), (v, w), (u, w))
         ):
             continue
-        if (
-            _edge_shift_key(u, v) in suppressed_diag_keys
-            or _edge_shift_key(v, w) in suppressed_diag_keys
-            or _edge_shift_key(u, w) in suppressed_diag_keys
-            or _edge_shift_key(u, v) in hex_interior_keys
-            or _edge_shift_key(v, w) in hex_interior_keys
-            or _edge_shift_key(u, w) in hex_interior_keys
+        if any(
+            _edge_shift_key(a, b) in suppressed_diag_keys
+            or _edge_shift_key(a, b) in hex_interior_keys
+            for a, b in ((u, v), (v, w), (u, w))
         ):
             continue
-        exp_ordered = sorted((u, v, w), key=lambda idx: origin_local[idx])
-        local_ids = tuple(origin_local[idx] for idx in exp_ordered)
-        centroid = (base_arr[u] + base_arr[v] + base_arr[w]) / 3.0
-        tri_key = (local_ids, tuple(round(float(v_c), 5) for v_c in centroid))
-        if tri_key in seen_hollows:
-            continue
-        seen_hollows.add(tri_key)
-        yield "hollow", local_ids, centroid, base_arr[exp_ordered]
+        hollow_polys.append((u, v, w))
+    hollow_polys.extend(poly for poly in merged_quads if _touches_primary(*poly))
+    hollow_polys.extend(ring for ring in hex_rings if _touches_primary(*ring))
 
-    for u, w1, v, w2 in merged_quads:
-        if not _touches_primary(u, w1, v, w2):
-            continue
-        exp_ordered = sorted((u, w1, v, w2), key=lambda idx: origin_local[idx])
+    for poly in hollow_polys:
+        exp_ordered = sorted(poly, key=lambda idx: origin_local[idx])
         local_ids = tuple(origin_local[idx] for idx in exp_ordered)
-        centroid = 0.25 * (base_arr[u] + base_arr[w1] + base_arr[v] + base_arr[w2])
-        quad_key = (local_ids, tuple(round(float(v_c), 5) for v_c in centroid))
-        if quad_key in seen_hollows:
+        centroid = np.mean(base_arr[list(poly)], axis=0)
+        poly_key = (local_ids, tuple(round(float(v_c), 5) for v_c in centroid))
+        if poly_key in seen_hollows:
             continue
-        seen_hollows.add(quad_key)
-        yield "hollow", local_ids, centroid, base_arr[exp_ordered]
-
-    for ring in hex_rings:
-        if not _touches_primary(*ring):
-            continue
-        exp_ordered = sorted(ring, key=lambda idx: origin_local[idx])
-        local_ids = tuple(origin_local[idx] for idx in exp_ordered)
-        centroid = np.mean(base_arr[list(ring)], axis=0)
-        ring_key = (local_ids, tuple(round(float(v_c), 5) for v_c in centroid))
-        if ring_key in seen_hollows:
-            continue
-        seen_hollows.add(ring_key)
+        seen_hollows.add(poly_key)
         yield "hollow", local_ids, centroid, base_arr[exp_ordered]
 
 

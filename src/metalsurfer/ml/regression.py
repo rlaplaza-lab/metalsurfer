@@ -31,6 +31,37 @@ _CONSTANT_FEATURE_STD_EPS = 1e-8
 _SMALL_N_LEAF_DIVISOR = 3
 
 
+def _sanitize_bool_mask(
+    mask: Any,
+    n: int,
+    *,
+    name: str = "is_penalty",
+    target_name: str = "y",
+) -> np.ndarray | None:
+    """Validate optional 1-D boolean mask length against *n*."""
+    if mask is None:
+        return None
+    arr = np.asarray(mask, dtype=bool).ravel()
+    if arr.shape[0] != n:
+        raise ValueError(
+            f"{name} length ({arr.shape[0]}) must match {target_name} ({n})"
+        )
+    return arr
+
+
+def _kdtree_nn_distances_finite(tree: Any, points: np.ndarray) -> np.ndarray:
+    """Query 1-NN distances from *tree*, returning NaN for rows with non-finite entries."""
+    finite = np.all(np.isfinite(points), axis=1)
+    if bool(np.all(finite)):
+        return np.asarray(tree.query(points, k=1)[0], dtype=float).ravel()
+    out = np.full(points.shape[0], np.nan, dtype=float)
+    if bool(np.any(finite)):
+        out[finite] = np.asarray(
+            tree.query(points[finite], k=1)[0], dtype=float
+        ).ravel()
+    return out
+
+
 def _sanitize_sample_weight(
     sample_weight: Any,
     n: int,

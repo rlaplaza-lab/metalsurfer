@@ -226,3 +226,27 @@ def test_ligand_local_sites_preserves_symmetric_1x1_periodic_bridges():
         pbc=np.array([True, True, True], dtype=bool),
     )
     assert len(kept) == 1
+
+
+def test_site_context_for_sampling_filters_slab_ligand_sites_by_side_policy():
+    from metalsurfer.config import AdsorptionConfig
+    from metalsurfer.placement.site_context import site_context_for_sampling
+    from tests.conftest import make_slab
+
+    slab = make_slab(nx=2, ny=2, n_layers=2)
+    z_min = float(np.min(slab.positions[:, 2]))
+    full = slab + Atoms("O", positions=[[2.0, 2.0, z_min - 1.6]])
+    ctx_pos = site_context_for_sampling(
+        slab,
+        AdsorptionConfig(side_policy="positive"),
+        material_type="slab",
+        full_slab=full,
+    )
+    assert all(float(s.normal[2]) >= -1e-6 for s in ctx_pos.sites)
+    ctx_all = site_context_for_sampling(
+        slab,
+        AdsorptionConfig(side_policy="all"),
+        material_type="slab",
+        full_slab=full,
+    )
+    assert any(float(s.normal[2]) < -0.5 for s in ctx_all.sites)

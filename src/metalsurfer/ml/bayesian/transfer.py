@@ -4,7 +4,7 @@ import logging
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -30,7 +30,11 @@ from ..._utils import is_finite_number
 from ...config import require_transfer_capable_surrogate
 from ...placement._constants import _QUATERNION_NORM_EPS
 from ..features import _QUAT_FEATURE_NAMES
-from ..regression import _PoseMetricScaler
+from ..regression import (
+    _kdtree_nn_distances_finite,
+    _PoseMetricScaler,
+    _sanitize_bool_mask,
+)
 from .surrogate import (
     _residual_oof_kfold,
     train_surrogate,
@@ -150,14 +154,10 @@ def _min_feature_distances(
     r_valid_arr = scaled_valid[n_valid_p:]
     tree = KDTree(r_valid_arr)
     if n_valid_p == n_prior:
-        return np.asarray(
-            cast(Any, tree).query(p_valid_arr, k=1)[0], dtype=float
-        ).ravel()
+        return _kdtree_nn_distances_finite(tree, p_valid_arr)
     out = np.full(n_prior, np.nan, dtype=float)
     if n_valid_p > 0:
-        out[valid_p] = np.asarray(
-            cast(Any, tree).query(p_valid_arr, k=1)[0], dtype=float
-        ).ravel()
+        out[valid_p] = _kdtree_nn_distances_finite(tree, p_valid_arr)
     return out
 
 
@@ -658,15 +658,12 @@ def _run_transfer_round(
             f"X_current/y_current length mismatch: {len(X_current)} vs "
             f"{len(y_current_arr)}"
         )
-    pen_arr: np.ndarray | None = None
-    if current_is_penalty is not None:
-        pen_cand = np.asarray(current_is_penalty, dtype=bool).ravel()
-        if len(pen_cand) != len(y_current_arr):
-            raise ValueError(
-                f"current_is_penalty length ({len(pen_cand)}) must match "
-                f"y_current ({len(y_current_arr)})"
-            )
-        pen_arr = pen_cand
+    pen_arr = _sanitize_bool_mask(
+        current_is_penalty,
+        len(y_current_arr),
+        name="current_is_penalty",
+        target_name="y_current",
+    )
 
     n_prev_x = len(observed_X_prev)
     y_prev = np.asarray(observed_y_prev, dtype=float).ravel()
@@ -680,15 +677,12 @@ def _run_transfer_round(
             f"prior_step_ages length ({len(prior_step_ages)}) must match "
             f"observed_X_prev ({n_prev_x})"
         )
-    prior_pen_arr: np.ndarray | None = None
-    if prior_is_penalty is not None:
-        prior_pen_cand = np.asarray(prior_is_penalty, dtype=bool).ravel()
-        if len(prior_pen_cand) != n_prev_x:
-            raise ValueError(
-                f"prior_is_penalty length ({len(prior_pen_cand)}) must match "
-                f"observed_y_prev ({n_prev_x})"
-            )
-        prior_pen_arr = prior_pen_cand
+    prior_pen_arr = _sanitize_bool_mask(
+        prior_is_penalty,
+        n_prev_x,
+        name="prior_is_penalty",
+        target_name="observed_y_prev",
+    )
 
     baseline: Any | None = None
 

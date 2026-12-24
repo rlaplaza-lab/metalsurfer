@@ -46,6 +46,7 @@ from ..config import (
     _check_non_negative,
     _check_positive,
     _check_positive_int,
+    _validate_miller_and_supercell,
     _validate_relaxation_settings,
     validate_site_generator_for_material,
 )
@@ -212,12 +213,9 @@ def ensure_slab_z_alignment(
     h_max = float(np.max(heights))
 
     if c_perp > 0.0:
-        if c_proj >= 0.0:
-            vacuum_below = h_min
-            vacuum_above = c_perp - h_max
-        else:
-            vacuum_below = -h_max
-            vacuum_above = c_perp + h_min
+        c_lo, c_hi = (0.0, c_proj) if c_proj >= 0.0 else (c_proj, 0.0)
+        vacuum_below = h_min - c_lo
+        vacuum_above = c_hi - h_max
         if vacuum_below > vacuum_above + SLAB_VACUUM_FACE_MARGIN_ANG:
             logger.warning(
                 "Slab has more vacuum below the substrate (%.1f A) than above "
@@ -557,29 +555,14 @@ def validate_substrate_conformer_sizing(
         return
 
     diameter = _molecule_diameter(conformers)
-    if resolved_material == "porous":
-        nx, ny, nz = _compute_minimum_supercell_3d(
-            cell,
-            diameter,
-            config.min_pbc_image_separation,
-        )
-        if nx > 1 or ny > 1 or nz > 1:
-            raise GeometryValidationError(
-                f"Periodic image separation is too small for adsorbate "
-                f"diameter {diameter:.1f} A (needs repeat at least ({nx}, {ny}, {nz})). "
-                "Call auto_resize_substrate_for_molecule during substrate preparation."
-            )
-        return
-
-    nx, ny = compute_minimum_supercell(
-        cell,
-        diameter,
-        config.min_pbc_image_separation,
+    repeats = _minimum_repeats(
+        cell, diameter, config.min_pbc_image_separation, resolved_material
     )
-    if nx > 1 or ny > 1:
+    if repeats != (1, 1, 1):
+        scope = "Periodic" if resolved_material == "porous" else "In-plane periodic"
         raise GeometryValidationError(
-            f"In-plane periodic image separation is too small for adsorbate "
-            f"diameter {diameter:.1f} A (needs repeat at least ({nx}, {ny}, 1)). "
+            f"{scope} image separation is too small for adsorbate "
+            f"diameter {diameter:.1f} A (needs repeat at least {repeats}). "
             "Call auto_resize_substrate_for_molecule during substrate preparation."
         )
 
@@ -680,43 +663,13 @@ def create_slab_from_bulk(
         Maximum optimisation steps for slab relaxation.
     """
     validate_material_type(material_type)
-    if (
-        not isinstance(miller_indices, (tuple, list))
-        or len(miller_indices) != 3
-        or any(
-            isinstance(x, bool) or not isinstance(x, (int, np.integer))
-            for x in miller_indices
-        )
-    ):
-        raise ValueError(
-            f"miller_indices must be a 3-integer sequence, got {miller_indices!r}"
-        )
-    miller_tuple: tuple[int, int, int] = (
-        int(miller_indices[0]),
-        int(miller_indices[1]),
-        int(miller_indices[2]),
+    miller_tuple, supercell_tuple = _validate_miller_and_supercell(
+        miller_indices,
+        supercell,
+        material_type=material_type,
+        slab_c_error_cls=GeometryValidationError,
     )
-    if not any(miller_tuple):
-        raise ValueError("miller_indices cannot be all zeros (0, 0, 0)")
-    if (
-        not isinstance(supercell, (tuple, list))
-        or len(supercell) != 3
-        or any(
-            isinstance(x, bool) or not isinstance(x, (int, np.integer)) or int(x) < 1
-            for x in supercell
-        )
-    ):
-        raise ValueError(f"supercell must be 3 positive integers, got {supercell!r}")
-    supercell_tuple: tuple[int, int, int] = (
-        int(supercell[0]),
-        int(supercell[1]),
-        int(supercell[2]),
-    )
-    if material_type == "slab" and supercell_tuple[2] != 1:
-        raise GeometryValidationError(
-            f"supercell[2] must be 1 for material_type='slab' (got {supercell_tuple!r}); "
-            "repeating a slab along c stacks multiple slabs across vacuum."
-        )
+    assert miller_tuple is not None and supercell_tuple is not None
 
     mode, opt_name, fmax, steps = _resolve_slab_relaxation_settings(
         config,
@@ -806,15 +759,14 @@ def create_slab_from_bulk(
             config=config,
             context="create_slab_from_bulk",
         )
-
-    if material_type == "slab":
-        slab.atoms = ensure_slab_z_alignment(slab.atoms)
-    slab.atoms.set_pbc(material_aware_pbc(material_type))
+        if material_type == "slab":
+            slab.atoms = ensure_slab_z_alignment(slab.atoms)
+        slab.atoms.set_pbc(material_aware_pbc(material_type))
 
     _save_reference_slab_artifacts(
         slab.atoms,
         results_dir=results_dir,
-        stem="clean_slab",
+        stem=_reference_slab_stem("clean"),
         write_vasp=config.write_vasp_inputs,
     )
     logger.info("Saved clean slab reference files to %s", results_dir)
@@ -856,6 +808,23 @@ def create_slab_from_atoms(
 # ---------------------------------------------------------------------------
 
 
+def _reference_slab_stem(
+    kind: str,
+    *,
+    host: str = "",
+    guest: str = "",
+    symbol: str = "",
+    fraction: float = 0.0,
+) -> str:
+    """Canonical filename stem for reference slab XYZ/POSCAR artifacts."""
+    pct = int(round(fraction * 100))
+    if kind == "alloy":
+        return f"clean_{host}_{guest}_{pct}_slab"
+    if kind == "adatom":
+        return f"clean_slab_{symbol}{pct}"
+    return "clean_slab"
+
+
 def _consider_variant(
     candidate: Atoms,
     *,
@@ -863,13 +832,10 @@ def _consider_variant(
     best_energy: float,
     best_atoms: Atoms | None,
     context: str,
-    keep_last_without_calculator: bool = False,
 ) -> tuple[float, Atoms | None, BaseException | None]:
     """Update best variant when *candidate* is better (or first without calculator)."""
     if calculator is None:
-        # No energy ranking available. By default keep the first sampled variant;
-        # ``deposit_adatoms`` opts into last-wins across variants.
-        if best_atoms is None or keep_last_without_calculator:
+        if best_atoms is None:
             return best_energy, candidate.copy(), None
         return best_energy, best_atoms, None
     try:
@@ -1271,7 +1237,7 @@ def _rank_alloy_variants(
     variants: list[Atoms],
     *,
     calculator,
-    keep_last_without_calculator: bool = False,
+    config: AdsorptionConfig | None = None,
     context: str = "Variant",
 ) -> tuple[float, Atoms | None, BaseException | None]:
     """Pick the lowest-energy variant; batch via TorchSim when available."""
@@ -1306,6 +1272,7 @@ def _rank_alloy_variants(
             results = batch_static(
                 work_variants,
                 ts_model,
+                config=config,
                 require_energy=False,
                 require_finite_energy=False,
             )
@@ -1314,7 +1281,7 @@ def _rank_alloy_variants(
             ranking_failure = exc
         else:
             for v, (energy, _forces) in enumerate(results):
-                if energy is None or not np.isfinite(energy):
+                if not np.isfinite(energy):
                     logger.warning(
                         "%s %d failed: non-finite energy %s", context, v, energy
                     )
@@ -1332,7 +1299,6 @@ def _rank_alloy_variants(
             best_energy=best_energy,
             best_atoms=best_atoms,
             context=f"{context} {v}",
-            keep_last_without_calculator=keep_last_without_calculator,
         )
         if ranking_failure is None and err is not None:
             ranking_failure = err
@@ -1510,7 +1476,7 @@ def substitute_alloy(
         variants.append(variant)
 
     _, best_atoms, ranking_failure = _rank_alloy_variants(
-        variants, calculator=calculator
+        variants, calculator=calculator, config=config
     )
 
     if best_atoms is None:
@@ -1555,14 +1521,16 @@ def substitute_alloy(
         except (RuntimeError, ValueError) as exc:
             raise OptimizationError(f"Alloy slab relaxation failed: {exc}") from exc
 
-    label = f"{host_symbol}_{guest_symbol}_{int(round(guest_fraction * 100))}"
+    stem = _reference_slab_stem(
+        "alloy", host=host_symbol, guest=guest_symbol, fraction=guest_fraction
+    )
     _save_reference_slab_artifacts(
         best_atoms,
         results_dir=results_dir,
-        stem=f"clean_{label}_slab",
+        stem=stem,
         write_vasp=config.write_vasp_inputs,
     )
-    logger.info("Saved alloy slab (%s) to %s", label, results_dir)
+    logger.info("Saved alloy slab (%s) to %s", stem, results_dir)
 
     return Substrate(best_atoms, material_type=slab.material_type)
 
@@ -1676,20 +1644,21 @@ def deposit_adatoms(
         else config.top_layer_tolerance
     )
 
-    top_indices = np.asarray(
-        identify_relaxable_surface_indices(
-            base,
-            material_type=slab.material_type,
-            tolerance=float(top_tol),
-        ),
-        dtype=int,
-    )
-    if len(top_indices) < 3:
-        raise GeometryValidationError(
-            "Cannot identify top surface layer for adatom placement "
-            f"(found {len(top_indices)} surface atoms with tolerance {top_tol} A "
-            f"for material_type={slab.material_type!r})"
+    if slab.material_type != "porous":
+        top_indices = np.asarray(
+            identify_relaxable_surface_indices(
+                base,
+                material_type=slab.material_type,
+                tolerance=float(top_tol),
+            ),
+            dtype=int,
         )
+        if len(top_indices) < 3:
+            raise GeometryValidationError(
+                "Cannot identify top surface layer for adatom placement "
+                f"(found {len(top_indices)} surface atoms with tolerance {top_tol} A "
+                f"for material_type={slab.material_type!r})"
+            )
 
     candidate_sites = get_hollow_sites_for_adatoms(
         base,
@@ -1866,7 +1835,7 @@ def deposit_adatoms(
     best_energy, best_atoms, ranking_failure = _rank_alloy_variants(
         relaxed_variants,
         calculator=calculator,
-        keep_last_without_calculator=True,
+        config=config,
         context="Adatom variant",
     )
 
@@ -1881,12 +1850,12 @@ def deposit_adatoms(
         best_atoms,
         material_type=slab.material_type,
     )
-    pct = int(round(coverage_fraction * 100))
-    label = f"{adatom_symbol}{pct}"
     _save_reference_slab_artifacts(
         best_atoms,
         results_dir=results_dir,
-        stem=f"clean_slab_{label}",
+        stem=_reference_slab_stem(
+            "adatom", symbol=adatom_symbol, fraction=coverage_fraction
+        ),
         write_vasp=config.write_vasp_inputs,
     )
     if np.isfinite(best_energy):
@@ -1926,19 +1895,32 @@ def _molecule_diameter(conformers: list[Atoms]) -> float:
     return max_dist
 
 
-def _perpendicular_heights_2d(cell: np.ndarray) -> tuple[float, float]:
-    """Perpendicular heights of the 3D in-plane parallelogram ``(cell[0], cell[1])``.
-
-    For cell vectors *a* = ``cell[0]`` and *b* = ``cell[1]``:
-
-    * ``h_a`` = perpendicular distance between the sides parallel to *a*
-      (``||a x b|| / ||a||``, scaled by ``ny``).
-    * ``h_b`` = perpendicular distance between the sides parallel to *b*
-      (``||a x b|| / ||b||``, scaled by ``nx``).
-
-    When the cell is repeated ``(nx, ny, 1)``, the new heights are
-    ``ny * h_a`` and ``nx * h_b``.
-    """
+def _minimum_repeats(
+    cell: np.ndarray,
+    molecule_diameter: float,
+    min_separation: float,
+    material_type: str,
+) -> tuple[int, int, int]:
+    """Minimal ``(nx, ny, nz)`` repeats for 2D slabs (``nz=1``) or 3D porous cells."""
+    required = molecule_diameter + min_separation
+    if material_type == "porous":
+        if not cell_has_volume(cell):
+            raise GeometryValidationError(
+                "3D porous cell is degenerate or zero-volume; cannot compute supercell"
+            )
+        spacings = reciprocal_plane_spacings(cell)
+        if np.any(~np.isfinite(spacings)) or np.any(
+            spacings <= SURFACE_CELL_GEOM_DET_EPS
+        ):
+            raise GeometryValidationError(
+                "3D cell reciprocal plane spacings are degenerate; "
+                "cannot compute supercell"
+            )
+        return (
+            max(1, math.ceil(required / float(spacings[0]))),
+            max(1, math.ceil(required / float(spacings[1]))),
+            max(1, math.ceil(required / float(spacings[2]))),
+        )
     basis = np.asarray(cell[:2], dtype=float)
     if (
         float(np.linalg.norm(basis[0])) <= SURFACE_CELL_GEOM_DET_EPS
@@ -1946,29 +1928,15 @@ def _perpendicular_heights_2d(cell: np.ndarray) -> tuple[float, float]:
     ):
         raise GeometryValidationError("2D cell vectors are degenerate or zero-length")
     spacings = reciprocal_plane_spacings(basis)
-    return float(spacings[1]), float(spacings[0])
-
-
-def _compute_minimum_supercell_3d(
-    cell: np.ndarray,
-    molecule_diameter: float,
-    min_separation: float = MIN_PBC_IMAGE_SEPARATION_DEFAULT_ANGSTROM,
-) -> tuple[int, int, int]:
-    """Minimal ``(nx, ny, nz)`` repeat factors for a 3D periodic porous cell."""
-    if not cell_has_volume(cell):
-        raise GeometryValidationError(
-            "3D porous cell is degenerate or zero-volume; cannot compute supercell"
-        )
-    spacings = reciprocal_plane_spacings(cell)
     if np.any(~np.isfinite(spacings)) or np.any(spacings <= SURFACE_CELL_GEOM_DET_EPS):
         raise GeometryValidationError(
-            "3D cell reciprocal plane spacings are degenerate; cannot compute supercell"
+            "Cell perpendicular heights are degenerate; cannot compute minimum supercell"
         )
-    required = molecule_diameter + min_separation
-    nx = max(1, math.ceil(required / float(spacings[0])))
-    ny = max(1, math.ceil(required / float(spacings[1])))
-    nz = max(1, math.ceil(required / float(spacings[2])))
-    return (nx, ny, nz)
+    return (
+        max(1, math.ceil(required / float(spacings[0]))),
+        max(1, math.ceil(required / float(spacings[1]))),
+        1,
+    )
 
 
 def compute_minimum_supercell(
@@ -1990,15 +1958,7 @@ def compute_minimum_supercell(
     min_separation
         Minimum image separation in Å.
     """
-    required = molecule_diameter + min_separation
-    h_a, h_b = _perpendicular_heights_2d(cell)
-    if h_a <= SURFACE_CELL_GEOM_DET_EPS or h_b <= SURFACE_CELL_GEOM_DET_EPS:
-        raise GeometryValidationError(
-            "Cell perpendicular heights are degenerate; cannot compute minimum supercell"
-        )
-    # ny repeats scale h_a (perp to a); nx repeats scale h_b (perp to b)
-    ny = max(1, math.ceil(required / h_a))
-    nx = max(1, math.ceil(required / h_b))
+    nx, ny, _ = _minimum_repeats(cell, molecule_diameter, min_separation, "slab")
     return (nx, ny)
 
 
@@ -2036,11 +1996,7 @@ def auto_resize_substrate_for_molecule(
 
     diameter = _molecule_diameter(conformers)
     cell = np.array(substrate.atoms.get_cell(), dtype=float)
-    if substrate.material_type == "porous":
-        repeats = _compute_minimum_supercell_3d(cell, diameter, min_separation)
-    else:
-        nx, ny = compute_minimum_supercell(cell, diameter, min_separation)
-        repeats = (nx, ny, 1)
+    repeats = _minimum_repeats(cell, diameter, min_separation, substrate.material_type)
 
     if repeats == (1, 1, 1):
         return substrate, False

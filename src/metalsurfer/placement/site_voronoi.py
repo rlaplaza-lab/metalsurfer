@@ -80,6 +80,10 @@ def generate_voronoi_void_sites(
         if framework_radii is not None
         else framework_radii_from_symbols(list(symbols))
     )
+    if len(radii) != len(pos):
+        raise ValueError(
+            f"framework_radii length ({len(radii)}) must match positions length ({len(pos)})"
+        )
     max_r = float(np.max(radii))
     spacings = _reciprocal_plane_spacings(cell_arr)
     # Per-axis margins avoid quadratic/cubic replica blow-up on anisotropic MOFs.

@@ -169,13 +169,11 @@ def _test_site(
     *,
     site_type: str = "atop",
 ) -> Site:
-    return Site(
-        xyz=np.array([x, 0.0, 5.0]),
-        normal=np.array([0.0, 0.0, 1.0]),
+    return _make_site(
+        [x, 0.0, 5.0],
         site_type=site_type,
+        source="test",
         slab_indices=indices,
-        material_type="slab",
-        site_source="test",
         env_fingerprint=fingerprint,
     )
 
@@ -412,21 +410,20 @@ def test_occupancy_pruning_uses_min_adsorbate_separation_not_min_initial_distanc
     assert score_strict < score_loose
 
 
+def _atop_site_z(xyz, idx):
+    """Synthetic atop site with outward normal +z for occupancy unit tests."""
+    return _make_site(
+        xyz,
+        site_type="atop",
+        source="topology",
+        slab_indices=(idx,),
+        env_fingerprint=((), (), 0),
+    )
+
+
 def test_footprint_ranks_without_pruning():
     """Vertex gate keeps both sites; footprint clearance ranks the far one higher."""
-
-    def _site(xyz, idx):
-        return Site(
-            xyz=np.array(xyz, dtype=float),
-            normal=np.array([0.0, 0.0, 1.0], dtype=float),
-            site_type="atop",
-            slab_indices=(idx,),
-            material_type="slab",
-            site_source="topology",
-            env_fingerprint=((), (), 0),
-        )
-
-    near, far = _site([0.0, 0.0, 0.0], 0), _site([10.0, 0.0, 0.0], 1)
+    near, far = _atop_site_z([0.0, 0.0, 0.0], 0), _atop_site_z([10.0, 0.0, 0.0], 1)
     existing = np.array([[2.2, 0.0, 0.0]], dtype=float)
     existing_radii = np.array([0.7], dtype=float)
     cell = np.eye(3) * 30.0
@@ -445,19 +442,6 @@ def test_footprint_ranks_without_pruning():
     assert clearances[1] > clearances[0]
     # Negative clearance does not prune: vertex gate still returns both sites.
     assert clearances[0] < 0.0
-
-
-def _atop_site_z(xyz, idx):
-    """Synthetic atop site with outward normal +z for occupancy unit tests."""
-    return Site(
-        xyz=np.array(xyz, dtype=float),
-        normal=np.array([0.0, 0.0, 1.0], dtype=float),
-        site_type="atop",
-        slab_indices=(idx,),
-        material_type="slab",
-        site_source="topology",
-        env_fingerprint=((), (), 0),
-    )
 
 
 @pytest.mark.parametrize(
@@ -1291,32 +1275,6 @@ def test_materialize_specs_trims_to_target(monkeypatch):
     assert result.n_attempts == 1
 
 
-def test_fill_clamps_target_to_capacity(monkeypatch, caplog):
-    import logging
-
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", lambda *a, **k: 2)
-    _patch_fill(
-        monkeypatch,
-        fill_mod,
-        enumerate_fn=_enumerate_from(_atop_specs),
-        materialize_fn=_materialize_all_succeed(),
-    )
-    with caplog.at_level(logging.WARNING):
-        result = _run_fill(
-            fill_mod,
-            AdsorptionConfig(
-                num_placements=10,
-                placement_retry_enabled=False,
-                seed=0,
-            ),
-        )
-    assert len(result.combined) == 2
-    assert result.n_attempts == 1
-    assert any("clamped from" in r.message for r in caplog.records)
-
-
 def test_fill_logs_site_sample_once(monkeypatch, caplog) -> None:
     """One INFO line per draw, including when a diversity retry enumerates again."""
     import logging
@@ -1380,28 +1338,6 @@ def test_fill_logs_site_sample_once(monkeypatch, caplog) -> None:
     assert len(messages) == 1
     assert messages[0].startswith("Site sample: 4 placements, ")
     assert " sites" in messages[0]
-
-
-def test_clamp_flag_false_legacy(monkeypatch):
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", lambda *a, **k: 2)
-    _patch_fill(
-        monkeypatch,
-        fill_mod,
-        enumerate_fn=_enumerate_from(_atop_specs),
-        materialize_fn=_materialize_all_succeed(),
-    )
-    result = _run_fill(
-        fill_mod,
-        AdsorptionConfig(
-            num_placements=10,
-            placement_retry_enabled=False,
-            placement_fill_clamp_to_capacity=False,
-            seed=0,
-        ),
-    )
-    assert len(result.combined) == 10
 
 
 def test_filter_sites_by_occupancy_mic_wrap():

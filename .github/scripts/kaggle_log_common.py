@@ -21,7 +21,7 @@ _REDACT_PATTERNS = (
     # HuggingFace user access tokens (hf_...) and common env dumps.
     re.compile(r"hf_[A-Za-z0-9]+"),
     re.compile(
-        r"(?i)(hf[_-]?token|hugging[_-]?face[_-]?hub[_-]?token|hu?ggingface.*token)"
+        r"(?i)(hf[_-]?token|hugging[_-]?face(?:[_-]?hub)?[_-]?token)"
         r"\s*[:=]\s*\S+"
     ),
 )
@@ -89,7 +89,10 @@ def run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProces
         )
     if check and completed.returncode != 0:
         raise subprocess.CalledProcessError(
-            completed.returncode, cmd, output=completed.stdout, stderr=completed.stderr
+            completed.returncode,
+            cmd,
+            output=redact_text(completed.stdout or ""),
+            stderr=redact_text(completed.stderr or ""),
         )
     return completed
 
@@ -102,9 +105,7 @@ def clear_stale_logs(output_dir: Path) -> None:
 
 def dump_log_files(output_dir: Path) -> list[Path]:
     """Find ``*.log`` files under *output_dir*, print redacted groups, and return them."""
-    log_files = sorted(output_dir.glob("*.log"))
-    if not log_files:
-        log_files = sorted(output_dir.rglob("*.log"))
+    log_files = sorted(output_dir.rglob("*.log"))
     for log_path in log_files:
         print(f"::group::Kaggle kernel log ({log_path.name})")
         print(
@@ -114,3 +115,15 @@ def dump_log_files(output_dir: Path) -> list[Path]:
         )
         print("::endgroup::")
     return log_files
+
+
+def download_and_dump_kernel_logs(
+    slug: str, output_dir: Path
+) -> tuple[subprocess.CompletedProcess[str], list[Path]]:
+    """Download Kaggle kernel outputs into *output_dir* and print redacted ``*.log`` files."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    clear_stale_logs(output_dir)
+    completed = run_cmd(
+        ["kaggle", "kernels", "output", slug, "-p", str(output_dir)], check=False
+    )
+    return completed, dump_log_files(output_dir)

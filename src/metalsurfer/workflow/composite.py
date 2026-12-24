@@ -559,10 +559,13 @@ def _accept_packed_pose(
 ) -> tuple[list[ScreeningResult], int] | None:
     """Materialize *index* and keep it when the exact pack is clash-free."""
     site = site_at(index)
-    if site is None or int(site) in packed_sites:
+    if site is None or (int(site) >= 0 and int(site) in packed_sites):
         return None
     pose = pose_at(index)
-    if pose is None or _pose_site(pose) in packed_sites:
+    if pose is None:
+        return None
+    pose_site = _pose_site(pose)
+    if pose_site >= 0 and pose_site in packed_sites:
         return None
     if pack_exact_tuplet is _DEFAULT_PACK_EXACT_TUPLET:
         accepted = _append_to_packed_tuplet(
@@ -629,7 +632,6 @@ _ContactMotif = tuple[np.ndarray, np.ndarray]
 _SpeciesPairKey = tuple[str, str]
 _MotifHistory = dict[_SpeciesPairKey, list[_ContactMotif]]
 _MAX_MOTIF_DIST_SQ = 8.0  # max ||u1 - u2||^2 + ||v1 - v2||^2 on S^2 x S^2
-_RADIUS_ISOTROPIC_EPS = 1e-6
 _BIN_ISOLATED = 0
 _BIN_NEIGHBOR = 1
 _BIN_LATERAL = 2
@@ -695,7 +697,7 @@ def _pose_lateral_frame(
             max_cov_r=float(np.max(cov)),
             rot=rot,
             isotropic=(len(pos) <= 1)
-            or (radius <= _RADIUS_ISOTROPIC_EPS)
+            or (radius <= _BOUNDING_SPHERE_PAD_ANG)
             or (not has_rot),
         )
     cache[key] = (frag, frame)
@@ -826,13 +828,13 @@ def _select_packing_partner(
         pose = pose_at(candidates[0])
         return ([pose], candidates[0], count_phase, []) if pose is not None else None
 
-    packed_sites = {_pose_site(pose) for pose in group}
+    packed_sites = {s for pose in group if (s := _pose_site(pose)) >= 0}
     cell = np.asarray(slab_atoms.get_cell(), dtype=float)
     pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
     ratio_pbc = _pbc_for_cell(material_type, cell)
     inner, outer = lateral_contact_shell(config.connectivity_multiplier)
     shell_mid = 0.5 * (inner + outer)
-    shell_half = max(0.5 * (outer - inner), _RADIUS_ISOTROPIC_EPS)
+    shell_half = max(0.5 * (outer - inner), _BOUNDING_SPHERE_PAD_ANG)
     f_cache: _FrameCache = frame_cache if frame_cache is not None else {}
     motifs_history = seen_motifs if seen_motifs is not None else {}
     group_frags = [_fragment_of(pose, frag_cache) for pose in group]
@@ -852,9 +854,9 @@ def _select_packing_partner(
     )
     for pos_i, index in enumerate(candidates):
         site = site_at(index)
-        if site is None or int(site) in packed_sites:
+        if site is None or (int(site) >= 0 and int(site) in packed_sites):
             continue
-        nc = neighbor_table.count(int(site), packed_sites)
+        nc = neighbor_table.count(int(site), packed_sites) if int(site) >= 0 else 0
         peeked = peek_adsorbate(index)
         if peeked is not None:
             cand_frag, cand_desc = peeked
@@ -944,6 +946,25 @@ def _select_packing_partner(
     return None
 
 
+def _make_pool_accessors(
+    pool: Sequence[ScreeningResult],
+    frag_cache: _FragCache,
+) -> tuple[
+    Callable[[int], int],
+    Callable[[int], tuple[Atoms, PlacementDescriptor]],
+    Callable[[int], str],
+]:
+    """Build ``(site_at, peek_adsorbate, mol_at)`` closures for *pool*."""
+    return (
+        lambda index: _pose_site(pool[index]),
+        lambda index: (
+            _fragment_of(pool[index], frag_cache),
+            pool[index].placement_descriptor,
+        ),
+        lambda index: pool[index].molecule,
+    )
+
+
 def _grow_packed_group(
     group: Sequence[ScreeningResult],
     candidates: Sequence[int],
@@ -956,8 +977,6 @@ def _grow_packed_group(
     n_substrate: int | None,
     count_phase: int,
     n_target: int,
-    positions: Mapping[int, np.ndarray] | None = None,
-    site_types: Mapping[int, str] | None = None,
     neighbor_table: SiteNeighborTable | None = None,
     site_context: SiteContext | None = None,
     frag_cache: _FragCache | None = None,
@@ -978,7 +997,6 @@ def _grow_packed_group(
     cache = frag_cache if frag_cache is not None else {}
     f_cache: _FrameCache = frame_cache if frame_cache is not None else {}
     group_motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] = []
-    _ = positions, site_types
     while len(packed) < n_target:
         live = [index for index in candidates if index not in blocked]
         picked = _select_packing_partner(
@@ -1046,6 +1064,7 @@ def assemble_joint_config_groups(
     f_frag_cache: _FragCache = frag_cache if frag_cache is not None else {}
     f_frame_cache: _FrameCache = frame_cache if frame_cache is not None else {}
     motifs_hist: _MotifHistory = seen_motifs if seen_motifs is not None else {}
+    site_at, peek_ads, mol_at = _make_pool_accessors(remaining, f_frag_cache)
     groups: list[list[ScreeningResult]] = []
     count_phase = 0
     while len(groups) < n_configs and len(remaining) >= n_per_config:
@@ -1053,7 +1072,7 @@ def assemble_joint_config_groups(
             [],
             range(len(remaining)),
             pose_at=remaining.__getitem__,
-            site_at=lambda index: _pose_site(remaining[index]),
+            site_at=site_at,
             slab_atoms=slab_atoms,
             config=config,
             material_type=material_type,
@@ -1063,11 +1082,8 @@ def assemble_joint_config_groups(
             neighbor_table=table,
             site_context=site_context,
             frag_cache=f_frag_cache,
-            peek_adsorbate=lambda index: (
-                _fragment_of(remaining[index], f_frag_cache),
-                remaining[index].placement_descriptor,
-            ),
-            mol_at=lambda index: remaining[index].molecule,
+            peek_adsorbate=peek_ads,
+            mol_at=mol_at,
             frame_cache=f_frame_cache,
             seen_motifs=motifs_hist,
         )
@@ -1137,6 +1153,10 @@ def assemble_quota_joint_configs(
     f_frag_cache: _FragCache = frag_cache if frag_cache is not None else {}
     f_frame_cache: _FrameCache = frame_cache if frame_cache is not None else {}
     motifs_hist: _MotifHistory = seen_motifs if seen_motifs is not None else {}
+    accessors = {
+        mol: _make_pool_accessors(mol_pool, f_frag_cache)
+        for mol, mol_pool in remaining.items()
+    }
     groups: list[list[ScreeningResult]] = []
     count_phase = 0
     seed_mol = recipe[0]
@@ -1150,28 +1170,12 @@ def assemble_quota_joint_configs(
         next_phase = count_phase
         for mol in recipe:
             mol_pool = remaining[mol]
-
-            def _mol_site(
-                index: int, pool: Sequence[ScreeningResult] = mol_pool
-            ) -> int:
-                return _pose_site(pool[index])
-
-            def _mol_ads(
-                index: int, pool: Sequence[ScreeningResult] = mol_pool
-            ) -> tuple[Atoms, PlacementDescriptor]:
-                pose = pool[index]
-                return _fragment_of(pose, f_frag_cache), pose.placement_descriptor
-
-            def _mol_name(
-                index: int, pool: Sequence[ScreeningResult] = mol_pool
-            ) -> str:
-                return pool[index].molecule
-
+            mol_site, mol_ads, mol_name = accessors[mol]
             grown, chosen, next_phase = _grow_packed_group(
                 group,
                 range(len(mol_pool)),
                 pose_at=mol_pool.__getitem__,
-                site_at=_mol_site,
+                site_at=mol_site,
                 slab_atoms=slab_atoms,
                 config=config,
                 material_type=material_type,
@@ -1181,8 +1185,8 @@ def assemble_quota_joint_configs(
                 neighbor_table=table,
                 site_context=site_context,
                 frag_cache=f_frag_cache,
-                peek_adsorbate=_mol_ads,
-                mol_at=_mol_name,
+                peek_adsorbate=mol_ads,
+                mol_at=mol_name,
                 frame_cache=f_frame_cache,
                 seen_motifs=motifs_hist,
                 commit_motifs=False,

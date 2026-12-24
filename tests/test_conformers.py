@@ -149,7 +149,7 @@ class TestCreateConformers:
         result = create_conformers_from_smiles("[He]", config=config)
         assert result is not None
         conformers, _ = result
-        assert len(conformers) >= 1
+        assert len(conformers) == 1
         assert len(conformers[0]) == 1
 
     def test_deduplication_is_applied(self):

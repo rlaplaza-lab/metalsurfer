@@ -173,10 +173,9 @@ def test_get_symmetry_aware_sites_multiplicity_partition():
     assert len(sym) <= len(raw)
 
 
-def test_cluster_methane_td_operation_count():
-    """Tetrahedral CH4 in a box: 24 symmetry operations (Td order)."""
+def _make_ch4_cluster(*, box: float | None = 20.0) -> Atoms:
     a = 1.09
-    methane = Atoms(
+    atoms = Atoms(
         "CH4",
         positions=[
             [0, 0, 0],
@@ -186,22 +185,30 @@ def test_cluster_methane_td_operation_count():
             [a, -a, -a],
         ],
     )
-    methane.set_cell([20, 20, 20])
-    methane.set_pbc([False, False, False])
-    an = SymmetryAnalyzer(methane, symmetry_tolerance=0.15, mode="cluster")
+    if box is not None:
+        atoms.set_cell([box, box, box])
+        atoms.set_pbc([False, False, False])
+    return atoms
+
+
+def _make_ni6_cluster() -> Atoms:
+    pos = [v for s in (1, -1) for v in ([s, 0, 0], [0, s, 0], [0, 0, s])]
+    atoms = Atoms("Ni6", positions=pos)
+    atoms.set_cell([20, 20, 20])
+    atoms.set_pbc([False, False, False])
+    return atoms
+
+
+def test_cluster_methane_td_operation_count():
+    """Tetrahedral CH4 in a box: 24 symmetry operations (Td order)."""
+    an = SymmetryAnalyzer(_make_ch4_cluster(), symmetry_tolerance=0.15, mode="cluster")
     assert an._mode == "cluster"
     assert len(an._frac_ops_from_dataset()) == 24
 
 
 def test_cluster_octahedron_oh_operation_count():
     """Octahedral Ni6 (vertices): Oh order 48 in cubic box."""
-    pos = []
-    for s in (1, -1):
-        pos.extend([[s, 0, 0], [0, s, 0], [0, 0, s]])
-    atoms = Atoms("Ni6", positions=pos)
-    atoms.set_cell([20, 20, 20])
-    atoms.set_pbc([False, False, False])
-    an = SymmetryAnalyzer(atoms, symmetry_tolerance=0.2, mode="cluster")
+    an = SymmetryAnalyzer(_make_ni6_cluster(), symmetry_tolerance=0.2, mode="cluster")
     assert len(an._frac_ops_from_dataset()) == 48
 
 
@@ -305,76 +312,30 @@ def test_spglib_returns_none_raises(monkeypatch):
 
 def test_cluster_symop_roundtrip_ni6_and_ch4():
     """Cluster cell tuples: every symop permutes atoms (MIC) like bulk."""
-    pos = []
-    for s in (1, -1):
-        pos.extend([[s, 0, 0], [0, s, 0], [0, 0, s]])
-    ni6 = Atoms("Ni6", positions=pos)
-    ni6.set_cell([20, 20, 20])
-    ni6.set_pbc([False, False, False])
-    an_ni = SymmetryAnalyzer(ni6, symmetry_tolerance=0.2, mode="cluster")
-    c_ni, f_ni, z_ni = _spglib_cell_tuple(an_ni)
-    _symop_roundtrip_preserves_structure(c_ni, f_ni, z_ni, symprec=0.2)
-
-    a = 1.09
-    methane = Atoms(
-        "CH4",
-        positions=[
-            [0, 0, 0],
-            [a, a, a],
-            [-a, -a, a],
-            [-a, a, -a],
-            [a, -a, -a],
-        ],
-    )
-    methane.set_cell([20, 20, 20])
-    methane.set_pbc([False, False, False])
-    an_ch4 = SymmetryAnalyzer(methane, symmetry_tolerance=0.15, mode="cluster")
-    c_m, f_m, z_m = _spglib_cell_tuple(an_ch4)
-    _symop_roundtrip_preserves_structure(c_m, f_m, z_m, symprec=0.15)
+    for atoms, tol in ((_make_ni6_cluster(), 0.2), (_make_ch4_cluster(), 0.15)):
+        an = SymmetryAnalyzer(atoms, symmetry_tolerance=tol, mode="cluster")
+        cell, frac, z = _spglib_cell_tuple(an)
+        _symop_roundtrip_preserves_structure(cell, frac, z, symprec=tol)
 
 
 def test_cluster_op_count_matches_spglib_reference():
     """Operation count matches ``spglib`` on the same tuple (Ni6, CH4, square Cu4)."""
-    pos = []
-    for s in (1, -1):
-        pos.extend([[s, 0, 0], [0, s, 0], [0, 0, s]])
-    ni6 = Atoms("Ni6", positions=pos)
-    ni6.set_cell([20, 20, 20])
-    ni6.set_pbc([False, False, False])
-    _assert_op_count_matches_spglib(
-        SymmetryAnalyzer(ni6, symmetry_tolerance=0.2, mode="cluster"),
-        symprec=0.2,
-    )
-
-    a = 1.09
-    methane = Atoms(
-        "CH4",
-        positions=[
-            [0, 0, 0],
-            [a, a, a],
-            [-a, -a, a],
-            [-a, a, -a],
-            [a, -a, -a],
-        ],
-    )
-    methane.set_cell([20, 20, 20])
-    methane.set_pbc([False, False, False])
-    _assert_op_count_matches_spglib(
-        SymmetryAnalyzer(methane, symmetry_tolerance=0.15, mode="cluster"),
-        symprec=0.15,
-    )
-
     d = 2.0
     square = Atoms(
         "Cu4",
         positions=[[0, 0, 0], [d, 0, 0], [d, d, 0], [0, d, 0]],
+        cell=[22, 22, 22],
+        pbc=[False, False, False],
     )
-    square.set_cell([22, 22, 22])
-    square.set_pbc([False, False, False])
-    _assert_op_count_matches_spglib(
-        SymmetryAnalyzer(square, symmetry_tolerance=0.12, mode="cluster"),
-        symprec=0.12,
-    )
+    for atoms, tol in (
+        (_make_ni6_cluster(), 0.2),
+        (_make_ch4_cluster(), 0.15),
+        (square, 0.12),
+    ):
+        _assert_op_count_matches_spglib(
+            SymmetryAnalyzer(atoms, symmetry_tolerance=tol, mode="cluster"),
+            symprec=tol,
+        )
 
 
 def test_fcc111_pt_slab_symmetry_reduces_sites_and_verifies_orbits():
@@ -572,54 +533,33 @@ def test_kdtree_matcher_agrees_with_dense_on_cell_images():
 
 
 def test_planar_separation_distance_uses_slab_normal_not_cartesian_xy():
-    """Planar mode drops the a×b normal component, not Cartesian z."""
-    # Orthorhombic cell rotated so the slab normal is not +z.
-    tilt = np.array(
-        [
-            [1.0, 0.0, 0.0],
-            [0.0, 0.866, -0.5],
-            [0.0, 0.5, 0.866],
-        ],
-        dtype=float,
-    )
-    atoms = make_slab(nx=2, ny=2)
-    cell = tilt @ np.asarray(atoms.get_cell(), dtype=float)
-    atoms.set_cell(cell)
-    pos = atoms.get_positions()
-    pos[:] = (tilt @ pos.T).T
-    atoms.set_positions(pos)
+    """Planar mode evaluates normal and in-plane gaps against a×b, not Cartesian z."""
+    from metalsurfer._geom_pbc import project_out_normal
+    from tests.placement._helpers import _tilted_make_slab
 
+    atoms = _tilted_make_slab(nx=2, ny=2)
     an = SymmetryAnalyzer(atoms, symmetry_tolerance=0.1)
     n = an._slab_normal()
-    # Pure normal separation: planar distance must be ~0; Cartesian [:2] is not.
+    # Pure normal separation > tol must NOT match even though in-plane projection is ~0.
     sep = 1.5 * n
-    assert float(an._separation_norms(sep.reshape(1, 3), planar=True)[0]) < 1e-9
+    assert float(np.linalg.norm(project_out_normal(sep, n))) < 1e-9
     assert float(np.linalg.norm(sep[:2])) > 0.5
+    assert not bool(an._within_match_tolerance(sep.reshape(1, 3), planar=True)[0])
+    assert bool(an._within_match_tolerance((0.05 * n).reshape(1, 3), planar=True)[0])
     # Pure in-plane separation along a: planar distance equals |sep|.
     sep_ab = np.asarray(an._lattice[0], dtype=float)
     sep_ab = sep_ab / np.linalg.norm(sep_ab)
-    assert float(
-        an._separation_norms(sep_ab.reshape(1, 3), planar=True)[0]
-    ) == pytest.approx(1.0, abs=1e-9)
+    assert float(np.linalg.norm(project_out_normal(sep_ab, n))) == pytest.approx(
+        1.0, abs=1e-9
+    )
+    assert not bool(an._within_match_tolerance(sep_ab.reshape(1, 3), planar=True)[0])
 
 
 def test_tilted_slab_symmetry_multiplicities_partition_raw():
     """Tilted slab (normal ≠ +z) still partitions raw sites into orbits."""
-    slab = make_slab(nx=2, ny=2)
-    cell = np.array(slab.get_cell(), dtype=float)
-    tilt = np.array(
-        [
-            [1.0, 0.0, 0.0],
-            [0.0, 0.866, -0.5],
-            [0.0, 0.5, 0.866],
-        ],
-        dtype=float,
-    )
-    cell[:3] = tilt @ cell[:3]
-    slab.set_cell(cell)
-    pos = slab.get_positions()
-    pos[:] = (tilt @ pos.T).T
-    slab.set_positions(pos)
+    from tests.placement._helpers import _tilted_make_slab
+
+    slab = _tilted_make_slab(nx=2, ny=2)
 
     raw = get_unified_sites(slab, material_type="slab")
     assert raw is not None and len(raw) >= 1
@@ -982,17 +922,7 @@ def test_rotated_centrosymmetric_cluster_recovers_full_symmetry():
     an_cube = SymmetryAnalyzer(cube, symmetry_tolerance=0.05, mode="cluster")
     assert len(an_cube._frac_ops_from_dataset()) == 48
 
-    a = 1.09
-    tet = Atoms(
-        "CH4",
-        positions=[
-            [0, 0, 0],
-            [a, a, a],
-            [-a, -a, a],
-            [-a, a, -a],
-            [a, -a, -a],
-        ],
-    )
+    tet = _make_ch4_cluster(box=None)
     tet.set_positions(tet.get_positions() @ rot.T)
     an_tet = SymmetryAnalyzer(tet, symmetry_tolerance=0.05, mode="cluster")
     assert len(an_tet._frac_ops_from_dataset()) == 24

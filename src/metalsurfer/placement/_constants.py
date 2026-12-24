@@ -245,3 +245,15 @@ _PARALLEL_MATERIALIZE_MIN_TASKS: int = 16
 _MIC_NN_DIRECT_MAX_POINTS: int = 128
 # Fraction of a capped site list reserved for wall sites when voids exist.
 _SITE_CAP_WALL_RESERVE_FRACTION: float = 0.25
+# Streamed backfill budgets in policy._stream_flats when filtering large grids.
+_STREAM_DENSE_CAP_MULT: int = 16
+_STREAM_DENSE_MIN: int = 4_096
+_STREAM_RANDOM_CAP_MULT: int = 64
+_STREAM_RANDOM_MIN: int = 16_384
+_STREAM_RANDOM_MAX_DRAW_FACTOR: int = 2
+# Midpoint z_fraction anchoring the covalent-contact nominal landing height.
+_Z_FRACTION_MIDPOINT: float = 0.5
+# SplitMix64 bit-mixing constants for deterministic XY recovery RNG seeding.
+_SPLITMIX64_MASK: int = 0xFFFFFFFFFFFFFFFF
+_SPLITMIX64_MUL1: int = 0xBF58476D1CE4E5B9
+_SPLITMIX64_MUL2: int = 0x94D049BB133111EB

@@ -629,13 +629,8 @@ class TestProcessMolecule:
         assert len(outcome.results) == 1
         assert outcome.results[0].placement_id == 0
 
-    def test_bo_filter_reject_replaces_prior_observation_not_double_label(self):
-        """Post-filter rejects must replace the valid y, not append a second label.
-
-        Saturation BO transfer trains on ``bo_memory.observed_y``; a pose that
-        was first recorded as a real E_ads and then rejected as a non-duplicate
-        must contribute exactly one (penalty) observation.
-        """
+    def test_bo_topology_reject_records_single_filter_penalty_label(self):
+        """Per-batch topology rejects record one filter penalty without the raw E_ads."""
         config = AdsorptionConfig(
             bo=BOConfig(initial_random=2, batch_size=2, total_batches=1),
             num_placements=2,
@@ -648,12 +643,20 @@ class TestProcessMolecule:
             )
             for i in range(2)
         ]
-        kept = make_screening_result(distance=2.0)
         bare = make_slab()
+        kept = make_screening_result(
+            atoms=place_molecule_on_slab(bare, make_water(), x_shift=2.0),
+            slab_size=len(bare),
+            distance=2.0,
+        )
+        broken_mol = make_water()
+        pos = broken_mol.get_positions()
+        pos[2] += np.array([4.0, 0.0, 0.0])  # dissociated H atom
+        broken_mol.set_positions(pos)
         rejected = make_screening_result(
             placement_id=1,
             energy_adsorption=-0.8,
-            atoms=place_molecule_on_slab(bare, make_water(), x_shift=7.0),
+            atoms=place_molecule_on_slab(bare, broken_mol, x_shift=7.0),
             slab_size=len(bare),
             distance=2.0,
             placement_descriptor=make_placement_descriptor(
@@ -666,14 +669,12 @@ class TestProcessMolecule:
             specs=specs,
             config=config,
             eval_return=([kept, rejected], []),
-            # Non-duplicate reject of placement 1 (no entry in duplicate_results_out).
-            filter_fn=lambda results, **_: [results[0]],
+            filter_fn=lambda results, **_: list(results),
         )
 
         assert outcome.results is not None
         assert len(outcome.results) == 1
         assert outcome.bo_memory is not None
-        # One row for kept (-1.0) + one replaced penalty for rejected — not three.
         assert len(outcome.bo_memory.observed_y) == 2
         assert outcome.bo_memory.observed_y.count(-0.8) == 0
         assert filter_penalty in outcome.bo_memory.observed_y
@@ -917,106 +918,89 @@ class TestFormatFailureSummary:
             ],
         )
 
-    def test_placement_stage(self):
-        summary = PlacementFailure(
-            n_placements_attempted=50,
-            n_initial_placements=0,
-        )
+    @pytest.mark.parametrize(
+        ("summary", "expected_lines", "forbidden_lines"),
+        [
+            (
+                PlacementFailure(n_placements_attempted=50, n_initial_placements=0),
+                [
+                    "  Stage: placement",
+                    "  Placements attempted: 50",
+                    "  Initial placements: 0",
+                ],
+                [],
+            ),
+            (
+                ValidationFailure(
+                    n_initial_placements=50,
+                    n_optimized=48,
+                    n_optimization_failed=2,
+                    validation_failures={
+                        "desorbed (5.23 A)": 35,
+                        "high adsorbate forces: 12.34 eV/A": 8,
+                        "E_ads too high: 1.50 eV": 5,
+                    },
+                ),
+                [
+                    "  Stage: validation",
+                    "  Initial placements: 50",
+                    "  Optimized: 48 (2 failed)",
+                    "  Passed validation: 0",
+                    "    desorbed (5.23 A): 35",
+                    "    E_ads too high: 1.50 eV: 5",
+                ],
+                [],
+            ),
+            (
+                BOValidationFailure(
+                    n_evaluated=12,
+                    n_valid_results=0,
+                    n_candidate_specs=40,
+                    n_valid_pool=30,
+                ),
+                [
+                    "  Stage: validation",
+                    "  Candidate specs: 40",
+                    "  Valid pool: 30",
+                    "  BO evaluated: 12",
+                    "  BO valid results: 0",
+                ],
+                ["Initial placements", "Optimized:", "?"],
+            ),
+            (
+                FilterFailure(n_before_filter=5, n_after_filter=0),
+                ["  Stage: filter", "  Before filter: 5", "  After filter: 0"],
+                [],
+            ),
+            (
+                OptimizationFailure(
+                    n_placements_attempted=10,
+                    n_initial_placements=10,
+                    n_optimized=0,
+                    n_optimization_failed=10,
+                    validation_failures={"optimizer_crash": 10},
+                ),
+                [
+                    "  Stage: optimization",
+                    "  Placements attempted: 10",
+                    "  Initial placements: 10",
+                    "  Optimized: 0 (10 failed)",
+                    "    optimizer_crash: 10",
+                ],
+                [],
+            ),
+            (
+                OptimizationFailure(n_placements_attempted=20, n_initial_placements=20),
+                ["  Stage: optimization", "  Placements attempted: 20"],
+                ["Optimized:"],
+            ),
+        ],
+    )
+    def test_failure_stage_formatting(self, summary, expected_lines, forbidden_lines):
         out = format_failure_summary_text(summary)
-        assert_lines_contain(
-            out,
-            [
-                "  Stage: placement",
-                "  Placements attempted: 50",
-                "  Initial placements: 0",
-            ],
-        )
-
-    def test_validation_stage(self):
-        summary = ValidationFailure(
-            n_initial_placements=50,
-            n_optimized=48,
-            n_optimization_failed=2,
-            validation_failures={
-                "desorbed (5.23 A)": 35,
-                "high adsorbate forces: 12.34 eV/A": 8,
-                "E_ads too high: 1.50 eV": 5,
-            },
-        )
-        out = format_failure_summary_text(summary)
-        assert_lines_contain(
-            out,
-            [
-                "  Stage: validation",
-                "  Initial placements: 50",
-                "  Optimized: 48 (2 failed)",
-                "  Passed validation: 0",
-                "    desorbed (5.23 A): 35",
-            ],
-        )
-        assert "E_ads too high" in out
-
-    def test_validation_stage_bo(self):
-        summary = BOValidationFailure(
-            n_evaluated=12,
-            n_valid_results=0,
-            n_candidate_specs=40,
-            n_valid_pool=30,
-        )
-        out = format_failure_summary_text(summary)
-        assert_lines_contain(
-            out,
-            [
-                "  Stage: validation",
-                "  Candidate specs: 40",
-                "  Valid pool: 30",
-                "  BO evaluated: 12",
-                "  BO valid results: 0",
-            ],
-        )
-        assert "Initial placements" not in out
-        assert "Optimized:" not in out
-        assert "?" not in out
-
-    def test_filter_stage(self):
-        summary = FilterFailure(
-            n_before_filter=5,
-            n_after_filter=0,
-        )
-        out = format_failure_summary_text(summary)
-        assert_lines_contain(
-            out,
-            [
-                "  Stage: filter",
-                "  Before filter: 5",
-                "  After filter: 0",
-            ],
-        )
-
-    def test_optimization_stage(self):
-        failed = OptimizationFailure(
-            n_placements_attempted=10,
-            n_initial_placements=10,
-            n_optimized=0,
-            n_optimization_failed=10,
-            validation_failures={"optimizer_crash": 10},
-        )
-        out = format_failure_summary_text(failed)
-        assert_lines_contain(
-            out,
-            [
-                "  Stage: optimization",
-                "  Placements attempted: 10",
-                "  Initial placements: 10",
-                "  Optimized: 0 (10 failed)",
-                "    optimizer_crash: 10",
-            ],
-        )
-        empty = OptimizationFailure(
-            n_placements_attempted=20,
-            n_initial_placements=20,
-        )
-        assert "Optimized:" not in format_failure_summary_text(empty)
+        assert_lines_contain(out, expected_lines)
+        for forbidden in forbidden_lines:
+            assert forbidden not in out
 
     def test_binding_campaign_instance_format_failure_summary(self):
         campaign = BindingCampaignResult(
@@ -1229,92 +1213,33 @@ class TestSaveSummaryResults:
 
 
 class TestSaveSingleMoleculeResults:
-    def test_writes_xyz_and_csv_by_default(self, workdir):
-        atoms = place_molecule_on_slab(make_slab(), make_water())
-        results = [
-            make_screening_result(
-                molecule="water",
-                placement_id=0,
-                energy_adsorption=-1.5,
-                atoms=atoms,
-                slab_size=len(make_slab()),
-                distance=2.5,
-                placement_descriptor=make_placement_descriptor(placement_id=0),
-            ),
-        ]
+    @pytest.mark.parametrize(
+        ("surface_type", "write_vasp", "write_csv", "expect_poscar", "expect_csv"),
+        [
+            ("single_test", False, True, False, True),
+            ("vasp_test", True, True, True, True),
+            ("no_csv_test", False, False, False, False),
+        ],
+    )
+    def test_save_single_molecule_outputs(
+        self, workdir, surface_type, write_vasp, write_csv, expect_poscar, expect_csv
+    ):
+        results = [make_screening_result(energy_adsorption=-1.5, distance=2.5)]
         save_single_molecule_results(
             "water",
             results,
-            surface_type="single_test",
-            config=AdsorptionConfig(),
+            surface_type=surface_type,
+            write_csv=write_csv,
+            config=AdsorptionConfig(write_vasp_inputs=write_vasp),
             material_type="slab",
         )
-        xyz_path = (
-            workdir / "results_single_test/xyz_structures/water_all/conformer_000.xyz"
-        )
-        poscar_path = (
-            workdir / "results_single_test/vasp_inputs/water_all/conformer_000/POSCAR"
-        )
-        detailed_csv = workdir / "results_single_test/adsorption_energies_detailed.csv"
-        summary_csv = workdir / "results_single_test/adsorption_energy_summary.csv"
-        assert xyz_path.exists()
-        assert not poscar_path.exists()
-        assert detailed_csv.exists()
-        assert summary_csv.exists()
-
-    def test_writes_vasp_when_enabled(self, workdir):
-        atoms = place_molecule_on_slab(make_slab(), make_water())
-        results = [
-            make_screening_result(
-                molecule="water",
-                placement_id=0,
-                energy_adsorption=-1.5,
-                atoms=atoms,
-                slab_size=len(make_slab()),
-                distance=2.5,
-                placement_descriptor=make_placement_descriptor(placement_id=0),
-            ),
-        ]
-        config = AdsorptionConfig(write_vasp_inputs=True)
-        save_single_molecule_results(
-            "water",
-            results,
-            surface_type="vasp_test",
-            config=config,
-            material_type="slab",
-        )
-        poscar_path = (
-            workdir / "results_vasp_test/vasp_inputs/water_all/conformer_000/POSCAR"
-        )
-        assert poscar_path.exists()
-
-    def test_write_csv_false_writes_structures_not_csv(self, workdir):
-        atoms = place_molecule_on_slab(make_slab(), make_water())
-        results = [
-            make_screening_result(
-                molecule="water",
-                placement_id=0,
-                energy_adsorption=-1.5,
-                atoms=atoms,
-                slab_size=len(make_slab()),
-                distance=2.5,
-                placement_descriptor=make_placement_descriptor(placement_id=0),
-            ),
-        ]
-        save_single_molecule_results(
-            "water",
-            results,
-            surface_type="no_csv_test",
-            write_csv=False,
-            config=AdsorptionConfig(),
-            material_type="slab",
-        )
-        xyz_path = (
-            workdir / "results_no_csv_test/xyz_structures/water_all/conformer_000.xyz"
-        )
-        detailed_csv = workdir / "results_no_csv_test/adsorption_energies_detailed.csv"
-        assert xyz_path.exists()
-        assert not detailed_csv.exists()
+        base = workdir / f"results_{surface_type}"
+        assert (base / "xyz_structures/water_all/conformer_000.xyz").exists()
+        assert (
+            base / "vasp_inputs/water_all/conformer_000/POSCAR"
+        ).exists() is expect_poscar
+        assert (base / "adsorption_energies_detailed.csv").exists() is expect_csv
+        assert (base / "adsorption_energy_summary.csv").exists() is expect_csv
 
     def test_campaign_two_molecules_combined_csv(self, workdir):
         slab = make_slab()
@@ -1555,8 +1480,8 @@ def test_select_molecules_skips_nan_avoids_zero_warning_and_checks_multi_mol_com
     assert pairs == [] and status == "all_skipped"
 
 
-def test_bo_include_failure_negatives_false_removes_post_filter_rejects():
-    """Post-filter rejects must be removed from bo_memory when include_failure_negatives=False."""
+def test_bo_include_failure_negatives_false_omits_topology_rejects():
+    """Topology rejects must be omitted from bo_memory when include_failure_negatives=False."""
     config = AdsorptionConfig(
         bo=BOConfig(
             initial_random=2,
@@ -1572,10 +1497,23 @@ def test_bo_include_failure_negatives_false_removes_post_filter_rejects():
         make_placement_spec(i, site_index=-1, site_type=None, tilt_deg=float(i * 15.0))
         for i in range(2)
     ]
-    kept = make_screening_result(placement_id=0, energy_adsorption=-0.5, distance=2.0)
+    bare = make_slab()
+    kept = make_screening_result(
+        placement_id=0,
+        energy_adsorption=-0.5,
+        atoms=place_molecule_on_slab(bare, make_water(), x_shift=2.0),
+        slab_size=len(bare),
+        distance=2.0,
+    )
+    broken_mol = make_water()
+    pos = broken_mol.get_positions()
+    pos[2] += np.array([4.0, 0.0, 0.0])
+    broken_mol.set_positions(pos)
     rejected = make_screening_result(
         placement_id=1,
         energy_adsorption=-3.0,
+        atoms=place_molecule_on_slab(bare, broken_mol, x_shift=7.0),
+        slab_size=len(bare),
         distance=2.0,
         placement_descriptor=make_placement_descriptor(placement_id=1, tilt_deg=15.0),
     )
@@ -1584,7 +1522,7 @@ def test_bo_include_failure_negatives_false_removes_post_filter_rejects():
         specs=specs,
         config=config,
         eval_return=([kept, rejected], []),
-        filter_fn=lambda results, **_: [results[0]],
+        filter_fn=lambda results, **_: list(results),
     )
 
     assert outcome.bo_memory is not None

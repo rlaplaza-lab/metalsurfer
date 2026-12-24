@@ -623,6 +623,7 @@ def save_summary_results(
     *,
     config: AdsorptionConfig,
     material_type: str,
+    include_structure_paths: bool = True,
 ) -> None:
     """Write detailed and summary CSV files from typed run results.
 
@@ -656,7 +657,7 @@ def save_summary_results(
     all_rows: list[dict[str, Any]] = []
     for rr in run_results:
         for row in rr.to_rows(
-            results_dir=results_dir,
+            results_dir=results_dir if include_structure_paths else None,
             context_row=context_row,
             write_vasp_inputs=write_vasp,
             include_provenance=include_provenance,
@@ -1079,11 +1080,32 @@ def save_saturation_results(
         return
 
     if multis:
-        _save_multi_mol_saturation_results_impl(
-            multis,
+        labeled = [(saturation_molecule_label(r.molecules), r) for r in multis]
+        _persist_saturation_run(
             surface_type=surface_type,
             config=config,
             material_type=material_type,
+            batches=[
+                (r.steps, {"molecules_label": mol_label}) for mol_label, r in labeled
+            ],
+            summary_rows_factory=lambda results_dir: [
+                {
+                    "molecules": mol_label,
+                    "n_molecules_at_saturation": r.n_molecules_at_saturation,
+                    "n_steps": len(r.steps),
+                    "molecule_counts": str(r.molecule_counts),
+                    "final_slab_path": (
+                        saturation_xyz_dir(results_dir, mol_label)
+                        / FINAL_SATURATED_SLAB_XYZ
+                    ).as_posix(),
+                }
+                for mol_label, r in labeled
+            ],
+            structure_runs=[
+                (mol_label, r.steps, r.final_slab_atoms, lambda sr: sr.winning_molecule)
+                for mol_label, r in labeled
+            ],
+            log_message="Saved multi-mol saturation results to %s",
         )
 
     if singles:
@@ -1092,11 +1114,7 @@ def save_saturation_results(
             config=config,
             material_type=material_type,
             batches=[
-                (
-                    sr.steps,
-                    {"saturation_molecule": sr.molecule},
-                )
-                for sr in singles
+                (sr.steps, {"saturation_molecule": sr.molecule}) for sr in singles
             ],
             summary_rows_factory=lambda results_dir: [
                 {
@@ -1134,45 +1152,6 @@ def save_saturation_results(
             )
             + sum(m.n_molecules_at_saturation for m in multis),
         )
-
-
-def _save_multi_mol_saturation_results_impl(
-    results: Sequence[MultiMolSaturationRunResult],
-    surface_type: str,
-    *,
-    config: AdsorptionConfig,
-    material_type: str,
-) -> None:
-    labeled = [(saturation_molecule_label(r.molecules), r) for r in results]
-    _persist_saturation_run(
-        surface_type=surface_type,
-        config=config,
-        material_type=material_type,
-        batches=[(r.steps, {"molecules_label": mol_label}) for mol_label, r in labeled],
-        summary_rows_factory=lambda results_dir: [
-            {
-                "molecules": mol_label,
-                "n_molecules_at_saturation": r.n_molecules_at_saturation,
-                "n_steps": len(r.steps),
-                "molecule_counts": str(r.molecule_counts),
-                "final_slab_path": (
-                    saturation_xyz_dir(results_dir, mol_label)
-                    / FINAL_SATURATED_SLAB_XYZ
-                ).as_posix(),
-            }
-            for mol_label, r in labeled
-        ],
-        structure_runs=[
-            (
-                mol_label,
-                r.steps,
-                r.final_slab_atoms,
-                lambda sr: sr.winning_molecule,
-            )
-            for mol_label, r in labeled
-        ],
-        log_message="Saved multi-mol saturation results to %s",
-    )
 
 
 def _timing_extra_fields(

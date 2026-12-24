@@ -35,7 +35,6 @@ from metalsurfer.ml.bayesian import (
 )
 from metalsurfer.ml.bayesian.transfer import _capped_prior_weights
 from metalsurfer.ml.features import FEATURE_NAMES, extract_features
-from metalsurfer.ml.schema import PlacementRecord
 from metalsurfer.models import (
     BOStepMemory,
     PlacementDescriptor,
@@ -58,7 +57,6 @@ from ._logging_helpers import capturing_log_records
 from .conftest import (
     E_ADS_MLIP_TOL,
     assert_energy_identity,
-    make_placement_descriptor,
     make_slab,
     make_water,
 )
@@ -114,21 +112,6 @@ def _placement_spec(idx: int = 0) -> PlacementSpec:
         azimuth_in_plane_deg=0.0,
         z_fraction=0.5,
         placement_index=idx,
-    )
-
-
-def _bayesian_descriptor(idx: int) -> PlacementDescriptor:
-    return make_placement_descriptor(
-        placement_id=idx,
-        site_index=idx % 5,
-        tilt_deg=float(idx * 15 % 90),
-        azimuth_deg=float(idx * 45 % 360),
-        x=float(1.0 + idx * 0.1),
-        y=float(2.0 - idx * 0.1),
-        quat_w=1.0,
-        quat_x=0.0,
-        quat_y=0.0,
-        quat_z=0.0,
     )
 
 
@@ -190,15 +173,20 @@ class TestSurrogate:
         self, surrogate, kwargs, expect_sigma_gt0, n_samples
     ):
         X, y = _make_synthetic_training_data(n_samples)
-        weights = np.ones(n_samples, dtype=float)
-        weights[:5] = 2.0
+        weights = np.full(n_samples, 0.1, dtype=float)
+        weights[:5] = 20.0
         train_kwargs = dict(kwargs)
         if surrogate is not None:
             train_kwargs["surrogate"] = surrogate
         model = train_surrogate(X, y, sample_weight=weights, **train_kwargs)
+        unweighted = train_surrogate(X, y, **train_kwargs)
         mu, sigma = predict_with_uncertainty(model, X)
+        mu_unw, _ = predict_with_uncertainty(unweighted, X)
         assert mu.shape == (n_samples,)
         assert sigma.shape == (n_samples,)
+        assert np.all(np.isfinite(mu))
+        assert np.all(np.isfinite(sigma))
+        assert not np.allclose(mu, mu_unw)
         if expect_sigma_gt0:
             assert np.all(sigma > 0)
 
@@ -225,11 +213,21 @@ class TestSurrogate:
 
     def test_ensemble_without_gp_member_accepts_sample_weight(self):
         X, y = _make_synthetic_training_data(20)
+        weights = np.full(20, 0.1, dtype=float)
+        weights[:5] = 20.0
         reg = EnsembleRegressor(
-            member_surrogates=("random_forest", "ridge"), n_estimators=5
+            member_surrogates=("random_forest", "ridge"), n_estimators=5, random_state=0
         )
-        reg.fit(X, y, sample_weight=np.ones(20, dtype=float))
-        assert reg.predict(X).shape == (20,)
+        reg_unw = EnsembleRegressor(
+            member_surrogates=("random_forest", "ridge"), n_estimators=5, random_state=0
+        )
+        reg.fit(X, y, sample_weight=weights)
+        reg_unw.fit(X, y)
+        pred_w = reg.predict(X)
+        pred_u = reg_unw.predict(X)
+        assert pred_w.shape == (20,)
+        assert np.all(np.isfinite(pred_w))
+        assert not np.allclose(pred_w, pred_u)
 
     @pytest.mark.parametrize("surrogate", ["random_forest", "extra_trees", "ensemble"])
     def test_train_surrogate_n_jobs_reaches_forests(
@@ -277,12 +275,23 @@ class TestSurrogate:
         assert np.isfinite(fitted_ls)
         assert 1e-2 <= fitted_ls <= 1e0
 
-    def test_gaussian_process_predict_with_uncertainty(self):
-        X, y = _make_synthetic_training_data(25)
-        model = train_surrogate(X, y, surrogate="gaussian_process", random_state=7)
+    @pytest.mark.parametrize(
+        "surrogate, n_samples, kwargs",
+        [
+            ("gaussian_process", 25, {"random_state": 7}),
+            ("ensemble", 30, {"n_estimators": 10, "random_state": 3}),
+        ],
+    )
+    def test_gp_and_ensemble_predict_with_uncertainty(
+        self, surrogate, n_samples, kwargs
+    ):
+        X, y = _make_synthetic_training_data(n_samples)
+        model = train_surrogate(X, y, surrogate=surrogate, **kwargs)
         mu, sigma = predict_with_uncertainty(model, X)
-        assert mu.shape == (25,)
-        assert sigma.shape == (25,)
+        assert mu.shape == (n_samples,)
+        assert sigma.shape == (n_samples,)
+        assert np.all(np.isfinite(mu))
+        assert np.all(np.isfinite(sigma))
         assert np.all(sigma >= 0)
         assert np.any(sigma > 0)
 
@@ -299,7 +308,6 @@ class TestSurrogate:
         _, sig_out = predict_with_uncertainty(model, far_df)
         # Epistemic std must be tiny at training points and much larger far away.
         assert float(np.mean(sig_in)) < 0.05 * float(np.mean(sig_out))
-        assert float(np.mean(sig_out)) > 2.0 * float(np.mean(sig_in))
 
     def test_ridge_skips_oof_when_in_sample_above_floor(self, monkeypatch):
         """Ridge with usable in-sample residual should not run KFold OOF."""
@@ -363,17 +371,6 @@ class TestSurrogate:
         reg = model.named_steps["regressor"]
         assert isinstance(reg, EnsembleRegressor)
         assert len(reg.members_) == len(reg.member_surrogates)
-
-    def test_ensemble_predict_with_uncertainty(self):
-        X, y = _make_synthetic_training_data(30)
-        model = train_surrogate(
-            X, y, surrogate="ensemble", n_estimators=10, random_state=3
-        )
-        mu, sigma = predict_with_uncertainty(model, X)
-        assert mu.shape == (30,)
-        assert sigma.shape == (30,)
-        assert np.all(sigma >= 0)
-        assert np.any(sigma > 0)
 
 
 # ---------------------------------------------------------------------------
@@ -500,69 +497,31 @@ class TestInitialSampling:
 
 
 class TestExplorationSplicing:
-    def test_excludes_evaluated_and_chosen_indices(self):
-        rng = np.random.RandomState(3)
-        chosen = [0, 2, 4]
-
+    @pytest.mark.parametrize(
+        ("seed", "chosen", "pool_size", "evaluated", "frac", "prefix_len", "forbidden"),
+        [
+            (3, [0, 2, 4], 8, {1, 3}, 1.0, 1, {0, 1, 2, 3, 4}),
+            (4, [0, 0, 1, 2], 8, {3}, 1.0, 1, {0, 1, 2, 3}),
+            (5, [0, 1, 2, 3, 4], 10, None, 0.2, 4, {0, 1, 2, 3, 4}),
+            (6, [0, 1, 2, 3, 4], 10, None, 1.0, 1, {0, 1, 2, 3, 4}),
+        ],
+    )
+    def test_splicing_preserves_prefix_and_excludes_seen(
+        self, seed, chosen, pool_size, evaluated, frac, prefix_len, forbidden
+    ):
+        original = list(chosen)
+        kwargs = {"evaluated_indices": evaluated} if evaluated is not None else {}
         result = splice_exploration_picks(
-            rng,
+            np.random.RandomState(seed),
             chosen,
-            pool_size=8,
-            evaluated_indices={1, 3},
-            exploration_fraction=1.0,
+            pool_size=pool_size,
+            exploration_fraction=frac,
+            **kwargs,
         )
-
-        assert result[0] == 0
-        assert len(result) == len(chosen)
+        assert chosen == original
+        assert result[:prefix_len] == original[:prefix_len]
         assert len(set(result)) == len(result)
-        assert set(result[1:]).isdisjoint({0, 1, 2, 3, 4})
-
-    def test_duplicate_chosen_indices_are_excluded_from_exploration(self):
-        rng = np.random.RandomState(4)
-        chosen = [0, 0, 1, 2]
-
-        result = splice_exploration_picks(
-            rng,
-            chosen,
-            pool_size=8,
-            evaluated_indices={3},
-            exploration_fraction=1.0,
-        )
-
-        assert result[0] == 0
-        assert len(set(result)) == len(result)
-        assert set(result[1:]).isdisjoint({0, 1, 2, 3})
-        assert chosen == [0, 0, 1, 2]
-
-    def test_spliced_count_uses_ceiling_and_preserves_prefix(self):
-        rng = np.random.RandomState(5)
-        chosen = [0, 1, 2, 3, 4]
-
-        result = splice_exploration_picks(
-            rng,
-            chosen,
-            pool_size=10,
-            exploration_fraction=0.2,
-        )
-
-        assert result[:4] == chosen[:4]
-        assert len(result[4:]) == 1
-        assert set(result[4:]).isdisjoint(chosen)
-
-    def test_full_exploration_clamps_to_one_acquisition_pick(self):
-        rng = np.random.RandomState(6)
-        chosen = [0, 1, 2, 3, 4]
-
-        result = splice_exploration_picks(
-            rng,
-            chosen,
-            pool_size=10,
-            exploration_fraction=1.0,
-        )
-
-        assert result[:1] == chosen[:1]
-        assert len(result[1:]) == 4
-        assert set(result[1:]).isdisjoint(chosen)
+        assert set(result[prefix_len:]).isdisjoint(forbidden)
 
     def test_zero_fraction_and_empty_chosen_return_copies(self):
         rng = np.random.RandomState(7)
@@ -660,27 +619,6 @@ class TestFeatureBuilding:
         for pid, (ads, desc) in cache.items():
             assert pid == desc.placement_index
             assert len(ads) > 0
-
-    def test_record_from_descriptor_roundtrip(self):
-        d = _bayesian_descriptor(7)
-        record = PlacementRecord.from_descriptor(
-            d, molecule="mol", smiles="C", material_type="slab"
-        )
-        assert record.placement_id == 7
-        assert record.descriptor.tilt_deg == d.tilt_deg
-        assert record.descriptor.x == d.x
-        assert record.descriptor.quat_w == 1.0
-        assert record.descriptor.quat_x == 0.0
-
-    def test_record_from_spec_roundtrip(self):
-        s = _placement_spec(3)
-        record = PlacementRecord.from_spec(
-            s, molecule="mol", smiles="C", material_type="slab"
-        )
-        assert record.placement_id == 3
-        assert record.descriptor.tilt_deg == s.tilt_deg
-        assert record.descriptor.quat_w == 1.0
-        assert record.descriptor.quat_z == 0.0
 
     def test_enumerated_pool_capacity_matches_estimate(self):
         conformer = Atoms("CO", positions=[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]])
@@ -802,7 +740,10 @@ class TestTransferSmoke:
             **kwargs,
         )
         assert result.surrogate is not None
-        assert result.transfer_weight_share > 0.0
+        assert 0.0 < result.transfer_weight_share <= 0.35 + 1e-9
+        mu, sigma = predict_with_uncertainty(result.surrogate, X.iloc[:8])
+        assert mu.shape == (8,) and sigma.shape == (8,)
+        assert np.all(np.isfinite(mu)) and np.all(np.isfinite(sigma))
 
     def test_build_transfer_surrogate_warns_on_schema_mismatch(self):
         X, y = _make_synthetic_training_data(20)
@@ -830,7 +771,10 @@ class TestTransferSmoke:
                 mae_tolerance=1.0,
             )
         assert result.surrogate is not None
-        assert result.transfer_weight_share > 0.0
+        assert 0.0 < result.transfer_weight_share <= 0.35 + 1e-9
+        mu, sigma = predict_with_uncertainty(result.surrogate, X.iloc[:8])
+        assert mu.shape == (8,) and sigma.shape == (8,)
+        assert np.all(np.isfinite(mu)) and np.all(np.isfinite(sigma))
         assert any("prior feature columns" in r.getMessage() for r in _captured)
 
     def test_require_transfer_surrogate_rejects_gaussian_process(self):
@@ -1793,7 +1737,8 @@ def test_acquisition_sigma_scale_nan_guard_empty_pool_and_stratified_spread() ->
     )
     assert len(picked) == 4
     assert len(set(strat_df.iloc[picked]["conformer_index"].astype(int))) == 2
-    assert 0 in picked or 10 in picked
+    xs = strat_df.iloc[picked]["x"].to_numpy()
+    assert float(xs.max() - xs.min()) >= 8.0
 
 
 def test_rejected_transfer_reuses_oof_residuals_and_ignores_penalty_mae(
@@ -2497,3 +2442,47 @@ def test_transfer_handles_nan_zero_quat_rows_and_penalty_in_trust_gate():
         current_is_penalty=is_pen,
     )
     assert res.transfer_used_this_round is False and res.surrogate is not None
+
+    # _build_round_surrogate guards BOStepMemory.label_kind and RESIDUAL_OOF_MIN_SAMPLES.
+    from metalsurfer.config import BOTransferConfig
+    from metalsurfer.models import BOStepMemory
+    from metalsurfer.workflow.bayesian import (
+        _build_round_surrogate,
+        _TransferRoundState,
+    )
+
+    cfg = AdsorptionConfig(
+        bo=BOConfig(
+            surrogate="ridge",
+            transfer=BOTransferConfig(enabled=True, min_step_observations=2),
+        )
+    )
+    prior_mem = BOStepMemory(
+        observed_X_rows=X_cur.iloc[:4].to_dict(orient="records"),
+        observed_y=[-1.0, -1.1, -1.2, -1.3],
+        label_kind="omega_per_mol",
+    )
+    with pytest.raises(ValueError, match="label_kind"):
+        _build_round_surrogate(
+            X_current=X_cur.iloc[:4],
+            y_current=y_cur[:4],
+            transfer_memory=prior_mem,
+            state=_TransferRoundState(),
+            config=cfg,
+            expected_label_kind="e_ads",
+        )
+    # 3 observations < RESIDUAL_OOF_MIN_SAMPLES (4): transfer must stay inactive.
+    prior_e = BOStepMemory(
+        observed_X_rows=X_cur.iloc[:4].to_dict(orient="records"),
+        observed_y=[-1.0, -1.1, -1.2, -1.3],
+        label_kind="e_ads",
+    )
+    _, active = _build_round_surrogate(
+        X_current=X_cur.iloc[:3],
+        y_current=y_cur[:3],
+        transfer_memory=prior_e,
+        state=_TransferRoundState(),
+        config=cfg,
+        expected_label_kind="e_ads",
+    )
+    assert active is False

@@ -292,3 +292,13 @@ def test_mic_nn_1atom_skewed_cell_and_median_nn_zero_guard():
         np.array([0.0, float("nan"), 2.5], dtype=float)
     ) == pytest.approx(2.5)
     assert median_nn_or_fallback(np.array([0.0, 0.0], dtype=float)) > 0.0
+
+    # 0-D ndarray margin must not crash periodic_image_shifts.
+    from metalsurfer.placement.site_coords import periodic_image_shifts
+
+    shifts = periodic_image_shifts(
+        np.diag([10.0, 10.0, 10.0]),
+        np.array([True, True, False]),
+        np.array(3.0),
+    )
+    assert shifts.ndim == 2 and shifts.shape[1] == 3 and len(shifts) == 9

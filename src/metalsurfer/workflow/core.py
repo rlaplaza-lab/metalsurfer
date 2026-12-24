@@ -14,9 +14,7 @@ from ..models import (
 from ..placement.site_context import SiteContext
 from ..reporting import (
     FailureSummary,
-    OptimizationFailure,
     PlacementFailure,
-    ValidationFailure,
 )
 from ..surface_prep import Substrate
 from .placement_fill import (
@@ -25,6 +23,7 @@ from .placement_fill import (
 from .shared import (
     MoleculeScreenOutcome,
     ScreeningPrepareRequest,
+    _classify_relaxation_failure,
     _failure_reason_counts,
     _finalize_screen_results,
     _maybe_write_initial_placements,
@@ -255,24 +254,15 @@ def process_molecule(
 
         if not results:
             logger.warning("No valid placements after validation")
-            n_optimized = len(all_combined) - n_optimization_failed
-            failure: FailureSummary
-            if n_optimization_failed == len(all_combined):
-                failure = OptimizationFailure(
-                    n_placements_attempted=fill.n_specs_attempted,
-                    n_initial_placements=len(all_combined),
-                    n_optimized=n_optimized,
-                    n_optimization_failed=n_optimization_failed,
+            return _outcome(
+                [],
+                _classify_relaxation_failure(
+                    n_attempted=fill.n_specs_attempted,
+                    n_initial=len(all_combined),
+                    n_opt_failed=n_optimization_failed,
                     validation_failures=validation_failures,
-                )
-            else:
-                failure = ValidationFailure(
-                    n_initial_placements=len(all_combined),
-                    n_optimized=n_optimized,
-                    n_optimization_failed=n_optimization_failed,
-                    validation_failures=validation_failures,
-                )
-            return _outcome([], failure)
+                ),
+            )
 
         results, t_filtering, filter_failure, duplicates = _finalize_screen_results(
             results,

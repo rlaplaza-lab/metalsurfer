@@ -170,7 +170,7 @@ def calculate_reference_energies(
                 atom_refs,
                 config.task_name,
                 z,
-                int(atoms0.info.get("charge", 0)),
+                int(atoms0.info.get("charge") or 0),
             )
             source = "UMA atom_refs"
             single_atom_reason = f"No UMA isolated-atom energy for {mol_name} (Z={z})"

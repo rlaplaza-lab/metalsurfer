@@ -136,7 +136,7 @@ def test_run_saturation_bo_passes_bo_enabled_and_preserves_multi_molecule(monkey
 
     campaign = run_saturation_bo(
         substrate=_dummy_substrate(),
-        molecules="demo.csv",
+        molecules=[("C", "demo")],
         config=AdsorptionConfig(
             multi_molecule_saturation=True,
         ),
@@ -201,17 +201,23 @@ def test_run_saturation_passes_config_to_save_saturation_results(monkeypatch):
 
 @pytest.mark.parametrize(
     ("multi_mol", "expected_label"),
-    [(False, "demo_step_001"), (True, "demo_other_step_001")],
+    [(False, "demo_step_001"), (True, "demo_other_step_001_demo")],
 )
 def test_run_saturation_save_benchmark_dataset(monkeypatch, multi_mol, expected_label):
     captured: dict[str, object] = {}
 
     def fake_save_summary(
-        run_results, surface_type="manual", config=None, *, material_type="slab"
+        run_results,
+        surface_type="manual",
+        config=None,
+        *,
+        material_type="slab",
+        include_structure_paths=True,
     ):
         del material_type
         captured["summary_runs"] = run_results
         captured["surface_type"] = surface_type
+        captured["include_structure_paths"] = include_structure_paths
 
     def fake_screening(**_kwargs):
         if multi_mol:
@@ -232,6 +238,7 @@ def test_run_saturation_save_benchmark_dataset(monkeypatch, multi_mol, expected_
     )
     assert "summary_runs" in captured
     assert captured["surface_type"] == "st_bench"
+    assert captured["include_structure_paths"] is False
     flattened = captured["summary_runs"]
     assert len(flattened) == 1
     assert flattened[0].molecule == expected_label
@@ -778,3 +785,18 @@ def test_run_campaign_short_circuits_before_prepare_substrate_when_all_skipped(
     assert isinstance(result, SaturationCampaignResult)
     assert result.runs == []
     assert prep_called["called"] is False
+
+
+def test_run_adsorption_missing_csv_does_not_create_output_dir(workdir):
+    """Nonexistent CSV path with skip_existing=False must fail before mkdir."""
+    missing_csv = str(workdir / "does_not_exist.csv")
+    with pytest.raises(FileNotFoundError):
+        run_adsorption(
+            substrate=_dummy_substrate(),
+            molecules=missing_csv,
+            config=AdsorptionConfig(seed=1),
+            surface_type="no_dir_on_bad_csv",
+            skip_existing=False,
+            write_settings=False,
+        )
+    assert not (workdir / "results_no_dir_on_bad_csv").exists()

@@ -36,7 +36,6 @@ from ..models import (
     windowed_bo_step_memories,
 )
 from ..optimization import TorchSimCalculator
-from ..placement._material import symmetry_mode_for_material
 from ..placement.generators import (
     distribute_placement_budget,
     estimate_conformer_count,
@@ -46,7 +45,6 @@ from ..reporting import FailureSummary
 from ..result_paths import SATURATION_SUMMARY_CSV, results_dir_or_manual
 from ..surface_prep import Substrate, apply_material_pbc
 from ..surface_prep.freeze import frozen_indices_from_constraints
-from ..symmetry import SymmetryAnalysisError, SymmetryAnalyzer
 from . import bayesian as _bayesian_mod
 from . import core as _core_mod
 from .bayesian import process_molecule_bayesian
@@ -327,35 +325,6 @@ def _slab_after_saturation_step(atoms: Atoms, material_type: str) -> Substrate:
         slab_atoms.calc = atoms.calc
     apply_material_pbc(slab_atoms, material_type)
     return Substrate(slab_atoms, material_type=material_type)
-
-
-def _saturation_symmetry_broken_vs_reference(
-    current_atoms: Atoms,
-    reference_atoms: Atoms,
-    *,
-    symmetry_tolerance: float,
-    material_type: str,
-    reference_analyzer: SymmetryAnalyzer | None = None,
-) -> bool:
-    """Check whether symmetry vs *reference_atoms* is broken or analysis fails (treat as C1)."""
-    analyzer = SymmetryAnalyzer(
-        current_atoms,
-        symmetry_tolerance=symmetry_tolerance,
-        mode=symmetry_mode_for_material(material_type),
-    )
-    try:
-        broken = analyzer.detect_symmetry_breaking(
-            reference_atoms, reference_analyzer=reference_analyzer
-        )
-    except SymmetryAnalysisError as exc:
-        logger.warning(
-            "Symmetry analysis unavailable (%s); assuming C1",
-            exc,
-        )
-        return True
-    if broken:
-        logger.debug("Symmetry broken; using full site sampling")
-    return broken
 
 
 @dataclass
@@ -792,29 +761,16 @@ def _saturation_step_preamble(
     *,
     step: int,
     current_slab: Substrate,
-    reference_slab_for_symmetry: Atoms,
-    symmetry_broken: bool,
     calculator: object,
     ref: ReferenceEnergies,
-    config: AdsorptionConfig,
     log_label: str,
-    reference_analyzer: SymmetryAnalyzer,
 ) -> _SaturationStepPreamble:
-    """Shared per-step setup before molecule screening."""
-    if step > 1 and not symmetry_broken:
-        # Substrate only: adsorbates would always flip the space-group fingerprint.
-        substrate_for_symmetry = _build_surface_reference_slab(
-            current_slab.atoms,
-            reference_slab_for_symmetry,
-            material_type=current_slab.material_type,
-        )
-        symmetry_broken = _saturation_symmetry_broken_vs_reference(
-            substrate_for_symmetry,
-            reference_slab_for_symmetry,
-            symmetry_tolerance=config.symmetry_tolerance,
-            material_type=current_slab.material_type,
-            reference_analyzer=reference_analyzer,
-        )
+    """Shared per-step setup before molecule screening.
+
+    On steps > 1 the slab carries at least one committed adsorbate suffix, so
+    ``skip_symmetry_for_sampling`` already skips orbit reduction.
+    """
+    symmetry_broken = step > 1
 
     E_slab = (
         ref.slab_energy
@@ -1146,13 +1102,6 @@ def _finalize_saturation_run_steps(
 ) -> tuple[Atoms, int] | None:
     """Shared coverage loop; returns ``(final_atoms, n_sat)`` or ``None`` if empty."""
     current_slab = Substrate(ctx.initial_slab.copy(), material_type=ctx.material_type)
-    reference_slab = ctx.site_base.copy()
-    symmetry_broken = False
-    reference_analyzer = SymmetryAnalyzer(
-        reference_slab,
-        symmetry_tolerance=config.symmetry_tolerance,
-        mode=symmetry_mode_for_material(current_slab.material_type),
-    )
     step = 0
     n_on_slab = 0
     while True:
@@ -1162,15 +1111,10 @@ def _finalize_saturation_run_steps(
         preamble = _saturation_step_preamble(
             step=step,
             current_slab=current_slab,
-            reference_slab_for_symmetry=reference_slab,
-            symmetry_broken=symmetry_broken,
             calculator=ctx.calculator,
             ref=ctx.ref,
-            config=config,
             log_label=make_log_label(step),
-            reference_analyzer=reference_analyzer,
         )
-        symmetry_broken = preamble.symmetry_broken
 
         outcome = screen_step(step, preamble, current_slab)
         if outcome is None:

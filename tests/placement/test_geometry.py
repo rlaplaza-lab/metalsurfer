@@ -700,3 +700,51 @@ def test_site_neighbor_table_self_exclusion_and_singleton_type():
         == occupied_neighbor_counts(positions, {0}, cell, pbc, site_types=types)[2]
         == 1
     )
+
+
+def test_central_binder_vertical_exact_floor_dot_and_readonly_shell_cache():
+    from metalsurfer.placement.geometry import (
+        _nearest_shell_graph,
+        _vertical_orientation_from_principal_axis,
+        covalent_floor_contact_metrics,
+    )
+
+    # SO3 has central S at COM (index 0) and peripheral O binders; selecting S must
+    # still orient the longest axis vertically (not flat).
+    so3_pos = np.array(
+        [[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [-0.7, 1.21, 0.0], [-0.7, -1.21, 0.0]]
+    )
+    rot, _ = _vertical_orientation_from_principal_axis(
+        so3_pos,
+        np.array([0.0, 0.0, 1.0]),
+        symbols=["S", "O", "O", "O"],
+        en_binder_index=0,
+    )
+    assert float(np.ptp(rot[:, 2])) > 1.5
+
+    # Exact-floor contact (d == allowed) with on_floor_pad=0 picks the violating pair.
+    mol_pos = np.array([[0.0, 0.0, 1.51], [0.0, 0.0, 1.90]])
+    slab_pos = np.array([[0.0, 0.0, 0.0]])
+    dists = np.array([[1.51], [1.90]])
+    clears, _, max_pen, n_dot = covalent_floor_contact_metrics(
+        dists,
+        mol_pos,
+        slab_pos,
+        mol_radii=np.array([0.31, 1.05]),
+        slab_radii=np.array([0.85]),
+        min_contact_ratio=1.0,
+        min_distance=1.0,
+        normal=np.array([0.0, 0.0, 1.0]),
+    )
+    assert not clears and max_pen == 0.0 and n_dot == pytest.approx(-1.0)
+
+    # _SHELL_GRAPH_CACHE returns read-only mappings so callers cannot corrupt it.
+    adj, spacing = _nearest_shell_graph(
+        {0: np.zeros(3), 1: np.array([2.5, 0.0, 0.0])},
+        np.diag([10.0, 10.0, 20.0]),
+        [True, True, False],
+    )
+    with pytest.raises(TypeError):
+        adj[99] = frozenset()  # type: ignore[index]
+    with pytest.raises(TypeError):
+        spacing[99] = 1.0  # type: ignore[index]

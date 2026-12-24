@@ -6,10 +6,9 @@ and ``site_context`` — import those modules directly in tests.
 """
 
 import logging
-import math
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import groupby, zip_longest
 from typing import Literal
 
@@ -17,8 +16,8 @@ import numpy as np
 from ase import Atoms
 
 from .._numeric_defaults import (
+    CELL_C_PERP_TOL_ANG,
     DEFAULT_FLAT_AROMATIC_PARALLEL_FRACTION,
-    DEFAULT_SITE_PROBE_RADIUS,
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
 )
 from ..config import AdsorptionConfig
@@ -26,21 +25,20 @@ from ..models import PlacementDescriptor, PlacementSpec
 from . import geometry as geom
 from . import policy
 from ._constants import (
+    _CONTACT_CLEARANCE_PAD_ANGSTROM,
     _PARALLEL_MATERIALIZE_MIN_TASKS,
-    _POLICY_BRANCH_SEED_STEP,
     _POLICY_PRIOR_Z_FRACTION_TARGET,
     _PORE_SITE_CAP_FLOOR,
     _PORE_SITE_CAP_MULTIPLIER,
     _PORE_SITE_CAP_NUM_PLACEMENTS_DEFAULT,
     _SITE_CAP_WALL_RESERVE_FRACTION,
-    _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
     _WALL_OPENNESS_PROBE_OFFSETS_ANGSTROM,
     _WALL_OPENNESS_TREE_MAX_DISTANCE_ANGSTROM,
 )
 from ._material import material_aware_pbc
 from ._parallel import parallel_map, resolve_materialize_workers
-from .cutoffs import tabulated_radii
 from .dissociative import (
+    _dissociative_existing_cloud,
     _generate_dissociative_placement_from_spec,
     _get_dissociative_site_pairs,
     _is_dissociable_diatomic,
@@ -65,15 +63,20 @@ from .pose import (
 from .pose.checks import _build_slab_distance_scratch, _saturation_exclude_count
 from .site_context import (
     SiteContext,
-    site_context_for_sampling,
+    _resolve_site_context_for_conformers,
 )
-from .site_plugins import resolved_site_generator_name
+from .site_context import (
+    _adsorbate_auto_void_clearance_bounds as _adsorbate_auto_void_clearance_bounds,
+)
+from .site_coords import (
+    batch_clearances,
+    periodic_accessibility_tree,
+    wrap_if_periodic,
+)
 from .site_types import Site
 from .spec_height_policy import _same_height_key
 
 logger = logging.getLogger(__name__)
-_VOID_FILTER_EPS_ANG: float = 1e-6
-_UNIT_FRACTION_TOL: float = 1e-9
 
 
 def _log_empty_hollow_site_pairs() -> None:
@@ -164,18 +167,9 @@ def generate_placements_from_specs(
         )
         dissoc_specs = [s for s in specs if s.orientation_type == "dissociative"]
         if dissoc_specs:
-            cell_arr = np.asarray(slab.get_cell(), dtype=float)
-            pbc = material_aware_pbc(material_type)
-            existing_ads_pos, _ = bound_existing_adsorbate_cloud(
-                placement_ref,
-                slab,
-                cell=cell_arr,
-                pbc=pbc,
-                connectivity_multiplier=float(config.connectivity_multiplier),
-                material_type=material_type,
+            existing_ads_pos = _dissociative_existing_cloud(
+                placement_ref, slab, config, material_type=material_type
             )
-            if existing_ads_pos is not None and existing_ads_pos.size == 0:
-                existing_ads_pos = None
             for spec in dissoc_specs:
                 if 0 <= spec.conformer_index < len(conformers):
                     conf = conformers[spec.conformer_index]
@@ -396,51 +390,6 @@ def _span_ranked_clearances(
     ]
 
 
-def _adsorbate_auto_void_clearance_bounds(
-    conformers: Sequence[Atoms],
-    *,
-    min_contact_ratio: float,
-) -> tuple[float, float]:
-    """Return ``(cylindrical_min, slit_min)`` pore clearances (Å) for the smallest conformer.
-
-    Uses the middle (``r_2``) and thinnest (``r_3``) principal covalent
-    half-extents of each conformer scaled by *min_contact_ratio*:
-
-    - ``cylindrical_min`` (floored at ``DEFAULT_SITE_PROBE_RADIUS`` = 1.0 Å)
-      lets ultra-small adsorbates (H, H2, CO, CO2) unlock tight ~1.0–1.4 Å
-      pores when none exist at 1.5 Å, while filtering bulky adsorbates (C6H6,
-      PMe3, camphor) to wide channels/cages.
-    - ``slit_min`` is the absolute 3D thickness lower bound; pores narrower
-      than this cannot fit the adsorbate in any orientation.
-    """
-    best_r2 = float("inf")
-    best_r3 = float("inf")
-    for conf in conformers:
-        pos = np.asarray(conf.get_positions(), dtype=float)
-        if len(pos) == 0:
-            continue
-        radii = tabulated_radii(list(conf.get_chemical_symbols()), kind="covalent")
-        if len(pos) == 1:
-            r2 = r3 = float(radii[0])
-        else:
-            centered = pos - np.mean(pos, axis=0)
-            _, vecs = np.linalg.eigh(centered.T @ centered)
-            ext = sorted(
-                (
-                    float(np.max(np.abs(centered @ vecs[:, k]) + radii))
-                    for k in range(3)
-                ),
-                reverse=True,
-            )
-            r2, r3 = ext[1], ext[2]
-        best_r2 = min(best_r2, r2)
-        best_r3 = min(best_r3, r3)
-    if not math.isfinite(best_r2):
-        return (DEFAULT_SITE_VOID_MIN_CLEARANCE, 0.0)
-    scale = float(min_contact_ratio)
-    return (max(DEFAULT_SITE_PROBE_RADIUS, scale * best_r2), scale * best_r3)
-
-
 def _filter_voids_for_adsorbate_size(
     sites: list[Site],
     indices: list[int],
@@ -461,7 +410,7 @@ def _filter_voids_for_adsorbate_size(
 
     def _clears(idx: int, floor: float) -> bool:
         clr = sites[idx].clearance
-        return clr is None or float(clr) >= floor - _VOID_FILTER_EPS_ANG
+        return clr is None or float(clr) >= floor - _CONTACT_CLEARANCE_PAD_ANGSTROM
 
     wide = {i for i in void_ids if _clears(i, cylindrical_min)}
     keep_voids = wide or {i for i in void_ids if _clears(i, slit_min)}
@@ -479,12 +428,6 @@ def _bare_porous_wall_openness(
     wall_ids = [i for i, s in enumerate(sites) if s.kind == "wall"]
     if not wall_ids or len(slab) == 0:
         return None
-    from .site_coords import (
-        batch_clearances,
-        periodic_accessibility_tree,
-        wrap_if_periodic,
-    )
-
     pos = np.asarray(slab.get_positions(), dtype=float)
     radii = geom.framework_radii_from_symbols(list(slab.get_chemical_symbols()))
     pbc_arr = np.asarray(pbc, dtype=bool)
@@ -569,62 +512,6 @@ def _cap_ranked_site_indices(
     return [i for i in ranked if i in kept]
 
 
-def _resolve_site_context_for_conformers(
-    slab: Atoms,
-    conformers: Sequence[Atoms],
-    config: AdsorptionConfig,
-    site_context: SiteContext | None,
-    *,
-    material_type: str,
-    full_slab: Atoms | None = None,
-) -> tuple[SiteContext, tuple[float, float] | None]:
-    """Resolve *site_context* including the narrow-pore auto-void fallback."""
-    auto_porous_void = (
-        material_type == "porous"
-        and config.site_generator == "auto"
-        and config.site_void_min_clearance is None
-        and bool(config.site_include_voids)
-        and bool(conformers)
-    )
-    auto_void_bounds = (
-        _adsorbate_auto_void_clearance_bounds(
-            conformers, min_contact_ratio=float(config.min_contact_ratio)
-        )
-        if auto_porous_void
-        else None
-    )
-    ctx = site_context_for_sampling(
-        slab,
-        config,
-        site_context,
-        material_type=material_type,
-        full_slab=full_slab,
-    )
-    allow_auto_void_relax = site_context is None or site_context.source in (
-        resolved_site_generator_name(
-            config.site_generator,
-            material_type,
-            include_voids=bool(config.site_include_voids),
-        ),
-        "symmetry_aware",
-        "no_sites",
-    )
-    if (
-        allow_auto_void_relax
-        and auto_void_bounds is not None
-        and auto_void_bounds[0] < DEFAULT_SITE_VOID_MIN_CLEARANCE - _VOID_FILTER_EPS_ANG
-        and not any(s.kind == "void" for s in ctx.sites)
-    ):
-        ctx = site_context_for_sampling(
-            slab,
-            replace(config, site_void_min_clearance=auto_void_bounds[0]),
-            None,
-            material_type=material_type,
-            full_slab=full_slab,
-        )
-    return ctx, auto_void_bounds
-
-
 def _spec_grid_info(
     conformers: list[Atoms],
     slab: Atoms,
@@ -686,15 +573,18 @@ def _spec_grid_info(
                 min_separation=float(config.min_adsorbate_separation),
                 need_mic_vecs=need_footprint,
             )
-            anchor_ok = {i for i, keep in enumerate(anchor_mask) if keep}
+            # Ligand atop/bridge sites sit on the ligand by construction; keep
+            # them eligible even when close to the existing adsorbate cloud.
+            n_sub = len(slab)
+            anchor_ok = {
+                i
+                for i, keep in enumerate(anchor_mask)
+                if keep
+                or any(int(idx) >= n_sub for idx in unique_sites[i].slab_indices)
+            }
             occupied_ids = frozenset(
                 i for i, keep in enumerate(anchor_mask) if not keep
             )
-            # Ligand atop/bridge sites sit on the ligand by construction.
-            n_sub = len(slab)
-            for i, site in enumerate(unique_sites):
-                if any(int(idx) >= n_sub for idx in site.slab_indices):
-                    anchor_ok.add(i)
             if need_footprint and occupancy_radii is not None:
                 # Best per-conformer disk ranks the site. Because
                 # ``min_j(d_ij - r_j) - r_in`` is monotone decreasing in ``r_in``,
@@ -726,7 +616,7 @@ def _spec_grid_info(
             if (
                 auto_void_bounds is not None
                 and auto_void_bounds[0]
-                > DEFAULT_SITE_VOID_MIN_CLEARANCE + _VOID_FILTER_EPS_ANG
+                > DEFAULT_SITE_VOID_MIN_CLEARANCE + _CONTACT_CLEARANCE_PAD_ANGSTROM
             ):
                 site_indices = _filter_voids_for_adsorbate_size(
                     unique_sites,
@@ -929,11 +819,7 @@ def _clearest_site_per_type(info: _SpecGridInfo) -> list[int]:
     ties: list[int] = []
     seen: set[str] = set()
     for site_type, clearance, index in ranked:
-        leader = best[site_type]
-        if math.isinf(leader):
-            if not math.isinf(clearance):
-                continue
-        elif abs(clearance - leader) > float(_SITE_NEIGHBOR_ABS_TOL_ANGSTROM):
+        if not policy._clearances_tie(clearance, best[site_type]):
             continue
         if site_type in seen:
             ties.append(index)
@@ -957,7 +843,7 @@ def _upright_contact_spec(
     if info.flat_aromatic:
         orientation = (
             "parallel"
-            if float(parallel_fraction) >= 1.0 - _UNIT_FRACTION_TOL
+            if float(parallel_fraction) >= 1.0 - CELL_C_PERP_TOL_ANG
             else "EN-down"
         )
     elif info.shape == "linear":
@@ -983,13 +869,6 @@ def _upright_contact_spec(
         z_fraction=float(_POLICY_PRIOR_Z_FRACTION_TARGET),
         placement_index=int(placement_index),
     )
-
-
-def _pose_identity(
-    spec: PlacementSpec, *, is_void: bool | None = None
-) -> tuple[object, ...]:
-    """Geometry key shared by the contact prefix and the occupancy draw."""
-    return _same_height_key(spec, is_void=is_void)
 
 
 def _preferred_site_bins(info: _SpecGridInfo, *, prefer_pores: bool) -> tuple[str, ...]:
@@ -1089,27 +968,6 @@ def _enumerate_covered_specs(
     else:
         n_prefix = min(int(n_desired), n_prefix)
 
-    def _draw(n: int, draw_seed: int) -> list[PlacementSpec]:
-        if n <= 0 or not info.site_indices:
-            return []
-        return policy.build_batch_placement_specs(
-            **_grid_batch_kwargs(
-                info,
-                n_conformers=n_conformers,
-                n_desired=n,
-                parallel_fraction=parallel_fraction,
-                filter_spec=filter_spec,
-                seed=draw_seed,
-                conformer_energies=conformer_energies,
-                conformer_weighting=conformer_weighting,
-                boltzmann_temperature=boltzmann_temperature,
-                preferred_site_types=(),
-                round_robin_sites=False,
-                dissociative=False,
-                n_hollow_pairs=0,
-            )
-        )
-
     conformer_weights = policy.resolve_conformer_weights(
         n_conformers=n_conformers,
         conformer_energies=conformer_energies,
@@ -1130,7 +988,7 @@ def _enumerate_covered_specs(
         )
         if filter_spec is not None and not filter_spec(spec):
             continue
-        identity = _pose_identity(
+        identity = _same_height_key(
             spec, is_void=_site_is_void_for_grid(info, int(site_idx))
         )
         if identity in seen:
@@ -1138,24 +996,44 @@ def _enumerate_covered_specs(
         seen.add(identity)
         specs.append(spec)
 
-    draw_seed = int(seed)
-    while len(specs) < int(n_desired):
-        batch = _draw(int(n_desired), draw_seed)
-        added = 0
-        for spec in batch:
-            identity = _pose_identity(
+    remaining = int(n_desired) - len(specs)
+    if remaining > 0 and info.site_indices:
+
+        def _unseen_filter(spec: PlacementSpec) -> bool:
+            ident = _same_height_key(
                 spec, is_void=_site_is_void_for_grid(info, int(spec.site_index))
             )
-            if identity in seen:
+            if ident in seen:
+                return False
+            return filter_spec is None or filter_spec(spec)
+
+        batch = policy.build_batch_placement_specs(
+            **_grid_batch_kwargs(
+                info,
+                n_conformers=n_conformers,
+                n_desired=remaining,
+                parallel_fraction=parallel_fraction,
+                filter_spec=_unseen_filter,
+                seed=int(seed),
+                conformer_energies=conformer_energies,
+                conformer_weighting=conformer_weighting,
+                boltzmann_temperature=boltzmann_temperature,
+                preferred_site_types=(),
+                round_robin_sites=False,
+                dissociative=False,
+                n_hollow_pairs=0,
+            )
+        )
+        for spec in batch:
+            ident = _same_height_key(
+                spec, is_void=_site_is_void_for_grid(info, int(spec.site_index))
+            )
+            if ident in seen:
                 continue
-            seen.add(identity)
+            seen.add(ident)
             specs.append(spec)
-            added += 1
             if len(specs) >= int(n_desired):
                 break
-        if added == 0 or (filter_spec is None and len(batch) < int(n_desired)):
-            break
-        draw_seed += _POLICY_BRANCH_SEED_STEP
     for index, spec in enumerate(specs[:n_desired]):
         spec.placement_index = index
     return specs[:n_desired]

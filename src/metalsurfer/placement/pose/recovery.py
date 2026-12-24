@@ -19,6 +19,10 @@ from .._constants import (
     _FRAME_PROJECTION_TIE_EPS,
     _RECOVERY_INPLANE_PENETRATION_DOT,
     _RECOVERY_NORMAL_PENETRATION_WINDOW_FACTOR,
+    _SPLITMIX64_MASK,
+    _SPLITMIX64_MUL1,
+    _SPLITMIX64_MUL2,
+    _WALL_SHELL_MIN_GAP_ANGSTROM,
     _XY_RECOVERY_PLACEMENT_MIXER,
     _XY_RECOVERY_SEED_MIXER,
     _XY_RECOVERY_SITE_MIXER,
@@ -242,9 +246,20 @@ def _analytic_height_recovery(
         excess = actual - target
         if excess <= _DISTANCE_ZERO_EPS:
             return None
-        step = excess + _CONTACT_CLEARANCE_PAD_ANGSTROM
+        denom = (
+            max(abs(n_dot), _RECOVERY_INPLANE_PENETRATION_DOT)
+            if n_dot is not None
+            else 1.0
+        )
+        step = (excess / denom) + _CONTACT_CLEARANCE_PAD_ANGSTROM
         if is_void and n_dot is not None and abs(n_dot) > _DISTANCE_ZERO_EPS:
             signed = step if n_dot > 0.0 else -step
+        elif (
+            ctx.mat_type == "porous"
+            and n_dot is not None
+            and n_dot > _DISTANCE_ZERO_EPS
+        ):
+            signed = step
         else:
             signed = -step
 
@@ -279,9 +294,9 @@ def _xy_recovery_offsets(
         (int(config.seed) * _XY_RECOVERY_SEED_MIXER)
         ^ (int(placement_index) * _XY_RECOVERY_PLACEMENT_MIXER)
         ^ (int(site_index) * _XY_RECOVERY_SITE_MIXER)
-    ) & 0xFFFFFFFFFFFFFFFF
-    raw_seed = ((raw_seed ^ (raw_seed >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
-    raw_seed = ((raw_seed ^ (raw_seed >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    ) & _SPLITMIX64_MASK
+    raw_seed = ((raw_seed ^ (raw_seed >> 30)) * _SPLITMIX64_MUL1) & _SPLITMIX64_MASK
+    raw_seed = ((raw_seed ^ (raw_seed >> 27)) * _SPLITMIX64_MUL2) & _SPLITMIX64_MASK
     rng = random.Random(raw_seed ^ (raw_seed >> 31))
     x_mid = 0.5 * (x_lo + x_hi)
     y_mid = 0.5 * (y_lo + y_hi)
@@ -402,10 +417,11 @@ def _recover_distance_failure(
         )
         abs_dot = abs(signed_dot)
 
-        # Deep normal penetration: skip clash descent.
+        # Deep normal penetration: skip clash descent (floor narrow z_span so
+        # tight pore/max_initial_distance windows still allow lateral rescue).
         if (
             fail_reason == "too_close"
-            and z_span > _DISTANCE_ZERO_EPS
+            and z_span >= _WALL_SHELL_MIN_GAP_ANGSTROM
             and max_pen > _RECOVERY_NORMAL_PENETRATION_WINDOW_FACTOR * z_span
             and abs_dot >= _RECOVERY_INPLANE_PENETRATION_DOT
         ):

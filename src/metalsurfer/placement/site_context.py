@@ -2,13 +2,19 @@
 
 import hashlib
 import logging
+import math
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 import numpy as np
 from ase import Atoms
 
 from .._messages import no_accessible_sites_message
+from .._numeric_defaults import (
+    DEFAULT_SITE_PROBE_RADIUS,
+    DEFAULT_SITE_VOID_MIN_CLEARANCE,
+)
 from ..config import AdsorptionConfig
 from ..symmetry import SymmetryAnalysisError
 from ._cache_key import (
@@ -16,7 +22,10 @@ from ._cache_key import (
     pack_atoms_geometry_bytes,
     pack_site_config_bytes,
 )
+from ._constants import _CONTACT_CLEARANCE_PAD_ANGSTROM
 from ._material import material_aware_pbc, validate_material_type
+from .cutoffs import tabulated_radii
+from .site_coords import SidePolicy
 from .site_enumeration import (
     _cluster_equivalent_sites,
     _get_unified_sites_with_plugin_vertices,
@@ -346,6 +355,7 @@ def attach_ligand_sites(
     full_slab: Atoms | None,
     *,
     material_type: str,
+    side_policy: SidePolicy = "all",
 ) -> SiteContext:
     """Append exposed-ligand atop and ligand–metal bridge sites.
 
@@ -366,7 +376,7 @@ def attach_ligand_sites(
     lig_key = hashlib.sha256(
         pack_atoms_geometry_bytes(full_slab, include_pbc=True)
         + struct.pack("<i", int(n_sub))
-        + str(material_type).encode("utf-8")
+        + f"{material_type}\x00{side_policy}".encode()
     ).digest()
     if ctx.ligand_geometry_key == lig_key:
         return ctx
@@ -381,16 +391,26 @@ def attach_ligand_sites(
     if cached_lig is not None:
         return replace(
             _clone_context(cached_lig),
-            raw_unclustered=base_ctx.raw_unclustered,
+            raw_unclustered=(
+                list(base_ctx.raw_unclustered)
+                if base_ctx.raw_unclustered is not None
+                else None
+            ),
             plugin_vertices=base_ctx.plugin_vertices,
         )
 
     def _store_lig(out_ctx: SiteContext) -> SiteContext:
-        return _clone_context(
-            _LIGAND_CONTEXT_CACHE.store(cache_key, _clone_context(out_ctx))
+        cached_entry = replace(
+            _clone_context(out_ctx),
+            raw_unclustered=None,
+            plugin_vertices=None,
         )
+        _LIGAND_CONTEXT_CACHE.store(cache_key, cached_entry)
+        return _clone_context(out_ctx)
 
-    extra = ligand_local_sites(slab, full_slab, material_type=material_type)
+    extra = ligand_local_sites(
+        slab, full_slab, material_type=material_type, side_policy=side_policy
+    )
     if not extra:
         return _store_lig(replace(base_ctx, ligand_geometry_key=lig_key))
     cell = np.asarray(full_slab.get_cell(), dtype=float)
@@ -457,7 +477,104 @@ def site_context_for_sampling(
             material_type=material_type,
             symmetry_broken=False,
         )
-    return attach_ligand_sites(ctx, slab, full_slab, material_type=material_type)
+    return attach_ligand_sites(
+        ctx,
+        slab,
+        full_slab,
+        material_type=material_type,
+        side_policy=config.side_policy,
+    )
+
+
+def _adsorbate_auto_void_clearance_bounds(
+    conformers: Sequence[Atoms],
+    *,
+    min_contact_ratio: float,
+) -> tuple[float, float]:
+    """Return ``(cylindrical_min, slit_min)`` pore clearances (Å) for the smallest conformer."""
+    best_r2 = float("inf")
+    best_r3 = float("inf")
+    for conf in conformers:
+        pos = np.asarray(conf.get_positions(), dtype=float)
+        if len(pos) == 0:
+            continue
+        radii = tabulated_radii(list(conf.get_chemical_symbols()), kind="covalent")
+        if len(pos) == 1:
+            r2 = r3 = float(radii[0])
+        else:
+            centered = pos - np.mean(pos, axis=0)
+            _, vecs = np.linalg.eigh(centered.T @ centered)
+            ext = sorted(
+                (
+                    float(np.max(np.abs(centered @ vecs[:, k]) + radii))
+                    for k in range(3)
+                ),
+                reverse=True,
+            )
+            r2, r3 = ext[1], ext[2]
+        best_r2 = min(best_r2, r2)
+        best_r3 = min(best_r3, r3)
+    if not math.isfinite(best_r2):
+        return (DEFAULT_SITE_VOID_MIN_CLEARANCE, 0.0)
+    scale = float(min_contact_ratio)
+    return (max(DEFAULT_SITE_PROBE_RADIUS, scale * best_r2), scale * best_r3)
+
+
+def _resolve_site_context_for_conformers(
+    slab: Atoms,
+    conformers: Sequence[Atoms],
+    config: AdsorptionConfig,
+    site_context: SiteContext | None,
+    *,
+    material_type: str,
+    full_slab: Atoms | None = None,
+) -> tuple[SiteContext, tuple[float, float] | None]:
+    """Resolve *site_context* including the narrow-pore auto-void fallback."""
+    auto_porous_void = (
+        material_type == "porous"
+        and config.site_generator == "auto"
+        and config.site_void_min_clearance is None
+        and bool(config.site_include_voids)
+        and bool(conformers)
+    )
+    auto_void_bounds = (
+        _adsorbate_auto_void_clearance_bounds(
+            conformers, min_contact_ratio=float(config.min_contact_ratio)
+        )
+        if auto_porous_void
+        else None
+    )
+    ctx = site_context_for_sampling(
+        slab,
+        config,
+        site_context,
+        material_type=material_type,
+        full_slab=full_slab,
+    )
+    allow_auto_void_relax = site_context is None or site_context.source in (
+        resolved_site_generator_name(
+            config.site_generator,
+            material_type,
+            include_voids=bool(config.site_include_voids),
+        ),
+        "symmetry_aware",
+        "no_sites",
+    )
+    if (
+        allow_auto_void_relax
+        and auto_void_bounds is not None
+        and auto_void_bounds[0]
+        < DEFAULT_SITE_VOID_MIN_CLEARANCE - _CONTACT_CLEARANCE_PAD_ANGSTROM
+        and not any(s.kind == "void" for s in ctx.sites)
+    ):
+        ctx = site_context_for_sampling(
+            slab,
+            replace(config, site_void_min_clearance=auto_void_bounds[0]),
+            None,
+            material_type=material_type,
+            full_slab=full_slab,
+        )
+    return ctx, auto_void_bounds
 
 
 def _get_unique_sites_for_specs(

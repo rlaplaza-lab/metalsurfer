@@ -1053,7 +1053,7 @@ def merge_bo_step_memories(
                 f"{label_kind!r} vs {mem.label_kind!r} at step index {index}"
             )
         step_age = n_total - 1 - index
-        rows.extend(mem.observed_X_rows)
+        rows.extend(dict(row) for row in mem.observed_X_rows)
         ys.extend(float(v) for v in mem.observed_y)
         n_obs = len(mem.observed_y)
         if mem.observed_is_penalty is not None:
@@ -1254,19 +1254,15 @@ class MultiMolSaturationRunResult:
     molecule_counts: dict[str, int] = field(default_factory=dict)
 
     def to_flattened_runs(self) -> list[ScreeningRunResult]:
-        """Flatten all saturation steps into screening-like run results."""
+        """Flatten all saturation steps into per-(step, species) screening runs."""
         label = saturation_molecule_label(self.molecules)
         flattened_runs: list[ScreeningRunResult] = []
         for step_result in self.steps:
-            step_name = f"{label}_step_{step_result.step:03d}"
-            step_results = [
-                result
-                for group in step_result.per_molecule_results.values()
-                for result in group
-            ]
-            run = _flatten_step_run(step_name, step_results)
-            if run is not None:
-                flattened_runs.append(run)
+            for mol_name, group in step_result.per_molecule_results.items():
+                step_name = f"{label}_step_{step_result.step:03d}_{mol_name}"
+                run = _flatten_step_run(step_name, list(group))
+                if run is not None:
+                    flattened_runs.append(run)
         return flattened_runs
 
 

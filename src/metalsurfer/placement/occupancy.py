@@ -16,6 +16,7 @@ from ase import Atoms
 
 from .._geom_pbc import project_out_normal
 from .._numeric_defaults import OCCUPANCY_FOOTPRINT_SCALE_DEFAULT
+from .._utils import union_find_cluster
 from . import geometry as geom
 from ._constants import (
     _BEHIND_SITE_DEPTH_ANGSTROM,
@@ -143,26 +144,14 @@ def bound_adsorbate_cloud(
         ads_cut = pair_thresholds(radii, radii, float(connectivity_multiplier))
         np.fill_diagonal(ads_dists, np.inf)
         adj = ads_dists <= ads_cut
-        visited = np.zeros(n_ads, dtype=bool)
-        for start in range(n_ads):
-            if visited[start]:
-                continue
-            comp: list[int] = []
-            stack = [start]
-            visited[start] = True
-            while stack:
-                node = stack.pop()
-                comp.append(node)
-                for nbr in np.flatnonzero(adj[node]):
-                    ni = int(nbr)
-                    if not visited[ni]:
-                        visited[ni] = True
-                        stack.append(ni)
+        pairs = [(int(i), int(j)) for i, j in np.argwhere(np.triu(adj, 1))]
+        for comp in union_find_cluster(n_ads, pairs):
             comp_idx = np.asarray(comp, dtype=int)
-            if np.any(cov_bound[comp_idx]):
-                keep[comp_idx] = cov_bound[comp_idx]
-            else:
-                keep[comp_idx] = phys_contact[comp_idx]
+            keep[comp_idx] = (
+                cov_bound[comp_idx]
+                if np.any(cov_bound[comp_idx])
+                else phys_contact[comp_idx]
+            )
     if not np.any(keep):
         return (
             np.zeros((0, positions.shape[-1]), dtype=float),

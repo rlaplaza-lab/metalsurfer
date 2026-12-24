@@ -12,10 +12,14 @@ from ...config import AdsorptionConfig
 from ...models import PlacementPose, PlacementSpec
 from .. import geometry as geom
 from .._cache_key import pack_atoms_geometry_bytes
-from .._constants import _VECTOR_NORM_EPS
+from .._constants import _VECTOR_NORM_EPS, _XYZ_HASH_DECIMALS
 from .._material import material_aware_pbc, material_type_for_placement
 from ..orientation import _marked_binders, orient_from_spec
-from ..site_context import SiteContext, site_context_for_sampling
+from ..site_context import (
+    SiteContext,
+    _resolve_site_context_for_conformers,
+    site_context_for_sampling,
+)
 from ..site_coords import _slab_normal, _slab_outward_normal
 from ..site_types import Site
 from .checks import _saturation_exclude_count
@@ -38,6 +42,11 @@ logger = logging.getLogger(__name__)
 _MISSING_INTERVAL = object()
 
 
+def _slab_suffix_digest(atoms: Atoms) -> bytes:
+    """Compact 16-byte geometry digest for a pre-adsorbate suffix slice."""
+    return hashlib.blake2b(pack_atoms_geometry_bytes(atoms), digest_size=16).digest()
+
+
 def build_pose_batch_cache(
     slab: Atoms,
     conformers: list[Atoms],
@@ -56,15 +65,9 @@ def build_pose_batch_cache(
         cache.full_slab = full_slab
         cache.full_positions = np.asarray(full_slab.get_positions(), dtype=float)
         cache.full_symbols = list(full_slab.get_chemical_symbols())
-        cache.slab_suffix_tag = hashlib.blake2b(
-            pack_atoms_geometry_bytes(full_slab[len(slab) :]), digest_size=16
-        ).digest()
+        cache.slab_suffix_tag = _slab_suffix_digest(full_slab[len(slab) :])
     for i, conf in enumerate(conformers):
-        ads_pos = conf.get_positions()
-        symbols = conf.get_chemical_symbols()
-        canonical = geom.compute_canonical_molecular_frame(ads_pos, symbols=symbols)
-        shape, _, _ = geom._classify_molecule_shape(canonical)
-        cache.frames[i] = (canonical, shape)
+        cache.frames[i] = canonical_frame_for_conformer(conf, i, None)
     return cache
 
 
@@ -256,12 +259,35 @@ def _pose_from_spec(
         ):
             slab_cache_tag: int | bytes = pose_cache.slab_suffix_tag
         else:
-            slab_cache_tag = hashlib.blake2b(
-                pack_atoms_geometry_bytes(slab[len(reference) :]), digest_size=16
-            ).digest()
+            slab_cache_tag = _slab_suffix_digest(slab[len(reference) :])
     else:
         slab_cache_tag = len(slab)
-    family_key = (*_height_interval_family_key(spec), slab_cache_tag)
+    height_cfg_key = (
+        config.min_initial_distance,
+        config.min_contact_ratio,
+        config.reject_vdw_overlaps,
+        config.vdw_overlap_scale,
+        config.connectivity_multiplier,
+        config.max_initial_distance,
+        config.strict_initial_placement,
+        config.require_multiple_contact,
+        config.max_closest_approach,
+        config.min_contact_atoms,
+        config.contact_covalent_scale,
+        config.placement_distance_recovery,
+    )
+    site_geom_key = (
+        site.kind,
+        *(round(float(v), _XYZ_HASH_DECIMALS) for v in (*site.xyz, *place_normal)),
+    )
+    family_key = (
+        *_height_interval_family_key(spec),
+        slab_cache_tag,
+        height_cfg_key,
+        tuple(marked),
+        bool(exclusive),
+        site_geom_key,
+    )
     cached_iv: _HeightInterval | None | object = _MISSING_INTERVAL
     if pose_cache is not None:
         with pose_cache.lock:
@@ -348,6 +374,7 @@ def _context_from_pose(
     *,
     material_type: str,
     shape: str | None = None,
+    conformers: list[Atoms] | None = None,
 ) -> _PlacementContext | None:
     """Replay path: normalize quaternion, rotate *canonical_pos*, resolve site for ``_finalize_placement``."""
     raw_q = np.array([pose.quat_w, pose.quat_x, pose.quat_y, pose.quat_z], dtype=float)
@@ -364,9 +391,19 @@ def _context_from_pose(
     rotated_pos = (geom.quaternion_to_rotation_matrix(quat) @ canonical_pos.T).T
 
     reference = slab_for_sites if slab_for_sites is not None else slab
-    ctx = _sampling_site_context(
-        slab, config, site_context, slab_for_sites, material_type=material_type
-    )
+    if conformers:
+        ctx, _ = _resolve_site_context_for_conformers(
+            reference,
+            conformers,
+            config,
+            site_context,
+            material_type=material_type,
+            full_slab=slab if slab_for_sites is not None else None,
+        )
+    else:
+        ctx = _sampling_site_context(
+            slab, config, site_context, slab_for_sites, material_type=material_type
+        )
     site = None
     if ctx.use_sites and 0 <= pose.site_index < len(ctx.sites):
         site = ctx.sites[pose.site_index]
@@ -375,9 +412,7 @@ def _context_from_pose(
         site=site,
         slab=slab,
         reference=reference,
-        has_ligand_suffix=(
-            slab_for_sites is not None and len(slab) > len(slab_for_sites)
-        ),
+        has_ligand_suffix=(_saturation_exclude_count(slab, slab_for_sites) is not None),
         pose_cache=pose_cache,
     )
 

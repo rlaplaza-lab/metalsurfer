@@ -147,10 +147,7 @@ def _resolve_dataset_dir() -> Path | None:
     return None
 
 
-def _find_dataset_archive() -> Path | None:
-    dataset_dir = _resolve_dataset_dir()
-    if dataset_dir is None:
-        return None
+def _find_dataset_archive(dataset_dir: Path) -> Path | None:
     direct = dataset_dir / SOURCE_ARCHIVE
     if direct.is_file():
         return direct
@@ -158,14 +155,7 @@ def _find_dataset_archive() -> Path | None:
     return matches[0] if matches else None
 
 
-def _dataset_tree_ready() -> bool:
-    dataset_dir = _resolve_dataset_dir()
-    return dataset_dir is not None and (dataset_dir / "pyproject.toml").is_file()
-
-
-def _copy_dataset_tree() -> None:
-    dataset_dir = _resolve_dataset_dir()
-    assert dataset_dir is not None
+def _copy_dataset_tree(dataset_dir: Path) -> None:
     if WORKDIR.exists():
         shutil.rmtree(WORKDIR)
     log(f"Copying bundled source tree from {dataset_dir}")
@@ -178,12 +168,15 @@ def _copy_dataset_tree() -> None:
 
 
 def _fetch_repo_from_dataset() -> bool:
-    archive = _find_dataset_archive()
+    dataset_dir = _resolve_dataset_dir()
+    if dataset_dir is None:
+        return False
+    archive = _find_dataset_archive(dataset_dir)
     if archive is not None:
         _extract_dataset_archive(archive)
         return True
-    if _dataset_tree_ready():
-        _copy_dataset_tree()
+    if (dataset_dir / "pyproject.toml").is_file():
+        _copy_dataset_tree(dataset_dir)
         return True
     return False
 
@@ -243,7 +236,17 @@ def _install_metalsurfer_mlip(pip: list[str]) -> None:
     deps = list(data["project"]["dependencies"])
     deps.extend(data["project"]["optional-dependencies"]["mlip"])
     deps.extend(data["project"]["optional-dependencies"]["dev"])
-    skip_prefixes = ("ruff", "pre-commit", "mypy", "types-", "coverage", "vulture")
+    skip_prefixes = (
+        "ruff",
+        "pre-commit",
+        "mypy",
+        "types-",
+        "pandas-stubs",
+        "scipy-stubs",
+        "coverage",
+        "pytest-cov",
+        "vulture",
+    )
     install_deps = [
         dep
         for dep in deps
@@ -294,45 +297,19 @@ def _assert_numpy_version(py: list[str]) -> None:
 
 
 def _shadow_broken_system_pkg_resources(py: list[str], pip: list[str]) -> None:
-    """Shadow the Ubuntu system pkg_resources with a working pip-installed one.
-
-    The system pkg_resources at /usr/lib/python3/dist-packages/ predates
-    Python 3.12: it references ``pkgutil.ImpImporter`` (removed in 3.12)
-    and ``FileFinder.find_module`` (removed in 3.12), so importing it
-    crashes torchtnt and every other transitive pkg_resources consumer.
-
-    setuptools >= 81 no longer ships pkg_resources, so after all installs
-    we force-reinstall ``setuptools<81`` into /usr/local/.../dist-packages,
-    which precedes /usr/lib/python3/dist-packages in sys.path.  The healthy
-    pkg_resources then shadows the broken system copy for every process,
-    with no import-order tricks.
-    """
-    result = subprocess.run(
-        [*py, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+    """Reinstall ``setuptools<81`` only if ``import pkg_resources`` fails in *py*."""
+    probe = subprocess.run(
+        [*py, "-c", "import pkg_resources"],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
-    pip_site = Path(result.stdout.strip())
-    if not pip_site.is_dir():
-        log(f"WARNING: pip site-packages not found at {pip_site}")
+    if probe.returncode == 0:
+        log("pkg_resources imports cleanly; no shadowing needed")
         return
-    log(f"pip site-packages: {pip_site}")
-
-    system_pkg_resources = Path("/usr/lib/python3/dist-packages/pkg_resources")
-    if not system_pkg_resources.is_dir():
-        log("System pkg_resources not found; no shadowing needed")
-        return
-
     # setuptools 80.9.0 is the last release shipping pkg_resources.
     run([*pip, "install", "--no-cache-dir", "--force-reinstall", "setuptools<81"])
-    # Drop the .pth stub from earlier iterations if present.
-    for legacy in (
-        pip_site / "_0_impimporter_patch.pth",
-        pip_site / "sitecustomize.py",
-    ):
-        legacy.unlink(missing_ok=True)
-    log(f"Shadowed {system_pkg_resources} with pkg_resources from setuptools<81")
+    log("Installed setuptools<81 to provide a working pkg_resources")
 
 
 def _assert_cuda_usable(py: list[str]) -> None:
@@ -406,8 +383,19 @@ def _resolve_python_bin(py: list[str]) -> str:
 
 
 def _is_unexpected_oom_line(line: str) -> bool:
-    lowered = line.lower()
-    return "out of memory" in lowered or "outofmemory" in lowered
+    stripped = line.strip()
+    if stripped.startswith("tests/") and any(
+        stripped.endswith(suffix) for suffix in ("PASSED", "SKIPPED", "XFAIL", "XPASS")
+    ):
+        return False
+    lowered = stripped.lower()
+    return (
+        "cuda out of memory" in lowered
+        or "hip out of memory" in lowered
+        or "torch.outofmemoryerror" in lowered
+        or "torch.cuda.outofmemoryerror" in lowered
+        or "outofmemoryerror:" in lowered
+    )
 
 
 def _run_streaming(cmd: list[str], env: dict[str, str]) -> tuple[int, list[str]]:
@@ -469,6 +457,7 @@ def main() -> int:
         if marker_override == "__PYTEST_MARKER__":
             marker_override = ""
         if marker_override:
+            env["METALSURFER_MP_SPAWN"] = "1"
             pytest_cmd = [
                 *py,
                 "-m",

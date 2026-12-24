@@ -20,6 +20,7 @@ from .._numeric_defaults import (
     DEFAULT_FROZEN_SUBSTRATE_DISPLACEMENT_TOL_ANG,
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
     DEFAULT_TOP_LAYER_TOLERANCE,
+    PORE_VOID_MIN_CLEARANCE_FLOOR_ANG,
 )
 from .._utils import cell_has_volume
 from ..config import _check_positive
@@ -34,7 +35,6 @@ from ..placement.site_enumeration import get_unified_sites
 
 logger = logging.getLogger(__name__)
 
-_PORE_VOID_MIN_CLEARANCE_FLOOR_ANG: float = 0.5
 _BALL_QUERY_TIE_EPS_ANG: float = 1e-9
 
 __all__ = [
@@ -133,7 +133,7 @@ def identify_relaxable_surface_indices(
         max_r = float(np.max(radii))
         void_min_clearance = min(
             float(DEFAULT_SITE_VOID_MIN_CLEARANCE),
-            max(_PORE_VOID_MIN_CLEARANCE_FLOOR_ANG, thr - max_r),
+            max(PORE_VOID_MIN_CLEARANCE_FLOOR_ANG, thr - max_r),
         )
     else:
         thr = None

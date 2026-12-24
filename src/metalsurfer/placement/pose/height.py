@@ -489,16 +489,14 @@ def _wall_cleared_bounds_from_frame(
     # coordinating atom (e.g. curved nanoparticle hollows), while still capping
     # at any opposite pore wall strictly above the support plane.
     valid_wall = [(lo, hi) for lo, hi in cleared if hi > d_support + _DISTANCE_ZERO_EPS]
-    if not valid_wall:
-        return None
-    c_lo, c_hi = valid_wall[0]
-    contact_h = float(frame.base_h + c_lo)
-    if c_lo <= floor_d + _DISTANCE_ZERO_EPS:
-        contact_h = float(frame.base_h + floor_d + _CONTACT_CLEARANCE_PAD_ANGSTROM)
-    upper_h = float(frame.base_h + c_hi) if np.isfinite(c_hi) else float("inf")
-    if max_shift is not None and contact_h > upper_h + _DISTANCE_ZERO_EPS:
-        return None
-    return contact_h, upper_h
+    for c_lo, c_hi in valid_wall:
+        contact_h = float(frame.base_h + c_lo)
+        if c_lo <= floor_d + _DISTANCE_ZERO_EPS:
+            contact_h = float(frame.base_h + floor_d + _CONTACT_CLEARANCE_PAD_ANGSTROM)
+        upper_h = float(frame.base_h + c_hi) if np.isfinite(c_hi) else float("inf")
+        if contact_h <= upper_h + _DISTANCE_ZERO_EPS:
+            return contact_h, upper_h
+    return None
 
 
 def _mol_positions_at_com_height(
@@ -513,6 +511,52 @@ def _mol_positions_at_com_height(
     base = np.asarray(site_xyz, dtype=float)
     center = base + (float(com_h) - float(np.dot(base, n_hat))) * n_hat
     return np.asarray(rotated_pos, dtype=float) + center
+
+
+def _resolve_pbc_contact_frame(
+    rotated_pos: np.ndarray,
+    *,
+    site_xyz: np.ndarray,
+    place_normal: np.ndarray,
+    slab_positions: np.ndarray,
+    cell: np.ndarray,
+    pbc: Sequence[bool] | np.ndarray,
+    reach: float,
+    require_all_pbc: bool = False,
+    fallback_frame: _ContactFrame | None = None,
+) -> tuple[_ContactFrame, np.ndarray | None]:
+    """Build single- or multi-image contact frame depending on *reach* vs cell spacing."""
+    pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
+    cell_arr = np.asarray(cell, dtype=float)
+    has_pbc = (
+        bool(np.all(pbc_arr)) if require_all_pbc else bool(np.any(pbc_arr))
+    ) and cell_has_volume(cell_arr)
+    if has_pbc:
+        spacings = _reciprocal_plane_spacings(cell_arr)[pbc_arr]
+        min_spacing = float(np.min(spacings)) if spacings.size > 0 else float("inf")
+        if reach >= 0.5 * min_spacing:
+            return _expand_pbc_contact_frame(
+                rotated_pos,
+                site_xyz=site_xyz,
+                place_normal=place_normal,
+                slab_positions=slab_positions,
+                cell=cell_arr,
+                pbc=pbc_arr,
+                reach=reach,
+            )
+    frame = (
+        fallback_frame
+        if fallback_frame is not None
+        else _contact_frame(
+            rotated_pos,
+            site_xyz=site_xyz,
+            place_normal=place_normal,
+            slab_positions=slab_positions,
+            cell=cell_arr,
+            pbc=[bool(flag) for flag in pbc_arr],
+        )
+    )
+    return frame, None
 
 
 def _void_height_interval_analytic(
@@ -551,40 +595,17 @@ def _void_height_interval_analytic(
         np.max(np.linalg.norm(np.asarray(rotated_pos, dtype=float), axis=1))
     )
     reach = mol_extent + max_allowed + half
-    pbc_arr = np.asarray(pbc, dtype=bool)
-    cell_arr = np.asarray(cell, dtype=float)
-    has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
-    needs_multi_image = False
-    if has_pbc:
-        spacings = _reciprocal_plane_spacings(cell_arr)[pbc_arr]
-        min_spacing = float(np.min(spacings)) if spacings.size > 0 else float("inf")
-        needs_multi_image = reach >= 0.5 * min_spacing
-
-    if needs_multi_image:
-        work_frame, orig_idx = _expand_pbc_contact_frame(
-            rotated_pos,
-            site_xyz=base,
-            place_normal=place_normal,
-            slab_positions=slab_pos,
-            cell=cell_arr,
-            pbc=pbc_arr,
-            reach=reach,
-        )
-        work_allowed = base_allowed[:, orig_idx]
-    else:
-        work_frame = (
-            frame
-            if frame is not None
-            else _contact_frame(
-                rotated_pos,
-                site_xyz=base,
-                place_normal=place_normal,
-                slab_positions=slab_pos,
-                cell=cell_arr,
-                pbc=pbc,
-            )
-        )
-        work_allowed = base_allowed
+    work_frame, orig_idx = _resolve_pbc_contact_frame(
+        rotated_pos,
+        site_xyz=base,
+        place_normal=place_normal,
+        slab_positions=slab_pos,
+        cell=np.asarray(cell, dtype=float),
+        pbc=pbc,
+        reach=reach,
+        fallback_frame=frame,
+    )
+    work_allowed = base_allowed[:, orig_idx] if orig_idx is not None else base_allowed
 
     if work_frame.empty:
         return float(probe_lo), float(base_h), float(probe_hi)
@@ -763,8 +784,8 @@ def _feasible_height_interval(
         shell_pos = np.asarray(slab_positions, dtype=float)[shell_idx]
         shell_syms = [slab_symbols[int(i)] for i in shell_idx]
     else:
-        shell_pos = slab_positions
-        shell_syms = slab_symbols
+        shell_pos = np.empty((0, 3), dtype=float)
+        shell_syms = []
 
     cov_allowed: np.ndarray | None = None
     upper_clear_h = float("inf")
@@ -849,14 +870,11 @@ def _feasible_height_interval(
                 cell=cell,
                 pbc=pbc,
             )
-            wall_cov_allowed = cov_allowed
-            wall_vdw_allowed = vdw_allowed
             wall_max_shift: float | None = None
             pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
             cell_arr = np.asarray(cell, dtype=float)
-            needs_multi_image = False
+            reach = 0.0
             if bool(np.all(pbc_arr)) and cell_has_volume(cell_arr):
-                min_spacing = float(np.min(_reciprocal_plane_spacings(cell_arr)))
                 mol_extent = float(np.max(np.linalg.norm(rot_arr, axis=1)))
                 max_gate = (
                     float(
@@ -870,34 +888,28 @@ def _feasible_height_interval(
                 )
                 max_travel = _pbc3d_max_travel(mol_extent, max_gate)
                 reach = mol_extent + max_gate + max_travel
-                if reach >= 0.5 * min_spacing:
-                    needs_multi_image = True
-                    wall_frame, orig_idx = _expand_pbc_contact_frame(
-                        rotated_pos,
-                        site_xyz=base,
-                        place_normal=place_normal,
-                        slab_positions=shell_pos,
-                        cell=cell_arr,
-                        pbc=pbc_arr,
-                        reach=reach,
-                    )
-                    wall_cov_allowed = cov_allowed[:, orig_idx]
-                    wall_vdw_allowed = vdw_allowed[:, orig_idx]
-                    wall_max_shift = max_travel
-                else:
+                wall_max_shift = max_travel
+            wall_frame, orig_idx = _resolve_pbc_contact_frame(
+                rotated_pos,
+                site_xyz=base,
+                place_normal=place_normal,
+                slab_positions=shell_pos,
+                cell=cell_arr,
+                pbc=pbc_arr,
+                reach=reach,
+                require_all_pbc=True,
+            )
+            if orig_idx is not None:
+                wall_cov_allowed = cov_allowed[:, orig_idx]
+                wall_vdw_allowed = vdw_allowed[:, orig_idx]
+            else:
+                wall_cov_allowed = cov_allowed
+                wall_vdw_allowed = vdw_allowed
+                if wall_max_shift is not None:
                     dir_mic = float(
                         _directional_mic_half_span(n_hat_unit, cell_arr, pbc_arr)[0]
                     )
-                    wall_max_shift = min(dir_mic, max_travel)
-            if not needs_multi_image:
-                wall_frame = _contact_frame(
-                    rotated_pos,
-                    site_xyz=base,
-                    place_normal=place_normal,
-                    slab_positions=shell_pos,
-                    cell=cell,
-                    pbc=pbc,
-                )
+                    wall_max_shift = min(dir_mic, wall_max_shift)
             contact_bounds = _wall_cleared_bounds_from_frame(
                 wall_frame,
                 wall_cov_allowed,
@@ -956,10 +968,9 @@ def _feasible_height_interval(
     contact_fail_reason: str | None = None
     if not is_void and need_contact_check and dists_nom is not None:
         actual_nom = float(np.min(dists_nom)) if dists_nom.size > 0 else float("inf")
-        if not config.placement_distance_recovery and actual_nom > float(
-            config.max_closest_approach
-        ):
-            contact_fail_reason = "contact_distance_too_large"
+        if actual_nom > float(config.max_closest_approach):
+            if not config.placement_distance_recovery:
+                contact_fail_reason = "contact_distance_too_large"
         else:
             min_contacts = int(config.min_contact_atoms)
             if config.require_multiple_contact:
@@ -1041,6 +1052,8 @@ def _resolve_surface_ref(
             True,
         )
     # No site: Cartesian / radial fallback (intentional no-site generators).
+    if len(pos) == 0:
+        return 0.0, False
     if cell_has_volume(cell_arr):
         return (
             float(np.max(_height_along_slab_normal(pos, cell_arr))),

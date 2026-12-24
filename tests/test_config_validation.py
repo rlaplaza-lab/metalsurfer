@@ -123,50 +123,48 @@ def test_default_config():
     assert config.saturation_omega_shift is None
 
 
-def test_placement_retry_oversample_max_rejects_below_one():
-    with pytest.raises(ValueError, match="placement_retry_oversample_max"):
-        AdsorptionConfig(placement_retry_oversample_max=0.5)
+@pytest.mark.parametrize(
+    ("kwargs", "error_match"),
+    [
+        ({"placement_retry_oversample_max": 0.5}, "placement_retry_oversample_max"),
+        ({"placement_materialize_workers": 0}, "placement_materialize_workers"),
+        ({"placement_materialize_workers": -2.0}, "placement_materialize_workers"),
+        ({"placement_materialize_workers": True}, "placement_materialize_workers"),
+        ({"n_jobs": 0}, r"\bn_jobs\b"),
+        ({"n_jobs": None}, r"\bn_jobs\b"),
+        ({"n_jobs": -1.5}, r"\bn_jobs\b"),
+        ({"n_jobs": True}, r"\bn_jobs\b"),
+        ({"n_jobs": 4.0}, r"\bn_jobs\b"),
+        ({"seed": 42.0}, "seed"),
+        ({"seed": True}, "seed"),
+        ({"seed": "42"}, "seed"),
+        ({"saturation_temperature": True}, "saturation_temperature"),
+        ({"saturation_pressure": True}, "saturation_pressure"),
+        ({"energy_dedup_threshold": -0.01}, "energy_dedup_threshold.*non-negative"),
+        ({"vasp_kpoints": (4, 4)}, "vasp_kpoints.*3-tuple"),
+        ({"model_name": ""}, "model_name.*non-empty"),
+        ({"task_name": ""}, "task_name.*non-empty"),
+        ({"task_name": None}, "task_name.*non-empty"),
+        ({"dispersion": "d4"}, "dispersion"),
+        ({"conformer_weighting": "invalid"}, "conformer_weighting"),
+        ({"num_conformers": 2.5}, "positive integer"),
+        ({"seed": -5}, "non-negative"),
+        ({"skip_topology_check": "yes"}, "skip_topology_check must be a bool"),
+        (
+            {"autobatcher_max_memory_padding": 0.05},
+            "autobatcher_max_memory_padding.*0.1",
+        ),
+        ({"autobatcher_max_memory_padding": 1.5}, "autobatcher_max_memory_padding"),
+    ],
+)
+def test_single_field_invalid_values_rejected(kwargs, error_match):
+    with pytest.raises(ValueError, match=error_match):
+        AdsorptionConfig(**kwargs)
 
 
-def test_placement_fill_clamp_to_capacity_defaults_true():
-    config = AdsorptionConfig()
-    assert config.placement_fill_clamp_to_capacity is True
-
-
-def test_placement_materialize_workers_rejects_zero():
-    with pytest.raises(ValueError, match="placement_materialize_workers"):
-        AdsorptionConfig(placement_materialize_workers=0)
-
-
-def test_placement_materialize_workers_rejects_non_int():
-    with pytest.raises(ValueError, match="placement_materialize_workers"):
-        AdsorptionConfig(placement_materialize_workers=-2.0)
-    with pytest.raises(ValueError, match="placement_materialize_workers"):
-        AdsorptionConfig(placement_materialize_workers=True)
-
-
-def test_n_jobs_validation_and_inheritance():
-    """Global n_jobs validates like placement_materialize_workers and is inherited."""
-    assert AdsorptionConfig().n_jobs == -2
-    with pytest.raises(ValueError, match=r"\bn_jobs\b"):
-        AdsorptionConfig(n_jobs=0)
-    with pytest.raises(ValueError, match=r"\bn_jobs\b"):
-        AdsorptionConfig(n_jobs=None)
-    with pytest.raises(ValueError, match=r"\bn_jobs\b"):
-        AdsorptionConfig(n_jobs=-1.5)
-    with pytest.raises(ValueError, match=r"\bn_jobs\b"):
-        AdsorptionConfig(n_jobs=True)
-    with pytest.raises(ValueError, match=r"\bn_jobs\b"):
-        AdsorptionConfig(n_jobs=4.0)
-
-
-def test_seed_rejects_non_int():
-    with pytest.raises(ValueError, match="seed"):
-        AdsorptionConfig(seed=42.0)
-    with pytest.raises(ValueError, match="seed"):
-        AdsorptionConfig(seed=True)
-    with pytest.raises(ValueError, match="seed"):
-        AdsorptionConfig(seed="42")
+def test_bo_unknown_key_suggests_transfer():
+    with pytest.raises(ValueError, match="did you mean 'transfer'"):
+        fold_bo_config({"bo": {"tranfer": {"enabled": False}}})
 
 
 def test_numeric_defaults_single_source_of_truth():
@@ -350,24 +348,45 @@ def test_substrate_material_type_invalid_rejected(material_type):
         Substrate(make_slab(), material_type=material_type)
 
 
-def test_ts_optimizer_defaults():
-    config = AdsorptionConfig()
-    assert config.ts_optimizer == "fire"
-    assert config.steps_between_swaps == 5
+def test_relaxation_and_autobatcher_defaults_and_custom():
+    cfg = AdsorptionConfig()
+    assert cfg.ts_optimizer == "fire"
+    assert cfg.steps_between_swaps == 5
+    assert cfg.slab_relaxation_mode == "ionic_only"
+    assert cfg.slab_relaxation_optimizer == "lbfgs"
+    assert cfg.slab_relaxation_fmax is None
+    assert cfg.slab_relaxation_steps == 200
+    assert cfg.autobatcher_max_memory_padding == 0.5
+    assert cfg.autobatcher_max_memory_scaler is None
+    assert cfg.autobatcher_max_atoms_to_try is None
+    assert cfg.vasp_ediff == 1e-6
+    assert cfg.vasp_ediffg == -0.02
+    assert cfg.conformer_weighting == "boltzmann"
 
-
-def test_ts_optimizer_custom():
-    config = AdsorptionConfig(ts_optimizer="lbfgs", steps_between_swaps=10)
-    assert config.ts_optimizer == "lbfgs"
-    assert config.steps_between_swaps == 10
-
-
-def test_slab_relaxation_defaults():
-    config = AdsorptionConfig()
-    assert config.slab_relaxation_mode == "ionic_only"
-    assert config.slab_relaxation_optimizer == "lbfgs"
-    assert config.slab_relaxation_fmax is None
-    assert config.slab_relaxation_steps == 200
+    custom = AdsorptionConfig(
+        ts_optimizer="lbfgs",
+        steps_between_swaps=10,
+        slab_relaxation_mode="full",
+        slab_relaxation_optimizer="bfgs",
+        slab_relaxation_fmax=0.02,
+        slab_relaxation_steps=123,
+        autobatcher_max_memory_padding=0.7,
+        autobatcher_max_memory_scaler=500.0,
+        autobatcher_max_atoms_to_try=50_000,
+        vasp_ediffg=1e-3,
+        task_name="oc20",
+    )
+    assert custom.ts_optimizer == "lbfgs"
+    assert custom.steps_between_swaps == 10
+    assert custom.slab_relaxation_mode == "full"
+    assert custom.slab_relaxation_optimizer == "bfgs"
+    assert custom.slab_relaxation_fmax == 0.02
+    assert custom.slab_relaxation_steps == 123
+    assert custom.autobatcher_max_memory_padding == 0.7
+    assert custom.autobatcher_max_memory_scaler == 500.0
+    assert custom.autobatcher_max_atoms_to_try == 50_000
+    assert custom.vasp_ediffg == 1e-3
+    assert custom.task_name == "oc20"
 
 
 def test_finalize_substrate_default_freezes_entire_substrate():
@@ -387,19 +406,6 @@ def test_slab_relaxation_mode_values(mode):
     assert config.slab_relaxation_mode == mode
 
 
-def test_slab_relaxation_custom_values():
-    config = AdsorptionConfig(
-        slab_relaxation_mode="full",
-        slab_relaxation_optimizer="bfgs",
-        slab_relaxation_fmax=0.02,
-        slab_relaxation_steps=123,
-    )
-    assert config.slab_relaxation_mode == "full"
-    assert config.slab_relaxation_optimizer == "bfgs"
-    assert config.slab_relaxation_fmax == 0.02
-    assert config.slab_relaxation_steps == 123
-
-
 @pytest.mark.parametrize(
     ("kwargs", "error_match"),
     [
@@ -417,36 +423,6 @@ def test_slab_relaxation_custom_values():
 def test_optimizer_config_invalid_rejected(kwargs, error_match):
     with pytest.raises(ValueError, match=error_match):
         AdsorptionConfig(**kwargs)
-
-
-def test_autobatcher_config_defaults():
-    config = AdsorptionConfig()
-    assert config.autobatcher_max_memory_padding == 0.5
-    assert config.autobatcher_max_memory_scaler is None
-    assert config.autobatcher_max_atoms_to_try is None
-
-
-def test_autobatcher_config_custom():
-    config = AdsorptionConfig(
-        autobatcher_max_memory_padding=0.7,
-        autobatcher_max_memory_scaler=500.0,
-        autobatcher_max_atoms_to_try=50_000,
-    )
-    assert config.autobatcher_max_memory_padding == 0.7
-    assert config.autobatcher_max_memory_scaler == 500.0
-    assert config.autobatcher_max_atoms_to_try == 50_000
-
-
-def test_autobatcher_config_custom_none_probe_cap():
-    config = AdsorptionConfig(autobatcher_max_atoms_to_try=None)
-    assert config.autobatcher_max_atoms_to_try is None
-
-
-def test_autobatcher_max_memory_padding_out_of_range_rejected():
-    with pytest.raises(ValueError, match="autobatcher_max_memory_padding.*0.1"):
-        AdsorptionConfig(autobatcher_max_memory_padding=0.05)
-    with pytest.raises(ValueError, match="autobatcher_max_memory_padding"):
-        AdsorptionConfig(autobatcher_max_memory_padding=1.5)
 
 
 @pytest.mark.parametrize("padding", [0.1, 1.0])
@@ -594,26 +570,9 @@ def test_saturation_omega_shift_coerce_scalar_sequence_and_reject_invalid():
         AdsorptionConfig(saturation_omega_shift="0.1")
 
 
-def test_saturation_temperature_pressure_reject_bool():
-    with pytest.raises(ValueError, match="saturation_temperature"):
-        AdsorptionConfig(saturation_temperature=True)
-    with pytest.raises(ValueError, match="saturation_pressure"):
-        AdsorptionConfig(saturation_pressure=True)
-
-
 # ---------------------------------------------------------------------------
 # non-negative float checks
 # ---------------------------------------------------------------------------
-
-
-def test_negative_energy_dedup_rejected():
-    with pytest.raises(ValueError, match="energy_dedup_threshold.*non-negative"):
-        AdsorptionConfig(energy_dedup_threshold=-0.01)
-
-
-def test_zero_energy_dedup_accepted():
-    config = AdsorptionConfig(energy_dedup_threshold=0.0)
-    assert config.energy_dedup_threshold == 0.0
 
 
 @pytest.mark.parametrize("field", ["energy_dedup_threshold", "rmsd_dedup_threshold"])
@@ -713,14 +672,6 @@ def test_invalid_connectivity_multiplier_rejected(multiplier):
 # ---------------------------------------------------------------------------
 
 
-def test_vasp_ediff_defaults_positive():
-    assert AdsorptionConfig().vasp_ediff == 1e-6
-
-
-def test_vasp_ediffg_default_force_threshold_accepted():
-    assert AdsorptionConfig().vasp_ediffg == -0.02
-
-
 @pytest.mark.parametrize("bad", [0.0, -1e-6, float("nan"), float("inf")])
 def test_vasp_ediff_invalid_rejected(bad):
     with pytest.raises(ValueError, match="vasp_ediff.*positive"):
@@ -733,53 +684,10 @@ def test_vasp_ediffg_invalid_rejected(bad):
         AdsorptionConfig(vasp_ediffg=bad)
 
 
-def test_vasp_ediffg_positive_energy_threshold_accepted():
-    assert AdsorptionConfig(vasp_ediffg=1e-3).vasp_ediffg == 1e-3
-
-
-def test_invalid_kpoints_length():
-    with pytest.raises(ValueError, match="vasp_kpoints.*3-tuple"):
-        AdsorptionConfig(vasp_kpoints=(4, 4))
-
-
 @pytest.mark.parametrize("kpoints", [(4, 0, 1), (0, 4, 1), (4, 4, 0)])
 def test_zero_kpoint_rejected(kpoints):
     with pytest.raises(ValueError, match="vasp_kpoints.*positive integer"):
         AdsorptionConfig(vasp_kpoints=kpoints)
-
-
-# ---------------------------------------------------------------------------
-# model_name
-# ---------------------------------------------------------------------------
-
-
-def test_empty_model_name_rejected():
-    with pytest.raises(ValueError, match="model_name.*non-empty"):
-        AdsorptionConfig(model_name="")
-
-
-# ---------------------------------------------------------------------------
-# task_name
-# ---------------------------------------------------------------------------
-
-
-def test_task_name_defaults_to_oc25():
-    assert AdsorptionConfig().task_name == "oc25"
-
-
-def test_task_name_accepts_oc20():
-    config = AdsorptionConfig(task_name="oc20")
-    assert config.task_name == "oc20"
-
-
-def test_empty_task_name_rejected():
-    with pytest.raises(ValueError, match="task_name.*non-empty"):
-        AdsorptionConfig(task_name="")
-
-
-def test_non_string_task_name_rejected():
-    with pytest.raises(ValueError, match="task_name.*non-empty"):
-        AdsorptionConfig(task_name=None)
 
 
 @pytest.mark.parametrize(
@@ -856,16 +764,6 @@ def test_dispersion_d3_rejected_without_a_preset(model_name, task_name, match):
         )
 
 
-def test_dispersion_rejects_unknown_choice():
-    with pytest.raises(ValueError, match="dispersion"):
-        AdsorptionConfig(dispersion="d4")
-
-
-# ---------------------------------------------------------------------------
-# min_contact_ratio, max_initial_distance
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("mode", ["uniform", "boltzmann"])
 def test_conformer_weighting_valid_values(mode):
     """conformer_weighting accepts uniform and boltzmann."""
@@ -873,19 +771,10 @@ def test_conformer_weighting_valid_values(mode):
     assert config.conformer_weighting == mode
 
 
-def test_conformer_weighting_defaults_to_boltzmann():
-    assert AdsorptionConfig().conformer_weighting == "boltzmann"
-
-
-def test_conformer_weighting_invalid_rejected():
-    with pytest.raises(ValueError, match="conformer_weighting"):
-        AdsorptionConfig(conformer_weighting="invalid")
-
-
 def test_conformer_weighting_does_not_warn():
     """The live knob replaced a deprecated no-op; setting it must be silent."""
     with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
+        warnings.simplefilter("error")
         AdsorptionConfig(
             conformer_weighting="boltzmann",
             boltzmann_temperature=500.0,
@@ -1281,23 +1170,8 @@ def test_fold_bo_config_extracts_nested_bo():
 
 def test_default_config_does_not_warn():
     with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
+        warnings.simplefilter("error")
         AdsorptionConfig()
-
-
-def test_num_conformers_rejects_float():
-    with pytest.raises(ValueError, match="positive integer"):
-        AdsorptionConfig(num_conformers=2.5)
-
-
-def test_negative_seed_rejected():
-    with pytest.raises(ValueError, match="non-negative"):
-        AdsorptionConfig(seed=-5)
-
-
-def test_bool_field_rejects_non_bool_string():
-    with pytest.raises(ValueError, match="skip_topology_check must be a bool"):
-        AdsorptionConfig(skip_topology_check="yes")
 
 
 @pytest.mark.parametrize(

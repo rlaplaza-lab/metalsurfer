@@ -30,6 +30,7 @@ from ._geom_pbc import (
 from ._numeric_defaults import (
     BOUNDING_BOX_CELL_PAD_ANGSTROM,
     DEFAULT_SYMMETRY_TOLERANCE,
+    FRAME_REF_ALIGNMENT_DOT_THRESHOLD,
     SURFACE_NORMAL_FALLBACK_NORM_EPS,
     XYZ_HASH_DECIMALS,
 )
@@ -53,7 +54,6 @@ _INERTIA_DEG_TOL_RADIUS_SCALE: float = 4.0
 _CLUSTER_SHELL_PAIR_CAP: int = 24
 _CLUSTER_DIR_POOL_CAP: int = 32
 _SYMOP_IDENTITY_ATOL: float = 1e-9
-_NORMAL_COMPAT_DOT_MIN: float = 0.95
 _CLUSTER_DIR_COLLINEAR_EPS: float = 1e-3
 _CLUSTER_DIR_ORTH_TOL: float = 1e-2
 _SYMMETRY_KDTREE_MAX_IMAGE_SHELLS: int = 4
@@ -137,7 +137,6 @@ class SymmetryAnalyzer:
         self._inv_lattice: np.ndarray
         self._fractional: np.ndarray
         self._cluster_com: np.ndarray | None = None
-        self._cluster_half: np.ndarray | None = None
         self._slab_normal_cache: np.ndarray | None = None
         self._dataset: Any | None = None
         self._operations_frac: list[tuple[np.ndarray, np.ndarray]] | None = None
@@ -166,7 +165,6 @@ class SymmetryAnalyzer:
         half_scalar = float(np.max(radii)) + margin
         half = np.full(3, half_scalar, dtype=float)
         self._cluster_com = com
-        self._cluster_half = half
         self._lattice = np.diag(2.0 * half)
         self._inv_lattice = np.linalg.inv(self._lattice)
         self._fractional = (rel @ self._inv_lattice) + 0.5
@@ -416,14 +414,6 @@ class SymmetryAnalyzer:
         self._slab_normal_cache = n_hat
         return n_hat
 
-    def _separation_norms(self, sep: np.ndarray, planar: bool) -> np.ndarray:
-        """Cartesian separation norms; when *planar*, drop the slab-normal component."""
-        arr = np.asarray(sep, dtype=float)
-        if planar:
-            n = self._slab_normal()
-            arr = project_out_normal(arr, n)
-        return np.linalg.norm(arr, axis=-1)
-
     def _within_match_tolerance(self, sep: np.ndarray, planar: bool) -> np.ndarray:
         """Return where *sep* lies inside ``symmetry_tolerance``.
 
@@ -457,7 +447,7 @@ class SymmetryAnalyzer:
         )
         dots = np.einsum("...i,...i->...", rot_normals, target_normals)
         denom = np.where(both_valid, rn_norm * tn_norm, 1.0)
-        return (~both_valid) | ((dots / denom) > _NORMAL_COMPAT_DOT_MIN)
+        return (~both_valid) | ((dots / denom) > FRAME_REF_ALIGNMENT_DOT_THRESHOLD)
 
     def _orbit_connectivity(
         self,

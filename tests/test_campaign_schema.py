@@ -502,3 +502,21 @@ def test_parse_campaign_accepts_zero_alloy_and_adatom_coverage():
     assert parsed.substrate["alloy_fraction"] == 0.0
     assert parsed.substrate["adatom_coverage"] == 0.0
     assert parsed.substrate["freeze_symbols"] == ["Pt", "Cu"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"supercell": [2, 2, 1]}, {"miller_indices": [1, 1, 1]}],
+)
+def test_parse_campaign_rejects_bulk_only_keys_with_slab_file(extra):
+    with pytest.raises(ValueError, match="can only be used with substrate.bulk_id"):
+        parse_campaign_dict(
+            {
+                **_VALID_BASE,
+                "substrate": {
+                    "slab_file": "slab.cif",
+                    "material_type": "slab",
+                    **extra,
+                },
+            }
+        )

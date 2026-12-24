@@ -167,7 +167,15 @@ def _put_bounded_cache(
             del cache[key]
         else:
             while len(cache) >= _MAX_CACHE_ENTRIES:
-                cache.pop(next(iter(cache)))
+                evicted_key = next(iter(cache))
+                del cache[evicted_key]
+                evicted_id = evicted_key.model_id
+                if not any(k.model_id == evicted_id for k in _SCALER_CACHE) and not any(
+                    k.model_id == evicted_id for k in _BACKOFF_SCALER_CAPS
+                ):
+                    fin = _MODEL_FINALIZERS.pop(evicted_id, None)
+                    if fin is not None:
+                        fin.detach()
         cache[key] = scaler
 
 
@@ -178,11 +186,6 @@ def _record_scaler(
     ts_model: Any = None,
 ) -> None:
     _put_bounded_cache(_SCALER_CACHE, key, value, ts_model=ts_model, keep_min=False)
-
-
-def _get_backoff_cap(key: _ScalerKey) -> float | None:
-    with _CACHE_LOCK:
-        return _BACKOFF_SCALER_CAPS.get(key)
 
 
 def _record_backoff_cap(
@@ -202,8 +205,10 @@ def _resolve_effective_scaler(
     max_n_atoms: int,
 ) -> float | None:
     """Resolve effective scaler from config/cache clamped by any recorded OOM cap."""
-    raw = configured_scaler or _get_cached_scaler(key)
-    backoff_cap = _get_backoff_cap(key)
+    with _CACHE_LOCK:
+        cached = _SCALER_CACHE.get(key)
+        backoff_cap = _BACKOFF_SCALER_CAPS.get(key)
+    raw = configured_scaler or cached
     if backoff_cap is not None:
         raw = min(raw, backoff_cap) if raw is not None else backoff_cap
     return _clamp_scaler(raw, max_n_atoms)
@@ -247,6 +252,9 @@ def clear_autobatcher_cache(drain_cuda: bool = False) -> None:
     with _CACHE_LOCK:
         _SCALER_CACHE.clear()
         _BACKOFF_SCALER_CAPS.clear()
+        for fin in _MODEL_FINALIZERS.values():
+            fin.detach()
+        _MODEL_FINALIZERS.clear()
     logger.debug("Cleared memory-scaler cache (drain_cuda=%s)", drain_cuda)
     if drain_cuda:
         _drain_cuda()

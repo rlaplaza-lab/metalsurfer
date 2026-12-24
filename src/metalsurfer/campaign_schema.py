@@ -8,7 +8,6 @@ from typing import Any, Literal, get_args
 import yaml
 from ase import Atoms
 
-from ._csv_coerce import parse_int_strict
 from ._utils import require_unique_molecule_names
 from .config import (
     AdsorptionConfig,
@@ -19,6 +18,7 @@ from .config import (
     _check_positive,
     _format_unknown_key,
     _reject_unknown_keys,
+    _validate_miller_and_supercell,
     _validate_relaxation_settings,
     fold_bo_config,
     validate_site_generator_for_material,
@@ -111,31 +111,24 @@ def _parse_molecules(raw: Any) -> list[tuple[str, str]]:
 def _normalize_substrate(raw: Any) -> dict[str, Any]:
     substrate = dict(_require_mapping(raw, context="substrate"))
     _reject_unknown_keys(substrate, _SUBSTRATE_KEYS, context="substrate")
-    for tuple_key in ("miller_indices", "supercell"):
-        if tuple_key in substrate:
-            value = substrate[tuple_key]
-            if not isinstance(value, (list, tuple)) or len(value) != 3:
-                raise ValueError(f"substrate.{tuple_key} must be a 3-element list")
-            ints: list[int] = []
-            for i, v in enumerate(value):
-                if isinstance(v, (str, bytes)):
-                    raise ValueError(
-                        f"substrate.{tuple_key}[{i}] must be an exact integer, got {v!r}"
-                    )
-                try:
-                    ints.append(parse_int_strict(v))
-                except ValueError as exc:
-                    raise ValueError(
-                        f"substrate.{tuple_key}[{i}] must be an exact integer, "
-                        f"got {v!r}"
-                    ) from exc
-            substrate[tuple_key] = tuple(ints)
-    if "miller_indices" in substrate and not any(substrate["miller_indices"]):
-        raise ValueError("substrate.miller_indices must not be (0, 0, 0)")
-    if "supercell" in substrate and any(x <= 0 for x in substrate["supercell"]):
+    material_type = substrate.get("material_type")
+    if not isinstance(material_type, str) or not material_type.strip():
         raise ValueError(
-            f"substrate.supercell entries must be positive, got {substrate['supercell']!r}"
+            "substrate.material_type is required; pass 'slab', 'nanoparticle', "
+            "or 'porous'"
         )
+    substrate["material_type"] = validate_material_type(material_type)
+    miller_tuple, supercell_tuple = _validate_miller_and_supercell(
+        substrate.get("miller_indices"),
+        substrate.get("supercell"),
+        material_type=substrate["material_type"],
+        prefix="substrate.",
+        allow_integral_float=True,
+    )
+    if miller_tuple is not None:
+        substrate["miller_indices"] = miller_tuple
+    if supercell_tuple is not None:
+        substrate["supercell"] = supercell_tuple
     for frac_key in ("alloy_fraction", "adatom_coverage"):
         if frac_key in substrate:
             _check_in_range(
@@ -195,22 +188,6 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
                 f"(got {type(slab_value).__name__}); use slab_file or bulk_id "
                 "for file-/id-based substrates"
             )
-    material_type = substrate.get("material_type")
-    if not isinstance(material_type, str) or not material_type.strip():
-        raise ValueError(
-            "substrate.material_type is required; pass 'slab', 'nanoparticle', "
-            "or 'porous'"
-        )
-    substrate["material_type"] = validate_material_type(material_type)
-    if (
-        substrate["material_type"] == "slab"
-        and "supercell" in substrate
-        and substrate["supercell"][2] != 1
-    ):
-        raise ValueError(
-            "substrate.supercell[2] must be 1 for material_type='slab', "
-            f"got {substrate['supercell']!r}"
-        )
     if (
         substrate.get("alloy_fraction") is not None
         and float(substrate["alloy_fraction"]) > 0.0
@@ -277,6 +254,17 @@ def parse_campaign_dict(data: dict[str, Any]) -> CampaignDocument:
         raise ValueError(
             "substrate must specify exactly one of bulk_id, slab_file, or slab"
         )
+    if substrate.get("bulk_id") is None:
+        bulk_only = [
+            key
+            for key in ("miller_indices", "supercell")
+            if substrate.get(key) is not None
+        ]
+        if bulk_only:
+            raise ValueError(
+                f"substrate.{', substrate.'.join(bulk_only)} can only be used "
+                "with substrate.bulk_id; expand file- or Atoms-based slabs before passing"
+            )
 
     molecules = _parse_molecules(data.get("molecules"))
     config_raw = data.get("config", {})

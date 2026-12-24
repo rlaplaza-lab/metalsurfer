@@ -46,7 +46,9 @@ def test_clamp_target_to_capacity_disabled_passthrough():
     )
 
 
-def test_clamp_target_to_capacity_caps_at_enumerable_capacity(monkeypatch):
+def test_clamp_target_to_capacity_caps_at_enumerable_capacity(monkeypatch, caplog):
+    import logging
+
     from metalsurfer.workflow import placement_fill as fill_mod
 
     slab = make_slab()
@@ -64,9 +66,12 @@ def test_clamp_target_to_capacity_caps_at_enumerable_capacity(monkeypatch):
         site_context=None,
         slab_atoms=slab,
     )
-    assert (
-        _clamp_target_to_capacity(n_target=10_000, **kwargs, material_type="slab") == 42
-    )
+    with caplog.at_level(logging.WARNING):
+        assert (
+            _clamp_target_to_capacity(n_target=10_000, **kwargs, material_type="slab")
+            == 42
+        )
+    assert any("clamped from" in r.message for r in caplog.records)
     assert _clamp_target_to_capacity(n_target=42, **kwargs, material_type="slab") == 42
     # Precomputed capacity skips a second estimate.
     assert (

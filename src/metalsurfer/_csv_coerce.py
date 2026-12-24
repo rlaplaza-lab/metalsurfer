@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 
 from ._messages import missing_required_column
-from ._utils import _SCALAR_NUMBER_TYPES
+from ._utils import _SCALAR_NUMBER_TYPES, _try_parse_finite_float
 
 # Canonical pandas NA strings (case-preserved for pandas ``na_values=...``).
 PANDAS_NA_VALUES: tuple[str, ...] = (
@@ -97,14 +97,16 @@ def parse_int_strict(value: Any) -> int:
 def _parse_float_nonmissing(value: Any) -> float:
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"float value must not be bool, got {value!r}")
-    if not isinstance(value, _SCALAR_NUMBER_TYPES):
+    fval = _try_parse_finite_float(value)
+    if fval is None:
+        if isinstance(value, _SCALAR_NUMBER_TYPES):
+            try:
+                raw = float(value)
+            except (TypeError, ValueError, OverflowError):
+                raw = None
+            if raw is not None and not isfinite(raw):
+                raise ValueError(f"float value must be finite, got {value!r}")
         raise ValueError(f"invalid float value: {value!r}")
-    try:
-        fval = float(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"invalid float value: {value!r}") from exc
-    if not isfinite(fval):
-        raise ValueError(f"float value must be finite, got {value!r}")
     return fval
 
 

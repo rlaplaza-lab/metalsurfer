@@ -772,3 +772,43 @@ def test_models_hardening_nonfinite_summary_lean_merged_row_and_poscar_cell():
     mcs = MoleculeCampaignSummary.from_results("water", [sr_nan, sr_ok])
     assert mcs.n_valid_placements == 1
     assert mcs.best_adsorption_energy == pytest.approx(-0.8)
+
+
+def test_multi_mol_to_flattened_runs_preserves_species_and_merge_memory_clones_rows():
+    from metalsurfer.models import (
+        BOStepMemory,
+        MultiMolSaturationRunResult,
+        MultiMolSaturationStepResult,
+        merge_bo_step_memories,
+    )
+    from tests.conftest import make_screening_result
+
+    r_a = make_screening_result(molecule="CO", placement_id=0, energy_adsorption=-1.2)
+    r_b = make_screening_result(molecule="H2O", placement_id=0, energy_adsorption=-0.6)
+    step = MultiMolSaturationStepResult(
+        step=1,
+        winning_molecule="CO",
+        n_molecules_on_slab=0,
+        best_result=r_a,
+        per_molecule_results={"CO": [r_a], "H2O": [r_b]},
+        per_molecule_budgets={"CO": 10, "H2O": 10},
+    )
+    multi = MultiMolSaturationRunResult(
+        molecules=["CO", "H2O"],
+        steps=[step],
+        n_molecules_at_saturation=1,
+        final_slab_atoms=r_a.atoms.copy(),
+    )
+    flattened = multi.to_flattened_runs()
+    assert [rr.molecule for rr in flattened] == [
+        "CO_H2O_step_001_CO",
+        "CO_H2O_step_001_H2O",
+    ]
+    assert all(len(rr.results) == 1 for rr in flattened)
+
+    src_row = {"x": 1.0}
+    mem = BOStepMemory(observed_X_rows=[src_row], observed_y=[-1.0])
+    merged = merge_bo_step_memories([mem])
+    assert merged is not None
+    merged.observed_X_rows[0]["x"] = 99.0
+    assert src_row["x"] == 1.0

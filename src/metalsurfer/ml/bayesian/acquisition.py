@@ -80,6 +80,23 @@ def _finite_sigma_z(
     )
 
 
+def _validate_mu_sigma(
+    mu: np.ndarray,
+    sigma: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Flatten ``(mu, sigma)``, verify matching shapes, and return finite/non-negative mask."""
+    mu_raw = np.asarray(mu, dtype=float)
+    sigma_raw = np.asarray(sigma, dtype=float)
+    if mu_raw.shape != sigma_raw.shape:
+        raise ValueError(
+            f"mu shape {mu_raw.shape} must match sigma shape {sigma_raw.shape}"
+        )
+    mu_arr = mu_raw.ravel()
+    sigma_arr = sigma_raw.ravel()
+    valid = np.isfinite(mu_arr) & np.isfinite(sigma_arr) & (sigma_arr >= 0.0)
+    return mu_arr, sigma_arr, valid
+
+
 def lcb_scores(
     mu: np.ndarray,
     sigma: np.ndarray,
@@ -100,15 +117,7 @@ def lcb_scores(
         Exploration-exploitation trade-off parameter.
     """
     kappa_val = require_finite_float(kappa, "kappa")
-    mu_raw = np.asarray(mu, dtype=float)
-    sigma_raw = np.asarray(sigma, dtype=float)
-    if mu_raw.shape != sigma_raw.shape:
-        raise ValueError(
-            f"mu shape {mu_raw.shape} must match sigma shape {sigma_raw.shape}"
-        )
-    mu_arr = mu_raw.ravel()
-    sigma_arr = sigma_raw.ravel()
-    valid = np.isfinite(mu_arr) & np.isfinite(sigma_arr) & (sigma_arr >= 0.0)
+    mu_arr, sigma_arr, valid = _validate_mu_sigma(mu, sigma)
     safe_mu = np.where(valid, mu_arr, 0.0)
     safe_sigma = np.where(valid, sigma_arr, 0.0)
     return np.where(valid, safe_mu - kappa_val * safe_sigma, np.nan)
@@ -172,15 +181,7 @@ def _prepare_improvement_inputs(
     """Validate EI/PI inputs and build ``(valid, pos_sigma, zero_sigma)`` masks."""
     f_best_val = require_finite_float(f_best, "f_best")
     xi_val = require_finite_float(xi, "xi")
-    mu_raw = np.asarray(mu, dtype=float)
-    sigma_raw = np.asarray(sigma, dtype=float)
-    if mu_raw.shape != sigma_raw.shape:
-        raise ValueError(
-            f"mu shape {mu_raw.shape} must match sigma shape {sigma_raw.shape}"
-        )
-    mu_arr = mu_raw.ravel()
-    sigma_arr = sigma_raw.ravel()
-    valid = np.isfinite(mu_arr) & np.isfinite(sigma_arr) & (sigma_arr >= 0.0)
+    mu_arr, sigma_arr, valid = _validate_mu_sigma(mu, sigma)
     pos_sigma = valid & (sigma_arr > ACQUISITION_SIGMA_FLOOR)
     return mu_arr, sigma_arr, f_best_val, xi_val, valid, pos_sigma, valid & ~pos_sigma
 

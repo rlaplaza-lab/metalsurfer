@@ -101,6 +101,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instantiation of ``BOConfig`` / ``BOTransferConfig``, ``prepare_substrate``,
   ``relax_structures_batched``, and YAML ``molecules[]`` validate inputs early;
   and TorchSim/ASE surface-prep relaxations emit consistent max-step warnings.
+- Reduced complexity and removed redundant code paths across core, placement,
+  workflow, ML/BO, optimization, and Kaggle CI scripts: unified Miller/supercell
+  validation, 2D-PBC slab cell/side-policy masking, relaxation failure
+  classification, VDW threshold and PBC pair-distance helpers, union-find
+  occupancy clustering, and Kaggle log-dump helpers; removed subsumed
+  per-step saturation symmetry re-checks, dead post-filter BO penalty
+  replacement, and stale cache metadata; wrapped ``_SHELL_GRAPH_CACHE`` entries
+  in read-only ``MappingProxyType`` views; and consolidated duplicate test
+  fixtures and assertions.
 
 ### Fixed
 
@@ -228,6 +237,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     ``_PoseMetricScaler.fit`` NaN-row parity, validated ``FixAtoms`` bounds in
     ``resolve_saturation_slab_refs``, and made ``check_decomposition``
     reload-safe.
+  - Fixed pre-v1.0.0 audit defects across core, placement, workflow,
+    optimization, and CI: left-handed slab vacuum inversion, missing-CSV
+    preflight directory creation when ``skip_existing=False``,
+    ``MultiMolSaturationRunResult.to_flattened_runs()`` species label
+    preservation and benchmark summary ``include_structure_paths=False``,
+    ``campaign_schema`` rejecting ``miller_indices``/``supercell`` without
+    ``bulk_id``, ``bo:`` config key typo suggestions including ``"transfer"``,
+    ``batch_static`` config forwarding in conformers/alloy ranking,
+    ``site_coords.periodic_image_shifts`` 0-D margin handling,
+    ``side_policy`` propagation in ligand sites, non-z 2D-PBC rolling-probe
+    unblocked atops, central-binder vertical orientation and exact-floor
+    ``signed_n_dot`` tie-breaking, ``O(cap)`` pair orientation spreading and
+    Hamilton Boltzmann conformer apportionment, covered-spec retry loops,
+    stepped-slab/3D-PBC dissociative pairing and real failure-reason propagation, oblique-normal
+    and porous-overhead height recovery plus complete ``height_intervals``
+    cache keys and slab-length/PBC pose-cache guards, ``site_index=-1``
+    composite sentinel collision, joint-tuplet fallback budget starvation and
+    cached fallback neighbor tables, BO transfer ``label_kind`` validation and
+    minimum-observation gating, ``int(charge or 0)`` reference handling,
+    ``clear_autobatcher_cache()`` weakref finalizer cleanup, and Kaggle CI
+    status-token parsing, wall-clock timeout, credential permissions, and safe
+    template rendering.
   - Fixed premature pool truncation, pre-adsorbed coverage checks with
     ``placement_clash_descent=False``, ``NaN``/``pd.NA`` parsing,
     ``skip_existing`` resume behavior, unreadable CSV error handling,

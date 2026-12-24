@@ -5,19 +5,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-from kaggle_log_common import clear_stale_logs, dump_log_files, redact_text, run_cmd
+from kaggle_log_common import download_and_dump_kernel_logs, run_cmd
 
 # A newly pushed GPU kernel moves through queued/running before COMPLETE.
 # Status that is already COMPLETE on the first polls is the previous run
 # (a rejected push still exits 0 and leaves that status in place).
 _ACTIVE_STATUS_MARKERS = ("queued", "running", "pending")
+_STATUS_TOKEN_RE = re.compile(r"kernelworkerstatus\.([a-z_]+)")
 _STALE_COMPLETE_SECONDS = 300
 _MAX_CONSECUTIVE_POLL_FAILURES = 10
+_DEFAULT_WAIT_TIMEOUT_SECONDS = 10800
 
 
 def write_kernel_metadata(
@@ -29,12 +32,13 @@ def write_kernel_metadata(
     dataset_sources: list[str],
     timeout_seconds: int,
     machine_shape: str,
-) -> str:
+) -> tuple[str, str]:
     run_cmd(["kaggle", "kernels", "init", "-p", str(staging_dir)])
     metadata_path = staging_dir / "kernel-metadata.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     owner = str(metadata.get("id", slug)).split("/")[0]
-    metadata["id"] = slug if "/" in slug else f"{owner}/{slug}"
+    resolved_id = slug if "/" in slug else f"{owner}/{slug}"
+    metadata["id"] = resolved_id
     metadata["title"] = title
     metadata["code_file"] = str(code_file.resolve())
     metadata["language"] = "python"
@@ -52,12 +56,23 @@ def write_kernel_metadata(
     if timeout_seconds > 0:
         push_cmd.extend(["--timeout", str(timeout_seconds)])
     pushed = run_cmd(push_cmd)
-    return f"{pushed.stdout or ''}\n{pushed.stderr or ''}"
+    return resolved_id, f"{pushed.stdout or ''}\n{pushed.stderr or ''}"
 
 
 def push_was_rejected(output: str) -> bool:
     """True when the Kaggle CLI reported a push failure but exited 0."""
     return "kernel push error" in output.lower()
+
+
+def _extract_status_text(status: str) -> str:
+    """Extract only the status field from a Kaggle CLI status line."""
+    lowered = status.lower()
+    match = _STATUS_TOKEN_RE.search(lowered)
+    if match is not None:
+        return match.group(1)
+    if "has status" in lowered:
+        return lowered.split("has status", 1)[1]
+    return lowered
 
 
 def advance_kernel_wait(
@@ -74,16 +89,16 @@ def advance_kernel_wait(
     ``complete``, ``error``, ``cancel``, or ``stale`` when the wait should
     stop, and ``None`` while the new run has not finished.
     """
-    lowered = status.lower()
-    active_now = any(marker in lowered for marker in _ACTIVE_STATUS_MARKERS)
+    state_text = _extract_status_text(status)
+    active_now = any(marker in state_text for marker in _ACTIVE_STATUS_MARKERS)
     if active_now:
         saw_active = True
         stale_elapsed = 0
-    if "error" in lowered and not active_now:
+    if "error" in state_text and not active_now:
         return "error", saw_active, stale_elapsed
-    if "cancel" in lowered:
+    if "cancel" in state_text:
         return "cancel", saw_active, stale_elapsed
-    if "complete" in lowered:
+    if "complete" in state_text:
         if saw_active:
             return "complete", True, 0
         stale_elapsed += max(fetch_seconds, 0)
@@ -93,30 +108,33 @@ def advance_kernel_wait(
     return None, saw_active, stale_elapsed
 
 
-def download_and_dump_kernel_logs(slug: str, output_dir: Path) -> list[Path]:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    clear_stale_logs(output_dir)
-    run_cmd(["kaggle", "kernels", "output", slug, "-p", str(output_dir)], check=False)
-    return dump_log_files(output_dir)
-
-
 def wait_for_kernel(
     slug: str,
     *,
     fetch_seconds: int,
+    timeout_seconds: int = _DEFAULT_WAIT_TIMEOUT_SECONDS,
     max_poll_failures: int = _MAX_CONSECUTIVE_POLL_FAILURES,
 ) -> str:
     saw_active = False
     stale_elapsed = 0
     poll_failures = 0
+    deadline = (
+        time.monotonic() + float(timeout_seconds) if timeout_seconds > 0 else None
+    )
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            print(
+                f"Kaggle kernel wait timed out after {timeout_seconds}s.",
+                file=sys.stderr,
+            )
+            return "timeout"
         completed = run_cmd(["kaggle", "kernels", "status", slug], check=False)
         status = (completed.stdout or completed.stderr or "").strip()
         if completed.returncode != 0:
             poll_failures += 1
             print(
                 f"Transient status poll failure ({poll_failures}/{max_poll_failures}, "
-                f"rc={completed.returncode}): {redact_text(status)}",
+                f"rc={completed.returncode})",
                 file=sys.stderr,
             )
             if poll_failures >= max_poll_failures:
@@ -138,7 +156,7 @@ def wait_for_kernel(
             return decision
         if decision is not None:
             return decision
-        if "complete" in status.lower():
+        if "complete" in _extract_status_text(status):
             print(
                 "Kernel status is still COMPLETE from the previous run; "
                 "waiting for the new push to start."
@@ -180,7 +198,7 @@ def main() -> int:
         staged_code = staging / code_file.name
         staged_code.write_text(code_file.read_text(encoding="utf-8"), encoding="utf-8")
 
-        push_output = write_kernel_metadata(
+        resolved_id, push_output = write_kernel_metadata(
             staging_dir=staging,
             slug=slug,
             title=title,
@@ -197,8 +215,12 @@ def main() -> int:
         )
         return 1
 
-    final_status = wait_for_kernel(slug, fetch_seconds=args.fetch_seconds)
-    log_files = download_and_dump_kernel_logs(slug, Path(args.log_dir))
+    final_status = wait_for_kernel(
+        resolved_id,
+        fetch_seconds=args.fetch_seconds,
+        timeout_seconds=args.timeout_seconds,
+    )
+    _, log_files = download_and_dump_kernel_logs(resolved_id, Path(args.log_dir))
     if not log_files:
         print("No Kaggle kernel .log file found", file=sys.stderr)
 

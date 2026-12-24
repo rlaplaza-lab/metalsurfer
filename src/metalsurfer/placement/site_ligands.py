@@ -14,11 +14,13 @@ import numpy as np
 from ase import Atoms
 
 from .._numeric_defaults import CONTACT_COVALENT_SCALE_DEFAULT
+from .._utils import cell_has_volume
 from ._constants import (
     _DISTANCE_ZERO_EPS,
     _NP_NN_BOND_MAX_SCALE,
     _NP_NN_BOND_MIN_SCALE,
     _SURFACE_NORMAL_FALLBACK_NORM_EPS,
+    _VECTOR_NORM_EPS,
     _VORONOI_DEDUP_TOLERANCE,
 )
 from ._material import material_aware_pbc
@@ -29,9 +31,12 @@ from .geometry import (
 )
 from .site_classify import _side_label_from_normal, site_env_fingerprint
 from .site_coords import (
+    SidePolicy,
     _normals_distinct,
     _periodic_delta,
+    _require_side_policy,
     _slab_outward_normal,
+    _slab_side_policy_mask,
     deduplicate_points_hemisphere_aware,
     framework_median_nn,
     periodic_accessibility_tree,
@@ -50,8 +55,10 @@ def ligand_local_sites(
     full_slab: Atoms,
     *,
     material_type: str,
+    side_policy: SidePolicy = "all",
 ) -> list[Site]:
     """Atop sites on exposed ligand atoms and bridges to nearby substrate atoms."""
+    _require_side_policy(side_policy)
     n_sub = len(substrate)
     if len(full_slab) <= n_sub or n_sub == 0:
         return []
@@ -247,6 +254,22 @@ def ligand_local_sites(
                     clearance=None,
                 )
             )
+    if (
+        sites
+        and material_type == "slab"
+        and side_policy not in ("all", "external")
+        and cell_has_volume(cell)
+    ):
+        site_norms = np.asarray([s.normal for s in sites], dtype=float).reshape(-1, 3)
+        keep_side = _slab_side_policy_mask(
+            site_norms,
+            np.linalg.norm(site_norms, axis=1) > _VECTOR_NORM_EPS,
+            positions=sub_pos,
+            cell=cell,
+            pbc=pbc,
+            side_policy=side_policy,
+        )
+        sites = [s for s, ok in zip(sites, keep_side, strict=True) if bool(ok)]
     return sites
 
 

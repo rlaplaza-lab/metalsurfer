@@ -108,7 +108,13 @@ def _is_flat_aromatic_with_en(smiles: str) -> bool:
     meta = _parse_smiles_metadata(smiles)
     if meta is None or meta[1] <= 0:
         return False
-    return bool(_adsorbate_binder_indices(list(meta[0]), smiles))
+    heavy_symbols, _n_ring, tagged, charged = meta
+    marked = tagged or charged
+    return bool(
+        geom._binding_atom_candidates(
+            list(heavy_symbols), marked, exclusive=bool(tagged)
+        )
+    )
 
 
 def _estimate_parallel_fraction(
@@ -215,7 +221,7 @@ def orient_from_spec(
     tangent_basis
         Optional site ``(2, 3)`` tangent frame for azimuth zero.
     """
-    marked = tuple(marked_indices) if marked_indices is not None else ()
+    marked = tuple(marked_indices)
     if spec.orientation_type == "parallel":
         base_pos, R_base = geom._flat_orientation_from_principal_axis(
             canonical_pos,

@@ -272,7 +272,7 @@ def test_formula_detects_missing_hydrogen():
         material_type="slab",
     )
     assert not ok
-    assert "formula" in reason.lower() or "expected" in reason.lower()
+    assert "formula mismatch" in reason.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -1239,17 +1239,27 @@ def test_duplicate_removal_ignores_prior_adsorbate_geometry():
     assert len(filtered) == 1
 
 
-def test_duplicate_removal_collapses_translated_trailing_adsorbate():
-    """Saturation dedup collapses the same new pose on another site.
-
-    The prior adsorbate is identical and is not part of the comparison.
-    """
+@pytest.mark.parametrize(
+    ("x_shift_b", "turn_b", "expected_len"),
+    [
+        (7.0, False, 1),  # translated trailing pose collapses (prior ignored)
+        (5.0, True, 2),  # 90° rotated trailing pose stays distinct
+    ],
+)
+def test_duplicate_removal_trailing_adsorbate_with_same_prior(
+    x_shift_b, turn_b, expected_len
+):
+    """Saturation dedup compares only the trailing adsorbate suffix, ignoring prior coverage."""
     slab_metal, slab_with_prior = _slab_with_prior_water()
 
-    def _place_new(x_shift: float) -> Atoms:
+    def _place_new(x_shift: float, *, turn: bool = False) -> Atoms:
         water = make_water().copy()
         pos = water.get_positions().copy()
         pos -= np.mean(pos, axis=0)
+        if turn:
+            rel = pos.copy()
+            pos[:, 0] = -rel[:, 1]
+            pos[:, 1] = rel[:, 0]
         pos[:, 0] += x_shift
         pos[:, 1] += 5.0
         pos[:, 2] += float(np.max(slab_metal.get_positions()[:, 2])) + 2.5
@@ -1259,54 +1269,18 @@ def test_duplicate_removal_collapses_translated_trailing_adsorbate():
         combined.set_pbc(slab_with_prior.get_pbc())
         return combined
 
-    results = [
-        _sr(_place_new(5.0), -1.0, 0),
-        _sr(_place_new(7.0), -1.01, 1),
-    ]
-    config = _filter_config(skip_topology_check=True, skip_desorption_check=True)
     filtered = filter_results(
-        results,
+        [
+            _sr(_place_new(5.0), -1.0, 0),
+            _sr(_place_new(x_shift_b, turn=turn_b), -1.01, 1),
+        ],
         slab=slab_with_prior,
-        config=config,
+        config=_filter_config(skip_topology_check=True, skip_desorption_check=True),
         material_type="slab",
     )
-    assert len(filtered) == 1
-    assert filtered[0].placement_id == 1
-
-
-def test_duplicate_removal_keeps_rotated_trailing_pose_with_same_prior():
-    """A 90° turn of the new adsorbate is distinct; the prior is ignored."""
-    slab_metal, slab_with_prior = _slab_with_prior_water()
-
-    def _place_new(*, turn: bool) -> Atoms:
-        water = make_water().copy()
-        pos = water.get_positions().copy()
-        pos -= np.mean(pos, axis=0)
-        if turn:
-            rel = pos.copy()
-            pos[:, 0] = -rel[:, 1]
-            pos[:, 1] = rel[:, 0]
-        pos[:, 0] += 5.0
-        pos[:, 1] += 5.0
-        pos[:, 2] += float(np.max(slab_metal.get_positions()[:, 2])) + 2.5
-        water.set_positions(pos)
-        combined = slab_with_prior + water
-        combined.set_cell(slab_with_prior.get_cell())
-        combined.set_pbc(slab_with_prior.get_pbc())
-        return combined
-
-    results = [
-        _sr(_place_new(turn=False), -1.0, 0),
-        _sr(_place_new(turn=True), -1.01, 1),
-    ]
-    config = _filter_config(skip_topology_check=True, skip_desorption_check=True)
-    filtered = filter_results(
-        results,
-        slab=slab_with_prior,
-        config=config,
-        material_type="slab",
-    )
-    assert len(filtered) == 2
+    assert len(filtered) == expected_len
+    if expected_len == 1:
+        assert filtered[0].placement_id == 1
 
 
 def test_duplicate_removal_across_adjacent_com_bins():
@@ -1485,61 +1459,39 @@ def test_default_rmsd_threshold_collapses_a_mild_distortion():
     )
 
 
-def test_duplicate_removal_collapses_swapped_identical_hydrogens():
-    """Same geometry with the two H indices exchanged is one structure."""
+@pytest.mark.parametrize(("mode", "expected_len"), [("swap_h", 1), ("rotate_90", 2)])
+def test_duplicate_removal_assignment_rmsd_invariance(mode, expected_len):
+    """Identical-element permutation collapses; rigid 90° in-plane rotation stays distinct."""
     slab = _slab()
     base = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
-    swapped = base.copy()
-    pos = swapped.get_positions().copy()
-    h1 = len(slab) + 1
-    h2 = len(slab) + 2
-    pos[[h1, h2]] = pos[[h2, h1]]
-    swapped.set_positions(pos)
+    other = base.copy()
+    pos = other.get_positions().copy()
+    if mode == "swap_h":
+        h1, h2 = len(slab) + 1, len(slab) + 2
+        pos[[h1, h2]] = pos[[h2, h1]]
+    else:
+        ads = pos[len(slab) :]
+        com = ads.mean(axis=0)
+        rel = ads - com
+        turned = rel.copy()
+        turned[:, 0], turned[:, 1] = -rel[:, 1], rel[:, 0]
+        pos[len(slab) :] = turned + com
+    other.set_positions(pos)
 
-    prefix = len(slab)
-    assignment_rmsd = _adsorbate_assignment_rmsd(
-        base, swapped, material_type="slab", prefix_atoms=prefix
+    rmsd = _adsorbate_assignment_rmsd(
+        base, other, material_type="slab", prefix_atoms=len(slab)
     )
-    assert assignment_rmsd < 0.1
+    assert (rmsd < 0.1) if expected_len == 1 else (rmsd >= 0.1)
 
-    results = [
-        _sr(base, -1.0, 0),
-        _sr(swapped, -1.01, 1),
-    ]
-    config = _filter_config(skip_topology_check=True, skip_desorption_check=True)
-    filtered = filter_results(results, slab=slab, config=config, material_type="slab")
-    assert len(filtered) == 1
-    assert filtered[0].placement_id == 1
-
-
-def test_duplicate_removal_keeps_in_plane_rotation():
-    """A 90° turn that moves atoms is a different structure (no Kabsch)."""
-    slab = _slab()
-    base = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
-    rotated = base.copy()
-    pos = rotated.get_positions().copy()
-    ads = pos[len(slab) :]
-    com = ads.mean(axis=0)
-    rel = ads - com
-    turned = rel.copy()
-    turned[:, 0] = -rel[:, 1]
-    turned[:, 1] = rel[:, 0]
-    pos[len(slab) :] = turned + com
-    rotated.set_positions(pos)
-
-    prefix = len(slab)
-    assignment_rmsd = _adsorbate_assignment_rmsd(
-        base, rotated, material_type="slab", prefix_atoms=prefix
+    filtered = filter_results(
+        [_sr(base, -1.0, 0), _sr(other, -1.01, 1)],
+        slab=slab,
+        config=_filter_config(skip_topology_check=True, skip_desorption_check=True),
+        material_type="slab",
     )
-    assert assignment_rmsd >= 0.1
-
-    results = [
-        _sr(base, -1.0, 0),
-        _sr(rotated, -1.01, 1),
-    ]
-    config = _filter_config(skip_topology_check=True, skip_desorption_check=True)
-    filtered = filter_results(results, slab=slab, config=config, material_type="slab")
-    assert len(filtered) == 2
+    assert len(filtered) == expected_len
+    if expected_len == 1:
+        assert filtered[0].placement_id == 1
 
 
 # ---------------------------------------------------------------------------

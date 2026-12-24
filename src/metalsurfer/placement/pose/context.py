@@ -53,8 +53,12 @@ def pose_cache_positions(
     pose_cache: "_PoseBatchCache | None",
     slab: Atoms,
 ) -> np.ndarray:
-    """Return cached positions, else ``slab.get_positions()``."""
-    if pose_cache is not None and pose_cache.positions is not None:
+    """Return cached positions when lengths match, else ``slab.get_positions()``."""
+    if (
+        pose_cache is not None
+        and pose_cache.positions is not None
+        and len(pose_cache.positions) == len(slab)
+    ):
         return pose_cache.positions
     return np.asarray(slab.get_positions(), dtype=float)
 

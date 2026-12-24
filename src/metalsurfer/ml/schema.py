@@ -124,6 +124,10 @@ def _optional_str_cell(row: dict[str, Any], key: str) -> str:
     return str(value)
 
 
+_SETTINGS_HASH_HEX_LEN: int = 12
+_RECORD_HASH_HEX_LEN: int = 16
+
+
 @dataclass(frozen=True)
 class _ContextField:
     name: str
@@ -410,7 +414,7 @@ class ComputationContext:
     def settings_hash(self) -> str:
         """Deterministic hash of computation settings (first 12 hex chars)."""
         blob = json.dumps(self.to_dict(), sort_keys=True).encode()
-        return hashlib.sha256(blob).hexdigest()[:12]
+        return hashlib.sha256(blob).hexdigest()[:_SETTINGS_HASH_HEX_LEN]
 
     def to_flat_row(
         self,
@@ -759,7 +763,7 @@ class PlacementRecord:
             else self.context.settings_hash(),
         }
         blob = json.dumps(key_dict, sort_keys=True).encode()
-        return hashlib.sha256(blob).hexdigest()[:16]
+        return hashlib.sha256(blob).hexdigest()[:_RECORD_HASH_HEX_LEN]
 
     def to_flat_dict(self, *, include_provenance: bool = False) -> dict[str, Any]:
         """Flatten into a single-level dict suitable for DataFrame rows.

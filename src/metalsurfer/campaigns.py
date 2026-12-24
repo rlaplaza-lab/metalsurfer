@@ -3,7 +3,6 @@
 import logging
 import time
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any, Literal, cast
 
 from .campaign_schema import CampaignDocument
@@ -196,7 +195,7 @@ def _early_exit_if_empty_worklist(
     should_preflight = (
         skip_existing
         or (isinstance(molecules, (list, tuple)) and len(molecules) == 0)
-        or (isinstance(molecules, str) and Path(molecules).is_file())
+        or isinstance(molecules, str)
     )
     if should_preflight and _preflight_empty_worklist(
         molecules,
@@ -481,6 +480,7 @@ def _save_benchmark_dataset_if_requested(
             surface_type=surface_type,
             config=config,
             material_type=material_type,
+            include_structure_paths=False,
         )
     else:
         logger.warning(

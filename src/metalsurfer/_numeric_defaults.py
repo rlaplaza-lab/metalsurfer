@@ -103,7 +103,20 @@ RESIDUAL_OOF_MIN_SAMPLES: int = 4
 POSE_SCALER_STD_FLOOR: float = 1e-2
 DEFAULT_BO_PRIOR_STEP_WINDOW: int = 2
 DEFAULT_BO_FAILURE_PENALTY: float = 10.0
+DEFAULT_BO_FAILURE_PENALTY_OVERRIDES: dict[str, float] = {
+    "generation": 18.0,
+    "optimization": 20.0,
+    "validation": 14.0,
+    "energy_cap": 12.0,
+    "filter": 11.0,
+}
 DEFAULT_BO_SURROGATE_WARMUP_TRIALS: int = 3
+PORE_VOID_MIN_CLEARANCE_FLOOR_ANG: float = 0.5
+CONFIG_KEY_SUGGESTION_CUTOFF: float = 0.6
+CONTACT_COVALENT_SCALE_BOUNDS: tuple[float, float] = (0.5, 2.0)
+MIN_CONTACT_RATIO_BOUNDS: tuple[float, float] = (0.5, 1.2)
+OCCUPANCY_FOOTPRINT_SCALE_MAX: float = 2.0
+AUTOBATCHER_MEMORY_PADDING_BOUNDS: tuple[float, float] = (0.1, 1.0)
 GP_PHYSICAL_ALPHA: float = 1e-4
 GP_PENALTY_ALPHA: float = 0.25
 GP_CONSTANT_BOUNDS: tuple[float, float] = (1e-2, 1e2)

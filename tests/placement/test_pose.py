@@ -67,6 +67,7 @@ from ..conftest import (
 from ._helpers import (
     _assert_replay_matches,
     _first_successful_placement,
+    _make_site,
     _tilted_make_slab,
 )
 
@@ -1686,6 +1687,8 @@ def test_zero_cell_np_and_nonfinite_quat_do_not_crash():
         place_normal=np.array([0.0, 0.0, 1.0]),
     )
     assert idx.ndim == 1
+    assert np.issubdtype(idx.dtype, np.integer)
+    assert len(idx) == 0
 
 
 def test_vdw_overlap_recovery_and_thresholds():
@@ -2162,3 +2165,26 @@ def test_wall_height_blocks_close_roof_and_pose_cache_helpers():
     cache = _PoseBatchCache(cell=cell, positions=positions)
     assert pose_cache_cell(cache, slab) is cell
     assert pose_cache_positions(cache, slab) is positions
+
+    # Strict contact with placement_distance_recovery=True must not pre-fail
+    # with insufficient_contact_atoms when actual_nom > max_closest_approach.
+    far_site = _make_site(
+        [5.0, 5.0, 0.0], site_type="atop", slab_indices=(0,), material_type="slab"
+    )
+    iv = _feasible_height_interval(
+        np.zeros((1, 3), dtype=float),
+        ["O"],
+        site=far_site,
+        place_normal=np.array([0.0, 0.0, 1.0]),
+        slab_positions=np.array([[5.0, 5.0, 0.0]], dtype=float),
+        slab_symbols=["Cu"],
+        cell=np.diag([10.0, 10.0, 20.0]),
+        pbc=[True, True, False],
+        config=AdsorptionConfig(
+            strict_initial_placement=True,
+            min_initial_distance=3.0,
+            max_closest_approach=3.0,
+            placement_distance_recovery=True,
+        ),
+    )
+    assert iv is not None and iv.contact_fail_reason is None

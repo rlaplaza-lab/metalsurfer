@@ -102,15 +102,22 @@ jobs:
           fi
           echo "::add-mask::${HF_TOKEN}"
           python - <<'PY'
-          from pathlib import Path
+          import json
           import os
+          from pathlib import Path
 
           template = Path(".github/scripts/kaggle_gpu_runner.template.py").read_text()
           rendered = (
-              template.replace("__GPU_MODE__", os.environ["GPU_MODE"])
-              .replace("__EXAMPLE_SHARD__", os.environ.get("EXAMPLE_SHARD", "all"))
-              .replace("__PYTEST_MARKER__", os.environ.get("PYTEST_MARKER", ""))
-              .replace("__HF_TOKEN__", os.environ["HF_TOKEN"])
+              template.replace('"__GPU_MODE__"', json.dumps(os.environ["GPU_MODE"]))
+              .replace(
+                  '"__EXAMPLE_SHARD__"',
+                  json.dumps(os.environ.get("EXAMPLE_SHARD", "all")),
+              )
+              .replace(
+                  '"__PYTEST_MARKER__"',
+                  json.dumps(os.environ.get("PYTEST_MARKER", "")),
+              )
+              .replace('"__HF_TOKEN__"', json.dumps(os.environ["HF_TOKEN"]))
           )
           out = Path(".github/scripts/kaggle_gpu_runner.py")
           out.write_text(rendered)

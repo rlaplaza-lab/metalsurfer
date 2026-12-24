@@ -79,6 +79,38 @@ def _require_side_policy(side_policy: str) -> None:
         raise ValueError(f"Unknown side_policy {side_policy!r}")
 
 
+def _slab_cell_for_2d_pbc(cell: np.ndarray, pbc: np.ndarray) -> np.ndarray:
+    """Permute *cell* rows so the unique non-periodic axis sits in row 2."""
+    pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
+    non_p = next(i for i in range(3) if not bool(pbc_arr[i]))
+    perm = [(non_p + 1) % 3, (non_p + 2) % 3, non_p]
+    return np.asarray(cell, dtype=float)[perm]
+
+
+def _slab_side_policy_mask(
+    unit_normals: np.ndarray,
+    valid_normals: np.ndarray,
+    *,
+    positions: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    side_policy: SidePolicy,
+) -> np.ndarray:
+    """Boolean face-policy mask for 2D-periodic slabs."""
+    keep = valid_normals.copy()
+    if side_policy in ("external", "all"):
+        return keep
+    n_hat = _slab_outward_normal(positions, _slab_cell_for_2d_pbc(cell, pbc))
+    dots = np.zeros(len(unit_normals), dtype=float)
+    dots[valid_normals] = np.einsum("ij,j->i", unit_normals[valid_normals], n_hat)
+    tol = -_VECTOR_NORM_EPS
+    if side_policy == "positive":
+        keep &= dots >= tol
+    elif side_policy == "negative":
+        keep &= dots <= -tol
+    return keep
+
+
 __all__ = [
     # Re-exported cell-frame geometry (see metalsurfer._geom_pbc).
     "_cart_to_frac",
@@ -96,6 +128,8 @@ __all__ = [
     # Defined here.
     "SidePolicy",
     "_require_side_policy",
+    "_slab_cell_for_2d_pbc",
+    "_slab_side_policy_mask",
     "_normals_distinct",
     "k_for_radii",
     "batch_clearances",
@@ -235,10 +269,10 @@ def periodic_image_shifts(
     n_periodic = int(np.count_nonzero(pbc_arr))
     max_n_img = 8 if n_periodic >= 3 else (16 if n_periodic == 2 else 64)
     spacings = _reciprocal_plane_spacings(cell_arr)
-    if isinstance(margin, (Sequence, np.ndarray)):
-        m_arr = np.asarray(margin, dtype=float).reshape(3)
-    else:
-        m_arr = np.full(3, float(margin), dtype=float)
+    m_raw = np.asarray(margin, dtype=float)
+    m_arr = (
+        np.full(3, float(m_raw), dtype=float) if m_raw.ndim == 0 else m_raw.reshape(3)
+    )
     ranges: list[list[int]] = []
     for dim in range(3):
         if bool(pbc_arr[dim]):
@@ -709,6 +743,41 @@ def _pbc_ball_hits(
     return all_pts, KDTree(pts).query_ball_tree(KDTree(all_pts), r=float(radius))
 
 
+def _pbc_origin_pair_arrays(
+    coords: np.ndarray,
+    radius: float,
+    *,
+    image_offsets: list[np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Return ``(lo, hi, dists_or_none)`` origin-index pairs within *radius*."""
+    pts = np.asarray(coords, dtype=float)
+    n = len(pts)
+    if n < 2:
+        empty = np.empty(0, dtype=int)
+        return empty, empty, np.empty(0, dtype=float)
+    r = float(radius)
+    if not image_offsets or len(image_offsets) <= 1:
+        raw_pairs = KDTree(pts).query_pairs(r=r, output_type="ndarray")
+        if len(raw_pairs) == 0:
+            empty = np.empty(0, dtype=int)
+            return empty, empty, np.empty(0, dtype=float)
+        a, b = raw_pairs[:, 0], raw_pairs[:, 1]
+        return a, b, np.linalg.norm(pts[a] - pts[b], axis=1)
+    all_pts, hits = _pbc_ball_hits(pts, r, image_offsets)
+    pairs_ij = [(i, k) for i, nbrs in enumerate(hits) for k in nbrs if (k % n) != i]
+    if not pairs_ij:
+        empty = np.empty(0, dtype=int)
+        return empty, empty, np.empty(0, dtype=float)
+    src = np.fromiter((p[0] for p in pairs_ij), dtype=int, count=len(pairs_ij))
+    dst = np.fromiter((p[1] for p in pairs_ij), dtype=int, count=len(pairs_ij))
+    origin_b = dst % n
+    return (
+        np.minimum(src, origin_b),
+        np.maximum(src, origin_b),
+        np.linalg.norm(pts[src] - all_pts[dst], axis=1),
+    )
+
+
 def _pbc_pair_min_distances(
     coords: np.ndarray,
     radius: float,
@@ -716,29 +785,8 @@ def _pbc_pair_min_distances(
     image_offsets: list[np.ndarray] | None = None,
 ) -> dict[tuple[int, int], float]:
     """Undirected origin pairs within *radius*, with their minimum image distance."""
-    pts = np.asarray(coords, dtype=float)
-    n = len(pts)
-    if n < 2:
-        return {}
-    r = float(radius)
-    if not image_offsets or len(image_offsets) <= 1:
-        raw_pairs = KDTree(pts).query_pairs(r=r, output_type="ndarray")
-        if len(raw_pairs) == 0:
-            return {}
-        dists = np.linalg.norm(pts[raw_pairs[:, 0]] - pts[raw_pairs[:, 1]], axis=1)
-        return {
-            (int(a), int(b)): float(d)
-            for (a, b), d in zip(raw_pairs, dists, strict=True)
-        }
-    all_pts, hits = _pbc_ball_hits(pts, r, image_offsets)
-    pairs_ij = [(i, k) for i, nbrs in enumerate(hits) for k in nbrs if (k % n) != i]
-    if not pairs_ij:
-        return {}
-    src = np.fromiter((p[0] for p in pairs_ij), dtype=int, count=len(pairs_ij))
-    dst = np.fromiter((p[1] for p in pairs_ij), dtype=int, count=len(pairs_ij))
-    origin_b = dst % n
-    lo, hi = np.minimum(src, origin_b), np.maximum(src, origin_b)
-    dists = np.linalg.norm(pts[src] - all_pts[dst], axis=1)
+    lo, hi, dists = _pbc_origin_pair_arrays(coords, radius, image_offsets=image_offsets)
+    assert dists is not None
     out: dict[tuple[int, int], float] = {}
     for a, b, d in zip(lo.tolist(), hi.tolist(), dists.tolist(), strict=True):
         key = (a, b)
@@ -755,21 +803,8 @@ def _pbc_merge_pair_set(
     image_offsets: list[np.ndarray] | None = None,
 ) -> set[tuple[int, int]]:
     """Origin-index pairs within *radius*, PBC-aware when *image_offsets* given."""
-    pts = np.asarray(coords, dtype=float)
-    n = len(pts)
-    if n < 2:
-        return set()
-    r = float(radius)
-    if not image_offsets or len(image_offsets) <= 1:
-        raw_pairs = KDTree(pts).query_pairs(r=r, output_type="ndarray")
-        return {(int(a), int(b)) for a, b in raw_pairs}
-    _, hits = _pbc_ball_hits(pts, r, image_offsets)
-    return {
-        (i, k % n) if i < (k % n) else (k % n, i)
-        for i, nbrs in enumerate(hits)
-        for k in nbrs
-        if (k % n) != i
-    }
+    lo, hi, _ = _pbc_origin_pair_arrays(coords, radius, image_offsets=image_offsets)
+    return set(zip(lo.tolist(), hi.tolist(), strict=True))
 
 
 def _deduplicate_points(

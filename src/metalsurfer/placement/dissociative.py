@@ -3,6 +3,7 @@
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -36,7 +37,7 @@ from ._constants import (
     _WALL_VDW_Z_FRACTION,
     _XYZ_HASH_DECIMALS,
 )
-from ._material import material_aware_pbc
+from ._material import MATERIAL_PBC, material_aware_pbc
 from .cutoffs import tabulated_radii
 from .occupancy import (
     bound_existing_adsorbate_cloud,
@@ -53,8 +54,6 @@ from .pose.height import (
 from .site_context import SiteContext
 from .site_coords import (
     _mean_covalent_radius,
-    _pbc_pair_min_distances,
-    _periodic_image_offsets,
     _slab_normal,
     _slab_outward_normal,
     mic_nn_distances,
@@ -272,7 +271,7 @@ def _get_dissociative_site_pairs(
     *adsorbate_symbols* (used to floor fragment separation above the adsorbate's
     own covalent fusion cutoff).
     """
-    if material_type not in ("slab", "nanoparticle", "porous"):
+    if material_type not in MATERIAL_PBC:
         return []
 
     sites_slab = slab_for_sites if slab_for_sites is not None else slab
@@ -345,7 +344,7 @@ def _compute_dissociative_site_pairs(
     adsorbate_symbols: Sequence[str] | None = None,
 ) -> list[_DissociativeSitePair]:
     """Return outward-oriented site pairs for dissociative diatomic placement."""
-    if material_type not in ("slab", "nanoparticle", "porous"):
+    if material_type not in MATERIAL_PBC:
         return []
 
     sites_slab = slab_for_sites if slab_for_sites is not None else slab
@@ -459,9 +458,12 @@ def _compute_dissociative_site_pairs(
             _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM,
         )
 
+    slab_like = bool(pbc[0] or pbc[1]) and not bool(pbc[2])
+    n_hat = slab_normal
     if np.any(pbc):
+        pre_pts = project_out_normal(site_3d, n_hat) if slab_like else site_3d
         pair_distances = _periodic_site_pair_candidates(
-            site_3d, cell_arr, pbc, max_adjacent_sep
+            pre_pts, cell_arr, pbc, max_adjacent_sep
         )
     else:
         tree = KDTree(site_3d)
@@ -475,10 +477,8 @@ def _compute_dissociative_site_pairs(
     pairs: list[_DissociativeSitePair] = []
     # Sorting by the origin-index key keeps the catalog order deterministic:
     # ``spec.site_index`` indexes straight into the returned list.
-    n_hat = geom.unit_normal(slab_normal, fallback=slab_normal)
     sorted_pairs = sorted(pair_distances.items())
     mic_deltas: np.ndarray | None = None
-    slab_like = bool(pbc[0] or pbc[1]) and not bool(pbc[2])
     if np.any(pbc) and sorted_pairs:
         # Vectorized MIC: place fragment 2 on the image of j relative to i.
         raw_deltas = np.asarray(
@@ -559,23 +559,35 @@ def _periodic_site_pair_candidates(
     pbc: list[bool] | np.ndarray,
     max_sep: float,
 ) -> dict[tuple[int, int], float]:
-    """Origin-index pairs within *max_sep*, mapped to their minimum-image distance.
-
-    Pairs further apart than *max_sep* are dropped. Images are enumerated from
-    the original basis rather than a Minkowski-reduced one; see
-    :func:`_mean_nn_separation_mic`.
-    """
-    pts = np.asarray(site_3d, dtype=float)
-    if len(pts) < 2:
-        return {}
-    pbc_arr = np.asarray(pbc, dtype=bool)
-    offsets = _periodic_image_offsets(
-        np.asarray(cell, dtype=float), pbc_arr, margin=float(max_sep)
+    """Origin-index pairs within *max_sep*, mapped to their minimum-image distance."""
+    return geom._pbc_pair_dists_for_points(
+        np.asarray(site_3d, dtype=float),
+        float(max_sep),
+        np.asarray(cell, dtype=float),
+        [bool(flag) for flag in pbc],
     )
-    return _pbc_pair_min_distances(pts, max_sep, image_offsets=offsets)
 
 
-def _place_dissociative_two_sites(
+def _dissociative_existing_cloud(
+    sites_slab: Atoms,
+    full_slab: Atoms,
+    config: AdsorptionConfig,
+    *,
+    material_type: str,
+) -> np.ndarray | None:
+    """Return existing-adsorbate cloud positions for dissociative pairing, or ``None``."""
+    pos, _ = bound_existing_adsorbate_cloud(
+        sites_slab,
+        full_slab,
+        cell=np.asarray(full_slab.get_cell(), dtype=float),
+        pbc=material_aware_pbc(material_type),
+        connectivity_multiplier=float(config.connectivity_multiplier),
+        material_type=material_type,
+    )
+    return None if pos is None or np.asarray(pos).size == 0 else pos
+
+
+def _place_dissociative_two_sites_with_reason(
     adsorbate: Atoms,
     sites: Sequence[Site],
     *,
@@ -588,37 +600,40 @@ def _place_dissociative_two_sites(
     slab_scratch: geom._SlabDistanceScratch | None = None,
     shared_normal: np.ndarray | None = None,
     plane_heights: tuple[float, float] | None = None,
-) -> tuple[Atoms, PlacementDescriptor] | None:
-    """Place a diatomic at two sites with a shared height offset.
-
-    ``height_override`` is the gap above each site's coordinating-atom plane
-    (same ``_height_above_supports`` rule as molecular contact). Plugin-lifted
-    ``site.xyz`` is never the clearance baseline. Nanoparticle fragments share
-    one offset direction so pair spacing is preserved.
-    """
+) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
+    """Place a diatomic at two sites with a shared height offset and failure reason."""
     if len(sites) != 2 or len(adsorbate) != 2:
-        return None
+        return None, "invalid_dissociative_input"
     site1, site2 = sites[0], sites[1]
     sites_slab = slab_for_sites if slab_for_sites is not None else slab
     cell_arr = np.asarray(slab.get_cell(), dtype=float)
+    pbc = material_aware_pbc(material_type)
     ref_pos = sites_slab.get_positions()
     if shared_normal is not None:
         n_hat = geom.unit_normal(shared_normal)
     else:
-        slab_normal = _slab_normal(cell_arr)
+        slab_fallback = (
+            _slab_outward_normal(ref_pos, cell_arr)
+            if material_type == "slab"
+            else _slab_normal(cell_arr)
+        )
         n1 = _site_outward_normal(
             np.asarray(site1.xyz, dtype=float),
             site1,
             material_type=material_type,
             reference_positions=ref_pos,
-            slab_normal=slab_normal,
+            slab_normal=slab_fallback,
+            cell=cell_arr,
+            pbc=pbc,
         )
         n2 = _site_outward_normal(
             np.asarray(site2.xyz, dtype=float),
             site2,
             material_type=material_type,
             reference_positions=ref_pos,
-            slab_normal=slab_normal,
+            slab_normal=slab_fallback,
+            cell=cell_arr,
+            pbc=pbc,
         )
         n_hat = geom.unit_normal(
             np.asarray(n1, dtype=float) + np.asarray(n2, dtype=float),
@@ -665,7 +680,7 @@ def _place_dissociative_two_sites(
         frag_radii[0] + frag_radii[1]
     )
     if float(np.linalg.norm(frag_delta)) <= min_frag_sep:
-        return None
+        return None, "fragments_too_close"
     result = Atoms(symbols=symbols, positions=[pos1, pos2])
     result.set_cell(slab.get_cell())
     result.set_pbc(pbc)
@@ -679,7 +694,7 @@ def _place_dissociative_two_sites(
         slab_scratch=slab_scratch,
     )
     if fail_reason is not None:
-        return None
+        return None, fail_reason
 
     centroid = (pos1 + pos2) / 2.0
     xy_frac_a, xy_frac_b = _optional_slab_xy_frac(centroid, cell_arr)
@@ -720,7 +735,14 @@ def _place_dissociative_two_sites(
             (float(pos2[0]), float(pos2[1]), float(pos2[2])),
         ),
     )
-    return result, descriptor
+    return (result, descriptor), None
+
+
+def _place_dissociative_two_sites(
+    *args: Any, **kwargs: Any
+) -> tuple[Atoms, PlacementDescriptor] | None:
+    """Place a diatomic at two sites with a shared height offset."""
+    return _place_dissociative_two_sites_with_reason(*args, **kwargs)[0]
 
 
 def _generate_dissociative_placement_from_spec(
@@ -736,7 +758,7 @@ def _generate_dissociative_placement_from_spec(
     pairs: list[_DissociativeSitePair] | None = None,
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
     """Place homonuclear-diatomic fragments at two surface sites."""
-    if material_type not in ("slab", "nanoparticle", "porous"):
+    if material_type not in MATERIAL_PBC:
         return None, f"dissociative_not_supported_for_{material_type}"
 
     if not _is_dissociable_diatomic(adsorbate):
@@ -748,16 +770,9 @@ def _generate_dissociative_placement_from_spec(
 
     syms = adsorbate.get_chemical_symbols()
     if pairs is None:
-        existing_ads_pos, _ = bound_existing_adsorbate_cloud(
-            sites_slab,
-            slab,
-            cell=cell_arr,
-            pbc=pbc,
-            connectivity_multiplier=float(config.connectivity_multiplier),
-            material_type=material_type,
+        existing_ads_pos = _dissociative_existing_cloud(
+            sites_slab, slab, config, material_type=material_type
         )
-        if existing_ads_pos is not None and existing_ads_pos.size == 0:
-            existing_ads_pos = None
         pairs = _get_dissociative_site_pairs(
             slab,
             config,
@@ -848,14 +863,17 @@ def _generate_dissociative_placement_from_spec(
     if contact_gap > max_allowed_gap + _CONTACT_CLEARANCE_PAD_ANGSTROM:
         return None, "infeasible_pose"
     shared_standoff = max(contact_gap, min(min(standoff_gaps), max_allowed_gap))
-    com_hi = min(_com_hi_for_vdw_landing(contact_gap, shared_standoff), max_allowed_gap)
+    com_hi = max(
+        contact_gap,
+        min(_com_hi_for_vdw_landing(contact_gap, shared_standoff), max_allowed_gap),
+    )
     z_offset = _com_height_from_z_fraction(
         float(spec.z_fraction),
         contact_gap,
         contact_gap,
         com_hi,
     )
-    placed = _place_dissociative_two_sites(
+    placed, fail_reason = _place_dissociative_two_sites_with_reason(
         adsorbate,
         [site_a, site_b],
         config=config,
@@ -869,5 +887,5 @@ def _generate_dissociative_placement_from_spec(
         plane_heights=(site_plane_heights[0], site_plane_heights[1]),
     )
     if placed is None:
-        return None, "dissociative_validation_failed"
+        return None, fail_reason or "dissociative_validation_failed"
     return placed, None

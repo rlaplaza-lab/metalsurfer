@@ -1243,3 +1243,23 @@ def test_policy_small_pool_bounded_stream_flats_and_inf_ligand_key():
         )
         == []
     )
+
+
+def test_boltzmann_working_set_preserves_dominant_conformer_under_cap():
+    """With many conformers and a sharp Boltzmann prior, working-set cap must not starve conformer 0."""
+    energies = [0.0] + [1.5] * 24  # ~1.0 Boltzmann weight on conformer 0
+    specs = build_batch_placement_specs(
+        n_conformers=len(energies),
+        site_indices=list(range(20)),
+        site_type_for_index=lambda _i: "atop",
+        shape="round",
+        n_binders=1,
+        flat_aromatic=False,
+        parallel_fraction=0.5,
+        n_desired=20,
+        seed=7,
+        conformer_energies=energies,
+        conformer_weighting="boltzmann",
+    )
+    assert len(specs) == 20
+    assert all(s.conformer_index == 0 for s in specs)

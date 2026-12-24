@@ -23,6 +23,11 @@ from ._constants import (
     _POLICY_PRIOR_Z_FRACTION_TARGET,
     _POLICY_PRIOR_Z_FRACTION_WEIGHT,
     _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
+    _STREAM_DENSE_CAP_MULT,
+    _STREAM_DENSE_MIN,
+    _STREAM_RANDOM_CAP_MULT,
+    _STREAM_RANDOM_MAX_DRAW_FACTOR,
+    _STREAM_RANDOM_MIN,
     _TILT_FULL,
     _TILT_PARALLEL,
     _WALL_Z_FRACTIONS,
@@ -43,11 +48,15 @@ def _is_count_bin(key: str) -> bool:
     return str(key).isdigit()
 
 
-# Streamed backfill budgets in _stream_flats when filtering large product grids.
-_STREAM_DENSE_CAP_MULT: int = 16
-_STREAM_DENSE_MIN: int = 4_096
-_STREAM_RANDOM_CAP_MULT: int = 64
-_STREAM_RANDOM_MIN: int = 16_384
+def _clearances_tie(left: float, right: float) -> bool:
+    """Whether two non-NaN clearances tie within site-neighbor tolerance."""
+    if math.isnan(left) or math.isnan(right):
+        return False
+    if (left >= 0.0) != (right >= 0.0):
+        return False
+    if math.isinf(left) or math.isinf(right):
+        return bool(math.isinf(left) and math.isinf(right))
+    return abs(left - right) <= float(_SITE_NEIGHBOR_ABS_TOL_ANGSTROM)
 
 
 def _best_conformer_index(conformer_weights: Sequence[float] | None) -> int:
@@ -154,9 +163,16 @@ def _spread_pair_orientation_flats(
     n_lead = int(leading_size)
     if not pair_order or n_lead <= 0 or cap <= 0:
         return []
-    leads_left = {pair: list(range(n_lead)) for pair in pair_order}
-    for queue in leads_left.values():
-        rng.shuffle(queue)
+    pair_order = pair_order[:cap]
+    per_pair = min(n_lead, math.ceil(cap / len(pair_order)))
+    leads_left: dict[int, list[int]] = {}
+    for pair in pair_order:
+        draws = [
+            rng.randrange(i * n_lead // per_pair, (i + 1) * n_lead // per_pair)
+            for i in range(per_pair)
+        ]
+        rng.shuffle(draws)
+        leads_left[pair] = draws
     flats: list[int] = []
     while len(flats) < cap:
         progressed = False
@@ -231,7 +247,11 @@ def _occupancy_type_bundles(
         raw[key].append((is_lig, _stored_pair_clearance(first, pair_clearances), pairs))
 
     for pair in range(int(n_pairs)):
-        site = int(pair_sites[pair]) if pair_sites is not None else pair
+        site = (
+            int(pair_sites[pair])
+            if pair_sites is not None and pair < len(pair_sites)
+            else pair
+        )
         site_type = (
             str(pair_types[pair])
             if pair_types is not None and pair < len(pair_types)
@@ -363,15 +383,6 @@ def _working_set_pair_round_robin(
         return _spread_pair_orientation_flats(n_lead, n_last, pair_bins, cap, rng)
     by_count, counts_order = grouped
 
-    def _clearances_tie(left: float, right: float) -> bool:
-        if math.isnan(left) or math.isnan(right):
-            return False
-        if (left >= 0.0) != (right >= 0.0):
-            return False
-        if math.isinf(left) or math.isinf(right):
-            return bool(math.isinf(left) and math.isinf(right))
-        return abs(left - right) <= float(_SITE_NEIGHBOR_ABS_TOL_ANGSTROM)
-
     flats: list[int] = []
     emitted: set[tuple[int, int]] = set()
 
@@ -405,17 +416,9 @@ def _working_set_pair_round_robin(
             if ties:
                 typed_ties.append(ties)
         tie_queues.append(deque(_drain_round_robin(typed_ties)))
-    while any(tie_queues):
-        progressed = False
-        for tied in tie_queues:
-            if not tied:
-                continue
-            bundle = tied.popleft()
-            progressed = True
-            if not _emit(bundle[0], 0):
-                return flats
-        if not progressed:
-            break
+    for bundle in _drain_round_robin(tie_queues):
+        if not _emit(bundle[0], 0):
+            return flats
 
     reserved = {int(pairs[0]) for _count, _clearance, pairs in winners}
     reserved.update(pair for pair, lead in emitted if lead == 0)
@@ -506,6 +509,68 @@ def _ensure_bin_pair_flats(
     return list(dict.fromkeys([*forced, *[int(flat) for flat in flats]]))[:cap]
 
 
+def _apportion_conformer_draws(
+    cap: int,
+    weights: Sequence[float],
+    max_per_conformer: int,
+) -> list[int]:
+    """Hamilton apportionment of *cap* draws across conformers, capped at *max_per_conformer*."""
+    n_conf = len(weights)
+    if cap <= 0 or max_per_conformer <= 0 or n_conf == 0:
+        return [0] * n_conf
+    pos_w = [max(0.0, float(w)) for w in weights]
+    if sum(pos_w) <= 0.0:
+        pos_w = [1.0] * n_conf
+    counts = [0] * n_conf
+    remaining = min(int(cap), n_conf * max_per_conformer)
+    active = [i for i in range(n_conf) if pos_w[i] > 0.0]
+    while remaining > 0 and active:
+        w_sum = sum(pos_w[i] for i in active)
+        exact = {i: remaining * pos_w[i] / w_sum for i in active}
+        added = 0
+        for i in active:
+            take = min(max_per_conformer - counts[i], int(exact[i]))
+            counts[i] += take
+            added += take
+        remaining -= added
+        active = [i for i in active if counts[i] < max_per_conformer]
+        if remaining > 0 and added == 0 and active:
+            active.sort(key=lambda i: (-(exact[i] - int(exact[i])), -pos_w[i], i))
+            for i in active[:remaining]:
+                counts[i] += 1
+            break
+    return counts
+
+
+def _weighted_conformer_working_set_flats(
+    n_total: int,
+    n_conformers: int,
+    cap: int,
+    rng: random.Random,
+    conformer_weights: Sequence[float],
+    *,
+    flat_from_single: Callable[[int, int], int] | None = None,
+) -> list[int]:
+    """Sample up to *cap* flats apportioned across conformers by *conformer_weights*."""
+    if n_total <= cap or n_conformers <= 1 or len(conformer_weights) != n_conformers:
+        return _working_set_flat_indices(n_total, cap, rng)
+    n_per_conf = n_total // n_conformers
+    flats = [
+        (
+            idx * n_conformers + ci
+            if flat_from_single is None
+            else flat_from_single(idx, ci)
+        )
+        for ci, k in enumerate(
+            _apportion_conformer_draws(cap, conformer_weights, n_per_conf)
+        )
+        if k > 0
+        for idx in _working_set_flat_indices(n_per_conf, k, rng)
+    ]
+    rng.shuffle(flats)
+    return flats[:cap]
+
+
 def _weighted_or_round_robin_flats(
     *,
     leading_size: int,
@@ -520,11 +585,18 @@ def _weighted_or_round_robin_flats(
     pair_clearances: Sequence[float] | None,
     pair_is_ligand: Sequence[bool] | None,
     best_conformer_index: int = 0,
+    conformer_weights: Sequence[float] | None = None,
 ) -> list[int]:
     """Build working-set flats for conformer-weighted or unweighted branches."""
     if conformer_fastest:
         n_total = int(leading_size) * int(n_pairs)
-        flats = _working_set_flat_indices(n_total, cap, rng)
+        flats = (
+            _weighted_conformer_working_set_flats(
+                n_total, n_conformers, cap, rng, conformer_weights
+            )
+            if conformer_weights is not None
+            else _working_set_flat_indices(n_total, cap, rng)
+        )
         return _ensure_bin_pair_flats(
             flats,
             pair_bins=pair_bins,
@@ -845,8 +917,6 @@ def _boltzmann_weights(
     for i, energy in finite:
         # Exponent is <= 0 by construction, so exp() cannot overflow.
         weights[i] = math.exp(-(energy - e_min) / kt)
-    if sum(weights) <= 0.0:
-        return None
     return weights
 
 
@@ -1046,6 +1116,15 @@ def _phased_axis_order(
         )
 
     keys = sorted(groups)
+
+    def _rotate(part: list[_AxisKey]) -> list[_AxisKey]:
+        n_part = len(part)
+        if n_part < 2:
+            return part
+        start_p = (phase + int(type_phase)) % n_part
+        step_p = _coprime_stride(n_part)
+        return [part[(start_p + off * step_p) % n_part] for off in range(n_part)]
+
     if ligand_sites:
         sub_keys = [
             k
@@ -1054,23 +1133,14 @@ def _phased_axis_order(
         ]
         sub_set = set(sub_keys)
         lig_keys = [k for k in keys if k not in sub_set]
-
-        def _rotate(part: list[_AxisKey]) -> list[_AxisKey]:
-            n_part = len(part)
-            if n_part < 2:
-                return part
-            start_p = (phase + int(type_phase)) % n_part
-            step_p = _coprime_stride(n_part)
-            return [part[(start_p + off * step_p) % n_part] for off in range(n_part)]
-
         order = _rotate(sub_keys) + _rotate(lig_keys)
     else:
-        n_keys = len(keys)
-        start = (phase + int(type_phase)) % n_keys
-        step = _coprime_stride(n_keys)
-        order = [keys[(start + offset * step) % n_keys] for offset in range(n_keys)]
+        order = _rotate(keys)
+    # Once past the site level (first two key elements: site_type, site_rank),
+    # every group shares a single site so ligand_sites partitioning is a no-op.
+    next_ligand = ligand_sites if len(rows[0][2]) > 5 else frozenset()
     queues = [
-        deque(_phased_axis_order(groups[key], phase, ligand_sites=ligand_sites))
+        deque(_phased_axis_order(groups[key], phase, ligand_sites=next_ligand))
         for key in order
     ]
     return _drain_round_robin(queues)
@@ -1252,7 +1322,7 @@ def _stratified_sample(
         rng.shuffle(ranks)
         # Numeric bins are occupancy counts. Rotate the opening site type so
         # a draw of one pose per count is not the same binding mode nine times.
-        type_phase = bucket_index if _is_count_bin(str(key)) else 0
+        type_phase = bucket_index if _is_count_bin(key) else 0
         # Porous void round-robin applies only to void buckets; wall buckets
         # keep the phased multi-site height order so successive heights span
         # distinct wall sites rather than repeating site 0.
@@ -1525,7 +1595,7 @@ def build_batch_placement_specs(
                 max(int(cap) * _STREAM_RANDOM_CAP_MULT, _STREAM_RANDOM_MIN),
             )
             draws = 0
-            max_draws = budget * 2
+            max_draws = budget * _STREAM_RANDOM_MAX_DRAW_FACTOR
             while len(seen_flats) < n_total and budget > 0 and draws < max_draws:
                 draws += 1
                 cand = rng_extra.randrange(n_total)
@@ -1581,6 +1651,7 @@ def build_batch_placement_specs(
                 cap=cap,
                 rng=pool_rng,
                 best_conformer_index=best_ci,
+                conformer_weights=conformer_weights,
                 **pair_meta,
             )
             # Under weighting, conformer varies fastest so a full walk is not
@@ -1625,8 +1696,37 @@ def build_batch_placement_specs(
 
             def _build_par_pool() -> list[PlacementSpec]:
                 par_rng = random.Random(seed)
-                par_flats = _working_set_flat_indices(n_par_total, shared_cap, par_rng)
                 n_aips = _parallel_tilt_aip_counts()
+                if conformer_fastest and conformer_weights is not None:
+                    n_az_p = len(_AZIMUTH)
+                    per_tilt_single = [n_az_p * n_pairs * na for na in n_aips]
+                    block_tilt_sum_single = sum(per_tilt_single)
+
+                    def _par_single_to_flat(single_idx: int, ci: int) -> int:
+                        ff_i, rem = divmod(single_idx, block_tilt_sum_single)
+                        offset = ff_i * block_tilt_sum_single * n_conformers
+                        for chunk_s, na in zip(per_tilt_single, n_aips, strict=True):
+                            if rem < chunk_s:
+                                az_pair, aip_i = divmod(rem, na)
+                                return (
+                                    offset + (az_pair * n_conformers + ci) * na + aip_i
+                                )
+                            rem -= chunk_s
+                            offset += chunk_s * n_conformers
+                        return offset
+
+                    par_flats = _weighted_conformer_working_set_flats(
+                        n_par_total,
+                        n_conformers,
+                        shared_cap,
+                        par_rng,
+                        conformer_weights,
+                        flat_from_single=_par_single_to_flat,
+                    )
+                else:
+                    par_flats = _working_set_flat_indices(
+                        n_par_total, shared_cap, par_rng
+                    )
                 par_pair_stride = (
                     int(n_aips[0])
                     if not conformer_fastest

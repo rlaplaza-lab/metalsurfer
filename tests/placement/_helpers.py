@@ -205,6 +205,9 @@ def _make_site(
     slab_indices=(0,),
     material_type="slab",
     env_fingerprint=None,
+    kind="wall",
+    nn_distance=None,
+    clearance=None,
 ):
     # Default env_fingerprint: (support_symbols, dist_bins, side_label).
     if normal is None:
@@ -219,6 +222,9 @@ def _make_site(
         material_type=material_type,
         site_source=source,
         env_fingerprint=tuple(env_fingerprint),
+        kind=kind,
+        nn_distance=nn_distance,
+        clearance=clearance,
     )
 
 
@@ -230,15 +236,16 @@ def dissoc_placement_spec(**overrides) -> PlacementSpec:
     )
 
 
-def _tilted_make_slab():
-    """Cu-like slab with a non-Cartesian surface normal (tilted b/c)."""
-    slab = make_slab()
+def _tilted_make_slab(nx: int = 3, ny: int = 3):
+    """Cu-like slab with a non-Cartesian surface normal (30 deg tilt in yz)."""
+    slab = make_slab(nx=nx, ny=ny)
     cell = np.array(slab.get_cell(), dtype=float)
+    c = float(np.sqrt(3.0) / 2.0)
     tilt = np.array(
         [
             [1.0, 0.0, 0.0],
-            [0.0, 0.866, -0.5],
-            [0.0, 0.5, 0.866],
+            [0.0, c, -0.5],
+            [0.0, 0.5, c],
         ],
         dtype=float,
     )

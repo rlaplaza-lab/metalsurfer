@@ -35,7 +35,9 @@ from ..._numeric_defaults import (
 from ..regression import (
     TreeSurrogateKind,
     _build_estimator,
+    _kdtree_nn_distances_finite,
     _PoseMetricScaler,
+    _sanitize_bool_mask,
     _sanitize_sample_weight,
     _wrap_surrogate_pipeline,
     clamp_tree_min_samples_leaf,
@@ -426,19 +428,16 @@ def _attach_residual_uncertainty(
 
     eval_mask: np.ndarray | None = None
     y_eval, resid_eval, w_eval = y_arr, resid, w_arr
-    if is_penalty is not None:
-        pen = np.asarray(is_penalty, dtype=bool).ravel()
-        if pen.shape[0] != n:
-            raise ValueError(f"is_penalty length ({pen.shape[0]}) must match y ({n})")
-        if int(np.count_nonzero(~pen)) >= 2:
-            eval_mask = ~pen
-            y_eval = y_arr[eval_mask]
-            resid_eval = resid[eval_mask]
-            w_eval = (
-                w_arr[eval_mask]
-                if w_arr is not None and float(np.sum(w_arr[eval_mask])) > 0.0
-                else None
-            )
+    pen = _sanitize_bool_mask(is_penalty, n)
+    if pen is not None and int(np.count_nonzero(~pen)) >= 2:
+        eval_mask = ~pen
+        y_eval = y_arr[eval_mask]
+        resid_eval = resid[eval_mask]
+        w_eval = (
+            w_arr[eval_mask]
+            if w_arr is not None and float(np.sum(w_arr[eval_mask])) > 0.0
+            else None
+        )
 
     if len(y_eval) <= 1:
         spread = 0.0
@@ -541,15 +540,7 @@ def _sigma_from_residual(
     X_train_arr = np.asarray(X_train, dtype=np.float64)
     kdtree = getattr(regressor, "bo_X_train_kdtree_", None)
     if kdtree is not None and X_train_arr.shape[1] == X_e.shape[1]:
-        finite_e = np.all(np.isfinite(X_e), axis=1)
-        if bool(np.all(finite_e)):
-            d = np.asarray(cast(Any, kdtree).query(X_e, k=1)[0], dtype=float).ravel()
-        else:
-            d = np.full(X_e.shape[0], np.nan, dtype=float)
-            if bool(np.any(finite_e)):
-                d[finite_e] = np.asarray(
-                    cast(Any, kdtree).query(X_e[finite_e], k=1)[0], dtype=float
-                ).ravel()
+        d = _kdtree_nn_distances_finite(kdtree, X_e)
     else:
         d = cdist(X_e, X_train_arr).min(axis=1)
     lengthscale = getattr(regressor, "bo_lengthscale_", None)
@@ -693,14 +684,9 @@ def train_surrogate(
             else int(_n_intrinsic_features)
         )
         gp_alpha: float | np.ndarray = GP_PHYSICAL_ALPHA
-        if is_penalty is not None:
-            pen = np.asarray(is_penalty, dtype=bool).ravel()
-            if pen.shape[0] != n_samples:
-                raise ValueError(
-                    f"is_penalty length ({pen.shape[0]}) must match y ({n_samples})"
-                )
-            if np.any(pen):
-                gp_alpha = np.where(pen, GP_PENALTY_ALPHA, GP_PHYSICAL_ALPHA)
+        pen = _sanitize_bool_mask(is_penalty, n_samples)
+        if pen is not None and np.any(pen):
+            gp_alpha = np.where(pen, GP_PENALTY_ALPHA, GP_PHYSICAL_ALPHA)
         gp_reg = _gaussian_process_regressor(n_features, random_state, alpha=gp_alpha)
         pipeline = _wrap_surrogate_pipeline(gp_reg, include_scaler=not _pre_scaled)
         with warnings.catch_warnings(record=True) as caught:

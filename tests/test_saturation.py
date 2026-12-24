@@ -51,7 +51,6 @@ from metalsurfer.surface_prep import (
     auto_resize_substrate_for_molecule,
     prepare_substrate,
 )
-from metalsurfer.symmetry import SymmetryAnalysisError
 from metalsurfer.workflow import load_molecules, run_saturation_screening
 from metalsurfer.workflow.joint_tuplet import JointTupletScreenOutcome
 from metalsurfer.workflow.saturation import (
@@ -59,13 +58,11 @@ from metalsurfer.workflow.saturation import (
     _n_at_saturation_from_steps,
     _reference_smiles_units_multi_molecule,
     _saturation_adsorbate_topology_ok,
-    _saturation_symmetry_broken_vs_reference,
     _slab_after_saturation_step,
 )
 from metalsurfer.workflow.shared import (
     MoleculeScreenOutcome,
     ScreeningRunBootstrap,
-    _build_surface_reference_slab,
     adsorption_ranking_energy,
     resolve_saturation_activities,
     tuplet_ranking_energy,
@@ -108,21 +105,45 @@ def _uniform_placement_budget(
     return {mol: total // n for mol in complexities}
 
 
+def _sat_entry(
+    molecule: str,
+    atoms: Atoms,
+    slab_size: int,
+    e_ads: float,
+    placement_id: int = 0,
+    *,
+    distance: float = 2.5,
+    **extra,
+):
+    return make_screening_result(
+        molecule=molecule,
+        placement_id=placement_id,
+        energy_adsorption=e_ads,
+        atoms=atoms.copy(),
+        slab_size=slab_size,
+        distance=distance,
+        placement_descriptor=make_placement_descriptor(placement_id=placement_id),
+        **extra,
+    )
+
+
 def _result_for_step(
-    molecule: str, current_slab: Substrate, e_ads: float, placement_id: int = 0
+    molecule: str,
+    current_slab: Substrate,
+    e_ads: float,
+    placement_id: int = 0,
+    *,
+    atoms: Atoms | None = None,
+    slab_size: int | None = None,
 ):
     return MoleculeScreenOutcome(
         results=[
-            make_screening_result(
-                molecule=molecule,
-                placement_id=placement_id,
-                energy_adsorption=e_ads,
-                atoms=current_slab.atoms.copy(),
-                slab_size=len(current_slab.atoms),
-                distance=2.5,
-                placement_descriptor=make_placement_descriptor(
-                    placement_id=placement_id
-                ),
+            _sat_entry(
+                molecule,
+                atoms if atoms is not None else current_slab.atoms,
+                len(current_slab.atoms) if slab_size is None else slab_size,
+                e_ads,
+                placement_id,
             )
         ]
     )
@@ -450,28 +471,10 @@ def test_save_saturation_results_writes_csv_and_xyz(workdir):
     """save_saturation_results writes saturation_summary, details, and XYZ."""
     slab = make_slab()
     combined = place_molecule_on_slab(slab, make_water())
-    best = make_screening_result(
+    best = _sat_entry("water", combined, len(slab), -1.0, 0, distance=2.5)
+    other = _sat_entry("water", combined, len(slab), -0.5, 1, distance=2.6)
+    sr = make_saturation_run(
         molecule="water",
-        placement_id=0,
-        energy_adsorption=-1.0,
-        atoms=combined,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
-    other = make_screening_result(
-        molecule="water",
-        placement_id=1,
-        energy_adsorption=-0.5,
-        atoms=combined.copy(),
-        slab_size=len(slab),
-        distance=2.6,
-        placement_descriptor=make_placement_descriptor(placement_id=1),
-    )
-    step = SaturationStepResult(
-        step=1,
-        molecule="water",
-        n_molecules_on_slab=0,
         best_result=best,
         all_results=[best, other],
         bo_transfer_enabled=True,
@@ -482,11 +485,6 @@ def test_save_saturation_results_writes_csv_and_xyz(workdir):
             transfer_bad_rounds=0,
             transfer_last_mae_delta=-0.01,
         ),
-    )
-    sr = SaturationRunResult(
-        molecule="water",
-        steps=[step],
-        n_molecules_at_saturation=1,
         final_slab_atoms=combined.copy(),
     )
     setup_directories(["saturation_test"])
@@ -553,83 +551,34 @@ def test_save_saturation_results_writes_csv_and_xyz(workdir):
     assert "poscar_path" not in placements_df.columns
 
 
-def test_save_saturation_results_writes_vasp_when_enabled(workdir):
-    """VASP bundles are written only when write_vasp_inputs=True."""
-    slab = make_slab()
-    combined = place_molecule_on_slab(slab, make_water())
-    best = make_screening_result(
-        molecule="water",
-        placement_id=0,
-        energy_adsorption=-1.0,
-        atoms=combined,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
-    step = SaturationStepResult(
-        step=1,
-        molecule="water",
-        n_molecules_on_slab=0,
-        best_result=best,
-        all_results=[best],
-    )
-    sr = SaturationRunResult(
-        molecule="water",
-        steps=[step],
-        n_molecules_at_saturation=1,
-        final_slab_atoms=combined.copy(),
-    )
-    cfg = AdsorptionConfig(write_vasp_inputs=True)
+def test_save_saturation_results_vasp_and_all_placements_flags(workdir):
+    """VASP bundles write only when enabled; saturation_save_all_placements=False omits placements."""
+    sr = make_saturation_run(molecule="water", energy_adsorption=-1.0)
     save_saturation_results(
-        [sr], surface_type="saturation_vasp_test", config=cfg, material_type="slab"
+        [sr],
+        surface_type="saturation_vasp_test",
+        config=AdsorptionConfig(write_vasp_inputs=True),
+        material_type="slab",
     )
-    output_dir = workdir / "results_saturation_vasp_test"
     assert_paths_exist(
-        output_dir,
+        workdir / "results_saturation_vasp_test",
         [
             "vasp_inputs/water_saturation/step_001/POSCAR",
             "vasp_inputs/water_saturation/step_001_placements/conformer_000/POSCAR",
         ],
     )
 
-
-def test_save_saturation_results_skips_all_placements_when_disabled(workdir):
-    """When saturation_save_all_placements is False, omit step_*_placements tree."""
-    slab = make_slab()
-    combined = place_molecule_on_slab(slab, make_water())
-    best = make_screening_result(
-        molecule="water",
-        placement_id=0,
-        energy_adsorption=-1.0,
-        atoms=combined,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
-    step = SaturationStepResult(
-        step=1,
-        molecule="water",
-        n_molecules_on_slab=0,
-        best_result=best,
-        all_results=[best],
-        bo_transfer_enabled=False,
-        transfer=BOTransferInfo(),
-    )
-    sr = SaturationRunResult(
-        molecule="water",
-        steps=[step],
-        n_molecules_at_saturation=1,
-        final_slab_atoms=combined.copy(),
-    )
     setup_directories(["saturation_no_placements"])
-    cfg = AdsorptionConfig(saturation_save_all_placements=False)
     save_saturation_results(
-        [sr], surface_type="saturation_no_placements", config=cfg, material_type="slab"
+        [sr],
+        surface_type="saturation_no_placements",
+        config=AdsorptionConfig(saturation_save_all_placements=False),
+        material_type="slab",
     )
-    output_dir = workdir / "results_saturation_no_placements"
-    assert not (output_dir / "saturation_placements_detailed.csv").exists()
+    no_place_dir = workdir / "results_saturation_no_placements"
+    assert not (no_place_dir / "saturation_placements_detailed.csv").exists()
     assert not (
-        output_dir / "xyz_structures/water_saturation/step_001_placements"
+        no_place_dir / "xyz_structures/water_saturation/step_001_placements"
     ).exists()
 
 
@@ -790,20 +739,29 @@ def test_run_saturation_screening_h2_ni111_real_gpu(workdir):
     # All E_ads should be physically reasonable (not wildly unphysical).
     # Dissociative H on Ni(111) under UMA is strongly exothermic but not
     # multi-eV-per-H pathological.
+    from .conftest import E_ADS_MLIP_TOL, assert_energy_identity
+
     for step in sr.steps:
         e = step.best_result.energy_adsorption
+        assert np.isfinite(e)
         assert -4.0 <= e <= 2.0, f"E_ads {e:.3f} eV out of reasonable range"
+        assert_energy_identity(step.best_result, tol=E_ADS_MLIP_TOL)
+        assert len(step.best_result.atoms) == len(slab.atoms) + 2 * (
+            step.n_molecules_on_slab + 1
+        )
 
 
-def test_run_saturation_screening_symmetry_none_falls_back_to_c1(monkeypatch, caplog):
-    """Saturation continues with full site sampling when symmetry fails."""
+def test_run_saturation_screening_marks_step2_plus_symmetry_broken(monkeypatch):
+    """Step 1 keeps bare-slab symmetry; covered steps 2+ skip orbit reduction without spglib."""
     slab = Substrate(make_slab(), material_type="slab")
     config = _mock_saturation_config()
 
     monkeypatch.setattr(
         "metalsurfer.symmetry.SymmetryAnalyzer.detect_symmetry_breaking",
         lambda *_a, **_kw: (_ for _ in ()).throw(
-            SymmetryAnalysisError("spglib.get_symmetry_dataset returned None")
+            AssertionError(
+                "spglib symmetry-breaking check should not run in saturation"
+            )
         ),
     )
 
@@ -818,8 +776,7 @@ def test_run_saturation_screening_symmetry_none_falls_back_to_c1(monkeypatch, ca
         **_kwargs,
     ):
         symmetry_flags.append(bool(symmetry_broken))
-        step_idx = len(symmetry_flags)
-        e_ads = -0.3 if step_idx == 1 else 0.2
+        e_ads = -0.3 if len(symmetry_flags) == 1 else 0.2
         return _result_for_step(mol, current_slab, e_ads)
 
     _patch_saturation_mocks(
@@ -830,19 +787,17 @@ def test_run_saturation_screening_symmetry_none_falls_back_to_c1(monkeypatch, ca
         process_molecule=_fake_process_molecule,
     )
 
-    with caplog.at_level(logging.WARNING):
-        out = run_saturation_screening(
-            slab,
-            molecules="unused.csv",
-            config=config,
-            surface_type="symmetry_fallback",
-            skip_existing=False,
-        )
+    out = run_saturation_screening(
+        slab,
+        molecules="unused.csv",
+        config=config,
+        surface_type="symmetry_step2",
+        skip_existing=False,
+    )
 
     assert len(out) == 1
     assert len(out[0].steps) == 2
     assert symmetry_flags == [False, True]
-    assert any("assuming C1" in rec.getMessage() for rec in caplog.records)
 
 
 # ---------------------------------------------------------------------------
@@ -890,56 +845,6 @@ def test_distribute_placement_budget_below_n_keeps_top_complexity():
         total_budget=1,
     )
     assert budgets_one == {"b": 1}
-
-
-def test_saturation_symmetry_uses_substrate_prefix_not_adsorbates():
-    """Covered slab must not auto-break symmetry vs bare base (L1)."""
-    base = make_slab()
-    covered = base.copy()
-    covered.extend(
-        Atoms(
-            "O",
-            positions=[[1.0, 1.0, float(np.max(base.positions[:, 2])) + 2.0]],
-        )
-    )
-    substrate = _build_surface_reference_slab(covered, base, material_type="slab")
-    assert not _saturation_symmetry_broken_vs_reference(
-        substrate,
-        base,
-        symmetry_tolerance=0.1,
-        material_type="slab",
-    )
-    # Full covered vs bare still breaks (historical adsorbate contamination).
-    assert _saturation_symmetry_broken_vs_reference(
-        covered,
-        base,
-        symmetry_tolerance=0.1,
-        material_type="slab",
-    )
-
-
-def test_saturation_symmetry_mode_follows_material_not_atoms_pbc(monkeypatch):
-    """A slab with all-false PBC is still analyzed as a periodic cell."""
-    from metalsurfer.symmetry import SymmetryAnalyzer
-    from metalsurfer.workflow import saturation as saturation_mod
-
-    slab = make_slab()
-    slab.set_pbc([False, False, False])
-    modes: list[str] = []
-    real = SymmetryAnalyzer
-
-    def _capturing(*args, **kwargs):
-        modes.append(str(kwargs.get("mode", "auto")))
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(saturation_mod, "SymmetryAnalyzer", _capturing)
-    assert not _saturation_symmetry_broken_vs_reference(
-        slab,
-        slab.copy(),
-        symmetry_tolerance=0.1,
-        material_type="slab",
-    )
-    assert modes == ["periodic"]
 
 
 def test_distribute_placement_budget_extreme_skew_sums_to_total():
@@ -1496,51 +1401,40 @@ def test_multi_mol_saturation_single_molecule_uses_standard_loop(monkeypatch, ca
     assert not any("falling back" in rec.getMessage().lower() for rec in caplog.records)
 
 
-def test_multi_mol_saturation_molecule_counts_tracked(monkeypatch):
-    """molecule_counts tracks how many steps each molecule won."""
+@pytest.mark.parametrize(
+    (
+        "max_steps",
+        "schedules",
+        "expected_counts",
+        "expected_n_sat",
+        "expect_unbound_end",
+    ),
+    [
+        (2, {"A": [-0.8, -0.3], "B": [-0.5, -0.7]}, {"A": 1, "B": 1}, 2, False),
+        (3, {"A": [-0.8, 0.2], "B": [-0.5, 0.1]}, {"A": 1, "B": 0}, 1, True),
+    ],
+)
+def test_multi_mol_saturation_molecule_counts(
+    monkeypatch,
+    max_steps,
+    schedules,
+    expected_counts,
+    expected_n_sat,
+    expect_unbound_end,
+):
+    """Multi-mol saturation tracks committed counts and omits unbound terminal winners."""
     slab = Substrate(make_slab(), material_type="slab")
     config = _mock_saturation_config(
         multi_molecule_saturation=True,
-        saturation_max_steps=2,
+        saturation_max_steps=max_steps,
     )
-
-    ref = DummyReferenceEnergies(REF_A_B)
-
-    call_index = [0]
-    energy_table = {
-        ("A", 1): -0.8,
-        ("B", 2): -0.5,
-        ("A", 3): -0.3,
-        ("B", 4): -0.7,
-    }
-
-    def _fake_process_molecule(smi, mol, current_slab, *_args, **kwargs):
-        call_index[0] += 1
-        key = (mol, call_index[0])
-        assert key in energy_table, f"unexpected saturation call {key}"
-        e_ads = energy_table[key]
-        return MoleculeScreenOutcome(
-            results=[
-                make_screening_result(
-                    molecule=mol,
-                    placement_id=0,
-                    energy_adsorption=e_ads,
-                    atoms=current_slab.atoms.copy(),
-                    slab_size=len(current_slab.atoms),
-                    distance=2.5,
-                    placement_descriptor=make_placement_descriptor(placement_id=0),
-                )
-            ]
-        )
-
     _patch_saturation_mocks(
         monkeypatch,
         molecules=["A", "B"],
         smiles_list=["sa", "sb"],
-        ref=ref,
-        process_molecule=_fake_process_molecule,
+        ref=DummyReferenceEnergies(REF_A_B),
+        process_molecule=_make_schedule_process(schedules),
     )
-
     out = run_saturation_screening(
         slab,
         molecules="unused.csv",
@@ -1548,73 +1442,17 @@ def test_multi_mol_saturation_molecule_counts_tracked(monkeypatch):
         surface_type="molecule_counts_test",
         skip_existing=False,
     )
-
     assert len(out) == 1
     result = out[0]
     assert len(result.steps) == 2
-    assert result.molecule_counts == {"A": 1, "B": 1}
-
-
-def test_multi_mol_saturation_molecule_counts_omit_unbound_final_step(monkeypatch):
-    """Unbound terminal winners must not inflate molecule_counts vs molecules on slab."""
-    slab = Substrate(make_slab(), material_type="slab")
-    config = _mock_saturation_config(
-        multi_molecule_saturation=True,
-        saturation_max_steps=3,
+    assert result.molecule_counts == expected_counts
+    assert (
+        sum(result.molecule_counts.values())
+        == result.n_molecules_at_saturation
+        == expected_n_sat
     )
-
-    ref = DummyReferenceEnergies(REF_A_B)
-
-    call_index = [0]
-    # Step 1: A wins bound. Step 2: B wins unbound → stop. Counts must be A=1 only.
-    energy_table = {
-        ("A", 1): -0.8,
-        ("B", 2): -0.5,
-        ("A", 3): 0.2,
-        ("B", 4): 0.1,
-    }
-
-    def _fake_process_molecule(smi, mol, current_slab, *_args, **kwargs):
-        call_index[0] += 1
-        key = (mol, call_index[0])
-        assert key in energy_table, f"unexpected saturation call {key}"
-        e_ads = energy_table[key]
-        return MoleculeScreenOutcome(
-            results=[
-                make_screening_result(
-                    molecule=mol,
-                    placement_id=0,
-                    energy_adsorption=e_ads,
-                    atoms=current_slab.atoms.copy(),
-                    slab_size=len(current_slab.atoms),
-                    distance=2.5,
-                    placement_descriptor=make_placement_descriptor(placement_id=0),
-                )
-            ]
-        )
-
-    _patch_saturation_mocks(
-        monkeypatch,
-        molecules=["A", "B"],
-        smiles_list=["sa", "sb"],
-        ref=ref,
-        process_molecule=_fake_process_molecule,
-    )
-
-    out = run_saturation_screening(
-        slab,
-        molecules="unused.csv",
-        config=config,
-        surface_type="molecule_counts_unbound",
-        skip_existing=False,
-    )
-
-    assert len(out) == 1
-    result = out[0]
-    assert len(result.steps) == 2
-    assert result.steps[-1].best_result.energy_adsorption >= 0
-    assert result.molecule_counts == {"A": 1, "B": 0}
-    assert sum(result.molecule_counts.values()) == result.n_molecules_at_saturation == 1
+    if expect_unbound_end:
+        assert result.steps[-1].best_result.energy_adsorption >= 0
 
 
 def test_multi_mol_saturation_bo_uses_independent_memory_per_adsorbate(monkeypatch):
@@ -1815,13 +1653,22 @@ def test_run_saturation_screening_multi_mol_bo_real_gpu(workdir):
             "Multi-molecule BO saturation produced zero steps; expected at least "
             "one competitive placement attempt"
         )
+    from .conftest import E_ADS_MLIP_TOL, assert_energy_identity
+
     step0 = result.steps[0]
     # Keys match molecules that got conformers and entered the competitive loop.
     assert set(step0.per_molecule_results) == set(step0.transfer_by_molecule)
-    assert any(len(v) >= 1 for v in step0.per_molecule_results.values()), (
+    survivors = [r for v in step0.per_molecule_results.values() for r in v]
+    assert survivors, (
         "Expected at least one competitive adsorbate with valid placements; "
         f"got counts: { {k: len(v) for k, v in step0.per_molecule_results.items()} }"
     )
+    for r in survivors:
+        assert np.isfinite(r.energy_adsorption)
+        assert -6.0 <= r.energy_adsorption <= 3.0
+        assert_energy_identity(r, tol=E_ADS_MLIP_TOL)
+    assert np.isfinite(step0.best_result.energy_adsorption)
+    assert_energy_identity(step0.best_result, tol=E_ADS_MLIP_TOL)
 
 
 # ---------------------------------------------------------------------------
@@ -1986,30 +1833,21 @@ def test_save_saturation_results_dispatches_multi_mol(workdir):
     """save_saturation_results([MultiMolSaturationRunResult]) delegates to multi-mol I/O."""
     slab = make_slab()
     mol_a_atoms = place_molecule_on_slab(slab, make_water())
-    best_a = make_screening_result(
-        molecule="water",
-        placement_id=0,
-        energy_adsorption=-0.8,
-        atoms=mol_a_atoms,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
-    step = MultiMolSaturationStepResult(
-        step=1,
-        winning_molecule="water",
-        n_molecules_on_slab=0,
-        best_result=best_a,
-        per_molecule_results={"water": [best_a]},
-        per_molecule_budgets={"water": 100},
-        bo_transfer_enabled=False,
-    )
-    result = MultiMolSaturationRunResult(
+    best_a = _sat_entry("water", mol_a_atoms, len(slab), -0.8, 0)
+    result = make_multi_mol_saturation_run(
         molecules=["water"],
-        steps=[step],
-        n_molecules_at_saturation=1,
+        steps=[
+            MultiMolSaturationStepResult(
+                step=1,
+                winning_molecule="water",
+                n_molecules_on_slab=0,
+                best_result=best_a,
+                per_molecule_results={"water": [best_a]},
+                per_molecule_budgets={"water": 100},
+                bo_transfer_enabled=False,
+            )
+        ],
         final_slab_atoms=mol_a_atoms.copy(),
-        molecule_counts={"water": 1},
     )
     setup_directories(["saturation_dispatch_mm"])
     save_saturation_results(
@@ -2202,39 +2040,13 @@ def test_saturation_step2_selects_intact_not_rearranged(monkeypatch):
     def _fake_process_molecule(_smi, mol, current_slab, *_args, **_kwargs):
         call_count[0] += 1
         if call_count[0] == 1:
-            return MoleculeScreenOutcome(
-                results=[
-                    make_screening_result(
-                        molecule=mol,
-                        placement_id=0,
-                        energy_adsorption=-0.5,
-                        atoms=slab_plus_one.copy(),
-                        slab_size=len(bare),
-                        distance=2.5,
-                        placement_descriptor=make_placement_descriptor(placement_id=0),
-                    )
-                ]
+            return _result_for_step(
+                mol, current_slab, -0.5, atoms=slab_plus_one, slab_size=len(bare)
             )
         return MoleculeScreenOutcome(
             results=[
-                make_screening_result(
-                    molecule=mol,
-                    placement_id=0,
-                    energy_adsorption=-2.0,
-                    atoms=coupled.copy(),
-                    slab_size=len(slab.atoms),
-                    distance=2.5,
-                    placement_descriptor=make_placement_descriptor(placement_id=0),
-                ),
-                make_screening_result(
-                    molecule=mol,
-                    placement_id=1,
-                    energy_adsorption=-1.0,
-                    atoms=separated.copy(),
-                    slab_size=len(slab.atoms),
-                    distance=2.5,
-                    placement_descriptor=make_placement_descriptor(placement_id=1),
-                ),
+                _sat_entry(mol, coupled, len(slab.atoms), -2.0, 0),
+                _sat_entry(mol, separated, len(slab.atoms), -1.0, 1),
             ]
         )
 
@@ -2283,43 +2095,15 @@ def test_multi_mol_saturation_topology_guard_step2(monkeypatch):
         step_idx[0] += 1
         if step_idx[0] <= 2:
             if step_idx[0] == 1 and mol == "water":
-                return MoleculeScreenOutcome(
-                    results=[
-                        make_screening_result(
-                            molecule=mol,
-                            placement_id=0,
-                            energy_adsorption=-0.4,
-                            atoms=slab_plus_one.copy(),
-                            slab_size=len(bare),
-                            distance=2.5,
-                            placement_descriptor=make_placement_descriptor(
-                                placement_id=0
-                            ),
-                        )
-                    ]
+                return _result_for_step(
+                    mol, current_slab, -0.4, atoms=slab_plus_one, slab_size=len(bare)
                 )
             return _result_for_step(mol, current_slab, -0.4)
         if mol == "water":
             return MoleculeScreenOutcome(
                 results=[
-                    make_screening_result(
-                        molecule=mol,
-                        placement_id=0,
-                        energy_adsorption=-2.0,
-                        atoms=coupled.copy(),
-                        slab_size=len(slab.atoms),
-                        distance=2.5,
-                        placement_descriptor=make_placement_descriptor(placement_id=0),
-                    ),
-                    make_screening_result(
-                        molecule=mol,
-                        placement_id=1,
-                        energy_adsorption=-1.0,
-                        atoms=separated.copy(),
-                        slab_size=len(slab.atoms),
-                        distance=2.5,
-                        placement_descriptor=make_placement_descriptor(placement_id=1),
-                    ),
+                    _sat_entry(mol, coupled, len(slab.atoms), -2.0, 0),
+                    _sat_entry(mol, separated, len(slab.atoms), -1.0, 1),
                 ]
             )
         return _result_for_step(mol, current_slab, -0.2)
@@ -2342,7 +2126,7 @@ def test_multi_mol_saturation_topology_guard_step2(monkeypatch):
 
     assert len(out) == 1
     result = out[0]
-    assert len(result.steps) >= 2
+    assert len(result.steps) == 2
     step2 = result.steps[1]
     assert step2.winning_molecule == "water"
     assert step2.best_result.placement_id == 1
@@ -2405,31 +2189,11 @@ def test_saturation_topology_guard_all_filtered_stops(monkeypatch, caplog):
     def _fake_process_molecule(_smi, mol, current_slab, *_args, **_kwargs):
         call_count[0] += 1
         if call_count[0] == 1:
-            return MoleculeScreenOutcome(
-                results=[
-                    make_screening_result(
-                        molecule=mol,
-                        placement_id=0,
-                        energy_adsorption=-0.5,
-                        atoms=slab_plus_one.copy(),
-                        slab_size=len(bare),
-                        distance=2.5,
-                        placement_descriptor=make_placement_descriptor(placement_id=0),
-                    )
-                ]
+            return _result_for_step(
+                mol, current_slab, -0.5, atoms=slab_plus_one, slab_size=len(bare)
             )
-        return MoleculeScreenOutcome(
-            results=[
-                make_screening_result(
-                    molecule=mol,
-                    placement_id=0,
-                    energy_adsorption=-2.0,
-                    atoms=coupled.copy(),
-                    slab_size=len(slab.atoms),
-                    distance=2.5,
-                    placement_descriptor=make_placement_descriptor(placement_id=0),
-                ),
-            ]
+        return _result_for_step(
+            mol, current_slab, -2.0, atoms=coupled, slab_size=len(slab.atoms)
         )
 
     _patch_saturation_mocks(
@@ -2925,43 +2689,27 @@ def test_save_multi_mol_saturation_details_one_row_per_tuplet_winner(workdir):
     """A 2-winner step writes two detail rows sharing the step number."""
     slab = make_slab()
     composite = place_molecule_on_slab(slab, make_water())
-    winner_a = make_screening_result(
-        molecule="water",
-        placement_id=0,
-        energy_adsorption=-10.0,
-        energy_adslab=-130.0,
-        energy_slab=-100.0,
-        energy_adsorbate=-20.0,
-        atoms=composite,
-        slab_size=len(slab),
-        distance=2.8,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
+    shared_e = dict(energy_adslab=-130.0, energy_slab=-100.0, energy_adsorbate=-20.0)
+    winner_a = _sat_entry(
+        "water", composite, len(slab), -10.0, 0, distance=2.8, **shared_e
     )
-    winner_b = make_screening_result(
-        molecule="CO2",
-        placement_id=3,
-        energy_adsorption=-10.0,
-        energy_adslab=-130.0,
-        energy_slab=-100.0,
-        energy_adsorbate=-20.0,
-        atoms=composite.copy(),
-        slab_size=len(slab),
-        distance=3.1,
-        placement_descriptor=make_placement_descriptor(placement_id=3),
+    winner_b = _sat_entry(
+        "CO2", composite, len(slab), -10.0, 3, distance=3.1, **shared_e
     )
-    step = MultiMolSaturationStepResult(
-        step=1,
-        winning_molecule="water",
-        n_molecules_on_slab=0,
-        best_result=winner_a,
-        per_molecule_results={"water": [winner_a], "CO2": [winner_b]},
-        per_molecule_budgets={"water": 50, "CO2": 50},
-        n_added=2,
-        committed_results=[winner_a, winner_b],
-    )
-    result = MultiMolSaturationRunResult(
+    result = make_multi_mol_saturation_run(
         molecules=["water", "CO2"],
-        steps=[step],
+        steps=[
+            MultiMolSaturationStepResult(
+                step=1,
+                winning_molecule="water",
+                n_molecules_on_slab=0,
+                best_result=winner_a,
+                per_molecule_results={"water": [winner_a], "CO2": [winner_b]},
+                per_molecule_budgets={"water": 50, "CO2": 50},
+                n_added=2,
+                committed_results=[winner_a, winner_b],
+            )
+        ],
         n_molecules_at_saturation=2,
         final_slab_atoms=composite.copy(),
         molecule_counts={"water": 1, "CO2": 1},
@@ -2995,42 +2743,22 @@ def test_save_saturation_details_one_row_per_tuplet_winner_single_path(workdir):
     """Single-molecule runs emit one detail row per committed copy too."""
     slab = make_slab()
     combined = place_molecule_on_slab(slab, make_water())
-    best = make_screening_result(
+    shared_e = dict(energy_adslab=-130.0, energy_slab=-100.0, energy_adsorbate=-20.0)
+    best = _sat_entry("water", combined, len(slab), -10.0, 0, distance=2.8, **shared_e)
+    other = _sat_entry("water", combined, len(slab), -10.0, 1, distance=3.0, **shared_e)
+    run = make_saturation_run(
         molecule="water",
-        placement_id=0,
-        energy_adsorption=-10.0,
-        energy_adslab=-130.0,
-        energy_slab=-100.0,
-        energy_adsorbate=-20.0,
-        atoms=combined,
-        slab_size=len(slab),
-        distance=2.8,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
-    other = make_screening_result(
-        molecule="water",
-        placement_id=1,
-        energy_adsorption=-10.0,
-        energy_adslab=-130.0,
-        energy_slab=-100.0,
-        energy_adsorbate=-20.0,
-        atoms=combined.copy(),
-        slab_size=len(slab),
-        distance=3.0,
-        placement_descriptor=make_placement_descriptor(placement_id=1),
-    )
-    step = SaturationStepResult(
-        step=1,
-        molecule="water",
-        n_molecules_on_slab=0,
-        best_result=best,
-        all_results=[best, other],
-        n_added=2,
-        committed_results=[best, other],
-    )
-    run = SaturationRunResult(
-        molecule="water",
-        steps=[step],
+        steps=[
+            SaturationStepResult(
+                step=1,
+                molecule="water",
+                n_molecules_on_slab=0,
+                best_result=best,
+                all_results=[best, other],
+                n_added=2,
+                committed_results=[best, other],
+            )
+        ],
         n_molecules_at_saturation=2,
         final_slab_atoms=combined.copy(),
     )

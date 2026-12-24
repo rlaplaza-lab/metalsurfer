@@ -6,7 +6,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from kaggle_log_common import clear_stale_logs, dump_log_files, run_cmd
+from kaggle_log_common import download_and_dump_kernel_logs
 
 
 def main() -> int:
@@ -17,17 +17,8 @@ def main() -> int:
         )
         return 2
 
-    kernel = sys.argv[1]
     output_dir = Path(sys.argv[2])
-    output_dir.mkdir(parents=True, exist_ok=True)
-    clear_stale_logs(output_dir)
-
-    completed = run_cmd(
-        ["kaggle", "kernels", "output", kernel, "-p", str(output_dir)],
-        check=False,
-    )
-
-    log_files = dump_log_files(output_dir)
+    completed, log_files = download_and_dump_kernel_logs(sys.argv[1], output_dir)
     if completed.returncode != 0:
         return int(completed.returncode)
     if not log_files:

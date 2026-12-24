@@ -68,7 +68,9 @@ from ..reporting import (
     ConformerFailure,
     FailureSummary,
     FilterFailure,
+    OptimizationFailure,
     ReferenceFailure,
+    ValidationFailure,
 )
 from ..result_paths import (
     ADSORPTION_ENERGIES_DETAILED_CSV,
@@ -514,6 +516,38 @@ def _materialize_spec_placements(
         placement_descriptors.append(descriptor)
 
     return all_combined, placement_ids, placement_descriptors, failures
+
+
+def _classify_relaxation_failure(
+    *,
+    n_attempted: int,
+    n_initial: int,
+    n_opt_failed: int,
+    validation_failures: dict[str, int],
+    all_topology: bool = False,
+    n_topology_failures: int = 0,
+) -> FailureSummary:
+    """Classify an empty post-relaxation result set into a typed FailureSummary."""
+    n_optimized = n_initial - n_opt_failed
+    if n_opt_failed == n_initial:
+        return OptimizationFailure(
+            n_placements_attempted=n_attempted,
+            n_initial_placements=n_initial,
+            n_optimized=n_optimized,
+            n_optimization_failed=n_opt_failed,
+            validation_failures=validation_failures,
+        )
+    if all_topology:
+        return FilterFailure(
+            n_before_filter=n_topology_failures,
+            n_after_filter=0,
+        )
+    return ValidationFailure(
+        n_initial_placements=n_initial,
+        n_optimized=n_optimized,
+        n_optimization_failed=n_opt_failed,
+        validation_failures=validation_failures,
+    )
 
 
 def _validate_geometry(
@@ -1190,14 +1224,15 @@ def resolve_saturation_step_workload_config(
     material_type
         ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
     """
-    site_context = site_context_for_sampling(
-        slab_for_sites,
-        config,
-        site_context,
-        material_type=material_type,
-        symmetry_broken=symmetry_broken,
-        full_slab=slab_atoms,
-    )
+    if site_context is None:
+        site_context = site_context_for_sampling(
+            slab_for_sites,
+            config,
+            site_context,
+            material_type=material_type,
+            symmetry_broken=symmetry_broken,
+            full_slab=slab_atoms,
+        )
     freeze_ref = (
         base_slab_for_frozen if base_slab_for_frozen is not None else slab_atoms
     )
