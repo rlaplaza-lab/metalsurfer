@@ -1,6 +1,7 @@
 """Pose construction from placement specs and absolute pose replay."""
 
 import dataclasses
+import hashlib
 import logging
 
 import numpy as np
@@ -9,6 +10,7 @@ from ase import Atoms
 from ...config import AdsorptionConfig
 from ...models import PlacementPose, PlacementSpec
 from .. import geometry as geom
+from .._cache_key import pack_atoms_geometry_bytes
 from .._constants import _VECTOR_NORM_EPS
 from .._material import material_aware_pbc, material_type_for_placement
 from ..orientation import _marked_binders, orient_from_spec
@@ -186,7 +188,13 @@ def _pose_from_spec(
     )
     rotated_pos = oriented.rotated_pos
     quat = oriented.quat
-    slab_cache_tag = id(slab) if has_ligand_suffix else len(slab)
+    slab_cache_tag: int | bytes = (
+        hashlib.blake2b(
+            pack_atoms_geometry_bytes(slab[len(reference) :]), digest_size=16
+        ).digest()
+        if has_ligand_suffix
+        else len(slab)
+    )
     family_key = (*_height_interval_family_key(spec), slab_cache_tag)
     cached_iv: _HeightInterval | None | object = _MISSING_INTERVAL
     if pose_cache is not None:

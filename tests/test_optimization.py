@@ -870,7 +870,13 @@ def test_estimate_parallel_relaxation_capacity_caches_and_reuses_scaler(
         probe_calls["n"] += 1
         return 10
 
+    fake_torch = SimpleNamespace(
+        long="int64",
+        tensor=lambda vals, dtype=None, device=None: list(vals),
+        cuda=SimpleNamespace(is_available=lambda: False),
+    )
     monkeypatch.setattr(_deps, "ts", SimpleNamespace())
+    monkeypatch.setattr(_deps, "torch", fake_torch)
     monkeypatch.setattr(_deps, "ts_constraints", SimpleNamespace(FixAtoms=MagicMock()))
     monkeypatch.setattr(
         _deps, "calculate_memory_scalers", lambda state, _metric: [float(len(state))]

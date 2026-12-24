@@ -264,17 +264,11 @@ def _resolve_ts_optimizer(name: str) -> Any:
     ts = _deps.ts
     if ts is None:
         raise _deps.missing_torch_sim("_resolve_ts_optimizer")
-    mapping = {
-        "fire": ts.Optimizer.fire,
-        "lbfgs": ts.Optimizer.lbfgs,
-        "bfgs": ts.Optimizer.bfgs,
-    }
-    try:
-        return mapping[name]
-    except KeyError as exc:
+    if name not in _VALID_TS_OPTIMIZERS:
         raise ValueError(
             f"Unknown ts_optimizer {name!r}; expected one of {list(_VALID_TS_OPTIMIZERS)}"
-        ) from exc
+        )
+    return getattr(ts.Optimizer, name)
 
 
 def _is_cuda_oom_error(exc: BaseException) -> bool:
@@ -413,6 +407,36 @@ def _filter_finite_batch(
     return filtered
 
 
+def _validate_frozen_indices(
+    items: Sequence[Atoms],
+    frozen_indices_per_system: Sequence[Sequence[int]] | None,
+) -> list[int]:
+    """Validate per-system freeze lists and return merged global atom indices."""
+    if not frozen_indices_per_system:
+        return []
+    if len(frozen_indices_per_system) != len(items):
+        raise ValueError(
+            f"frozen_indices_per_system length ({len(frozen_indices_per_system)}) "
+            f"!= systems length ({len(items)})"
+        )
+    offset = 0
+    global_frozen: list[int] = []
+    for sys_i, (atoms_i, frozen_i) in enumerate(
+        zip(items, frozen_indices_per_system, strict=True)
+    ):
+        n_atoms_i = len(atoms_i)
+        for idx in frozen_i:
+            idx_int = int(idx)
+            if idx_int < 0 or idx_int >= n_atoms_i:
+                raise ValueError(
+                    f"Frozen index {idx_int} out of range [0, {n_atoms_i}) "
+                    f"for system {sys_i}"
+                )
+            global_frozen.append(offset + idx_int)
+        offset += n_atoms_i
+    return global_frozen
+
+
 def _build_constrained_sim_state(
     systems: Sequence[Atoms],
     *,
@@ -430,30 +454,15 @@ def _build_constrained_sim_state(
     )
     if not frozen_indices_per_system or not hasattr(state, "positions"):
         return state
-    offset = 0
-    global_frozen: list[int] = []
-    for sys_i, (atoms_i, frozen_i) in enumerate(
-        zip(items, frozen_indices_per_system, strict=True)
-    ):
-        n_atoms_i = len(atoms_i)
-        for idx in frozen_i:
-            idx_int = int(idx)
-            if idx_int < 0 or idx_int >= n_atoms_i:
-                raise ValueError(
-                    f"Frozen index {idx_int} out of range [0, {n_atoms_i}) "
-                    f"for system {sys_i}"
-                )
-            global_frozen.append(offset + idx_int)
-        offset += n_atoms_i
+    global_frozen = _validate_frozen_indices(items, frozen_indices_per_system)
     if not global_frozen:
         state.constraints = []
         return state
     torch = _deps.torch
-    if torch is not None and _deps.ts_constraints is not None:
-        idx_t = torch.tensor(
-            global_frozen, dtype=torch.long, device=state.positions.device
-        )
-        state.constraints = [_deps.ts_constraints.FixAtoms(atom_idx=idx_t)]
+    if torch is None or _deps.ts_constraints is None:
+        raise _deps.missing_torch_sim("_build_constrained_sim_state")
+    idx_t = torch.tensor(global_frozen, dtype=torch.long, device=state.positions.device)
+    state.constraints = [_deps.ts_constraints.FixAtoms(atom_idx=idx_t)]
     return state
 
 
@@ -488,6 +497,7 @@ def estimate_parallel_relaxation_capacity(
         _deps.ts is None
         or _deps.ts_constraints is None
         or _deps.calculate_memory_scalers is None
+        or (frozen_indices and _deps.torch is None)
         or ts_model is None
     ):
         logger.warning(
@@ -970,12 +980,17 @@ def _run_batched_optimize(
     """Run ``ts.optimize`` across *systems* with unified caching and progressive OOM backoff."""
     if not systems:
         return [], np.empty(0, dtype=float), [], _resolve_model_device(ts_model, config)
+    items = list(systems)
+    resolved_opt_name = str(optimizer_name or config.ts_optimizer)
+    if resolved_opt_name not in _VALID_TS_OPTIMIZERS:
+        raise ValueError(
+            f"Unknown ts_optimizer {resolved_opt_name!r}; "
+            f"expected one of {list(_VALID_TS_OPTIMIZERS)}"
+        )
+    global_frozen = _validate_frozen_indices(items, frozen_indices_per_system)
     ts = _deps.ts
-    has_frozen = bool(
-        frozen_indices_per_system and any(len(f) > 0 for f in frozen_indices_per_system)
-    )
     if ts is None or (
-        (require_constraints or has_frozen)
+        (require_constraints or bool(global_frozen))
         and (_deps.ts_constraints is None or _deps.torch is None)
     ):
         raise _deps.missing_torch_sim(context)
@@ -985,7 +1000,7 @@ def _run_batched_optimize(
     model_device = _resolve_model_device(ts_model, config)
     if max_steps <= 0:
         static_res = batch_static(
-            list(systems),
+            items,
             ts_model,
             validate_pbc=False,
             require_energy=False,
@@ -993,17 +1008,15 @@ def _run_batched_optimize(
             config=config,
         )
         return (
-            [a.copy() for a in systems],
+            [a.copy() for a in items],
             np.asarray([e for e, _ in static_res], dtype=float),
             [f for _, f in static_res],
             model_device,
         )
 
-    resolved_opt_name = str(optimizer_name or config.ts_optimizer)
     optimizer = _resolve_ts_optimizer(resolved_opt_name)
     conv = _make_convergence_fn(ts, fmax=fmax, include_cell_forces=include_cell_forces)
 
-    items = list(systems)
     effective_swaps = max(1, min(int(config.steps_between_swaps), int(max_steps)))
     ab, make_inflight, key, seeded_scaler, max_n_atoms = _prepare_autobatcher(
         _deps.InFlightAutoBatcher,
@@ -1283,29 +1296,6 @@ def relax_structures_batched(
                 )
     if mode == "cell_only":
         frozen_indices_per_system = [list(range(len(a))) for a in items]
-    elif frozen_indices_per_system is not None:
-        if len(frozen_indices_per_system) != len(items):
-            raise ValueError(
-                f"frozen_indices_per_system length ({len(frozen_indices_per_system)}) "
-                f"!= systems length ({len(items)})"
-            )
-        for sys_i, (atoms_i, frozen_i) in enumerate(
-            zip(items, frozen_indices_per_system, strict=True)
-        ):
-            n_atoms_i = len(atoms_i)
-            for idx in frozen_i:
-                idx_int = int(idx)
-                if idx_int < 0 or idx_int >= n_atoms_i:
-                    raise ValueError(
-                        f"Frozen index {idx_int} out of range [0, {n_atoms_i}) "
-                        f"for system {sys_i}"
-                    )
-
-    if str(optimizer_name) not in _VALID_TS_OPTIMIZERS:
-        raise ValueError(
-            f"Unknown ts_optimizer {optimizer_name!r}; "
-            f"expected one of {list(_VALID_TS_OPTIMIZERS)}"
-        )
 
     init_kwargs: dict[str, Any] | None = None
     if include_cell:

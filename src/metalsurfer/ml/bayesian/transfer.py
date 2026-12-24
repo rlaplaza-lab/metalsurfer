@@ -83,8 +83,6 @@ def _finalize_prior_weights(
     raw: np.ndarray, *, n_current: int, weight_cap: float
 ) -> tuple[np.ndarray, float] | None:
     """Cap *raw* prior weights and return ``(weights, share)`` or ``None`` if zero."""
-    if n_current <= 0:
-        return None
     weights = _capped_prior_weights(raw, n_current=n_current, weight_cap=weight_cap)
     prior_sum = float(np.sum(weights))
     if prior_sum <= 0.0:
@@ -584,15 +582,12 @@ def _cumulative_refit_weights(
     X_prior: pd.DataFrame,
     y_prior: np.ndarray,
     X_current: pd.DataFrame,
-    _y_current: np.ndarray,
     *,
-    prior_recency: np.ndarray | None = None,
     weight_cap: float,
     proximity_lengthscale: float,
     proximity_floor: float,
 ) -> _TransferWeightResult | None:
     """Proximity-weight the cumulative prior+current training set."""
-    del prior_recency
     if len(X_prior) == 0:
         return None
     prox = prior_proximity_weights(
@@ -947,15 +942,13 @@ def build_cumulative_refit_surrogate(
         X_p: pd.DataFrame,
         y_p: np.ndarray,
         X_c: pd.DataFrame,
-        y_c: np.ndarray,
-        rec: np.ndarray | None,
+        _y_c: np.ndarray,
+        _rec: np.ndarray | None,
     ) -> _TransferWeightResult | None:
         return _cumulative_refit_weights(
             X_p,
             y_p,
             X_c,
-            y_c,
-            prior_recency=rec,
             weight_cap=weight_cap,
             proximity_lengthscale=proximity_lengthscale,
             proximity_floor=proximity_floor,

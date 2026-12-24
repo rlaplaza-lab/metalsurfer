@@ -16,7 +16,6 @@ from scipy.spatial import KDTree
 from .._geom_pbc import wrap_cartesian
 from .._logging import log_prefix_context
 from .._numeric_defaults import (
-    CELL_C_PERP_TOL_ANG,
     DEFAULT_FROZEN_SUBSTRATE_DISPLACEMENT_TOL_ANG,
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
     DEFAULT_TOP_LAYER_TOLERANCE,
@@ -34,6 +33,7 @@ from ..placement.site_enumeration import get_unified_sites
 logger = logging.getLogger(__name__)
 
 _PORE_VOID_MIN_CLEARANCE_FLOOR_ANG: float = 0.5
+_BALL_QUERY_TIE_EPS_ANG: float = 1e-9
 
 __all__ = [
     "identify_relaxable_surface_indices",
@@ -196,7 +196,7 @@ def identify_relaxable_surface_indices(
     if np.any(finite_mask):
         hit_lists = neighbor_tree.query_ball_point(
             site_pts_arr[finite_mask],
-            r=d_min_all[finite_mask] + tol + CELL_C_PERP_TOL_ANG,
+            r=d_min_all[finite_mask] + tol + _BALL_QUERY_TIE_EPS_ANG,
         )
         for hits in hit_lists:
             for hit in hits:

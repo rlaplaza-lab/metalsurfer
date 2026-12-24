@@ -696,11 +696,16 @@ def _contact_shell_indices(
     if not uniq_m or not uniq_s:
         max_gate = float(config.min_initial_distance)
     elif geom.min_pair_clearance_angstrom is _DEFAULT_MIN_PAIR_CLEARANCE:
+        eff_contact_ratio = (
+            max(float(config.min_contact_ratio), float(config.connectivity_multiplier))
+            if has_pre_adsorbates
+            else float(config.min_contact_ratio)
+        )
         max_gate = max_pair_gate(
             uniq_m,
             uniq_s,
             min_distance=float(config.min_initial_distance),
-            min_contact_ratio=float(config.min_contact_ratio),
+            min_contact_ratio=eff_contact_ratio,
             connectivity_multiplier=float(config.connectivity_multiplier),
             n_substrate=len(uniq_s),
             include_vdw=True,
@@ -711,18 +716,6 @@ def _contact_shell_indices(
                 else None
             ),
         )
-        if has_pre_adsorbates:
-            max_gate = max(
-                max_gate,
-                max_pair_gate(
-                    uniq_m,
-                    uniq_s,
-                    min_distance=float(config.min_initial_distance),
-                    min_contact_ratio=float(config.connectivity_multiplier),
-                    connectivity_multiplier=float(config.connectivity_multiplier),
-                    n_substrate=len(uniq_s),
-                ),
-            )
     else:
         max_gate = max(
             max(

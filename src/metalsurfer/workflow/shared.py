@@ -805,9 +805,6 @@ def _unique_relaxed_message(*, n_unique: int, n_collapsed: int) -> str:
     )
 
 
-_DEFAULT_FILTER_RESULTS = filter_results
-
-
 def _adsorbate_unit_count_ok(
     atoms: Atoms,
     *,
@@ -874,10 +871,6 @@ def _finalize_screen_results(
         ]
     t0 = time.perf_counter()
     duplicates: list[ScreeningResult] = []
-    extra_filter_kwargs: dict[str, Any] = {}
-    if filter_results is _DEFAULT_FILTER_RESULTS:
-        extra_filter_kwargs["already_desorption_checked"] = already_desorption_checked
-        extra_filter_kwargs["already_topology_checked"] = already_topology_checked
     filtered = filter_results(
         candidates,
         slab=slab_atoms,
@@ -886,7 +879,8 @@ def _finalize_screen_results(
         material_type=material_type,
         duplicate_results_out=duplicates,
         surface_prefix_atoms=surface_prefix_atoms,
-        **extra_filter_kwargs,
+        already_desorption_checked=already_desorption_checked,
+        already_topology_checked=already_topology_checked,
     )
     t_filtering = time.perf_counter() - t0
 

@@ -206,10 +206,12 @@ def ensure_slab_z_alignment(
     h_max = float(np.max(heights))
 
     if c_perp > 0.0:
-        c_lo = min(0.0, c_proj)
-        c_hi = max(0.0, c_proj)
-        vacuum_below = h_min - c_lo
-        vacuum_above = c_hi - h_max
+        if c_proj >= 0.0:
+            vacuum_below = h_min
+            vacuum_above = c_perp - h_max
+        else:
+            vacuum_below = -h_max
+            vacuum_above = c_perp + h_min
         if vacuum_below > vacuum_above + SLAB_VACUUM_FACE_MARGIN_ANG:
             logger.warning(
                 "Slab has more vacuum below the substrate (%.1f A) than above "

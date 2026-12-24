@@ -81,9 +81,9 @@ def generate_voronoi_void_sites(
     min_req = min_clear + max_r
     if void_max_distance is not None:
         min_req = max(min_req, float(void_max_distance))
-    per_axis_margin = np.maximum(0.5 * spacings, min_req)
+    per_axis_margin = np.maximum(0.5 * spacings, min_req) + float(dedup_tolerance)
     # Guaranteed isotropic coverage across all 3 axes (smallest per-axis margin).
-    extension_margin = float(np.min(per_axis_margin)) + _VORONOI_DEDUP_TOLERANCE
+    extension_margin = float(np.min(per_axis_margin))
     image_offsets = _periodic_image_offsets(cell_arr, pbc_arr, per_axis_margin)
     extended = _build_periodic_images(pos, cell_arr, pbc_arr, offsets=image_offsets)
     if len(extended) < 4:

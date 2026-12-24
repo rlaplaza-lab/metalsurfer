@@ -39,7 +39,6 @@ from ..filters import (
 from ..models import PlacementDescriptor, ScreeningResult, saturation_molecule_label
 from ..optimization import optimize_adsorbate_slab_batched
 from ..placement._constants import (
-    _CONTACT_CLEARANCE_PAD_ANGSTROM,
     _MOTIF_NOVELTY_WEIGHT,
     _VECTOR_NORM_EPS,
 )
@@ -74,6 +73,7 @@ from .shared import (
 )
 
 logger = logging.getLogger(__name__)
+_BOUNDING_SPHERE_PAD_ANG: float = 1e-6
 
 __all__ = [
     "assemble_joint_config_groups",
@@ -729,7 +729,7 @@ def _lateral_contact_geometry(
             > cand_frame.radius
             + g_frame.radius
             + outer * (cand_frame.max_cov_r + g_frame.max_cov_r)
-            + _CONTACT_CLEARANCE_PAD_ANGSTROM
+            + _BOUNDING_SPHERE_PAD_ANG
         ):
             continue
         ratio = min_interadsorbate_covalent_ratio(

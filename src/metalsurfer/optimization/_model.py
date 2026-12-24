@@ -790,8 +790,10 @@ def setup_single_model(  # pragma: no cover - requires MLIP stack / GPU
         dispersion=dispersion,
         compute_stress=compute_stress,
     )
-    resolved_device = _resolve_device(device)
-    assert resolved_device is not None
+    raw_dev = getattr(ts_model, "device", None)
+    resolved_device = (
+        str(raw_dev) if raw_dev is not None else (_resolve_device(device) or "cpu")
+    )
     calculator = TorchSimCalculator(
         ts_model,
         model_name=model_name,

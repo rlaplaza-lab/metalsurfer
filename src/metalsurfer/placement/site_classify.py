@@ -89,13 +89,9 @@ def _canonical_wall_anchor_and_dists(
     positions: np.ndarray,
     cell: np.ndarray,
     pbc: np.ndarray,
-    *,
-    inv_cell: np.ndarray | None,
 ) -> tuple[np.ndarray, tuple[float, ...]]:
     """Anchor wall site on atom / MIC midpoint / MIC support plane and return support dists."""
-    supp = mic_support_positions(
-        xyz, positions, support_idx, cell=cell, pbc=pbc, inv_cell=inv_cell
-    )
+    supp = mic_support_positions(xyz, positions, support_idx, cell=cell, pbc=pbc)
     if len(supp) == 0:
         return xyz, ()
     if site_type == "atop" and len(supp) == 1:
@@ -114,7 +110,6 @@ def _canonical_wall_anchor_and_dists(
             support_idx,
             cell=cell,
             pbc=pbc,
-            inv_cell=inv_cell,
         )
         if len(supp) == 0:
             return anchor, ()
@@ -212,7 +207,6 @@ def build_site_records(
                     pos,
                     cell_arr,
                     pbc_arr,
-                    inv_cell=inv_cell,
                 )
         rows.append((i, xyz, normal, site_type, raw_supp, dists))
 

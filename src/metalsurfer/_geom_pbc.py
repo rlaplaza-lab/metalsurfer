@@ -49,6 +49,7 @@ _REDUCED_BASIS_CACHE: dict[
 ] = {}
 _REDUCED_BASIS_LOCK = threading.Lock()
 _GAUSS_REDUCE_MAX_ITERS: int = 32
+FRAC_WRAP_EPS: float = 1e-12
 
 
 def _reduce_periodic_basis(basis: np.ndarray) -> np.ndarray:
@@ -82,7 +83,7 @@ def _reduce_periodic_basis(basis: np.ndarray) -> np.ndarray:
             # 3D Minkowski body-diagonal step: replace the longest vector if
             # b0 ± b1 ± b2 is strictly shorter (necessary for obtuse triclinic cells).
             best_vec: np.ndarray | None = None
-            best_n2 = float(norms_sq[2]) * (1.0 - CELL_DET_EPS)
+            best_n2 = float(norms_sq[2]) * (1.0 - FRAC_WRAP_EPS)
             for s0, s1, s2 in body_signs:
                 cand = s0 * b[0] + s1 * b[1] + s2 * b[2]
                 c_n2 = float(np.dot(cand, cand))
@@ -207,7 +208,7 @@ def wrap_fractional(frac: np.ndarray, pbc: Sequence[bool] | np.ndarray) -> np.nd
         if bool(pbc[dim]):
             col = wrapped[..., dim] - np.floor(wrapped[..., dim])
             wrapped[..., dim] = np.where(
-                (col >= 1.0 - CELL_DET_EPS) | (col < 0.0), 0.0, col
+                (col >= 1.0 - FRAC_WRAP_EPS) | (col < 0.0), 0.0, col
             )
     return wrapped
 
@@ -241,7 +242,7 @@ def wrap_cartesian(
     for dim in range(3):
         if bool(pbc_arr[dim]):
             col = frac[..., dim]
-            in_cell &= (col >= 0.0) & (col < 1.0 - CELL_DET_EPS)
+            in_cell &= (col >= 0.0) & (col < 1.0 - FRAC_WRAP_EPS)
     if bool(np.all(in_cell)):
         return pts.copy()
     wrapped = frac_to_cart(wrap_fractional(frac, pbc_arr), cell)
@@ -274,8 +275,7 @@ def minimum_image_cartesian_delta(
     pbc
         Boolean periodic-boundary flags for each axis.
     inv_cell
-        Optional precomputed ``inv(cell)`` (used on the 3D-PBC fast path when
-        the cell is already pairwise Gauss-reduced).
+        Ignored (retained for API compatibility; cached reduced basis is O(1)).
     """
     arr = np.asarray(delta, dtype=float)
     pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
@@ -364,18 +364,31 @@ def mic_unwrapped_positions(
 
 
 def reciprocal_plane_spacings(cell: np.ndarray) -> np.ndarray:
-    """Distance between adjacent lattice planes normal to each cell vector.
+    """Distance between adjacent lattice planes normal to each basis vector.
 
     Parameters
     ----------
     cell
-        3x3 cell matrix.
+        3x3 cell matrix or ``(d, 3)`` reduced periodic basis (``1 <= d <= 3``).
     """
-    if not cell_has_volume(cell):
-        return np.full(3, np.inf, dtype=float)
-    inv_cell = np.linalg.inv(cell)
-    norms = np.linalg.norm(inv_cell, axis=0)
-    return 1.0 / norms
+    arr = np.asarray(cell, dtype=float)
+    if arr.shape == (3, 3):
+        if not cell_has_volume(arr):
+            return np.full(3, np.inf, dtype=float)
+        norms = np.linalg.norm(np.linalg.inv(arr), axis=0)
+        return 1.0 / norms
+    if arr.ndim == 2 and arr.shape[1] == 3 and 1 <= arr.shape[0] <= 3:
+        d = arr.shape[0]
+        if not bool(np.all(np.isfinite(arr))):
+            return np.full(d, np.inf, dtype=float)
+        gram = arr @ arr.T
+        if abs(float(np.linalg.det(gram))) <= CELL_DET_EPS:
+            return np.full(d, np.inf, dtype=float)
+        diag = np.diag(np.linalg.inv(gram))
+        if bool(np.any(diag <= 0.0)):
+            return np.full(d, np.inf, dtype=float)
+        return 1.0 / np.sqrt(diag)
+    return np.full(3, np.inf, dtype=float)
 
 
 def _slab_ortho_basis(cell: np.ndarray) -> np.ndarray:

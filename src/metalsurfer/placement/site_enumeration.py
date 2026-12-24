@@ -9,7 +9,7 @@ from typing import cast
 import numpy as np
 from ase import Atoms
 
-from .._geom_pbc import project_out_normal
+from .._geom_pbc import FRAC_WRAP_EPS, project_out_normal
 from .._messages import no_accessible_sites_message
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
@@ -21,7 +21,7 @@ from .._numeric_defaults import (
     DEFAULT_SYMMETRY_TOLERANCE,
     DEFAULT_TOP_LAYER_TOLERANCE,
 )
-from .._utils import CELL_DET_EPS, cell_has_volume
+from .._utils import cell_has_volume
 from ..config import AdsorptionConfig
 from ..exceptions import GeometryValidationError
 from ..symmetry import SymmetryAnalyzer
@@ -470,7 +470,7 @@ def _cluster_equivalent_sites(
     def _slab_key(i: int) -> tuple:
         frac2 = rep_xyz[i] @ pinv_ab_T
         frac2 = frac2 - np.floor(frac2)
-        frac2 = np.where((frac2 >= 1.0 - CELL_DET_EPS) | (frac2 < 0.0), 0.0, frac2)
+        frac2 = np.where((frac2 >= 1.0 - FRAC_WRAP_EPS) | (frac2 < 0.0), 0.0, frac2)
         norm = result[i].normal
         return (
             float(frac2[0]),

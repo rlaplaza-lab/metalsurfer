@@ -2,6 +2,7 @@
 
 import dataclasses
 import random
+from typing import Literal
 
 import numpy as np
 from ase import Atoms
@@ -774,24 +775,29 @@ def _clash_recovery_fixed_cloud(
         ).reshape(-1)
         return dists <= cutoff
 
+    def _masked_radii(
+        syms: list[str],
+        cached: np.ndarray | None,
+        mask: np.ndarray,
+        kind: Literal["covalent", "vdw"],
+    ) -> np.ndarray:
+        sub = (
+            np.asarray(cached, dtype=float)[mask]
+            if cached is not None and len(cached) == len(mask)
+            else None
+        )
+        return radii_or_cached(syms, sub, kind=kind)
+
     near = _nearby_mask(slab_scratch.slab_pos)
     if np.any(near):
         n_substrate = int(np.count_nonzero(near))
         fixed_chunks.append(slab_scratch.slab_pos[near])
         syms = [s for s, keep in zip(slab_scratch.slab_syms, near, strict=True) if keep]
-        cached_cov = (
-            None
-            if slab_scratch.slab_cov_r is None
-            else np.asarray(slab_scratch.slab_cov_r, dtype=float)[near]
+        radius_chunks.append(
+            _masked_radii(syms, slab_scratch.slab_cov_r, near, "covalent")
         )
-        radius_chunks.append(radii_or_cached(syms, cached_cov, kind="covalent"))
         if use_vdw:
-            cached_vdw = (
-                None
-                if slab_scratch.slab_vdw_r is None
-                else np.asarray(slab_scratch.slab_vdw_r, dtype=float)[near]
-            )
-            sub_vdw_radii = radii_or_cached(syms, cached_vdw, kind="vdw")
+            sub_vdw_radii = _masked_radii(syms, slab_scratch.slab_vdw_r, near, "vdw")
 
     if slab_scratch.pre_ads_pos is not None and slab_scratch.pre_ads_pos.size:
         near_pre = _nearby_mask(slab_scratch.pre_ads_pos)
@@ -799,13 +805,10 @@ def _clash_recovery_fixed_cloud(
             fixed_chunks.append(slab_scratch.pre_ads_pos[near_pre])
             pre_syms = slab.get_chemical_symbols()[len(slab_scratch.slab_pos) :]
             near_pre_syms = [s for s, k in zip(pre_syms, near_pre, strict=True) if k]
-            cached_pre = (
-                None
-                if slab_scratch.pre_ads_cov_r is None
-                else np.asarray(slab_scratch.pre_ads_cov_r, dtype=float)[near_pre]
-            )
             radius_chunks.append(
-                radii_or_cached(near_pre_syms, cached_pre, kind="covalent")
+                _masked_radii(
+                    near_pre_syms, slab_scratch.pre_ads_cov_r, near_pre, "covalent"
+                )
             )
 
     if not fixed_chunks:

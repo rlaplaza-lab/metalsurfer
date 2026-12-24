@@ -49,7 +49,6 @@ from ..models import (
     ReferenceEnergies,
     ScreeningResult,
 )
-from ..placement._constants import _XY_RECOVERY_SEED_MIXER
 from ..placement.generators import (
     enumerate_placement_specs,
     estimate_placement_spec_capacity,
@@ -80,6 +79,7 @@ from .shared import (
 
 logger = logging.getLogger(__name__)
 
+_BO_RNG_SLAB_SEED_MIXER = 1_000_003
 _BO_RNG_MOL_SEED_MIXER = 7_385_609
 
 
@@ -417,7 +417,7 @@ def bo_exploration_rng(
     mol_key = 0 if molecule is None else zlib.crc32(molecule.encode("utf-8"))
     combined = (
         int(config_seed)
-        + _XY_RECOVERY_SEED_MIXER * int(n_slab_atoms)
+        + _BO_RNG_SLAB_SEED_MIXER * int(n_slab_atoms)
         + _BO_RNG_MOL_SEED_MIXER * mol_key
     )
     return np.random.RandomState(combined % (2**31))
@@ -937,18 +937,17 @@ def process_molecule_bayesian(
         def _check_batch_topology(result: ScreeningResult) -> str | None:
             if config.skip_topology_check:
                 return None
-            if reference_smiles is not None:
-                ok, reason = check_decomposition(
-                    result.atoms,
-                    reference_smiles=reference_smiles,
-                    surface_symbols=None,
-                    connectivity_multiplier=config.connectivity_multiplier,
-                    adsorbate_prefix_atoms=result.slab_size,
-                    material_type=slab.material_type,
-                    reference_fingerprint=ref_fp,
-                )
-                if not ok:
-                    return f"decomposed: {reason}"
+            ok, reason = check_decomposition(
+                result.atoms,
+                reference_smiles=reference_smiles,
+                surface_symbols=None,
+                connectivity_multiplier=config.connectivity_multiplier,
+                adsorbate_prefix_atoms=result.slab_size,
+                material_type=slab.material_type,
+                reference_fingerprint=ref_fp,
+            )
+            if not ok:
+                return f"decomposed: {reason}"
             if expected_adsorbate_units is not None:
                 base_len = (
                     len(slab.atoms)

@@ -292,12 +292,53 @@ def test_ensure_slab_z_alignment_left_handed_cell_no_false_vacuum_warning(
     caplog,
 ) -> None:
     slab = make_slab()
+    # Explicitly bottom-anchor with 15 A top vacuum, then flip (a, b) handedness.
+    pos = slab.get_positions()
+    pos[:, 2] -= float(np.min(pos[:, 2]))
+    slab.set_positions(pos, apply_constraint=False)
     cell = slab.get_cell().copy()
+    cell[2] = np.array([0.0, 0.0, float(np.max(pos[:, 2])) + 15.0])
     cell[0], cell[1] = cell[1].copy(), cell[0].copy()  # flip handedness
     slab.set_cell(cell)
     with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep._surfaces"):
         ensure_slab_z_alignment(slab, min_top_vacuum=5.0)
-    assert not any("insufficient top vacuum" in r.message for r in caplog.records)
+    assert not any("more vacuum below" in r.message for r in caplog.records)
+
+    # Upside-down left-handed slab (vacuum below atoms) must still warn.
+    caplog.clear()
+    inverted = slab.copy()
+    inv_pos = inverted.get_positions()
+    inv_pos[:, 2] += float(cell[2, 2]) - float(np.max(inv_pos[:, 2]))
+    inverted.set_positions(inv_pos, apply_constraint=False)
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep._surfaces"):
+        ensure_slab_z_alignment(inverted, min_top_vacuum=5.0)
+    assert any("more vacuum below" in r.message for r in caplog.records)
+
+
+def test_reciprocal_plane_spacings_handles_2d_reduced_basis() -> None:
+    from metalsurfer._geom_pbc import reciprocal_plane_spacings
+
+    # 60-degree 2D hexagonal basis of side 4 A: plane spacing = 4 * sin(60°) = 2*sqrt(3).
+    basis_2d = np.array([[4.0, 0.0, 0.0], [2.0, 2.0 * np.sqrt(3.0), 0.0]])
+    sp = reciprocal_plane_spacings(basis_2d)
+    assert sp.shape == (2,)
+    assert np.allclose(sp, 2.0 * np.sqrt(3.0))
+
+
+def test_voronoi_extension_margin_matches_tree_coverage() -> None:
+    from metalsurfer.placement.site_voronoi import generate_voronoi_void_sites
+
+    cell = np.diag([10.0, 10.0, 20.0])
+    pos = np.array([[0.0, 0.0, 0.0], [5.0, 5.0, 10.0]])
+    _, _, _, _, ext_margin = generate_voronoi_void_sites(
+        pos,
+        cell,
+        np.array([True, True, True]),
+        symbols=["Cu", "Cu"],
+        void_min_clearance=1.5,
+    )
+    # Smallest per-axis half-spacing is 5.0 A; dedup_tolerance default is 0.1 A -> 5.1 A.
+    assert ext_margin <= 5.1 + 1e-9
 
 
 def test_site_classify_side_label_deadband_and_batch_clearances_exact() -> None:

@@ -13,7 +13,7 @@ SATURATION_DETAILS_CSV = "saturation_details.csv"
 SATURATION_PLACEMENTS_DETAILED_CSV = "saturation_placements_detailed.csv"
 
 
-def validate_safe_path_label(value: str, *, field_name: str = "label") -> str:
+def validate_safe_path_label(value: object, *, field_name: str = "label") -> str:
     """Validate that *value* is a single safe path component with no traversal.
 
     Parameters

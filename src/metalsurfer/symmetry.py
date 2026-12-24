@@ -29,9 +29,7 @@ from ._geom_pbc import (
 )
 from ._numeric_defaults import (
     BOUNDING_BOX_CELL_PAD_ANGSTROM,
-    CELL_C_PERP_TOL_ANG,
     DEFAULT_SYMMETRY_TOLERANCE,
-    FRAME_REF_ALIGNMENT_DOT_THRESHOLD,
     XYZ_HASH_DECIMALS,
 )
 from ._utils import cell_has_volume, union_find_cluster
@@ -53,6 +51,9 @@ _CLUSTER_BOX_SYMPREC_MARGIN_SCALE: float = 8.0
 _INERTIA_DEG_TOL_RADIUS_SCALE: float = 4.0
 _CLUSTER_SHELL_PAIR_CAP: int = 24
 _CLUSTER_DIR_POOL_CAP: int = 32
+_SYMOP_IDENTITY_ATOL: float = 1e-9
+_NORMAL_NORM_EPS: float = 1e-9
+_NORMAL_COMPAT_DOT_MIN: float = 0.95
 _CLUSTER_DIR_COLLINEAR_EPS: float = 1e-3
 _CLUSTER_DIR_ORTH_TOL: float = 1e-2
 _SYMMETRY_KDTREE_MAX_IMAGE_SHELLS: int = 4
@@ -446,10 +447,10 @@ class SymmetryAnalyzer:
         """Check normal alignment (dot > 0.95, ~18°) when both sites carry normals."""
         rn_norm = np.linalg.norm(rot_normals, axis=-1)
         tn_norm = np.linalg.norm(target_normals, axis=-1)
-        both_valid = (rn_norm > CELL_C_PERP_TOL_ANG) & (tn_norm > CELL_C_PERP_TOL_ANG)
+        both_valid = (rn_norm > _NORMAL_NORM_EPS) & (tn_norm > _NORMAL_NORM_EPS)
         dots = np.einsum("...i,...i->...", rot_normals, target_normals)
         denom = np.where(both_valid, rn_norm * tn_norm, 1.0)
-        return (~both_valid) | ((dots / denom) > FRAME_REF_ALIGNMENT_DOT_THRESHOLD)
+        return (~both_valid) | ((dots / denom) > _NORMAL_COMPAT_DOT_MIN)
 
     def _orbit_connectivity(
         self,
@@ -553,10 +554,10 @@ class SymmetryAnalyzer:
     @staticmethod
     def _is_identity_op(R: np.ndarray, t: np.ndarray) -> bool:
         """Return True when ``(R, t)`` is the identity modulo integer lattice shifts."""
-        if not np.allclose(R, np.eye(3, dtype=float), atol=CELL_C_PERP_TOL_ANG):
+        if not np.allclose(R, np.eye(3, dtype=float), atol=_SYMOP_IDENTITY_ATOL):
             return False
         t_arr = np.asarray(t, dtype=float).reshape(3)
-        return bool(np.allclose(t_arr - np.rint(t_arr), 0.0, atol=CELL_C_PERP_TOL_ANG))
+        return bool(np.allclose(t_arr - np.rint(t_arr), 0.0, atol=_SYMOP_IDENTITY_ATOL))
 
     @staticmethod
     def _site_orbit_block_key(site: Site) -> tuple[str, int, tuple[str, ...]]:

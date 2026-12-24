@@ -564,8 +564,13 @@ def check_decomposition(
         ref_fp = _fingerprint_from_mol(ref_mol) if ref_mol is not None else None
     elif isinstance(reference_fingerprint, _ReferenceFingerprint):
         ref_fp = reference_fingerprint
-    else:
+    elif reference_fingerprint is None:
         ref_fp = None
+    else:
+        raise TypeError(
+            "reference_fingerprint must be a _ReferenceFingerprint or None, "
+            f"got {type(reference_fingerprint).__name__}"
+        )
 
     if ref_fp is None:
         return (

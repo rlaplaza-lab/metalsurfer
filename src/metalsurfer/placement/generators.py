@@ -17,7 +17,6 @@ import numpy as np
 from ase import Atoms
 
 from .._numeric_defaults import (
-    CELL_C_PERP_TOL_ANG,
     DEFAULT_FLAT_AROMATIC_PARALLEL_FRACTION,
     DEFAULT_SITE_PROBE_RADIUS,
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
@@ -27,7 +26,6 @@ from ..models import PlacementDescriptor, PlacementSpec
 from . import geometry as geom
 from . import policy
 from ._constants import (
-    _CONTACT_CLEARANCE_PAD_ANGSTROM,
     _PARALLEL_MATERIALIZE_MIN_TASKS,
     _POLICY_BRANCH_SEED_STEP,
     _PORE_SITE_CAP_FLOOR,
@@ -72,6 +70,8 @@ from .site_types import Site
 from .spec_height_policy import _same_height_key
 
 logger = logging.getLogger(__name__)
+_VOID_FILTER_EPS_ANG: float = 1e-6
+_UNIT_FRACTION_TOL: float = 1e-9
 
 
 def _log_empty_hollow_site_pairs() -> None:
@@ -413,7 +413,7 @@ def _filter_voids_for_adsorbate_size(
 
     def _clears(idx: int, floor: float) -> bool:
         clr = sites[idx].clearance
-        return clr is None or float(clr) >= floor - _CONTACT_CLEARANCE_PAD_ANGSTROM
+        return clr is None or float(clr) >= floor - _VOID_FILTER_EPS_ANG
 
     wide = {i for i in void_ids if _clears(i, cylindrical_min)}
     keep_voids = wide or {i for i in void_ids if _clears(i, slit_min)}
@@ -558,8 +558,7 @@ def _spec_grid_info(
     )
     if (
         auto_void_bounds is not None
-        and auto_void_bounds[0]
-        < DEFAULT_SITE_VOID_MIN_CLEARANCE - _CONTACT_CLEARANCE_PAD_ANGSTROM
+        and auto_void_bounds[0] < DEFAULT_SITE_VOID_MIN_CLEARANCE - _VOID_FILTER_EPS_ANG
         and not any(s.kind == "void" for s in _ctx.sites)
     ):
         _ctx = site_context_for_sampling(
@@ -648,7 +647,7 @@ def _spec_grid_info(
             if (
                 auto_void_bounds is not None
                 and auto_void_bounds[0]
-                > DEFAULT_SITE_VOID_MIN_CLEARANCE + _CONTACT_CLEARANCE_PAD_ANGSTROM
+                > DEFAULT_SITE_VOID_MIN_CLEARANCE + _VOID_FILTER_EPS_ANG
             ):
                 site_indices = _filter_voids_for_adsorbate_size(
                     unique_sites,
@@ -883,7 +882,7 @@ def _upright_contact_spec(
     if info.flat_aromatic:
         orientation = (
             "parallel"
-            if float(parallel_fraction) >= 1.0 - CELL_C_PERP_TOL_ANG
+            if float(parallel_fraction) >= 1.0 - _UNIT_FRACTION_TOL
             else "EN-down"
         )
     elif info.shape == "linear":

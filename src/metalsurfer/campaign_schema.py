@@ -101,7 +101,7 @@ def _parse_molecules(raw: Any) -> list[tuple[str, str]]:
         _reject_unknown_keys(entry, _MOLECULE_KEYS, context=f"molecules[{index}]")
         smiles = _check_non_empty_str(f"molecules[{index}].smiles", entry.get("smiles"))
         safe_name = validate_safe_path_label(
-            entry.get("name"),  # type: ignore[arg-type]
+            entry.get("name"),
             field_name=f"molecules[{index}].name",
         )
         pairs.append((smiles, safe_name))
@@ -271,7 +271,7 @@ def parse_campaign_dict(data: dict[str, Any]) -> CampaignDocument:
     )
     campaign = _parse_campaign_kind(data.get("campaign"))
     safe_surface_type = validate_safe_path_label(
-        data.get("surface_type"),  # type: ignore[arg-type]
+        data.get("surface_type"),
         field_name="surface_type",
     )
 

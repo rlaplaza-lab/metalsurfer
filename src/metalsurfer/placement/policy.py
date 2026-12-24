@@ -43,6 +43,13 @@ def _is_count_bin(key: str) -> bool:
     return str(key).isdigit()
 
 
+# Streamed backfill budgets in _stream_flats when filtering large product grids.
+_STREAM_DENSE_CAP_MULT: int = 16
+_STREAM_DENSE_MIN: int = 4_096
+_STREAM_RANDOM_CAP_MULT: int = 64
+_STREAM_RANDOM_MIN: int = 16_384
+
+
 def _best_conformer_index(conformer_weights: Sequence[float] | None) -> int:
     """Index of the highest-weight conformer, or 0 when unweighted."""
     if not conformer_weights:
@@ -1512,13 +1519,16 @@ def build_batch_placement_specs(
                     yield val
             if filter_spec is None or len(seen_flats) >= n_total:
                 return
-            dense_limit = max(int(cap) * 16, 4096)
+            dense_limit = max(int(cap) * _STREAM_DENSE_CAP_MULT, _STREAM_DENSE_MIN)
             if n_total <= dense_limit:
                 remaining = [idx for idx in range(n_total) if idx not in seen_flats]
                 rng_extra.shuffle(remaining)
                 yield from remaining
                 return
-            budget = min(n_total - len(seen_flats), max(int(cap) * 64, 16_384))
+            budget = min(
+                n_total - len(seen_flats),
+                max(int(cap) * _STREAM_RANDOM_CAP_MULT, _STREAM_RANDOM_MIN),
+            )
             draws = 0
             max_draws = budget * 2
             while len(seen_flats) < n_total and budget > 0 and draws < max_draws:
