@@ -54,9 +54,9 @@ def _sanitize_sample_weight(
 def _quat_to_half_rotmat_vec(quats: np.ndarray) -> np.ndarray:
     """Map ``(N, 4)`` quaternions ``(w, x, y, z)`` to ``0.5 * vec(R(q))`` in ``R^9``."""
     norms = np.linalg.norm(quats, axis=1, keepdims=True)
-    zero_mask = norms < _QUATERNION_NORM_EPS
-    safe_norms = np.where(zero_mask, 1.0, norms)
-    q = np.where(zero_mask, np.array([[1.0, 0.0, 0.0, 0.0]]), quats / safe_norms)
+    if bool(np.any(norms < _QUATERNION_NORM_EPS)):
+        raise ValueError("Quaternion must have non-zero norm; no identity fallback")
+    q = quats / norms
     w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
     xx, yy, zz = x * x, y * y, z * z
     xy, xz, yz = x * y, x * z, y * z
@@ -285,13 +285,20 @@ def clamp_tree_min_samples_leaf(n_samples: int, default_leaf: int) -> int:
     return min(int(default_leaf), max(1, int(n_samples) // _SMALL_N_LEAF_DIVISOR))
 
 
+_DEFAULT_TREE_MIN_SAMPLES_LEAF: int = 2
+_DEFAULT_RIDGE_ALPHA: float = 1.0
+_DEFAULT_HGB_MAX_DEPTH: int = 4
+_DEFAULT_HGB_LEARNING_RATE: float = 0.1
+_DEFAULT_HGB_MIN_SAMPLES_LEAF: int = 5
+
+
 def tree_regressor_for_bayesian_surrogate(
     kind: TreeSurrogateKind,
     *,
     n_estimators: int,
     random_state: int,
     n_jobs: int = DEFAULT_N_JOBS,
-    min_samples_leaf: int = 2,
+    min_samples_leaf: int = _DEFAULT_TREE_MIN_SAMPLES_LEAF,
     max_depth: int | None = None,
     n_samples: int | None = None,
 ) -> RandomForestRegressor | ExtraTreesRegressor:
@@ -348,11 +355,11 @@ def _build_estimator(
     model_type: ModelType,
     random_state: int = DEFAULT_SEED,
     *,
-    alpha: float = 1.0,
+    alpha: float = _DEFAULT_RIDGE_ALPHA,
     max_iter: int = DEFAULT_BO_N_ESTIMATORS,
-    max_depth: int | None = 4,
-    learning_rate: float = 0.1,
-    min_samples_leaf: int = 5,
+    max_depth: int | None = _DEFAULT_HGB_MAX_DEPTH,
+    learning_rate: float = _DEFAULT_HGB_LEARNING_RATE,
+    min_samples_leaf: int = _DEFAULT_HGB_MIN_SAMPLES_LEAF,
     n_samples: int | None = None,
     include_scaler: bool = True,
 ) -> Pipeline:

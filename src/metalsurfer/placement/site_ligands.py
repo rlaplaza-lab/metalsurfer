@@ -136,9 +136,9 @@ def ligand_local_sites(
             )
         )
         neighbor_hits = sub_tree.query_ball_point(atom_pos, r=max_bond)
-        unique_neighbors = sorted({int(hit) % n_sub for hit in neighbor_hits})
-        for j in unique_neighbors:
-            delta = _periodic_delta(atom_pos - sub_pos[j], cell, pbc)
+        for hit_idx in sorted({int(hit) for hit in neighbor_hits}):
+            j = hit_idx % n_sub
+            delta = atom_pos - sub_tree_data[hit_idx]
             dist = float(np.linalg.norm(delta))
             cov_sum = float(radii[ai_i] + radii[j])
             min_pair_bond = min(min_metal_bond, _NP_NN_BOND_MIN_SCALE * cov_sum)
@@ -306,7 +306,13 @@ def drop_sites_near_catalog(
             pbc_arr,
         )
         exist_norms = np.asarray(
-            [site.normal for site in existing], dtype=float
+            [
+                np.zeros(3, dtype=float)
+                if site.kind == "void"
+                else np.asarray(site.normal, dtype=float).reshape(3)
+                for site in existing
+            ],
+            dtype=float,
         ).reshape(-1, 3)
         exist_tree = periodic_accessibility_tree(exist_xyz, cell_arr, pbc_arr, tol)
         n_exist = len(exist_xyz)

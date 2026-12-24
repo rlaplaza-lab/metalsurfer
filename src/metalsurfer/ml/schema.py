@@ -374,6 +374,13 @@ class ComputationContext:
     symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE
     site_equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE
 
+    def __post_init__(self) -> None:
+        """Coerce field values to canonical Python str/int/float types."""
+        for spec in _CONTEXT_FIELDS:
+            setattr(
+                self, spec.name, _parse_context_field(spec, getattr(self, spec.name))
+            )
+
     @classmethod
     def from_config(
         cls, config: AdsorptionConfig, *, material_type: str
@@ -413,6 +420,23 @@ class ComputationContext:
         """Deterministic hash of computation settings (first 12 hex chars)."""
         blob = json.dumps(self.to_dict(), sort_keys=True).encode()
         return hashlib.sha256(blob).hexdigest()[:12]
+
+    def to_flat_row(
+        self,
+        *,
+        include_provenance: bool = False,
+        context_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Serialize schema version, settings hash, and optional ``ctx_*`` fields."""
+        row: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "context_hash": (
+                context_hash if context_hash is not None else self.settings_hash()
+            ),
+        }
+        if include_provenance:
+            row.update({f"ctx_{k}": v for k, v in self.to_dict().items()})
+        return row
 
     def to_config(self) -> AdsorptionConfig:
         """Build an AdsorptionConfig matching this computation context."""
@@ -463,12 +487,8 @@ def config_to_context_row(
     if include_provenance is None:
         include_provenance = bool(config.export_placement_provenance)
     ctx = _context_for_record(config, material_type=material_type)
-    row: dict[str, Any] = {
-        "context_hash": ctx.settings_hash(),
-        "schema_version": SCHEMA_VERSION,
-    }
+    row = ctx.to_flat_row(include_provenance=include_provenance)
     if include_provenance:
-        row.update({f"ctx_{k}": v for k, v in ctx.to_dict().items()})
         row["reference_optimization_steps"] = config.reference_optimization_steps
     return row
 
@@ -536,14 +556,7 @@ class PlacementRecord:
                 "Cannot replay an unmaterialized spec_placeholder descriptor; "
                 "materialize pose geometry first"
             )
-        try:
-            _require_descriptor_pose(d)
-        except ValueError as exc:
-            if "non-zero norm" in str(exc):
-                raise
-            raise ValueError(
-                f"PlacementRecord is missing finite deterministic geometry fields ({exc})"
-            ) from exc
+        _require_descriptor_pose(d)
         _require_conformer_index(d.conformer_index)
         _require_finite_float(d.x, "x")
         _require_finite_float(d.y, "y")
@@ -792,12 +805,11 @@ class PlacementRecord:
             "failure_reason": self.failure_reason,
             "is_penalty_label": self.is_penalty_label,
             "label_source": self.label_source,
-            "schema_version": SCHEMA_VERSION,
-            "context_hash": context_hash,
+            **self.context.to_flat_row(
+                include_provenance=include_provenance,
+                context_hash=context_hash,
+            ),
         }
-        if include_provenance:
-            for key, value in self.context.to_dict().items():
-                row[f"ctx_{key}"] = value
         return row
 
     @classmethod

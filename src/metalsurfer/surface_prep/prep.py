@@ -19,7 +19,7 @@ from ..config import (
     validate_site_generator_for_material,
 )
 from ..exceptions import GeometryValidationError
-from ..placement._material import material_aware_pbc
+from ..placement._material import material_aware_pbc, validate_material_type
 from ._surfaces import (
     Substrate,
     _relax_slab_structure,
@@ -393,6 +393,8 @@ def prepare_substrate(
         Height tolerance for the top layer in Å. When ``None``, uses
         :attr:`~metalsurfer.AdsorptionConfig.top_layer_tolerance`.
     """
+    material_type = validate_material_type(material_type)
+    validate_site_generator_for_material(config.site_generator, material_type)
     sources = [bulk_id is not None, slab_file is not None, slab is not None]
     if sum(sources) != 1:
         raise ValueError(

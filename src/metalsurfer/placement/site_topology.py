@@ -10,11 +10,11 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
-from typing import NamedTuple
 
 import numpy as np
 from scipy.spatial import ConvexHull, Delaunay, KDTree
 
+from .._geom_pbc import _cached_reduced_periodic_basis
 from .._numeric_defaults import (
     AXIS_ALIGNMENT_SWITCH_DOT,
     CONTACT_COVALENT_SCALE_DEFAULT,
@@ -42,6 +42,7 @@ from .site_coords import (
     ray_exposure_mask,
     wrap_if_periodic,
 )
+from .site_types import SiteCandidateBatch, empty_candidate_batch
 
 logger = logging.getLogger(__name__)
 
@@ -54,28 +55,8 @@ _SLAB_QUAD_DIAG_MAX_SCALE: float = 1.58
 _SLAB_QUAD_DIAG_DIFF_MAX: float = 0.12
 _SLAB_RING_PLANAR_TOL_SCALE: float = 0.20
 _SLAB_HEX_BOND_CUTOFF_NN_SCALE: float = 1.25
+_SLAB_HEX_OCCUPIED_CENTER_NN_SCALE: float = 0.5
 _NP_BOND_MIN_COVALENT_SCALE: float = 0.5
-
-
-class _SlabTopologyResult(NamedTuple):
-    """Output of :func:`_generate_slab_topology_sites`."""
-
-    vertices: np.ndarray
-    clearances: np.ndarray
-    sources: list[str]
-    atom_indices: list[tuple[int, ...]]
-    normals: np.ndarray
-
-
-class _NPTopologyResult(NamedTuple):
-    """Output of :func:`_generate_nanoparticle_topology_sites`."""
-
-    vertices: np.ndarray
-    clearances: np.ndarray
-    sources: list[str]
-    atom_indices: list[tuple[int, ...]]
-    hull: ConvexHull | None = None
-    normals: np.ndarray | None = None
 
 
 def _try_qhull[T](
@@ -288,9 +269,10 @@ def _expand_top_layer_ab_images(
     pbc: np.ndarray | list[bool],
     top_positions_3d: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[int], np.ndarray | None]:
-    """Expand top-layer 2D points by ±1 images along periodic a/b."""
-    ranges_a = (-1, 0, 1) if bool(pbc[0]) else (0,)
-    ranges_b = (-1, 0, 1) if bool(pbc[1]) else (0,)
+    """Expand top-layer 2D points by ±1 images along reduced periodic a/b vectors."""
+    pbc_ab = np.array([bool(pbc[0]), bool(pbc[1]), False], dtype=bool)
+    ranges_a = (-1, 0, 1) if pbc_ab[0] else (0,)
+    ranges_b = (-1, 0, 1) if pbc_ab[1] else (0,)
     top_xy_arr = np.asarray(top_xy, dtype=float).reshape(-1, 2)
     n_top = len(top_xy_arr)
     if n_top == 0:
@@ -298,9 +280,17 @@ def _expand_top_layer_ab_images(
             np.empty((0, 3), dtype=float) if top_positions_3d is not None else None
         )
         return np.empty((0, 2), dtype=float), [], empty_3d
+    vec_a = np.asarray(cell[0], dtype=float)
+    vec_b = np.asarray(cell[1], dtype=float)
+    if pbc_ab[0] and pbc_ab[1]:
+        # Use Gauss-reduced 2D basis so sheared/skewed cells keep the true
+        # first periodic neighbor ring within (-1, 0, 1)^2.
+        reduced = _cached_reduced_periodic_basis(np.asarray(cell, dtype=float), pbc_ab)
+        if reduced is not None and len(reduced[0]) == 2:
+            vec_a, vec_b = reduced[0][0], reduced[0][1]
     _, ortho_basis = _slab_plane_projectors(cell)
     offsets_3d = np.array(
-        [ia * cell[0] + ib * cell[1] for ia in ranges_a for ib in ranges_b],
+        [ia * vec_a + ib * vec_b for ia in ranges_a for ib in ranges_b],
         dtype=float,
     )
     offsets_2d = offsets_3d @ ortho_basis.T
@@ -318,45 +308,76 @@ def _chordless_planar_6rings(
     pts: np.ndarray,
     *,
     planar_tol: float,
+    min_center_dist: float = 0.0,
+    occ_tree: KDTree | None = None,
+    primary_indices: set[int] | None = None,
 ) -> list[tuple[int, int, int, int, int, int]]:
-    """Detect chordless planar 6-membered rings (e.g. graphene / h-BN hexagons)."""
+    """Detect unoccupied chordless planar 6-membered rings (e.g. graphene / h-BN)."""
     rings: list[tuple[int, int, int, int, int, int]] = []
     seen: set[frozenset[int]] = set()
-    for a in sorted(adj):
-        for b in sorted(adj[a]):
+    sorted_adj = {u: sorted(nbrs) for u, nbrs in adj.items()}
+    center_tree = (
+        occ_tree
+        if occ_tree is not None
+        else (KDTree(pts) if min_center_dist > 0.0 and len(pts) > 0 else None)
+    )
+    for a in sorted(sorted_adj):
+        adj_a = adj[a]
+        for b in sorted_adj[a]:
             if b <= a:
                 continue
-            for c in sorted(adj[b]):
-                if c <= a or c == b or c in adj[a]:
+            adj_b = adj[b]
+            for c in sorted_adj[b]:
+                if c <= a or c == b or c in adj_a:
                     continue
-                for d in sorted(adj[c]):
-                    if d <= a or d in (b, c) or d in adj[a] or d in adj[b]:
+                adj_c = adj[c]
+                for d in sorted_adj[c]:
+                    if d <= a or d in (b, c) or d in adj_a or d in adj_b:
                         continue
-                    for e in sorted(adj[d]):
+                    adj_d = adj[d]
+                    for e in sorted_adj[d]:
                         if (
                             e <= a
                             or e in (b, c, d)
-                            or e in adj[a]
-                            or e in adj[b]
-                            or e in adj[c]
+                            or e in adj_a
+                            or e in adj_b
+                            or e in adj_c
                         ):
                             continue
-                        for f in sorted(adj[e] & adj[a]):
+                        # Reject cycles around an interior atom (e.g. (111) terrace)
+                        # whose 6 neighbors form a chordless ring around it.
+                        if adj_a & adj_c & adj[e]:
+                            continue
+                        adj_e = adj[e]
+                        for f in sorted(adj_e & adj_a):
                             if (
                                 f <= b
                                 or f in (c, d, e)
-                                or f in adj[b]
-                                or f in adj[c]
-                                or f in adj[d]
+                                or f in adj_b
+                                or f in adj_c
+                                or f in adj_d
                             ):
                                 continue
-                            key = frozenset((a, b, c, d, e, f))
-                            if key in seen:
+                            if adj_b & adj_d & adj[f]:
                                 continue
                             cycle = (a, b, c, d, e, f)
+                            if primary_indices is not None and not any(
+                                v in primary_indices for v in cycle
+                            ):
+                                continue
+                            key = frozenset(cycle)
+                            if key in seen:
+                                continue
+                            ring_pts = pts[list(cycle)]
+                            centroid = np.mean(ring_pts, axis=0)
+                            if (
+                                center_tree is not None
+                                and float(center_tree.query(centroid)[0])
+                                < min_center_dist
+                            ):
+                                continue
                             if pts.shape[1] == 3:
-                                ring_pts = pts[list(cycle)]
-                                centered = ring_pts - np.mean(ring_pts, axis=0)
+                                centered = ring_pts - centroid
                                 eigvals = np.linalg.eigvalsh(centered.T @ centered)
                                 rms = float(np.sqrt(max(eigvals[0], 0.0) / len(cycle)))
                                 if rms > planar_tol:
@@ -375,8 +396,8 @@ def _iter_unique_simplex_sites(
     max_edge_length: float | None = None,
     image_shifts: Sequence[tuple[int, int]] | None = None,
     primary_only: bool = False,
-) -> Iterator[tuple[str, tuple[int, ...], np.ndarray]]:
-    """Yield unique bridge midpoints and 3-/4-/6-fold hollow centroids."""
+) -> Iterator[tuple[str, tuple[int, ...], np.ndarray, np.ndarray]]:
+    """Yield unique bridge midpoints and 3-/4-/6-fold hollow centroids with supports."""
     simp_arr = np.asarray(simplices, dtype=int)
     if len(simp_arr) == 0:
         return
@@ -385,9 +406,11 @@ def _iter_unique_simplex_sites(
         np.asarray(points_3d, dtype=float) if points_3d is not None else base_arr
     )
     median_nn1: float | None = None
+    metric_tree: KDTree | None = None
     if len(pts_metric) >= 2:
         dim = pts_metric.shape[1] if pts_metric.ndim == 2 else 3
-        nn_raw, _ = KDTree(pts_metric).query(
+        metric_tree = KDTree(pts_metric)
+        nn_raw, _ = metric_tree.query(
             np.asarray(pts_metric, dtype=np.float64).reshape(-1, dim), k=2
         )
         nn1 = np.asarray(nn_raw, dtype=float).reshape(len(pts_metric), -1)[:, -1]
@@ -404,9 +427,6 @@ def _iter_unique_simplex_sites(
         bridge_cutoff = _SLAB_BRIDGE_CUTOFF_NN_SCALE * median_nn1
         edge_cutoff = _SLAB_EDGE_CUTOFF_NN_SCALE * median_nn1
 
-    def _metric_dist(a: int, b: int) -> float:
-        return float(np.linalg.norm(pts_metric[a] - pts_metric[b]))
-
     def _edge_shift_key(a: int, b: int) -> tuple[int, int, int, int]:
         oa, ob = int(origin_local[a]), int(origin_local[b])
         if image_shifts is None:
@@ -420,29 +440,44 @@ def _iter_unique_simplex_sites(
             return True
         return any(image_shifts[v] == (0, 0) for v in verts)
 
-    valid_edges: dict[tuple[int, int], float] = {}
-    valid_tris: list[tuple[int, int, int]] = []
-    edge_to_tris: dict[tuple[int, int], list[tuple[int, int]]] = {}
-
+    # Batch-compute all unique simplex edge lengths once in vectorized NumPy.
+    raw_tris: list[tuple[int, int, int]] = []
+    unique_edges_set: set[tuple[int, int]] = set()
     for raw_s in simp_arr:
         u, v, w = int(raw_s[0]), int(raw_s[1]), int(raw_s[2])
         if len({u, v, w}) != 3:
             continue
+        raw_tris.append((u, v, w))
+        unique_edges_set.add((u, v) if u < v else (v, u))
+        unique_edges_set.add((v, w) if v < w else (w, v))
+        unique_edges_set.add((u, w) if u < w else (w, u))
+    if not unique_edges_set:
+        return
+    edge_list = list(unique_edges_set)
+    ea_idx = np.fromiter((a for a, _ in edge_list), dtype=int, count=len(edge_list))
+    eb_idx = np.fromiter((b for _, b in edge_list), dtype=int, count=len(edge_list))
+    edge_dists = np.linalg.norm(pts_metric[ea_idx] - pts_metric[eb_idx], axis=1)
+    all_edge_dists = {
+        edge: float(d) for edge, d in zip(edge_list, edge_dists, strict=True)
+    }
+
+    valid_edges: dict[tuple[int, int], float] = {}
+    valid_tris: list[tuple[int, int, int]] = []
+    edge_to_tris: dict[tuple[int, int], list[tuple[int, int]]] = {}
+
+    for u, v, w in raw_tris:
         tri_edges = (
-            ((min(u, v), max(u, v)), w),
-            ((min(v, w), max(v, w)), u),
-            ((min(u, w), max(u, w)), v),
+            ((u, v) if u < v else (v, u), w),
+            ((v, w) if v < w else (w, v), u),
+            ((u, w) if u < w else (w, u), v),
         )
         all_short = True
-        for (ea, eb), _opp in tri_edges:
-            d_e = valid_edges.get((ea, eb))
-            if d_e is None:
-                d_e = _metric_dist(ea, eb)
-                if edge_cutoff is None or d_e <= edge_cutoff:
-                    valid_edges[(ea, eb)] = d_e
-                else:
-                    all_short = False
-                    continue
+        for e_pair, _opp in tri_edges:
+            d_e = all_edge_dists[e_pair]
+            if edge_cutoff is None or d_e <= edge_cutoff:
+                valid_edges[e_pair] = d_e
+            else:
+                all_short = False
         if not all_short:
             continue
         t_idx = len(valid_tris)
@@ -468,10 +503,10 @@ def _iter_unique_simplex_sites(
             continue
         u, v = edge
         perim = (
-            _metric_dist(u, w1),
-            _metric_dist(w1, v),
-            _metric_dist(v, w2),
-            _metric_dist(w2, u),
+            valid_edges[(u, w1) if u < w1 else (w1, u)],
+            valid_edges[(w1, v) if w1 < v else (v, w1)],
+            valid_edges[(v, w2) if v < w2 else (w2, v)],
+            valid_edges[(w2, u) if w2 < u else (u, w2)],
         )
         p_min = min(perim)
         p_max = max(perim)
@@ -485,7 +520,7 @@ def _iter_unique_simplex_sites(
             continue
         if bridge_cutoff is not None and p_max > bridge_cutoff:
             continue
-        d_w = _metric_dist(w1, w2)
+        d_w = float(np.linalg.norm(pts_metric[w1] - pts_metric[w2]))
         d_diag_max = max(d_uv, d_w)
         if (
             d_uv < _SLAB_QUAD_DIAG_MIN_SCALE * p_mean
@@ -518,10 +553,18 @@ def _iter_unique_simplex_sites(
                 nn_adj[i_exp].add(j_exp)
                 nn_adj[j_exp].add(i_exp)
         if nn_adj:
+            primary_idx_set = (
+                {i for i, sh in enumerate(image_shifts) if sh == (0, 0)}
+                if primary_only and image_shifts is not None
+                else None
+            )
             hex_rings = _chordless_planar_6rings(
                 nn_adj,
                 pts_metric,
                 planar_tol=_SLAB_RING_PLANAR_TOL_SCALE * median_nn1,
+                min_center_dist=_SLAB_HEX_OCCUPIED_CENTER_NN_SCALE * median_nn1,
+                occ_tree=metric_tree,
+                primary_indices=primary_idx_set,
             )
             for ring in hex_rings:
                 for ri in range(6):
@@ -546,13 +589,18 @@ def _iter_unique_simplex_sites(
             continue
         li = origin_local[i_exp]
         lj = origin_local[j_exp]
-        pair: tuple[int, ...] = (li, lj) if li <= lj else (lj, li)
+        if li <= lj:
+            pair: tuple[int, ...] = (li, lj)
+            supp_pts = base_arr[[i_exp, j_exp]]
+        else:
+            pair = (lj, li)
+            supp_pts = base_arr[[j_exp, i_exp]]
         mid = 0.5 * (base_arr[i_exp] + base_arr[j_exp])
         edge_key = (pair, tuple(round(float(v), 5) for v in mid))
         if edge_key in seen_edges:
             continue
         seen_edges.add(edge_key)
-        yield "bridge", pair, mid
+        yield "bridge", pair, mid, supp_pts
 
     for t_idx, (u, v, w) in enumerate(valid_tris):
         if t_idx in merged_tris or not _touches_primary(u, v, w):
@@ -571,44 +619,38 @@ def _iter_unique_simplex_sites(
             or _edge_shift_key(u, w) in hex_interior_keys
         ):
             continue
-        local_ids = tuple(sorted((origin_local[u], origin_local[v], origin_local[w])))
+        exp_ordered = sorted((u, v, w), key=lambda idx: origin_local[idx])
+        local_ids = tuple(origin_local[idx] for idx in exp_ordered)
         centroid = (base_arr[u] + base_arr[v] + base_arr[w]) / 3.0
         tri_key = (local_ids, tuple(round(float(v_c), 5) for v_c in centroid))
         if tri_key in seen_hollows:
             continue
         seen_hollows.add(tri_key)
-        yield "hollow", local_ids, centroid
+        yield "hollow", local_ids, centroid, base_arr[exp_ordered]
 
     for u, w1, v, w2 in merged_quads:
         if not _touches_primary(u, w1, v, w2):
             continue
-        local_ids = tuple(
-            sorted(
-                (
-                    origin_local[u],
-                    origin_local[w1],
-                    origin_local[v],
-                    origin_local[w2],
-                )
-            )
-        )
+        exp_ordered = sorted((u, w1, v, w2), key=lambda idx: origin_local[idx])
+        local_ids = tuple(origin_local[idx] for idx in exp_ordered)
         centroid = 0.25 * (base_arr[u] + base_arr[w1] + base_arr[v] + base_arr[w2])
         quad_key = (local_ids, tuple(round(float(v_c), 5) for v_c in centroid))
         if quad_key in seen_hollows:
             continue
         seen_hollows.add(quad_key)
-        yield "hollow", local_ids, centroid
+        yield "hollow", local_ids, centroid, base_arr[exp_ordered]
 
     for ring in hex_rings:
         if not _touches_primary(*ring):
             continue
-        local_ids = tuple(sorted(origin_local[idx] for idx in ring))
+        exp_ordered = sorted(ring, key=lambda idx: origin_local[idx])
+        local_ids = tuple(origin_local[idx] for idx in exp_ordered)
         centroid = np.mean(base_arr[list(ring)], axis=0)
         ring_key = (local_ids, tuple(round(float(v_c), 5) for v_c in centroid))
         if ring_key in seen_hollows:
             continue
         seen_hollows.add(ring_key)
-        yield "hollow", local_ids, centroid
+        yield "hollow", local_ids, centroid, base_arr[exp_ordered]
 
 
 def _generate_slab_topology_sites(
@@ -622,12 +664,15 @@ def _generate_slab_topology_sites(
     probe_radius: float,
     face_sign: float,
     framework_radii: np.ndarray | None = None,
-) -> _SlabTopologyResult:
+    accessibility_tree_margin: float | None = None,
+) -> SiteCandidateBatch:
     """Generate slab atop/bridge/hollow motifs on one exposed slab face."""
-    empty_v = np.empty((0, 3), dtype=float)
-    empty_1d = np.empty(0, dtype=float)
+    empty = empty_candidate_batch(
+        accessibility_tree=accessibility_tree,
+        accessibility_tree_margin=accessibility_tree_margin,
+    )
     if len(top_atom_indices) == 0:
-        return _SlabTopologyResult(empty_v, empty_1d, [], [], empty_v)
+        return empty
 
     n_hat = float(face_sign) * _slab_normal(cell)
     top_atom_indices = np.asarray(top_atom_indices, dtype=int)
@@ -643,23 +688,32 @@ def _generate_slab_topology_sites(
     candidates: list[np.ndarray] = []
     candidate_sources: list[str] = []
     candidate_atoms: list[tuple[int, ...]] = []
+    candidate_supports: list[np.ndarray] = []
 
     def _add_batch(
         anchors: np.ndarray,
         source: str,
         atom_ids: Sequence[tuple[int, ...]],
+        supports: Sequence[np.ndarray],
     ) -> None:
         if len(anchors) == 0:
             return
-        pts = wrap_if_periodic(np.asarray(anchors, dtype=float), cell, pbc)
+        raw_pts = np.asarray(anchors, dtype=float)
+        pts = wrap_if_periodic(raw_pts, cell, pbc)
+        wrap_deltas = pts - raw_pts
         candidates.append(pts)
         candidate_sources.extend([source] * len(pts))
         candidate_atoms.extend(atom_ids)
+        candidate_supports.extend(
+            np.asarray(supp, dtype=float) + wrap_deltas[i]
+            for i, supp in enumerate(supports)
+        )
 
     _add_batch(
         top_positions,
         "topology_atop",
         [(int(ai),) for ai in top_atom_indices],
+        [top_positions[i : i + 1] for i in range(len(top_atom_indices))],
     )
 
     top_positions_2d = _project_to_slab_plane(top_positions, cell)
@@ -674,12 +728,14 @@ def _generate_slab_topology_sites(
         if exp_tri is not None:
             bridge_points: list[np.ndarray] = []
             bridge_atoms: list[tuple[int, ...]] = []
+            bridge_supports: list[np.ndarray] = []
             hollow_points: list[np.ndarray] = []
             hollow_atoms: list[tuple[int, ...]] = []
+            hollow_supports: list[np.ndarray] = []
             exp_shifts = _ab_image_shifts_for_expanded(
                 len(exp3d), len(top_atom_indices), pbc
             )
-            for kind, ids, pt in _iter_unique_simplex_sites(
+            for kind, ids, pt, supp_3d in _iter_unique_simplex_sites(
                 exp_tri.simplices,
                 expanded_origin_local_index,
                 exp3d,
@@ -691,24 +747,28 @@ def _generate_slab_topology_sites(
                 if kind == "bridge":
                     bridge_points.append(np.asarray(pt, dtype=float))
                     bridge_atoms.append(global_ids)
+                    bridge_supports.append(np.asarray(supp_3d, dtype=float))
                 else:
                     hollow_points.append(np.asarray(pt, dtype=float))
                     hollow_atoms.append(global_ids)
+                    hollow_supports.append(np.asarray(supp_3d, dtype=float))
             if bridge_points:
                 _add_batch(
                     np.asarray(bridge_points, dtype=float),
                     "topology_bridge",
                     bridge_atoms,
+                    bridge_supports,
                 )
             if hollow_points:
                 _add_batch(
                     np.asarray(hollow_points, dtype=float),
                     "topology_hollow",
                     hollow_atoms,
+                    hollow_supports,
                 )
 
     if not candidates:
-        return _SlabTopologyResult(empty_v, empty_1d, [], [], empty_v)
+        return empty
 
     cand_arr = np.vstack(candidates)
     keep = _deduplicate_points(cand_arr, _VORONOI_DEDUP_TOLERANCE, cell=cell, pbc=pbc)
@@ -716,10 +776,20 @@ def _generate_slab_topology_sites(
     verts = cand_arr[keep]
     sources = [candidate_sources[i] for i in kept_idx]
     atoms = [candidate_atoms[i] for i in kept_idx]
+    supports = [candidate_supports[i] for i in kept_idx]
     probe_pts = wrap_if_periodic(verts + lift_vec, cell, pbc)
     clears = batch_clearances(probe_pts, accessibility_tree, radii, len(positions))
     normals = np.tile(n_hat.reshape(1, 3), (len(verts), 1))
-    return _SlabTopologyResult(verts, clears, sources, atoms, normals)
+    return SiteCandidateBatch(
+        vertices=verts,
+        source_hints=sources,
+        atom_indices=atoms,
+        normals=normals,
+        clearances=clears,
+        accessibility_tree=accessibility_tree,
+        accessibility_tree_margin=accessibility_tree_margin,
+        support_positions=supports,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -737,18 +807,14 @@ def _generate_nanoparticle_topology_sites(
     pbc: np.ndarray,
     symbols: list[str],
     hull: ConvexHull | None = None,
-    local_tree: KDTree | None = None,
     hull_surface_indices: np.ndarray | None = None,
     framework_radii: np.ndarray | None = None,
-) -> _NPTopologyResult:
+    accessibility_tree_margin: float | None = None,
+) -> SiteCandidateBatch:
     """Atop / bridge / hollow sites on the outer hull skin + exposed dents."""
-    empty = _NPTopologyResult(
-        np.empty((0, 3), dtype=float),
-        np.empty(0, dtype=float),
-        [],
-        [],
-        None,
-        np.empty((0, 3), dtype=float),
+    empty = empty_candidate_batch(
+        accessibility_tree=accessibility_tree,
+        accessibility_tree_margin=accessibility_tree_margin,
     )
     positions = np.asarray(positions, dtype=float)
     if len(positions) == 0:
@@ -769,7 +835,7 @@ def _generate_nanoparticle_topology_sites(
             )
         )
         if len(surf_idx) == 0:
-            return empty._replace(hull=hull)
+            return empty
 
     radii = (
         framework_radii
@@ -800,7 +866,7 @@ def _generate_nanoparticle_topology_sites(
             near_idx,
             neighbor_radius=dent_radius,
             com=com,
-            local_tree=local_tree if local_tree is not None else accessibility_tree,
+            local_tree=accessibility_tree,
         )
         alive = np.linalg.norm(outward, axis=1) > _SURFACE_NORMAL_FALLBACK_NORM_EPS
         near_idx = near_idx[alive]
@@ -960,7 +1026,12 @@ def _generate_nanoparticle_topology_sites(
                     normal=n_hat,
                 )
 
-    for ring in _chordless_planar_6rings(adj, surf_pos, planar_tol=planar_tol):
+    for ring in _chordless_planar_6rings(
+        adj,
+        surf_pos,
+        planar_tol=planar_tol,
+        min_center_dist=_SLAB_HEX_OCCUPIED_CENTER_NN_SCALE * float(metal_nn),
+    ):
         pts = surf_pos[list(ring)]
         centroid = np.mean(pts, axis=0)
         centered = pts - centroid
@@ -978,7 +1049,7 @@ def _generate_nanoparticle_topology_sites(
         )
 
     if not pending_pts:
-        return empty._replace(hull=hull)
+        return empty
 
     cand_arr = np.asarray(pending_pts, dtype=float)
     probe_arr = np.asarray(pending_probes, dtype=np.float64).reshape(-1, 3)
@@ -998,11 +1069,12 @@ def _generate_nanoparticle_topology_sites(
             cand_arr, _VORONOI_DEDUP_TOLERANCE, cell=cell, pbc=pbc
         )
     kept = np.nonzero(keep)[0]
-    return _NPTopologyResult(
-        cand_arr[keep],
-        clears[keep],
-        [pending_sources[i] for i in kept],
-        [pending_atoms[i] for i in kept],
-        hull,
-        cand_normals[keep],
+    return SiteCandidateBatch(
+        vertices=cand_arr[keep],
+        source_hints=[pending_sources[i] for i in kept],
+        atom_indices=[pending_atoms[i] for i in kept],
+        normals=cand_normals[keep],
+        clearances=clears[keep],
+        accessibility_tree=accessibility_tree,
+        accessibility_tree_margin=accessibility_tree_margin,
     )

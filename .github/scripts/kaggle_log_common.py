@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 _REDACT_PATTERNS = (
     re.compile(r"KGAT_[A-Za-z0-9_-]+"),
@@ -68,3 +69,19 @@ def parse_kaggle_log(text: str) -> str:
         if isinstance(data, str):
             chunks.append(data)
     return "".join(chunks) if chunks else text
+
+
+def dump_log_files(output_dir: Path) -> list[Path]:
+    """Find ``*.log`` files under *output_dir*, print redacted groups, and return them."""
+    log_files = sorted(output_dir.glob("*.log"))
+    if not log_files:
+        log_files = sorted(output_dir.rglob("*.log"))
+    for log_path in log_files:
+        print(f"::group::Kaggle kernel log ({log_path.name})")
+        print(
+            redact_text(
+                parse_kaggle_log(log_path.read_text(encoding="utf-8", errors="replace"))
+            )
+        )
+        print("::endgroup::")
+    return log_files

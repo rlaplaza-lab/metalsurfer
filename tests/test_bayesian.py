@@ -2396,3 +2396,58 @@ def test_bo_nonfinite_seeds_diverse_tail_forest_and_gp_penalties(monkeypatch):
         X_all, y_gp, surrogate="gaussian_process", random_state=0, is_penalty=is_pen
     )
     assert float(gp_model.named_steps["regressor"].kernel_.k2.length_scale) >= 0.1
+
+
+def test_transfer_empty_current_and_acquisition_nan_hardening():
+    """Empty X_current preserves prior lengths; NaN conformer/scores/anchors stay safe."""
+    from metalsurfer.ml.bayesian.acquisition import (
+        _greedy_farthest_fill,
+        _stratified_conformer_indices,
+    )
+    from metalsurfer.ml.bayesian.surrogate import _sigma_from_residual
+
+    X_prior = pd.DataFrame({"x_abs": [0.0, 1.0], "y_abs": [0.0, 1.0]})
+    X_empty = pd.DataFrame(
+        {"x_abs": pd.Series(dtype=float), "y_abs": pd.Series(dtype=float)}
+    )
+    X_out, y_out, w_out = cumulative_refit_training_set(
+        X_prior,
+        np.array([-1.0, -2.0]),
+        X_empty,
+        np.array([], dtype=float),
+        weight_cap=0.35,
+        proximity_lengthscale=1.0,
+        proximity_floor=0.1,
+    )
+    assert len(X_out) == len(y_out) == len(w_out) == 2
+
+    # _stratified_conformer_indices handles NaN conformer_index without crashing.
+    df_nan = pd.DataFrame(
+        {"conformer_index": [0.0, float("nan"), 1.0], "x_abs": [0.0, 1.0, 2.0]}
+    )
+    picks = _stratified_conformer_indices(df_nan, 3, np.random.RandomState(0))
+    assert len(picks) == 3 and len(set(picks)) == 3
+
+    # _greedy_farthest_fill does not mutate caller list.
+    seed_chosen = [0]
+    filled = _greedy_farthest_fill(
+        np.array([[0.0], [1.0], [5.0]]), seed_chosen, 2, np.random.RandomState(0)
+    )
+    assert seed_chosen == [0] and filled == [0, 2]
+
+    # NaN always ranks strictly after -inf / +inf.
+    assert select_candidates(
+        np.array([float("nan"), -float("inf"), -1.0]), 3, higher_is_better=True
+    ) == [2, 1, 0]
+    assert select_candidates(
+        np.array([float("nan"), float("inf"), 1.0]), 3, higher_is_better=False
+    ) == [2, 1, 0]
+
+    # Non-finite residual anchor row must not poison predicted sigmas.
+    X_tr = pd.DataFrame({"x_abs": [0.0, 1.0, 2.0, 3.0, 4.0]})
+    y_tr = np.array([-1.0, -1.2, -1.5, -1.1, -1.4])
+    model = train_surrogate(X_tr, y_tr, surrogate="ridge", random_state=0)
+    reg = model.named_steps["regressor"]
+    reg.bo_X_train_scaled_ = np.array([[0.0], [1.0]], dtype=float)
+    sigma = _sigma_from_residual(reg, pd.DataFrame({"x_abs": [0.5, 1.5]}), np.zeros(2))
+    assert np.all(np.isfinite(sigma)) and np.all(sigma > 0.0)

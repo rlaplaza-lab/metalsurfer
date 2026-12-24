@@ -197,6 +197,8 @@ def ensure_slab_z_alignment(
         raise GeometryValidationError("Substrate has no atoms")
     aligned = atoms.copy()
     pos = aligned.get_positions()
+    if not np.all(np.isfinite(pos)):
+        raise GeometryValidationError("Substrate contains non-finite atomic positions")
     cell = np.array(aligned.get_cell(), dtype=float)
     n_hat = slab_normal(cell)
     c_proj = float(np.dot(cell[2], n_hat))
@@ -417,6 +419,8 @@ def validate_substrate(
     pos = substrate.get_positions()
     if len(pos) == 0:
         raise GeometryValidationError("Substrate has no atoms")
+    if not np.all(np.isfinite(pos)):
+        raise GeometryValidationError("Substrate contains non-finite atomic positions")
 
     cell = np.array(substrate.get_cell(), dtype=float)
     n_hat = slab_normal(cell)
@@ -688,6 +692,8 @@ def create_slab_from_bulk(
         int(miller_indices[1]),
         int(miller_indices[2]),
     )
+    if not any(miller_tuple):
+        raise ValueError("miller_indices cannot be all zeros (0, 0, 0)")
     if (
         not isinstance(supercell, (tuple, list))
         or len(supercell) != 3
@@ -706,6 +712,18 @@ def create_slab_from_bulk(
         raise GeometryValidationError(
             f"supercell[2] must be 1 for material_type='slab' (got {supercell_tuple!r}); "
             "repeating a slab along c stacks multiple slabs across vacuum."
+        )
+
+    mode, opt_name, fmax, steps = _resolve_slab_relaxation_settings(
+        config,
+        relaxation_mode=relaxation_mode,
+        relaxation_optimizer=relaxation_optimizer,
+        relaxation_fmax=relaxation_fmax,
+        relaxation_steps=relaxation_steps,
+    )
+    if mode != "none" and calculator is None:
+        raise ValueError(
+            f"calculator is required when slab relaxation mode is {mode!r}"
         )
 
     Bulk, Slab = _import_fairchem_bulk_slab()
@@ -765,13 +783,6 @@ def create_slab_from_bulk(
     # leak into downstream finalize_substrate freeze policies.
     slab.atoms.set_constraint()
 
-    mode, opt_name, fmax, steps = _resolve_slab_relaxation_settings(
-        config,
-        relaxation_mode=relaxation_mode,
-        relaxation_optimizer=relaxation_optimizer,
-        relaxation_fmax=relaxation_fmax,
-        relaxation_steps=relaxation_steps,
-    )
     if mode != "none":
         logger.info(
             "Relaxing clean slab with mode=%s, optimizer=%s, fmax=%.4f, steps=%d",
@@ -1183,6 +1194,14 @@ def _relax_slab_structure(
         # Keep stored substrate PBC as the material-aware flags (slab xy-only).
         relaxed.set_pbc(caller_pbc)
 
+    if not (
+        np.all(np.isfinite(relaxed.get_positions()))
+        and np.all(np.isfinite(np.asarray(relaxed.get_cell(), dtype=float)))
+    ):
+        raise OptimizationError(
+            f"{context} relaxation produced non-finite positions or cell in mode={mode!r}"
+        )
+
     return relaxed
 
 
@@ -1220,7 +1239,7 @@ def _rank_alloy_variants(
     ranking_failure: BaseException | None = None
     ts_model = getattr(calculator, "_model", None) if calculator is not None else None
     if (
-        ts_model is not None
+        calculator is not None
         and variants
         and all(_has_valid_cached_energy(v) for v in variants)
     ):
@@ -1233,7 +1252,6 @@ def _rank_alloy_variants(
             if float(energy) < best_energy:
                 best_energy = float(energy)
                 best_atoms = variant.copy()
-                best_atoms.calc = variant.calc
         if best_atoms is not None:
             return best_energy, best_atoms, None
 

@@ -402,8 +402,8 @@ def test_unique_sites_cache_hit_and_miss():
     assert len(_SITE_CONTEXT_CACHE) == 1
     assert ctx_a1.sites == ctx_a2.sites
     assert ctx_a1.sites is not ctx_a2.sites
-    if ctx_a1.plugin_vertices is not None:
-        assert not ctx_a1.plugin_vertices.flags.writeable
+    assert ctx_a1.plugin_vertices is not None
+    assert not ctx_a1.plugin_vertices.flags.writeable
     ctx_b = _get_unique_sites_for_specs(slab_b, config, material_type="slab")
     assert len(_SITE_CONTEXT_CACHE) == 2
     assert len(ctx_a1.sites) != len(ctx_b.sites)

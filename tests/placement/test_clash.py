@@ -12,8 +12,8 @@ from metalsurfer.config import AdsorptionConfig
 from metalsurfer.placement import geometry as geom
 from metalsurfer.placement.clash import (
     _MERIT_CLEARANCE_PAD_ANGSTROM,
+    _overlap_penalty_and_pos_grad,
     atom_radii_for_symbols,
-    overlap_penalty,
     resolve_rigid_clash,
     tuplet_clash_rescue_floor,
 )
@@ -26,6 +26,21 @@ from metalsurfer.placement.geometry import compute_surface_site_frame
 from ..conftest import make_water
 
 
+def _penalty_val(
+    moving, r_m, fixed, r_f, *, cell, pbc, pair_scales=None, thresholds=None
+) -> float:
+    return _overlap_penalty_and_pos_grad(
+        moving,
+        r_m,
+        fixed,
+        r_f,
+        cell=cell,
+        pbc=pbc,
+        pair_scales=pair_scales,
+        thresholds=thresholds,
+    )[0]
+
+
 def test_overlap_penalty_zero_when_clear():
     moving = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=float)
     fixed = np.array([[5.0, 0.0, 0.0]], dtype=float)
@@ -33,7 +48,7 @@ def test_overlap_penalty_zero_when_clear():
     r_f = np.array([0.7], dtype=float)
     cell = np.eye(3) * 20.0
     pbc = [False, False, False]
-    f = overlap_penalty(moving, r_m, fixed, r_f, cell=cell, pbc=pbc, pair_scales=1.3)
+    f = _penalty_val(moving, r_m, fixed, r_f, cell=cell, pbc=pbc, pair_scales=1.3)
     assert f == 0.0
 
 
@@ -44,7 +59,7 @@ def test_overlap_penalty_positive_when_overlapping():
     r_f = np.array([0.7], dtype=float)
     cell = np.eye(3) * 20.0
     pbc = [False, False, False]
-    f = overlap_penalty(moving, r_m, fixed, r_f, cell=cell, pbc=pbc)
+    f = _penalty_val(moving, r_m, fixed, r_f, cell=cell, pbc=pbc)
     assert f > 0.0
 
 
@@ -58,7 +73,7 @@ def test_overlap_penalty_c1_smooth_across_threshold():
     eps = 1e-5
 
     def f_at(d: float) -> float:
-        return overlap_penalty(
+        return _penalty_val(
             np.array([[0.0, 0.0, 0.0]]),
             r_m,
             np.array([[d, 0.0, 0.0]]),
@@ -87,10 +102,9 @@ def test_overlap_penalty_respects_pair_scales():
     r_f = np.array([0.7], dtype=float)
     cell = np.eye(3) * 20.0
     pbc = [False, False, False]
-    assert overlap_penalty(moving, r_m, fixed, r_f, cell=cell, pbc=pbc) == 0.0
+    assert _penalty_val(moving, r_m, fixed, r_f, cell=cell, pbc=pbc) == 0.0
     assert (
-        overlap_penalty(moving, r_m, fixed, r_f, cell=cell, pbc=pbc, pair_scales=1.3)
-        > 0.0
+        _penalty_val(moving, r_m, fixed, r_f, cell=cell, pbc=pbc, pair_scales=1.3) > 0.0
     )
 
 
@@ -395,8 +409,8 @@ def test_resolve_rigid_clash_final_coords_use_one_mic(monkeypatch):
             list(moving.get_chemical_symbols()),
         ),
     )
-    # Exactly one combined f+viol evaluation on the final coordinates.
-    assert final_mic_calls["n"] == 1
+    # Exactly two combined f+viol evaluations: initial clear check + final coordinates.
+    assert final_mic_calls["n"] == 2
 
 
 def test_clash_normalize_pair_scales_and_zero_width_bounds() -> None:

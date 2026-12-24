@@ -69,14 +69,6 @@ def _parse_smiles_metadata(
     return symbols, n_aromatic, tuple(tagged), tuple(charged)
 
 
-def _smiles_tag_charge_indices(
-    smiles: str,
-) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
-    """Return ``(tagged_indices, charged_indices)`` for *smiles*, or ``None`` if invalid."""
-    meta = _parse_smiles_metadata(smiles)
-    return None if meta is None else (meta[2], meta[3])
-
-
 def _marked_binders(smiles: str | None) -> tuple[tuple[int, ...], bool]:
     """Return ``(marked_indices, exclusive_marked)`` in a single cached lookup."""
     if smiles is None:
@@ -107,16 +99,6 @@ def _adsorbate_binder_indices(
     return geom._binding_atom_candidates(symbols, marked, exclusive=exclusive)
 
 
-def _marked_binder_indices(smiles: str | None) -> tuple[int, ...]:
-    """SMILES indices passed into geometry for EN-down (tags or charges)."""
-    return _marked_binders(smiles)[0]
-
-
-def _exclusive_marked_binders(smiles: str | None) -> bool:
-    """Return whether EN-down should use tagged atoms exclusively."""
-    return _marked_binders(smiles)[1]
-
-
 def _is_flat_aromatic_with_en(smiles: str) -> bool:
     """Check whether the molecule has aromatic rings and electronegative (binding) atoms.
 
@@ -124,17 +106,9 @@ def _is_flat_aromatic_with_en(smiles: str) -> bool:
     and binder identity are defined on heavy atoms.
     """
     meta = _parse_smiles_metadata(smiles)
-    if meta is None:
+    if meta is None or meta[1] <= 0:
         return False
-    symbols, n_aromatic, tagged, charged = meta
-    if n_aromatic <= 0:
-        return False
-    binders = (
-        geom._binding_atom_candidates(list(symbols), tagged, exclusive=True)
-        if tagged
-        else geom._binding_atom_candidates(list(symbols), charged)
-    )
-    return bool(binders)
+    return bool(_adsorbate_binder_indices(list(meta[0]), smiles))
 
 
 def _estimate_parallel_fraction(

@@ -2,6 +2,7 @@
 
 import copy
 import logging
+import math
 import numbers
 import time
 from collections import Counter
@@ -16,6 +17,14 @@ from .._logging import log_context, log_prefix_context
 from .._numeric_defaults import SITE_BASE_PREFIX_ATOL_ANG
 from ..config import AdsorptionConfig
 from ..conformers import create_conformers_from_smiles
+from ..exceptions import OptimizationError
+from ..filters import (
+    _fingerprint_from_mol,
+    _mol_from_smiles,
+    _ReferenceFingerprint,
+    check_decomposition,
+    require_rdkit_chem,
+)
 from ..models import (
     BOStepMemory,
     BOTransferInfo,
@@ -196,7 +205,12 @@ def resolve_saturation_slab_refs(
                 "FixAtoms on base_slab_for_frozen includes index "
                 f"{max(frozen)} >= len(base_slab_for_frozen)={len(freeze_ref)}"
             )
-    if frozen and len(freeze_ref) == n_initial and max(frozen) < n_initial - 1:
+    if (
+        frozen
+        and len(site_base) < n_initial
+        and len(freeze_ref) == n_initial
+        and max(frozen) < n_initial - 1
+    ):
         logger.warning(
             "FixAtoms on freeze reference stop at index %d; atoms in the "
             "permanent covered slab beyond that index (through %d) will relax",
@@ -680,23 +694,56 @@ def _joint_topology_check(
     smiles_by_molecule: Mapping[str, str],
     config: AdsorptionConfig,
     material_type: str,
-) -> Callable[[Atoms, list[str]], tuple[bool, str]] | None:
-    """Return a connectivity guard for joint composite validation, or ``None``."""
-    if not config.saturation_discard_topology_rearrangements:
+) -> Callable[[Atoms, list[str], list[tuple[int, int]]], tuple[bool, str]] | None:
+    """Return a per-unit decomposition + cross-adsorbate connectivity guard, or ``None``."""
+    check_decomp = not config.skip_topology_check
+    check_rearrange = bool(config.saturation_discard_topology_rearrangements)
+    if not check_decomp and not check_rearrange:
         return None
 
-    def topology_check(opt_atoms: Atoms, pending_names: list[str]) -> tuple[bool, str]:
-        reference_units = [
-            *reference_unit_smiles,
-            *(smiles_by_molecule[name] for name in pending_names),
-        ]
-        return _saturation_adsorbate_topology_ok(
-            opt_atoms,
-            base_slab_len=len(base_slab),
-            reference_unit_smiles=reference_units,
-            config=config,
-            material_type=material_type,
-        )
+    ref_fps: dict[str, _ReferenceFingerprint | None] = {}
+    if check_decomp:
+        require_rdkit_chem("check_decomposition")
+        for name, smi in smiles_by_molecule.items():
+            ref_mol = _mol_from_smiles(smi)
+            ref_fps[name] = (
+                _fingerprint_from_mol(ref_mol) if ref_mol is not None else None
+            )
+
+    def topology_check(
+        opt_atoms: Atoms,
+        pending_names: list[str],
+        unit_ranges: list[tuple[int, int]],
+    ) -> tuple[bool, str]:
+        if check_decomp:
+            for k, (name, (start, end)) in enumerate(
+                zip(pending_names, unit_ranges, strict=True)
+            ):
+                unit_atoms = opt_atoms[start:end]
+                ok, reason = check_decomposition(
+                    unit_atoms,
+                    reference_smiles=smiles_by_molecule.get(name),
+                    surface_symbols=None,
+                    connectivity_multiplier=float(config.connectivity_multiplier),
+                    adsorbate_prefix_atoms=0,
+                    material_type=material_type,
+                    reference_fingerprint=ref_fps.get(name),
+                )
+                if not ok:
+                    return False, f"unit {k} ({name}): {reason}"
+        if check_rearrange:
+            reference_units = [
+                *reference_unit_smiles,
+                *(smiles_by_molecule[name] for name in pending_names),
+            ]
+            return _saturation_adsorbate_topology_ok(
+                opt_atoms,
+                base_slab_len=len(base_slab),
+                reference_unit_smiles=reference_units,
+                config=config,
+                material_type=material_type,
+            )
+        return True, "ok"
 
     return topology_check
 
@@ -786,6 +833,10 @@ def _saturation_step_preamble(
             label=f"{log_label} slab",
         )
     )
+    if not math.isfinite(E_slab):
+        raise OptimizationError(
+            f"Non-finite {log_label} slab energy at step {step}: {E_slab}"
+        )
     ref_step = ReferenceEnergies(
         slab_energy=E_slab,
         molecule_energies=ref.molecule_energies,
@@ -1365,6 +1416,15 @@ def _run_single_molecule_saturation(
     )
 
 
+def _validate_multi_mol_bo_tuplet(bo_enabled: bool, config: AdsorptionConfig) -> None:
+    if bo_enabled and int(config.saturation_molecules_per_step) > 1:
+        raise ValueError(
+            "Joint n-tuplet Bayesian screening is single-species only; "
+            "multi_molecule_saturation with saturation_molecules_per_step > 1 "
+            "cannot use bo_enabled=True"
+        )
+
+
 def _run_multi_molecule_saturation(
     ctx: _SaturationRunContext,
     *,
@@ -1373,12 +1433,7 @@ def _run_multi_molecule_saturation(
     config: AdsorptionConfig,
 ) -> MultiMolSaturationRunResult | None:
     """Run a competitive multi-molecule saturation loop."""
-    if ctx.bo_enabled and int(config.saturation_molecules_per_step) > 1:
-        raise ValueError(
-            "Joint n-tuplet Bayesian screening is single-species only; "
-            "multi_molecule_saturation with saturation_molecules_per_step > 1 "
-            "cannot use bo_enabled=True"
-        )
+    _validate_multi_mol_bo_tuplet(ctx.bo_enabled, config)
     temperature = config.saturation_temperature
     pressure = config.saturation_pressure
     conformer_cache = _resolve_conformer_packs_for_molecules(
@@ -1758,17 +1813,8 @@ def run_saturation_screening(
         ):
             return []
 
-        if (
-            bo_enabled
-            and config.multi_molecule_saturation
-            and len(molecule_pairs) > 1
-            and int(config.saturation_molecules_per_step) > 1
-        ):
-            raise ValueError(
-                "Joint n-tuplet Bayesian screening is single-species only; "
-                "multi_molecule_saturation with saturation_molecules_per_step > 1 "
-                "cannot use bo_enabled=True"
-            )
+        if config.multi_molecule_saturation and len(molecule_pairs) > 1:
+            _validate_multi_mol_bo_tuplet(bo_enabled, config)
         activity_by_molecule = resolve_saturation_activities(
             all_molecule_names,
             config.saturation_activities,
@@ -1828,12 +1874,14 @@ def run_saturation_screening(
 
     t_run_total = time.perf_counter() - t_run_start
     total_steps = sum(len(sr.steps) for sr in all_saturation_results)
+    per_step_n = max(1, int(config.saturation_molecules_per_step))
     total_configs = sum(
         (
             sum(len(r) for r in s.per_molecule_results.values())
             if isinstance(s, MultiMolSaturationStepResult)
             else len(s.all_results)
         )
+        // per_step_n
         for sr in all_saturation_results
         for s in sr.steps
     )

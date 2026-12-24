@@ -28,13 +28,14 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 from ase import Atoms
 
-from .._geom_pbc import minimum_image_cartesian_delta
+from .._geom_pbc import mic_unwrapped_positions, minimum_image_cartesian_delta
 from .._logging import log_prefix_context
 from .._utils import cell_has_volume
 from ..config import AdsorptionConfig
 from ..filters import (
+    _min_covalent_ratio_from_arrays,
+    _pbc_for_cell,
     adsorbates_mutually_disconnected,
-    min_interadsorbate_covalent_ratio,
 )
 from ..models import PlacementDescriptor, ScreeningResult, saturation_molecule_label
 from ..optimization import optimize_adsorbate_slab_batched
@@ -142,7 +143,7 @@ def _unwrapped_positions_and_com(
     if len(arr) == 0:
         return arr, np.zeros(3, dtype=float)
     unwrapped = (
-        arr[0] + minimum_image_cartesian_delta(arr - arr[0], cell, pbc)
+        mic_unwrapped_positions(arr, cell, pbc)
         if (
             len(arr) > 1
             and cell is not None
@@ -484,21 +485,25 @@ def _pose_site(pose: ScreeningResult) -> int:
     return int(pose.placement_descriptor.site_index)
 
 
-def _pose_com(pose: ScreeningResult) -> np.ndarray:
+def _pose_com(pose: ScreeningResult, *, material_type: str) -> np.ndarray:
     fragment = pose.atoms[pose.slab_size :]
     _, com = _unwrapped_positions_and_com(
         np.asarray(fragment.get_positions(), dtype=float),
         cell=np.asarray(pose.atoms.get_cell(), dtype=float),
-        pbc=np.asarray(pose.atoms.get_pbc(), dtype=bool),
+        pbc=material_aware_pbc(material_type),
     )
     return com
 
 
-def _site_positions(poses: Sequence[ScreeningResult]) -> dict[int, np.ndarray]:
+def _site_positions(
+    poses: Sequence[ScreeningResult], *, material_type: str
+) -> dict[int, np.ndarray]:
     """One center per ``site_index``, the mean COM of poses on that site."""
     acc: dict[int, list[np.ndarray]] = {}
     for pose in poses:
-        acc.setdefault(_pose_site(pose), []).append(_pose_com(pose))
+        acc.setdefault(_pose_site(pose), []).append(
+            _pose_com(pose, material_type=material_type)
+        )
     return {sid: np.mean(np.stack(rows), axis=0) for sid, rows in acc.items()}
 
 
@@ -511,7 +516,9 @@ def _neighbor_table_for_poses(
 ) -> SiteNeighborTable:
     """Resolve site coordinates/types and build the neighbor table once."""
     positions = (
-        dict(site_positions) if site_positions is not None else _site_positions(poses)
+        dict(site_positions)
+        if site_positions is not None
+        else _site_positions(poses, material_type=material_type)
     )
     typed = _typed_catalog(
         positions,
@@ -615,12 +622,17 @@ _SpeciesPairKey = tuple[str, str]
 _MotifHistory = dict[_SpeciesPairKey, list[_ContactMotif]]
 _MAX_MOTIF_DIST_SQ = 8.0  # max ||u1 - u2||^2 + ||v1 - v2||^2 on S^2 x S^2
 _RADIUS_ISOTROPIC_EPS = 1e-6
+_BIN_ISOLATED = 0
+_BIN_NEIGHBOR = 1
+_BIN_LATERAL = 2
 
 
 @dataclass(frozen=True)
 class _LateralPoseFrame:
-    """Cached bounding sphere and body-frame rotation for lateral-contact packing."""
+    """Cached positions, covalent radii, bounding sphere, and rotation for packing."""
 
+    positions: np.ndarray
+    cov_radii: np.ndarray
     com: np.ndarray
     radius: float
     max_cov_r: float
@@ -660,12 +672,16 @@ def _pose_lateral_frame(
         else np.eye(3, dtype=float)
     )
     if len(pos) == 0:
-        frame = _LateralPoseFrame(np.zeros(3, dtype=float), 0.0, 0.0, rot, True)
+        frame = _LateralPoseFrame(
+            pos, np.empty(0, dtype=float), np.zeros(3, dtype=float), 0.0, 0.0, rot, True
+        )
     else:
         unwrapped, com = _unwrapped_positions_and_com(pos, cell=cell, pbc=pbc)
         radius = float(np.max(np.linalg.norm(unwrapped - com, axis=1)))
         cov = tabulated_radii(frag.get_chemical_symbols(), kind="covalent")
         frame = _LateralPoseFrame(
+            positions=pos,
+            cov_radii=cov,
             com=com,
             radius=radius,
             max_cov_r=float(np.max(cov)),
@@ -691,9 +707,7 @@ def _motif_dist_sq(
 
 
 def _lateral_contact_geometry(
-    cand_frag: Atoms,
     cand_frame: _LateralPoseFrame,
-    group_frags: Sequence[Atoms],
     group_frames: Sequence[_LateralPoseFrame],
     *,
     cand_mol: str = "",
@@ -701,18 +715,18 @@ def _lateral_contact_geometry(
     group_coms: np.ndarray | None = None,
     cell: np.ndarray,
     pbc: np.ndarray,
-    material_type: str,
+    ratio_pbc: list[bool],
     inner: float,
     outer: float,
     seen_motifs: Mapping[_SpeciesPairKey, Sequence[_ContactMotif]],
 ) -> tuple[int, float, float, list[tuple[_SpeciesPairKey, _ContactMotif]]]:
     """Return ``(n_lateral, novelty, best_ratio, keyed_motifs)``; ``n_lateral == -1`` on clash."""
-    if not group_frags:
+    if not group_frames:
         return 0, 0.0, float("inf"), []
     n_lat = 0
     best_ratio = float("inf")
     motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] = []
-    g_mols = list(group_mols) if group_mols is not None else [""] * len(group_frags)
+    g_mols = list(group_mols) if group_mols is not None else [""] * len(group_frames)
     coms = (
         group_coms
         if group_coms is not None
@@ -720,9 +734,7 @@ def _lateral_contact_geometry(
     )
     deltas = minimum_image_cartesian_delta(cand_frame.com - coms, cell, pbc)
     dists = np.linalg.norm(deltas, axis=1)
-    for idx_g, (gf, g_frame, g_mol) in enumerate(
-        zip(group_frags, group_frames, g_mols, strict=True)
-    ):
+    for idx_g, (g_frame, g_mol) in enumerate(zip(group_frames, g_mols, strict=True)):
         dist = float(dists[idx_g])
         if (
             dist
@@ -732,8 +744,13 @@ def _lateral_contact_geometry(
             + _BOUNDING_SPHERE_PAD_ANG
         ):
             continue
-        ratio = min_interadsorbate_covalent_ratio(
-            cand_frag, gf, material_type=material_type, cell=cell
+        ratio = _min_covalent_ratio_from_arrays(
+            cand_frame.positions,
+            cand_frame.cov_radii,
+            g_frame.positions,
+            g_frame.cov_radii,
+            cell=cell,
+            pbc=ratio_pbc,
         )
         if ratio <= inner:
             return -1, 0.0, float("inf"), []
@@ -804,6 +821,7 @@ def _select_packing_partner(
     packed_sites = {_pose_site(pose) for pose in group}
     cell = np.asarray(slab_atoms.get_cell(), dtype=float)
     pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
+    ratio_pbc = _pbc_for_cell(material_type, cell)
     inner, outer = lateral_contact_shell(config.connectivity_multiplier)
     shell_mid = 0.5 * (inner + outer)
     shell_half = max(0.5 * (outer - inner), _RADIUS_ISOTROPIC_EPS)
@@ -817,7 +835,7 @@ def _select_packing_partner(
     ]
     group_coms = np.vstack([g.com for g in group_frames])
 
-    bins: dict[tuple[int, int], list[tuple[tuple[float, ...], int]]] = defaultdict(list)
+    bins: dict[int, list[tuple[tuple[float, ...], int]]] = defaultdict(list)
     motifs_by_idx: dict[int, list[tuple[_SpeciesPairKey, _ContactMotif]]] = {}
     for pos_i, index in enumerate(candidates):
         site = site_at(index)
@@ -829,16 +847,14 @@ def _select_packing_partner(
             cand_frag, cand_desc = peeked
             cand_mol = mol_at(index) if mol_at is not None else group_mols[0]
             n_lat, novelty, best_r, cand_motifs = _lateral_contact_geometry(
-                cand_frag,
                 _pose_lateral_frame(cand_frag, cand_desc, f_cache, cell=cell, pbc=pbc),
-                group_frags,
                 group_frames,
                 cand_mol=cand_mol,
                 group_mols=group_mols,
                 group_coms=group_coms,
                 cell=cell,
                 pbc=pbc,
-                material_type=material_type,
+                ratio_pbc=ratio_pbc,
                 inner=inner,
                 outer=outer,
                 seen_motifs=motifs_history,
@@ -851,7 +867,7 @@ def _select_packing_partner(
             else:
                 contact_score = 0.0
             if nc > 0:
-                bins[(1, 0)].append(
+                bins[_BIN_NEIGHBOR].append(
                     (
                         (
                             0.0 if n_lat >= 0 else 1.0,
@@ -865,17 +881,19 @@ def _select_packing_partner(
                     )
                 )
             elif n_lat > 0:
-                bins[(2, 0)].append(
+                bins[_BIN_LATERAL].append(
                     ((-float(n_lat), contact_score, best_r, float(pos_i)), index)
                 )
             else:
-                bins[(0, 0)].append(((0.0 if n_lat == 0 else 1.0, float(pos_i)), index))
+                bins[_BIN_ISOLATED].append(
+                    ((0.0 if n_lat == 0 else 1.0, float(pos_i)), index)
+                )
         elif nc > 0:
-            bins[(1, 0)].append(
+            bins[_BIN_NEIGHBOR].append(
                 ((0.0, -float(nc), 0.0, 0.0, float("inf"), float(pos_i)), index)
             )
         else:
-            bins[(0, 0)].append(((0.0, float(pos_i)), index))
+            bins[_BIN_ISOLATED].append(((0.0, float(pos_i)), index))
     if not bins:
         return None
     keys = sorted(bins)
@@ -1273,7 +1291,9 @@ def _validate_relaxed_composite(
     base_slab: Atoms,
     config: AdsorptionConfig,
     material_type: str,
-    topology_check: Callable[[Atoms, list[str]], tuple[bool, str]] | None,
+    topology_check: (
+        Callable[[Atoms, list[str], list[tuple[int, int]]], tuple[bool, str]] | None
+    ),
     site_base: Atoms | None = None,
 ) -> tuple[list[float], str]:
     """Return per-unit surface distances or ``([], reason)`` on failure."""
@@ -1284,10 +1304,11 @@ def _validate_relaxed_composite(
         return [], f"{kind}: {reason}"
 
     surface_prefix = site_base if site_base is not None else base_slab
+    unit_sizes = _unit_suffix_bounds(winners)
     unit_distances = _per_unit_surface_distances(
         opt_atoms,
         n_substrate=len(slab_atoms),
-        unit_sizes=_unit_suffix_bounds(winners),
+        unit_sizes=unit_sizes,
         material_type=material_type,
         surface_prefix_atoms=len(surface_prefix),
     )
@@ -1310,7 +1331,14 @@ def _validate_relaxed_composite(
             return [], (f"desorbed: unit {k} ({winners[k].molecule}) ({dist:.2f} A)")
 
     if topology_check is not None:
-        ok, reason = topology_check(opt_atoms, [w.molecule for w in winners])
+        unit_ranges: list[tuple[int, int]] = []
+        cursor = len(slab_atoms)
+        for size in unit_sizes:
+            unit_ranges.append((cursor, cursor + size))
+            cursor += size
+        ok, reason = topology_check(
+            opt_atoms, [w.molecule for w in winners], unit_ranges
+        )
         if not ok:
             logger.debug("composite topology rearrangement guard: %s", reason)
             return [], f"topology: {reason}"
@@ -1327,7 +1355,9 @@ def _finalize_relaxed_composite(
     config: AdsorptionConfig,
     material_type: str,
     E_slab: float,
-    topology_check: Callable[[Atoms, list[str]], tuple[bool, str]] | None,
+    topology_check: (
+        Callable[[Atoms, list[str], list[tuple[int, int]]], tuple[bool, str]] | None
+    ),
     site_base: Atoms | None = None,
 ) -> tuple[list[ScreeningResult], str]:
     """Validate + rewrite one relaxed composite; ``([], reason)`` on failure."""
@@ -1384,7 +1414,9 @@ def evaluate_composite_batch(
     config: AdsorptionConfig,
     material_type: str,
     E_slab: float,
-    topology_check: Callable[[Atoms, list[str]], tuple[bool, str]] | None = None,
+    topology_check: (
+        Callable[[Atoms, list[str], list[tuple[int, int]]], tuple[bool, str]] | None
+    ) = None,
     log_prefix: str = "",
     site_base: Atoms | None = None,
     surface_type: str = "manual",

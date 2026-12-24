@@ -307,7 +307,7 @@ def test_site_generator_auto_default_and_invalid():
         "adaptive_grid_nms_framework_scale",
     ],
 )
-def test_removed_v013_site_config_keys_report_migration_error(removed_key):
+def test_removed_site_config_keys_rejected_as_unknown(removed_key):
     from metalsurfer.campaign_schema import parse_campaign_dict
 
     payload = {
@@ -317,7 +317,7 @@ def test_removed_v013_site_config_keys_report_migration_error(removed_key):
         "molecules": [{"smiles": "O", "name": "water"}],
         "config": {removed_key: 1.0},
     }
-    with pytest.raises(ValueError, match="removed in 0.12.0"):
+    with pytest.raises(ValueError, match=rf"unknown keys:.*{removed_key}"):
         parse_campaign_dict(payload)
 
 
@@ -1193,13 +1193,9 @@ def test_bo_candidate_pool_size_and_failure_penalty_accepted():
     assert c.bo.failure_penalty_overrides["validation"] == 17.0
 
 
-def test_bo_renamed_key_rejected_with_hint():
+def test_bo_unknown_key_rejected_with_close_match():
     payload: dict[str, Any] = {"bo": {"total_budget": 5}}
-    with pytest.raises(
-        ValueError,
-        match=r"bo contains unknown keys: 'total_budget' \(renamed to "
-        r"'total_batches' in 0\.10\.0\)",
-    ):
+    with pytest.raises(ValueError, match=r"bo contains unknown keys: 'total_budget'"):
         fold_bo_config(payload)
 
 

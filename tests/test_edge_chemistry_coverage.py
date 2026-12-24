@@ -30,12 +30,9 @@ from tests.edge_placement_snapshots import (
     pose_atoms,
     screening_result,
 )
-
-
-def _placements(snapshot: dict[str, object]) -> list[dict[str, object]]:
-    placements = snapshot["placements"]
-    assert isinstance(placements, list)
-    return placements
+from tests.edge_placement_snapshots import (
+    snapshot_placements as _placements,
+)
 
 
 def test_pme3_au4_first_placements_point_phosphorus_at_gold() -> None:

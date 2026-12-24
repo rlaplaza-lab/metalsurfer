@@ -388,7 +388,7 @@ class TestEvaluateCompositeBatch:
         _, _, batch = _evaluate_two_clear_winners(
             monkeypatch,
             energy=-230.0,
-            topology_check=lambda _atoms, names: (
+            topology_check=lambda _atoms, names, _ranges: (
                 False,
                 f"expected {len(names)} units, found 1",
             ),
@@ -691,15 +691,13 @@ def test_lateral_packing_helpers_none_quat_pbc_com_isotropic_species_and_rollbac
     o1 = Atoms("O", positions=[[2.0, 5.0, 5.0]], cell=cell, pbc=pbc)
     o2 = Atoms("O", positions=[[4.4, 5.0, 5.0]], cell=cell, pbc=pbc)
     n_lat, nov, _, motifs = comp._lateral_contact_geometry(
-        o2,
         comp._pose_lateral_frame(o2, desc_rot, f_cache, cell=cell, pbc=pbc),
-        [o1],
         [comp._pose_lateral_frame(o1, desc_rot, f_cache, cell=cell, pbc=pbc)],
         cand_mol="O",
         group_mols=["O"],
         cell=cell,
         pbc=pbc,
-        material_type="slab",
+        ratio_pbc=[True, True, False],
         inner=1.3,
         outer=2.6,
         seen_motifs={},

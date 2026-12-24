@@ -1314,23 +1314,31 @@ class TestWriteCleanXyz:
 
 
 def test_deposit_adatoms_height_follows_tilted_slab_normal(tmp_path):
-    """Adatom offset must follow site/slab normal, not Cartesian +z."""
+    """Adatom offset must follow tilted slab normal, not Cartesian +z."""
     from metalsurfer.placement.site_coords import _slab_normal
 
-    # Orthorhombic slab then tilt c so normal is not [0,0,1]
     a = 2.7
-    positions = []
-    for iz in range(3):
-        for ix in range(3):
-            for iy in range(3):
-                positions.append([ix * a, iy * a, iz * a])
+    positions = [
+        [ix * a, iy * a, iz * a]
+        for iz in range(3)
+        for ix in range(3)
+        for iy in range(3)
+    ]
     atoms = Atoms("Cu" * len(positions), positions=positions)
     atoms.set_cell([3 * a, 3 * a, 3 * a + 12.0])
     atoms.set_pbc([True, True, False])
-    # Shear cell so slab normal tilts in xz
-    cell = atoms.get_cell().array.copy()
-    cell[2, 0] = 4.0
-    atoms.set_cell(cell, scale_atoms=False)
+    # Rotate both cell and atomic positions around y by 25° so a×b tilts away from +z.
+    theta = np.deg2rad(25.0)
+    rot = np.array(
+        [
+            [np.cos(theta), 0.0, np.sin(theta)],
+            [0.0, 1.0, 0.0],
+            [-np.sin(theta), 0.0, np.cos(theta)],
+        ],
+        dtype=float,
+    )
+    atoms.set_cell(np.asarray(atoms.get_cell(), dtype=float) @ rot.T, scale_atoms=False)
+    atoms.set_positions(atoms.get_positions() @ rot.T)
 
     height = 1.8
     config = AdsorptionConfig(seed=0, slab_relaxation_mode="none")
@@ -1348,6 +1356,7 @@ def test_deposit_adatoms_height_follows_tilted_slab_normal(tmp_path):
     ad_pos = result.atoms.get_positions()[n_base:]
     assert len(ad_pos) >= 1
     n_hat = _slab_normal(np.asarray(result.atoms.get_cell(), dtype=float))
+    assert abs(float(np.dot(n_hat, [0.0, 0.0, 1.0]))) < 0.95
     base_pos = result.atoms.get_positions()[:n_base]
     base_h = base_pos @ n_hat
     top_h = float(np.max(base_h))
@@ -1357,25 +1366,16 @@ def test_deposit_adatoms_height_follows_tilted_slab_normal(tmp_path):
         material_type="slab",
         site_equivalence_tolerance=config.site_equivalence_tolerance,
     )
-    expected_targets = []
-    for site in hollow_sites:
-        normal = np.asarray(site.normal, dtype=float)
-        nrm = float(np.linalg.norm(normal))
-        if nrm > 1e-12:
-            normal = normal / nrm
-        expected_targets.append(site.xyz + float(height) * normal)
+    expected_targets = [
+        site.xyz + float(height) * np.asarray(site.normal, dtype=float)
+        for site in hollow_sites
+    ]
+    z_max = float(np.max(base_pos[:, 2]))
+    cartesian_target_z = z_max + height
     for p in ad_pos:
         h = float(np.dot(p, n_hat))
         assert h > top_h + 0.3, f"adatom height along normal {h:.3f} vs top {top_h:.3f}"
-        # Cartesian z alone would be z_max + height; with tilted normal that
-        # Cartesian target differs from the normal-aware height.
-        z_max = float(np.max(base_pos[:, 2]))
-        cartesian_target_z = z_max + height
-        assert (
-            abs(p[2] - cartesian_target_z) > 0.05
-            or abs(float(np.dot(n_hat, [0, 0, 1])) - 1.0) < 1e-6
-        )
-        # Each adatom sits adsorption_height along the site normal from a hollow.
+        assert abs(p[2] - cartesian_target_z) > 0.05
         dists = [float(np.linalg.norm(p - target)) for target in expected_targets]
         assert min(dists) < 0.05, (
             f"adatom at {p} not on any hollow+height target (min dist {min(dists):.3f})"
@@ -1977,3 +1977,42 @@ def test_ensure_slab_z_alignment_left_handed_cell_vacuum_warning(caplog):
     with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep._surfaces"):
         ensure_slab_z_alignment(inverted, min_top_vacuum=5.0)
     assert any("more vacuum below" in r.message for r in caplog.records)
+
+
+def test_validate_substrate_and_alignment_reject_nan_positions():
+    """Non-finite coordinates must raise GeometryValidationError, never pass silently."""
+    slab = make_slab()
+    pos = slab.get_positions()
+    pos[0, 2] = float("nan")
+    slab.set_positions(pos, apply_constraint=False)
+    with pytest.raises(GeometryValidationError, match="non-finite"):
+        ensure_slab_z_alignment(slab)
+    with pytest.raises(GeometryValidationError, match="non-finite"):
+        validate_substrate(slab, material_type="slab", config=AdsorptionConfig())
+
+
+def test_create_slab_from_bulk_validates_miller_and_calculator_upfront(monkeypatch):
+    """Zero Miller indices and missing relaxation calculator fail before FairChem import."""
+    from metalsurfer.surface_prep import _surfaces as surf_mod
+
+    monkeypatch.setattr(
+        surf_mod,
+        "_import_fairchem_bulk_slab",
+        lambda: pytest.fail("FairChem should not be imported before input validation"),
+    )
+    with pytest.raises(ValueError, match="all zeros"):
+        create_slab_from_bulk(
+            "mp-30",
+            miller_indices=(0, 0, 0),
+            material_type="slab",
+            config=AdsorptionConfig(),
+        )
+    with pytest.raises(ValueError, match="calculator is required"):
+        create_slab_from_bulk(
+            "mp-30",
+            miller_indices=(1, 1, 1),
+            material_type="slab",
+            calculator=None,
+            relaxation_mode="ionic_only",
+            config=AdsorptionConfig(),
+        )

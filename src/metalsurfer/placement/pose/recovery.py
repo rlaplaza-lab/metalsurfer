@@ -16,6 +16,7 @@ from .._constants import (
     _CONTACT_SHELL_MARGIN_ANGSTROM,
     _DISTANCE_RECOVERY_XY_ATTEMPTS,
     _DISTANCE_ZERO_EPS,
+    _FRAME_PROJECTION_TIE_EPS,
     _RECOVERY_INPLANE_PENETRATION_DOT,
     _RECOVERY_NORMAL_PENETRATION_WINDOW_FACTOR,
     _XY_RECOVERY_PLACEMENT_MIXER,
@@ -203,26 +204,32 @@ def _analytic_height_recovery(
     if height_mode == "too_close":
         if max_pen <= _DISTANCE_ZERO_EPS:
             return None
+        # Project radial shortfall onto n_hat (convexity guarantees d_new > allowed
+        # in one nudge for both collinear and oblique contacts) and add clearance pad.
+        denom = (
+            max(abs(n_dot), _RECOVERY_INPLANE_PENETRATION_DOT)
+            if (n_dot is not None and abs(n_dot) > _DISTANCE_ZERO_EPS)
+            else 1.0
+        )
+        step = (max_pen / denom) + _CONTACT_CLEARANCE_PAD_ANGSTROM
         if is_void:
             assert ctx.site is not None
             if n_dot is not None and abs(n_dot) > _DISTANCE_ZERO_EPS:
-                signed = -max_pen if n_dot > 0.0 else max_pen
+                signed = -step if n_dot > 0.0 else step
             else:
                 void_centre_h = float(
                     np.dot(np.asarray(ctx.site.xyz, dtype=float), n_hat)
                 )
-                signed = (
-                    max_pen if com_h < void_centre_h - _DISTANCE_ZERO_EPS else -max_pen
-                )
+                signed = step if com_h < void_centre_h - _DISTANCE_ZERO_EPS else -step
         elif (
             ctx.mat_type == "porous"
             and n_dot is not None
             and n_dot > _DISTANCE_ZERO_EPS
             and com_h > float(com_lo) + _DISTANCE_ZERO_EPS
         ):
-            signed = -max_pen
+            signed = -step
         else:
-            signed = max_pen
+            signed = step
     else:
         target: float | None = None
         if height_mode == "contact_distance_too_large":
@@ -313,12 +320,17 @@ def _apply_lateral_offset(
         + float(dx) * frame[:, 0]
         + float(dy) * frame[:, 1]
     )
-    # Wrap slab in-plane coordinates only (preserves normal projection); leave
+    # Wrap slab in-plane coordinates only when n_hat is aligned with the slab
+    # normal (preserves normal projection); leave tilted/stepped slab sites and
     # 3D-PBC porous coordinates unwrapped so ``dot(center, n_hat) - surface_ref``
     # stays consistent with ``_recover_z_offset`` (matching clash descent).
     if ctx.mat_type == "slab":
         cell = pose_cache_cell(pose_cache, slab)
-        if cell_has_volume(cell):
+        if (
+            cell_has_volume(cell)
+            and abs(float(np.dot(n_hat, _slab_normal(cell))))
+            >= 1.0 - _FRAME_PROJECTION_TIE_EPS
+        ):
             return _frac_to_cart(_wrapped_slab_fractional(shifted, cell), cell)
     return shifted
 
@@ -443,6 +455,7 @@ def _recover_distance_failure(
                     )
                     return dataclasses.replace(ctx, pose=new_pose), None
                 if last_reason not in RECOVERABLE_DISTANCE_REASONS:
+                    _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
                     return ctx, last_reason
 
     ran_clash_descent = False
@@ -464,9 +477,11 @@ def _recover_distance_failure(
         if last_reason is None:
             return ctx_out, None
         if last_reason not in RECOVERABLE_DISTANCE_REASONS:
+            _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
             return ctx, last_reason
 
     if ran_clash_descent and last_reason in _CLASH_DESCENT_REASONS:
+        _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
         return ctx, last_reason
 
     for dx, dy in _xy_recovery_offsets(
@@ -502,8 +517,10 @@ def _recover_distance_failure(
             )
             return dataclasses.replace(ctx, pose=new_pose), None
         if last_reason not in RECOVERABLE_DISTANCE_REASONS:
+            _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
             return ctx, last_reason
 
+    _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
     return ctx, last_reason
 
 
@@ -633,7 +650,11 @@ def _try_clash_descent_recovery(
     all_fixed_syms = list(slab_scratch.slab_syms)
     all_fixed_cov_r: np.ndarray | None = slab_scratch.slab_cov_r
     if slab_scratch.pre_ads_pos is not None and slab_scratch.pre_ads_pos.size > 0:
-        pre_syms = list(slab.get_chemical_symbols()[len(slab_scratch.slab_pos) :])
+        pre_syms = (
+            slab_scratch.pre_ads_syms
+            if slab_scratch.pre_ads_syms is not None
+            else list(slab.get_chemical_symbols()[len(slab_scratch.slab_pos) :])
+        )
         all_fixed_syms.extend(pre_syms)
         if (
             slab_scratch.slab_cov_r is not None
@@ -803,7 +824,11 @@ def _clash_recovery_fixed_cloud(
         near_pre = _nearby_mask(slab_scratch.pre_ads_pos)
         if np.any(near_pre):
             fixed_chunks.append(slab_scratch.pre_ads_pos[near_pre])
-            pre_syms = slab.get_chemical_symbols()[len(slab_scratch.slab_pos) :]
+            pre_syms = (
+                slab_scratch.pre_ads_syms
+                if slab_scratch.pre_ads_syms is not None
+                else slab.get_chemical_symbols()[len(slab_scratch.slab_pos) :]
+            )
             near_pre_syms = [s for s, k in zip(pre_syms, near_pre, strict=True) if k]
             radius_chunks.append(
                 _masked_radii(

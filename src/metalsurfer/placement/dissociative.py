@@ -30,7 +30,7 @@ from ._constants import (
     _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM,
     _DISSOCIATIVE_PAIR_DIST_MIN_ANGSTROM,
     _DISSOCIATIVE_PAIR_DIST_TIE_TOL_ANGSTROM,
-    _DISSOCIATIVE_PAIR_WINDOW_SCALE,
+    _DISSOCIATIVE_PAIR_WINDOW_SPAN_ANGSTROM,
     _SITE_NEIGHBOR_REL_TOL,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
     _VECTOR_NORM_EPS,
@@ -50,7 +50,6 @@ from .pose.height import (
     _com_hi_for_vdw_landing,
     _feasible_height_interval,
     _height_above_supports,
-    _resolve_surface_ref,
 )
 from .site_context import SiteContext
 from .site_coords import (
@@ -461,7 +460,7 @@ def _compute_dissociative_site_pairs(
             max_adjacent_sep = min(
                 max(
                     max_adjacent_sep,
-                    min_fragment_sep + _DISSOCIATIVE_PAIR_WINDOW_SCALE,
+                    min_fragment_sep + _DISSOCIATIVE_PAIR_WINDOW_SPAN_ANGSTROM,
                 ),
                 _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM,
             )
@@ -644,14 +643,12 @@ def _place_dissociative_two_sites(
     if plane_heights is not None:
         h1, h2 = float(plane_heights[0]), float(plane_heights[1])
     else:
-        surface_ref1, _ = _resolve_surface_ref(site1, sites_slab, material_type)
-        surface_ref2, _ = _resolve_surface_ref(site2, sites_slab, material_type)
         h1 = _height_above_supports(
             site1,
             ref_pos,
             n_hat,
             reduce="max",
-            fallback=float(surface_ref1),
+            fallback=float(np.dot(base1, n_hat)),
             cell=cell_arr,
             pbc=pbc,
         )
@@ -660,7 +657,7 @@ def _place_dissociative_two_sites(
             ref_pos,
             n_hat,
             reduce="max",
-            fallback=float(surface_ref2),
+            fallback=float(np.dot(base2, n_hat)),
             cell=cell_arr,
             pbc=pbc,
         )
@@ -745,6 +742,7 @@ def _generate_dissociative_placement_from_spec(
     *,
     slab_scratch: geom._SlabDistanceScratch | None = None,
     material_type: str,
+    pairs: list[_DissociativeSitePair] | None = None,
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
     """Place homonuclear-diatomic fragments at two surface sites."""
     if material_type not in ("slab", "nanoparticle", "porous"):
@@ -758,25 +756,26 @@ def _generate_dissociative_placement_from_spec(
     pbc = material_aware_pbc(material_type)
 
     syms = adsorbate.get_chemical_symbols()
-    existing_ads_pos, _ = bound_existing_adsorbate_cloud(
-        sites_slab,
-        slab,
-        cell=cell_arr,
-        pbc=pbc,
-        connectivity_multiplier=float(config.connectivity_multiplier),
-        material_type=material_type,
-    )
-    if existing_ads_pos is not None and existing_ads_pos.size == 0:
-        existing_ads_pos = None
-    pairs = _get_dissociative_site_pairs(
-        slab,
-        config,
-        slab_for_sites=slab_for_sites,
-        material_type=material_type,
-        existing_adsorbate_positions=existing_ads_pos,
-        site_context=site_context,
-        adsorbate_symbols=syms,
-    )
+    if pairs is None:
+        existing_ads_pos, _ = bound_existing_adsorbate_cloud(
+            sites_slab,
+            slab,
+            cell=cell_arr,
+            pbc=pbc,
+            connectivity_multiplier=float(config.connectivity_multiplier),
+            material_type=material_type,
+        )
+        if existing_ads_pos is not None and existing_ads_pos.size == 0:
+            existing_ads_pos = None
+        pairs = _get_dissociative_site_pairs(
+            slab,
+            config,
+            slab_for_sites=slab_for_sites,
+            material_type=material_type,
+            existing_adsorbate_positions=existing_ads_pos,
+            site_context=site_context,
+            adsorbate_symbols=syms,
+        )
     if not pairs:
         return None, "no_hollow_site_pairs"
 
@@ -834,13 +833,12 @@ def _generate_dissociative_placement_from_spec(
         )
         if interval is None:
             return None, "infeasible_pose"
-        surface_ref, _ = _resolve_surface_ref(site, sites_slab, material_type)
         plane_h = _height_above_supports(
             site,
             clear_pos,
             n_hat,
             reduce="max",
-            fallback=float(surface_ref),
+            fallback=float(np.dot(np.asarray(site.xyz, dtype=float), n_hat)),
             cell=cell_arr,
             pbc=pbc,
         )

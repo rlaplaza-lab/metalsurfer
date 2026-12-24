@@ -30,6 +30,7 @@ from ._geom_pbc import (
 from ._numeric_defaults import (
     BOUNDING_BOX_CELL_PAD_ANGSTROM,
     DEFAULT_SYMMETRY_TOLERANCE,
+    SURFACE_NORMAL_FALLBACK_NORM_EPS,
     XYZ_HASH_DECIMALS,
 )
 from ._utils import cell_has_volume, union_find_cluster
@@ -52,7 +53,6 @@ _INERTIA_DEG_TOL_RADIUS_SCALE: float = 4.0
 _CLUSTER_SHELL_PAIR_CAP: int = 24
 _CLUSTER_DIR_POOL_CAP: int = 32
 _SYMOP_IDENTITY_ATOL: float = 1e-9
-_NORMAL_NORM_EPS: float = 1e-9
 _NORMAL_COMPAT_DOT_MIN: float = 0.95
 _CLUSTER_DIR_COLLINEAR_EPS: float = 1e-3
 _CLUSTER_DIR_ORTH_TOL: float = 1e-2
@@ -266,15 +266,17 @@ class SymmetryAnalyzer:
                         )
             if len(dirs) >= 2:
                 orth_pairs: list[tuple[np.ndarray, np.ndarray]] = []
-                fallback_pairs: list[tuple[np.ndarray, np.ndarray]] = []
+                has_orth = [False] * len(dirs)
                 for i, u1 in enumerate(dirs):
-                    found_orth = False
                     for j in range(i + 1, len(dirs)):
                         u2 = dirs[j]
                         if abs(float(np.dot(u1, u2))) < _CLUSTER_DIR_ORTH_TOL:
                             orth_pairs.append((u1, u2))
-                            found_orth = True
-                    if not found_orth:
+                            has_orth[i] = True
+                            has_orth[j] = True
+                fallback_pairs: list[tuple[np.ndarray, np.ndarray]] = []
+                for i, u1 in enumerate(dirs):
+                    if not has_orth[i]:
                         rest = dirs[:i] + dirs[i + 1 :]
                         orth = min(rest, key=lambda d: abs(float(np.dot(d, u1))))
                         fallback_pairs.append((u1, orth))
@@ -447,7 +449,9 @@ class SymmetryAnalyzer:
         """Check normal alignment (dot > 0.95, ~18°) when both sites carry normals."""
         rn_norm = np.linalg.norm(rot_normals, axis=-1)
         tn_norm = np.linalg.norm(target_normals, axis=-1)
-        both_valid = (rn_norm > _NORMAL_NORM_EPS) & (tn_norm > _NORMAL_NORM_EPS)
+        both_valid = (rn_norm > SURFACE_NORMAL_FALLBACK_NORM_EPS) & (
+            tn_norm > SURFACE_NORMAL_FALLBACK_NORM_EPS
+        )
         dots = np.einsum("...i,...i->...", rot_normals, target_normals)
         denom = np.where(both_valid, rn_norm * tn_norm, 1.0)
         return (~both_valid) | ((dots / denom) > _NORMAL_COMPAT_DOT_MIN)
@@ -652,7 +656,7 @@ class SymmetryAnalyzer:
             components = union_find_cluster(n, merge_pairs)
             orbits = [sorted(comp) for comp in sorted(components, key=min)]
             self._verify_site_orbits(
-                frac_pts, non_id_ops, planar, orbits, normals=site_normals
+                frac_pts, frac_ops, planar, orbits, normals=site_normals
             )
             return self._build_orbit_output(sorted_sites, orbits)
 

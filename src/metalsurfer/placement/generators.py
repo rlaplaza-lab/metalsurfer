@@ -137,14 +137,21 @@ def generate_placements_from_specs(
     has_uncached = materialization_cache is None or any(
         materialization_cache.get(int(spec.placement_index)) is None for spec in specs
     )
+    dissociative_pairs_by_syms: dict[tuple[str, ...], list] = {}
     if has_uncached:
-        if pose_cache is None:
-            pose_cache = build_pose_batch_cache(placement_ref, conformers)
-        if site_context is None and any(int(spec.site_index) >= 0 for spec in specs):
-            site_context = site_context_for_sampling(
+        has_nondissoc = any(spec.orientation_type != "dissociative" for spec in specs)
+        if pose_cache is None and has_nondissoc:
+            pose_cache = build_pose_batch_cache(
                 placement_ref,
+                conformers,
+                full_slab=slab if slab_for_sites is not None else None,
+            )
+        if any(int(spec.site_index) >= 0 for spec in specs):
+            site_context, _ = _resolve_site_context_for_conformers(
+                placement_ref,
+                conformers,
                 config,
-                None,
+                site_context,
                 material_type=material_type,
                 full_slab=slab if slab_for_sites is not None else None,
             )
@@ -153,6 +160,37 @@ def generate_placements_from_specs(
             _saturation_exclude_count(slab, slab_for_sites),
             material_type,
         )
+        dissoc_specs = [s for s in specs if s.orientation_type == "dissociative"]
+        if dissoc_specs:
+            cell_arr = np.asarray(slab.get_cell(), dtype=float)
+            pbc = material_aware_pbc(material_type)
+            existing_ads_pos, _ = bound_existing_adsorbate_cloud(
+                placement_ref,
+                slab,
+                cell=cell_arr,
+                pbc=pbc,
+                connectivity_multiplier=float(config.connectivity_multiplier),
+                material_type=material_type,
+            )
+            if existing_ads_pos is not None and existing_ads_pos.size == 0:
+                existing_ads_pos = None
+            for spec in dissoc_specs:
+                if 0 <= spec.conformer_index < len(conformers):
+                    conf = conformers[spec.conformer_index]
+                    if _is_dissociable_diatomic(conf):
+                        syms_key = tuple(conf.get_chemical_symbols())
+                        if syms_key not in dissociative_pairs_by_syms:
+                            dissociative_pairs_by_syms[syms_key] = (
+                                _get_dissociative_site_pairs(
+                                    slab,
+                                    config,
+                                    slab_for_sites=slab_for_sites,
+                                    material_type=material_type,
+                                    existing_adsorbate_positions=existing_ads_pos,
+                                    site_context=site_context,
+                                    adsorbate_symbols=list(syms_key),
+                                )
+                            )
     else:
         shared_scratch = None
 
@@ -167,6 +205,12 @@ def generate_placements_from_specs(
         if cached is not None:
             adsorbate, descriptor = cached
             return (adsorbate.copy(), descriptor), None
+        precomputed_pairs = None
+        if spec.orientation_type == "dissociative" and 0 <= spec.conformer_index < len(
+            conformers
+        ):
+            syms_key = tuple(conformers[spec.conformer_index].get_chemical_symbols())
+            precomputed_pairs = dissociative_pairs_by_syms.get(syms_key)
         return generate_placement_from_spec_with_reason(
             spec,
             conformers,
@@ -178,6 +222,7 @@ def generate_placements_from_specs(
             pose_cache=pose_cache,
             slab_scratch=shared_scratch,
             material_type=material_type,
+            _dissociative_pairs=precomputed_pairs,
         )
 
     return parallel_map(
@@ -521,20 +566,16 @@ def _cap_ranked_site_indices(
     return [i for i in ranked if i in kept]
 
 
-def _spec_grid_info(
-    conformers: list[Atoms],
+def _resolve_site_context_for_conformers(
     slab: Atoms,
+    conformers: Sequence[Atoms],
     config: AdsorptionConfig,
-    smiles: str | None,
     site_context: SiteContext | None,
-    full_slab: Atoms | None = None,
     *,
     material_type: str,
-) -> _SpecGridInfo:
-    """Build enumerate/estimate inputs; footprint views leave SiteContext untouched."""
-    is_dissociative = config.enable_dissociative_placement and _is_dissociable_diatomic(
-        conformers[0]
-    )
+    full_slab: Atoms | None = None,
+) -> tuple[SiteContext, tuple[float, float] | None]:
+    """Resolve *site_context* including the narrow-pore auto-void fallback."""
     auto_porous_void = (
         material_type == "porous"
         and config.site_generator == "auto"
@@ -549,25 +590,56 @@ def _spec_grid_info(
         if auto_porous_void
         else None
     )
-    _ctx = site_context_for_sampling(
+    ctx = site_context_for_sampling(
         slab,
         config,
         site_context,
         material_type=material_type,
         full_slab=full_slab,
     )
+    allow_auto_void_relax = site_context is None or site_context.source in (
+        "clustered",
+        "symmetry_aware",
+        "no_sites",
+    )
     if (
-        auto_void_bounds is not None
+        allow_auto_void_relax
+        and auto_void_bounds is not None
         and auto_void_bounds[0] < DEFAULT_SITE_VOID_MIN_CLEARANCE - _VOID_FILTER_EPS_ANG
-        and not any(s.kind == "void" for s in _ctx.sites)
+        and not any(s.kind == "void" for s in ctx.sites)
     ):
-        _ctx = site_context_for_sampling(
+        ctx = site_context_for_sampling(
             slab,
             replace(config, site_void_min_clearance=auto_void_bounds[0]),
             None,
             material_type=material_type,
             full_slab=full_slab,
         )
+    return ctx, auto_void_bounds
+
+
+def _spec_grid_info(
+    conformers: list[Atoms],
+    slab: Atoms,
+    config: AdsorptionConfig,
+    smiles: str | None,
+    site_context: SiteContext | None,
+    full_slab: Atoms | None = None,
+    *,
+    material_type: str,
+) -> _SpecGridInfo:
+    """Build enumerate/estimate inputs; footprint views leave SiteContext untouched."""
+    is_dissociative = config.enable_dissociative_placement and _is_dissociable_diatomic(
+        conformers[0]
+    )
+    _ctx, auto_void_bounds = _resolve_site_context_for_conformers(
+        slab,
+        conformers,
+        config,
+        site_context,
+        material_type=material_type,
+        full_slab=full_slab,
+    )
     unique_sites = _ctx.sites
     use_sites = _ctx.use_sites
     clustered = _ctx.clustered_sites
@@ -1052,7 +1124,9 @@ def _enumerate_covered_specs(
         )
         if filter_spec is not None and not filter_spec(spec):
             continue
-        identity = _pose_identity(spec)
+        identity = _pose_identity(
+            spec, is_void=_site_is_void_for_grid(info, int(site_idx))
+        )
         if identity in seen:
             continue
         seen.add(identity)
@@ -1395,6 +1469,7 @@ def generate_placement_from_spec_with_reason(
     *,
     material_type: str,
     slab_scratch: geom._SlabDistanceScratch | None = None,
+    _dissociative_pairs: list | None = None,
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
     """Generate placement from spec and provide a failure reason when unavailable.
 
@@ -1432,17 +1507,16 @@ def generate_placement_from_spec_with_reason(
         )
         return None, "invalid_conformer_index"
 
+    reference = slab_for_sites if slab_for_sites is not None else slab
+    resolved_ctx, _ = _resolve_site_context_for_conformers(
+        reference,
+        conformers,
+        config,
+        site_context,
+        material_type=material_type,
+        full_slab=slab if slab_for_sites is not None else None,
+    )
     if spec.orientation_type == "dissociative":
-        # Same catalog enumerate indexes: clustered lattice via sampling
-        # context, not the adatom-hollow shortcut used when context is omitted.
-        reference = slab_for_sites if slab_for_sites is not None else slab
-        resolved_ctx = site_context_for_sampling(
-            reference,
-            config,
-            site_context,
-            material_type=material_type,
-            full_slab=slab if slab_for_sites is not None else None,
-        )
         adsorbate = conformers[spec.conformer_index].copy()
         return _generate_dissociative_placement_from_spec(
             adsorbate,
@@ -1453,6 +1527,7 @@ def generate_placement_from_spec_with_reason(
             site_context=resolved_ctx,
             slab_scratch=slab_scratch,
             material_type=material_type,
+            pairs=_dissociative_pairs,
         )
 
     adsorbate = conformers[spec.conformer_index].copy()
@@ -1463,7 +1538,7 @@ def generate_placement_from_spec_with_reason(
         slab,
         config,
         smiles,
-        site_context=site_context,
+        site_context=resolved_ctx,
         slab_for_sites=slab_for_sites,
         pose_cache=pose_cache,
         material_type=material_type,

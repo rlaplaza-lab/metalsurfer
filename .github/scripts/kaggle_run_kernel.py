@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from kaggle_log_common import parse_kaggle_log, redact_text
+from kaggle_log_common import dump_log_files, redact_text
 
 # A newly pushed GPU kernel moves through queued/running before COMPLETE.
 # Status that is already COMPLETE on the first polls is the previous run
@@ -113,13 +113,10 @@ def advance_kernel_wait(
     return None, saw_active, stale_elapsed
 
 
-def download_kernel_log(slug: str, output_dir: Path) -> Path | None:
+def download_and_dump_kernel_logs(slug: str, output_dir: Path) -> list[Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     run_cmd(["kaggle", "kernels", "output", slug, "-p", str(output_dir)], check=False)
-    log_files = sorted(output_dir.glob("*.log"))
-    if not log_files:
-        log_files = sorted(output_dir.rglob("*.log"))
-    return log_files[0] if log_files else None
+    return dump_log_files(output_dir)
 
 
 def wait_for_kernel(
@@ -138,7 +135,7 @@ def wait_for_kernel(
             poll_failures += 1
             print(
                 f"Transient status poll failure ({poll_failures}/{max_poll_failures}, "
-                f"rc={completed.returncode}): {status}",
+                f"rc={completed.returncode}): {redact_text(status)}",
                 file=sys.stderr,
             )
             if poll_failures >= max_poll_failures:
@@ -146,7 +143,6 @@ def wait_for_kernel(
             time.sleep(fetch_seconds)
             continue
         poll_failures = 0
-        print(status)
         decision, saw_active, stale_elapsed = advance_kernel_wait(
             status,
             saw_active=saw_active,
@@ -179,9 +175,7 @@ def main() -> int:
     )
     parser.add_argument("--title", default="MetalsurferGpuCI")
     parser.add_argument("--code-file", default=".github/scripts/kaggle_gpu_runner.py")
-    parser.add_argument(
-        "--dataset", action="append", default=["rlaplaza/metalsurfercisrc"]
-    )
+    parser.add_argument("--dataset", action="append", default=None)
     parser.add_argument("--fetch-seconds", type=int, default=15)
     parser.add_argument("--timeout-seconds", type=int, default=10800)
     parser.add_argument("--log-dir", default="/tmp/kaggle-kernel-log")
@@ -210,7 +204,7 @@ def main() -> int:
         slug=slug,
         title=title,
         code_file=staged_code,
-        dataset_sources=args.dataset,
+        dataset_sources=args.dataset or ["rlaplaza/metalsurfercisrc"],
         timeout_seconds=args.timeout_seconds,
         machine_shape=args.machine_shape,
     )
@@ -223,16 +217,8 @@ def main() -> int:
         return 1
 
     final_status = wait_for_kernel(slug, fetch_seconds=args.fetch_seconds)
-    log_path = download_kernel_log(slug, Path(args.log_dir))
-    if log_path is not None:
-        print(f"::group::Kaggle kernel log ({log_path.name})")
-        print(
-            redact_text(
-                parse_kaggle_log(log_path.read_text(encoding="utf-8", errors="replace"))
-            )
-        )
-        print("::endgroup::")
-    else:
+    log_files = download_and_dump_kernel_logs(slug, Path(args.log_dir))
+    if not log_files:
         print("No Kaggle kernel .log file found", file=sys.stderr)
 
     if final_status == "complete":

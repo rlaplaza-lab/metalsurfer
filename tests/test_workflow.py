@@ -57,6 +57,7 @@ from .conftest import (
     make_slab,
     make_water,
     mic_delta,
+    mock_calculator,
     place_molecule_on_slab,
 )
 
@@ -131,17 +132,17 @@ class TestValidateGeometry:
         return combined, slab
 
     def test_valid_geometry_passes(self):
-        combined, slab = self._combined(energy=-100.0, forces_max=0.01)
+        combined, _slab = self._combined(energy=-100.0, forces_max=0.01)
         config = AdsorptionConfig()
-        ok, reason = _validate_geometry(combined, slab, config, material_type="slab")
+        ok, reason = _validate_geometry(combined, config, material_type="slab")
         assert ok
         assert reason == ""
 
     @pytest.mark.parametrize("bad_energy", [float("nan"), float("inf")])
     def test_non_finite_energy_fails(self, bad_energy):
-        combined, slab = self._combined(energy=bad_energy)
+        combined, _slab = self._combined(energy=bad_energy)
         config = AdsorptionConfig()
-        ok, reason = _validate_geometry(combined, slab, config, material_type="slab")
+        ok, reason = _validate_geometry(combined, config, material_type="slab")
         assert not ok
         assert "non-finite" in reason
 
@@ -153,12 +154,9 @@ class TestValidateGeometry:
         pos = combined.get_positions().copy()
         pos[-1] = pos[-2] + 0.01
         combined.set_positions(pos)
-        calc = MagicMock()
-        calc.get_potential_energy.return_value = -100.0
-        calc.get_forces.return_value = np.zeros((len(combined), 3))
-        combined.calc = calc
+        combined.calc = mock_calculator(energy=-100.0, n_atoms=len(combined))
         config = AdsorptionConfig(min_interatomic_distance=0.5)
-        ok, reason = _validate_geometry(combined, slab, config, material_type="slab")
+        ok, reason = _validate_geometry(combined, config, material_type="slab")
         assert not ok
         assert "too close" in reason
         clash = float(np.min(pdist(combined.get_positions())))
@@ -176,14 +174,11 @@ class TestValidateGeometry:
             cell=cell,
             pbc=[True, True, False],
         )
-        calc = MagicMock()
-        calc.get_potential_energy.return_value = -100.0
-        calc.get_forces.return_value = np.zeros((2, 3))
-        atoms.calc = calc
+        atoms.calc = mock_calculator(energy=-100.0, n_atoms=2)
         config = AdsorptionConfig(
             min_interatomic_distance=0.5,
         )
-        ok, reason = _validate_geometry(atoms, slab[:0], config, material_type="slab")
+        ok, reason = _validate_geometry(atoms, config, material_type="slab")
         assert not ok
         assert "too close" in reason
         # Cartesian NN would see ~a_len and pass; MIC must sit under the cutoff.
@@ -203,12 +198,9 @@ class TestValidateGeometry:
             cell=cell,
             pbc=[True, True, False],
         )
-        calc = MagicMock()
-        calc.get_potential_energy.return_value = -100.0
-        calc.get_forces.return_value = np.zeros((2, 3))
-        atoms.calc = calc
+        atoms.calc = mock_calculator(energy=-100.0, n_atoms=2)
         config = AdsorptionConfig(min_interatomic_distance=0.5)
-        ok, reason = _validate_geometry(atoms, slab[:0], config, material_type="slab")
+        ok, reason = _validate_geometry(atoms, config, material_type="slab")
         assert not ok
         assert "too close" in reason
         delta = atoms.get_positions()[1] - atoms.get_positions()[0]
@@ -226,20 +218,17 @@ class TestValidateGeometry:
             cell=cell,
             pbc=[True, True, False],
         )
-        calc = MagicMock()
-        calc.get_potential_energy.return_value = -100.0
-        calc.get_forces.return_value = np.zeros((2, 3))
-        atoms.calc = calc
+        atoms.calc = mock_calculator(energy=-100.0, n_atoms=2)
         config = AdsorptionConfig(min_interatomic_distance=cutoff)
-        ok, reason = _validate_geometry(atoms, slab[:0], config, material_type="slab")
+        ok, reason = _validate_geometry(atoms, config, material_type="slab")
         assert ok
         assert reason == ""
 
     def test_high_forces_fails(self):
         injected = 10.0
-        combined, slab = self._combined(energy=-100.0, forces_max=injected)
+        combined, _slab = self._combined(energy=-100.0, forces_max=injected)
         config = AdsorptionConfig(max_force_convergence=0.05)
-        ok, reason = _validate_geometry(combined, slab, config, material_type="slab")
+        ok, reason = _validate_geometry(combined, config, material_type="slab")
         assert not ok
         assert "forces" in reason
         assert f"{injected:.3f}" in reason
@@ -1579,11 +1568,8 @@ def test_nan_validation_gates_reject_non_finite_positions_forces_distance_and_ea
     pos = bad_pos.get_positions().copy()
     pos[-1, 0] = float("nan")
     bad_pos.set_positions(pos)
-    calc = MagicMock()
-    calc.get_potential_energy.return_value = -100.0
-    calc.get_forces.return_value = np.zeros((len(bad_pos), 3))
-    bad_pos.calc = calc
-    ok, reason = _validate_geometry(bad_pos, slab, config, material_type="slab")
+    bad_pos.calc = mock_calculator(energy=-100.0, n_atoms=len(bad_pos))
+    ok, reason = _validate_geometry(bad_pos, config, material_type="slab")
     assert not ok and "non-finite" in reason
 
     # NaN adsorbate force
@@ -1594,7 +1580,7 @@ def test_nan_validation_gates_reject_non_finite_positions_forces_distance_and_ea
     calc_f.get_potential_energy.return_value = -100.0
     calc_f.get_forces.return_value = f_arr
     bad_force.calc = calc_f
-    ok, reason = _validate_geometry(bad_force, slab, config, material_type="slab")
+    ok, reason = _validate_geometry(bad_force, config, material_type="slab")
     assert not ok and "non-finite" in reason
 
     # NaN distance in _validate_adsorption
@@ -1603,10 +1589,7 @@ def test_nan_validation_gates_reject_non_finite_positions_forces_distance_and_ea
 
     # NaN E_ads in _evaluate_optimized_candidate
     good = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
-    calc_ok = MagicMock()
-    calc_ok.get_potential_energy.return_value = -100.0
-    calc_ok.get_forces.return_value = np.zeros((len(good), 3))
-    good.calc = calc_ok
+    good.calc = mock_calculator(energy=-100.0, n_atoms=len(good))
     res, fail = _evaluate_optimized_candidate(
         opt_atoms=good,
         placement_id=0,
@@ -1804,7 +1787,6 @@ def test_validate_geometry_checks_unfrozen_substrate_and_prior_adsorbate_forces(
 
     ok, reason = _validate_geometry(
         combined,
-        covered,
         config,
         material_type="slab",
         frozen_indices=range(len(bare)),
@@ -1818,7 +1800,6 @@ def test_validate_geometry_checks_unfrozen_substrate_and_prior_adsorbate_forces(
     calc.get_forces.return_value = forces_frozen
     ok_frozen, reason_frozen = _validate_geometry(
         combined,
-        covered,
         config,
         material_type="slab",
         frozen_indices=range(len(bare)),
@@ -2023,6 +2004,17 @@ def test_charge_spin_forwarding_and_unconstrained_substrate_forces():
     forces[0, 2] = 0.50
     unc.calc = SinglePointCalculator(unc, energy=-10.0, forces=forces)
     ok, reason = _validate_geometry(
-        unc, slab, AdsorptionConfig(max_force_convergence=0.05), material_type="slab"
+        unc, AdsorptionConfig(max_force_convergence=0.05), material_type="slab"
     )
     assert not ok and "high unfrozen forces" in reason
+
+
+def test_read_molecules_csv_strips_utf8_bom_header(tmp_path):
+    """Excel UTF-8-with-BOM CSV header must be stripped and recognized cleanly."""
+    from metalsurfer.workflow.shared import _read_molecules_csv
+
+    csv_path = tmp_path / "mols.csv"
+    csv_path.write_bytes("\ufeffsmiles,name\nO,water\n".encode())
+    smiles, names = _read_molecules_csv(str(csv_path))
+    assert smiles == ["O"]
+    assert names == ["water"]

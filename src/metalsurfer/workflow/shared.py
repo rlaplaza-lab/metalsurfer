@@ -518,14 +518,12 @@ def _materialize_spec_placements(
 
 def _validate_geometry(
     atoms: Atoms,
-    slab: Atoms,
     config: AdsorptionConfig,
     *,
     material_type: str,
     frozen_indices: Sequence[int] | None = None,
 ) -> tuple[bool, str]:
     """Quick sanity checks on the optimised structure."""
-    del slab
     energy = atoms.get_potential_energy()
     if not np.isfinite(energy):
         return False, f"non-finite energy: {energy}"
@@ -606,7 +604,6 @@ def _validate_relaxed_structure_common(
 
     ok, reason = _validate_geometry(
         opt_atoms,
-        frozen_reference,
         config,
         material_type=material_type,
         frozen_indices=frozen_idx,
@@ -1595,7 +1592,7 @@ def _read_molecules_csv(csv_file: str) -> tuple[list[str], list[str]]:
     smiles_aliases = {"smiles", "smile", "smi"}
     name_aliases = {"name", "molecule", "mol", "molecules"}
 
-    with open(csv_file, newline="") as handle:
+    with open(csv_file, encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.reader(handle))
 
     if not rows:

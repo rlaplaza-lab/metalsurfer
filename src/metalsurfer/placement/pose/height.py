@@ -12,6 +12,7 @@ from ..._geom_pbc import (
 )
 from ..._geom_pbc import (
     minimum_image_cartesian_delta,
+    project_out_normal,
 )
 from ..._utils import cell_has_volume
 from ...config import AdsorptionConfig
@@ -526,20 +527,6 @@ def _wall_cleared_bounds_from_frame(
     return contact_h, upper_h
 
 
-def _com_height_from_frame(
-    frame: _ContactFrame,
-    allowed: np.ndarray,
-    *,
-    apply_anchor_floor: bool,
-) -> float:
-    """COM height that clears *allowed*, from a frame already solved at the seed."""
-    bounds = _wall_cleared_bounds_from_frame(
-        frame, allowed, apply_anchor_floor=apply_anchor_floor
-    )
-    assert bounds is not None
-    return bounds[0]
-
-
 def _mol_positions_at_com_height(
     rotated_pos: np.ndarray,
     *,
@@ -742,9 +729,9 @@ def _contact_shell_indices(
             return np.asarray(
                 np.nonzero(sph_d <= mol_extent + max_gate + max_travel)[0], dtype=int
             )
-        lat = mic - np.outer(mic @ n_hat, n_hat)
+        lat = project_out_normal(mic, n_hat)
     else:
-        lat = deltas - np.outer(deltas @ n_hat, n_hat)
+        lat = project_out_normal(deltas, n_hat)
     lat_d = np.linalg.norm(lat, axis=1)
 
     return np.asarray(np.nonzero(lat_d <= radius)[0], dtype=int)
@@ -965,16 +952,8 @@ def _feasible_height_interval(
             upper_targets.append(float(config.max_initial_distance))
         if need_contact_check:
             upper_targets.append(float(config.max_closest_approach))
-        sub_only_pos = (
-            shell_pos[:shell_n_sub]
-            if (has_pre_ads and shell_n_sub is not None)
-            else shell_pos
-        )
-        sub_only_syms = (
-            shell_syms[:shell_n_sub]
-            if (has_pre_ads and shell_n_sub is not None)
-            else shell_syms
-        )
+        sub_only_pos = slab_positions[:n_sub_val] if has_pre_ads else slab_positions
+        sub_only_syms = slab_symbols[:n_sub_val] if has_pre_ads else slab_symbols
         if upper_targets or need_contact_check:
             mol_nom = _mol_positions_at_com_height(
                 rotated_pos,
@@ -1049,15 +1028,16 @@ def _resolve_surface_ref(
     *,
     cell: np.ndarray | None = None,
     positions: np.ndarray | None = None,
+    normal: np.ndarray | None = None,
 ) -> tuple[float, bool]:
     """Return *(surface_ref, is_local_ref)* for height / z-offset calculations.
 
     Placement always uses the **site frame**: ``surface_ref`` is the
-    coordinating-atom plane along ``site.normal`` (max of supports), or the
-    site vertex for pores / empty supports. Never a plugin-lifted ``site.xyz``.
-    ``is_local_ref`` is always ``True`` when a site is present.
-    Slab-cell ``+z`` is only the fallback when *site* is ``None`` or the site
-    normal is degenerate.
+    coordinating-atom plane along the resolved placement normal (max of
+    supports), or the site vertex for pores / empty supports. Never a
+    plugin-lifted ``site.xyz``. ``is_local_ref`` is always ``True`` when a
+    site is present. Slab-cell ``+z`` is only the fallback when *site* is
+    ``None`` or the site normal is degenerate.
     """
     cell_arr = (
         np.asarray(cell, dtype=float)
@@ -1071,13 +1051,15 @@ def _resolve_surface_ref(
     )
     if site is not None:
         site_xyz = np.asarray(site.xyz, dtype=float)
-        site_normal = np.asarray(site.normal, dtype=float)
-        nrm = float(np.linalg.norm(site_normal))
-        if nrm <= _VECTOR_NORM_EPS:
-            # Degenerate site normal: match _resolve_placement_frame outward slab normal.
-            out_n = _slab_outward_normal(pos, cell_arr)
-            return float(np.dot(site_xyz, out_n)), True
-        n_hat = site_normal / nrm
+        if normal is not None and float(np.linalg.norm(normal)) > _VECTOR_NORM_EPS:
+            n_hat = geom.unit_normal(normal)
+        else:
+            site_normal = np.asarray(site.normal, dtype=float)
+            nrm = float(np.linalg.norm(site_normal))
+            if nrm <= _VECTOR_NORM_EPS:
+                n_hat = _slab_outward_normal(pos, cell_arr)
+            else:
+                n_hat = site_normal / nrm
         vertex_h = float(np.dot(site_xyz, n_hat))
         if site.kind == "void":
             return vertex_h, True

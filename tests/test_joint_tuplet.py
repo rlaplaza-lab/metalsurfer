@@ -1448,3 +1448,33 @@ def test_resolve_joint_tuplet_step_preserves_failure_for_failed_species(monkeypa
     assert res is not None
     assert "A" not in failures_out
     assert failures_out.get("B") == fail_b
+
+
+def test_relax_groups_classifies_all_topology_failures_as_filter_failure(monkeypatch):
+    """Non-BO joint relaxation reports FilterFailure when every config fails topology."""
+    from metalsurfer.reporting import FilterFailure
+    from metalsurfer.workflow import joint_tuplet as jt_mod
+    from metalsurfer.workflow.composite import CompositeBatchResult
+
+    slab = make_slab()
+    monkeypatch.setattr(
+        jt_mod,
+        "evaluate_composite_batch",
+        lambda *_a, **_k: CompositeBatchResult(
+            valid=[], failures=["topology: unit 0 rearranged", "topology: unit 1 split"]
+        ),
+    )
+    out = jt_mod._relax_groups(
+        [[MagicMock()], [MagicMock()]],
+        slab_atoms=slab,
+        base_slab=slab,
+        ts_model=object(),
+        config=AdsorptionConfig(num_placements=2),
+        material_type="slab",
+        E_slab=-10.0,
+        topology_check=None,
+        log_prefix="test",
+    )
+    assert isinstance(out.failure_summary, FilterFailure)
+    assert out.failure_summary.n_before_filter == 2
+    assert out.failure_summary.n_after_filter == 0

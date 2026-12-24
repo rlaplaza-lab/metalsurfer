@@ -120,8 +120,8 @@ def test_parse_campaign_rejects_unknown_config_key():
         "saturation_autobatcher_reuse_growth_fraction",
     ],
 )
-def test_parse_campaign_reports_removal_hint_for_removed_012_config_keys(removed_key):
-    with pytest.raises(ValueError, match=rf"{removed_key}.*removed in 0\.12\.0"):
+def test_parse_campaign_rejects_removed_config_keys(removed_key):
+    with pytest.raises(ValueError, match=rf"unknown keys:.*{removed_key}"):
         parse_campaign_dict(
             {
                 "campaign": "saturation",

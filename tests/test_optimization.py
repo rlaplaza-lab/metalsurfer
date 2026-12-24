@@ -1843,3 +1843,45 @@ def test_missing_torch_sim_cpu_capacity_backoff_cap_and_empty_static(monkeypatch
     with pytest.raises(OptimizationError, match="empty result list"):
         calc.calculate(slab, ["energy"], ["positions"])
     assert calc.atoms is None and calc.results == {}
+
+
+def test_cuda_device_key_and_matches_setup_canonicalize_cuda_zero(monkeypatch):
+    """'cuda' and 'cuda:0' match across TorchSimCalculator.matches_setup and _scaler_key."""
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: True, current_device=lambda: 0)
+    )
+    monkeypatch.setattr(_deps, "torch", fake_torch)
+    assert _model._device_key("cuda") == "cuda:0"
+    assert _model._device_key("cuda:1") == "cuda:1"
+    calc = TorchSimCalculator(
+        SimpleNamespace(device="cuda:0"),
+        model_name="uma-s-1p1",
+        device="cuda:0",
+        task_name="oc20",
+    )
+    assert calc.matches_setup("uma-s-1p1", "cuda", "oc20")
+    assert not calc.matches_setup("uma-s-1p1", "cuda:1", "oc20")
+
+
+def test_estimate_parallel_capacity_rejects_non_positive_probe(monkeypatch):
+    """Non-positive determine_max_batch_size results fall back without polluting cache."""
+    _optimize.clear_autobatcher_cache(drain_cuda=False)
+    slab = make_slab()
+    slab.set_pbc([True, True, True])
+    model = SimpleNamespace(device="cuda:0", dtype=None)
+    monkeypatch.setattr(_deps, "ts", SimpleNamespace())
+    monkeypatch.setattr(_deps, "ts_constraints", SimpleNamespace())
+    monkeypatch.setattr(
+        _deps, "calculate_memory_scalers", lambda *_a, **_k: [float(len(slab))]
+    )
+    monkeypatch.setattr(_deps, "determine_max_batch_size", lambda *_a, **_k: 0)
+    monkeypatch.setattr(
+        _optimize, "_build_constrained_sim_state", lambda *_a, **_k: object()
+    )
+    monkeypatch.setattr(_optimize, "_drain_cuda", lambda: None)
+
+    cap = _optimize.estimate_parallel_relaxation_capacity(
+        model, slab, AdsorptionConfig(device="cuda"), frozen_indices=()
+    )
+    assert cap.n_systems == 1
+    assert not _optimize._SCALER_CACHE

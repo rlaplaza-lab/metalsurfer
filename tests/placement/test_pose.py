@@ -24,6 +24,7 @@ from metalsurfer.placement import (
     generate_placement_from_spec_with_reason,
 )
 from metalsurfer.placement._constants import (
+    _CONTACT_CLEARANCE_PAD_ANGSTROM,
     _FRAME_REF_ALIGNMENT_DOT_THRESHOLD,
 )
 from metalsurfer.placement._material import material_aware_pbc
@@ -34,7 +35,6 @@ from metalsurfer.placement.geometry import (
 from metalsurfer.placement.pose import (
     _allowed_clearances,
     _apply_lateral_offset,
-    _com_height_from_frame,
     _com_height_from_z_fraction,
     _contact_frame,
     _contact_shell_indices,
@@ -48,6 +48,7 @@ from metalsurfer.placement.pose import (
     _z_fraction_from_com_height,
     generate_placement_from_pose,
 )
+from metalsurfer.placement.pose.height import _wall_cleared_bounds_from_frame
 from metalsurfer.placement.site_context import (
     _get_unique_sites_for_specs,
 )
@@ -96,7 +97,11 @@ def _pairwise_contact_com_height(
     if frame.empty:
         return frame.base_h
     allowed = _allowed_clearances(symbols, slab_symbols, config, clearance)
-    return _com_height_from_frame(frame, allowed, apply_anchor_floor=apply_anchor_floor)
+    bounds = _wall_cleared_bounds_from_frame(
+        frame, allowed, apply_anchor_floor=apply_anchor_floor
+    )
+    assert bounds is not None
+    return bounds[0]
 
 
 def test_validate_initial_placement_geometry_with_strict_config():
@@ -1060,7 +1065,10 @@ def test_analytic_height_recovery_z_fraction_replays_nudged_com(monkeypatch):
     )
     assert out is not None
     center, new_zf = out
-    expected_h = min(com_hi, max(com_lo, float(origin[2]) + 0.3))
+    expected_h = min(
+        com_hi,
+        max(com_lo, float(origin[2]) + 0.3 + _CONTACT_CLEARANCE_PAD_ANGSTROM),
+    )
     assert float(center[2]) == pytest.approx(expected_h, abs=1e-9)
     replay_h = _com_height_from_z_fraction(new_zf, com_lo, com_nominal, com_hi)
     assert replay_h == pytest.approx(expected_h, abs=1e-9)

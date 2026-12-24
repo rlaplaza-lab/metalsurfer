@@ -12,10 +12,9 @@ from metalsurfer.placement import (
 from metalsurfer.placement.orientation import (
     _adsorbate_binder_indices,
     _estimate_parallel_fraction,
-    _exclusive_marked_binders,
     _is_flat_aromatic_with_en,
-    _marked_binder_indices,
-    _smiles_tag_charge_indices,
+    _marked_binders,
+    _parse_smiles_metadata,
     orient_from_spec,
 )
 
@@ -76,29 +75,29 @@ def test_estimate_parallel_fraction(symbols, smiles, expected):
 
 def test_marked_binder_indices_from_smiles():
     """Charged atoms (no tags) and tags populate the marked-index channel."""
-    assert _marked_binder_indices(None) == ()
+    assert _marked_binders(None) == ((), False)
     # Benzyl cation: charge on the benzylic carbon (heavy idx 5).
-    assert _marked_binder_indices("c1ccc(C[CH2+])cc1") == (5,)
+    assert _marked_binders("c1ccc(C[CH2+])cc1") == ((5,), False)
     # Neutral molecule: no marked binders.
-    assert _marked_binder_indices("c1ccccc1O") == ()
+    assert _marked_binders("c1ccccc1O") == ((), False)
     # Failed parse falls back to no marked binders.
-    assert _marked_binder_indices("not a smiles") == ()
+    assert _marked_binders("not a smiles") == ((), False)
 
 
 def test_atom_map_tags_are_exclusive_binders():
     """``[atom:map]`` tags override EN/charge binders for EN-down sampling."""
     # Toluene with the methyl carbon tagged: map 1 on heavy idx 5.
-    assert _marked_binder_indices("c1ccc(C[CH3:1])cc1") == (5,)
-    assert _exclusive_marked_binders("c1ccc(C[CH3:1])cc1") is True
+    assert _marked_binders("c1ccc(C[CH3:1])cc1") == ((5,), True)
     # Tag present → exclusive: charge at idx 3 is ignored; only the tag.
-    assert _smiles_tag_charge_indices("O[CH2:1]C[CH2+]") == ((1,), (3,))
-    assert _marked_binder_indices("O[CH2:1]C[CH2+]") == (1,)
+    meta = _parse_smiles_metadata("O[CH2:1]C[CH2+]")
+    assert meta is not None
+    assert (meta[2], meta[3]) == ((1,), (3,))
+    assert _marked_binders("O[CH2:1]C[CH2+]") == ((1,), True)
     assert _adsorbate_binder_indices(["O", "C", "C", "C"], "O[CH2:1]C[CH2+]") == [1]
     # Without tags, charge merges with EN elements.
     assert _adsorbate_binder_indices(["O", "C", "C", "C"], "OCC[CH2+]") == [0, 3]
     # Toluene without a tag: element-only (no binders).
-    assert _marked_binder_indices("c1ccc(C)cc1") == ()
-    assert _exclusive_marked_binders("c1ccc(C)cc1") is False
+    assert _marked_binders("c1ccc(C)cc1") == ((), False)
 
 
 def test_tagged_phenol_excludes_oxygen_from_en_down_pool():
@@ -154,7 +153,10 @@ def test_marked_indices_address_conformer_atoms():
     )
     assert result is not None
     conformers, _ = result
-    tagged, charged = _smiles_tag_charge_indices(smiles)
+    assert conformers
+    meta = _parse_smiles_metadata(smiles)
+    assert meta is not None
+    tagged, charged = meta[2], meta[3]
     assert tagged == ()
     assert charged == (5,)
     for conformer in conformers:
@@ -172,7 +174,10 @@ def test_tagged_indices_address_conformer_atoms():
     )
     assert result is not None
     conformers, _ = result
-    tagged, charged = _smiles_tag_charge_indices(smiles)
+    assert conformers
+    meta = _parse_smiles_metadata(smiles)
+    assert meta is not None
+    tagged, charged = meta[2], meta[3]
     assert tagged == (5,)
     assert charged == ()
     for conformer in conformers:
@@ -239,7 +244,7 @@ def _run_merged_binder_end_to_end(
     assert result is not None
     conformers, _ = result
     symbols = list(conformers[0].get_chemical_symbols())
-    marked = _marked_binder_indices(smiles)
+    marked, exclusive = _marked_binders(smiles)
     assert marked == marked_expected
 
     ctx = _get_unique_sites_for_specs(slab, config, material_type="slab")
@@ -295,7 +300,6 @@ def _run_merged_binder_end_to_end(
 
     # Binder-list index semantics per *binder_map*: the resolved binder
     # points along −normal.
-    exclusive = _exclusive_marked_binders(smiles)
     canonical = conformers[0].get_positions()
     canonical = canonical - canonical.mean(axis=0)
     normal = np.array([0.0, 0.0, 1.0])
@@ -433,11 +437,11 @@ def test_physical_parallel_vs_vertical_orientations_benzene_and_acetylene() -> N
 
 
 def test_explicit_mapped_hydrogen_preserved_in_smiles_tags() -> None:
-    info = _smiles_tag_charge_indices("CO[H:1]")
-    assert info is not None
-    tagged, _charged = info
+    meta = _parse_smiles_metadata("CO[H:1]")
+    assert meta is not None
+    tagged = meta[2]
     assert len(tagged) == 1
-    assert _marked_binder_indices("CO[H:1]") == tagged
+    assert _marked_binders("CO[H:1]") == (tagged, True)
     assert _adsorbate_binder_indices(["C", "O", "H"], "CO[H:1]") == [tagged[0]]
 
 

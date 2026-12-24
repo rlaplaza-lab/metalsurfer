@@ -248,11 +248,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     ``c`` axis on left-handed cells; ``_surfaces.py`` restores constraints/PBC
     before precomputed caching and falls through when batch static energies are
     invalid; ``symmetry.py`` normalizes eigenvalue spread and verifies orbits
-    with non-identity ops; ``workflow/bayesian.py`` runs connectivity checks
-    even when ``reference_smiles is None``; ``workflow/reference.py``,
-    ``saturation.py``, ``composite.py``, ``joint_tuplet.py``,
-    ``placement_fill.py``, and ``core.py`` tighten non-finite/empty/budget/failure-summary
-    handling.
+    with the full closed group ``frac_ops`` (avoiding false
+    ``SymmetryAnalysisError`` on order-2 merges); ``workflow/bayesian.py`` runs
+    connectivity checks even when ``reference_smiles is None``;
+    ``workflow/reference.py``, ``saturation.py``, ``composite.py``,
+    ``joint_tuplet.py``, ``placement_fill.py``, and ``core.py`` tighten
+    non-finite/empty/budget/failure-summary handling.
+  - **Pre-v1.0 deep audit fixes**:
+    - ``site_topology`` rejects occupied 6-rings around interior (111) atoms
+      and expands slab images over the Gauss-reduced 2D basis (fixing skewed
+      cells); periodic deduplication (``_deduplicate_points``,
+      ``deduplicate_points_hemisphere_aware``, ``_cluster_equivalent_sites``)
+      wraps multi-cell unwrapped coordinates; ``ligand_local_sites`` preserves
+      symmetric 1×1 periodic bridges and ``drop_sites_near_catalog`` zeroes
+      void normals; ``VoronoiGenerator`` uses ``query_ball_point`` fallback on
+      >12-atom cages; ``site_voronoi`` requires both ridge endpoints to pass
+      void gates; ``rolling_probe`` covers full 3-step openness reach.
+    - ``_analytic_height_recovery`` projects oblique ``too_close`` shortfalls
+      onto ``n_hat`` with clearance padding; ``_feasible_height_interval``
+      evaluates nominal distances against the full substrate slice for
+      ``max_closest_approach`` / ``max_initial_distance``;
+      ``_DISSOCIATIVE_PAIR_CACHE`` keys on ``top_layer_tolerance`` for all
+      generators; narrow-pore auto-void fallback stays consistent between
+      enumeration and materialization; ``_apply_lateral_offset`` preserves
+      tilted-slab normal projections; ``_pose_from_spec`` aligns frame
+      resolution with ``_context_from_pose``; ``_recover_distance_failure``
+      restores adsorbate coordinates on failure; dissociative support fallbacks
+      project onto shared ``n_hat``; and covered-spec contact prefixes pass
+      ``is_void``.
+    - ``TorchSimCalculator.matches_setup`` and ``_scaler_key`` canonicalize
+      bare ``"cuda"`` to ``"cuda:<current_device>"`` (preventing duplicate GPU
+      MLIP reloads); ``estimate_parallel_relaxation_capacity`` captures
+      TorchSim output and rejects non-positive probes; progressive OOM backoff
+      steps geometrically (``0.5× -> 0.25× -> floor``) before pinning serial.
+    - ``ComputationContext`` coerces field types in ``__post_init__`` so
+      ``settings_hash()`` and ``from_flat_dict()`` round-trip identically;
+      ``_min_feature_distances`` / ``cumulative_refit_training_set`` handle
+      empty ``X_current``; ensemble ``_transfer_trust_gate`` compares against
+      the deployable unweighted 4-member baseline; ``_attach_residual_uncertainty``
+      filters non-finite anchors; ``_stratified_conformer_indices``,
+      ``_greedy_farthest_fill``, ``select_candidates``, and
+      ``select_candidates_batch_diverse`` harden ``NaN``/``±inf`` ordering; and
+      ``_quat_to_half_rotmat_vec`` raises on zero-norm quaternions.
+    - ``_joint_topology_check`` validates per-unit ``check_decomposition``
+      whenever ``skip_topology_check=False`` (even when
+      ``saturation_discard_topology_rearrangements=False``); ``_pose_com`` uses
+      ``material_aware_pbc`` and MST unwrapping; Step 2+ slab energies fail fast
+      on non-finite values; non-BO ``_relax_groups`` reports ``FilterFailure``
+      on all-topology failures; bare slabs no longer emit spurious permanent-slab
+      ``FixAtoms`` warnings; ``_read_molecules_csv`` strips UTF-8 BOMs;
+      ``total_configs`` accounts for joint n-tuplet size; and ``validate_substrate``,
+      ``ensure_slab_z_alignment``, ``check_desorption``,
+      ``check_frozen_substrate_displacement``, ``_prepare_cached_local_pose``,
+      and ASE slab relaxation reject non-finite coordinates/distances while
+      ``prepare_substrate`` / ``create_slab_from_bulk`` validate inputs upfront.
+    - Kaggle GPU CI scripts fail on dataset-readiness timeout, fix ``--dataset``
+      defaults, drop unused ``--emit-outputs`` secret export, share redacted log
+      dumping, and recognize unextracted dataset archives.
 
 ### Performance
 
@@ -276,8 +328,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``workflow.composite``, reach-filtered 3D-PBC contact-frame expansion,
   single-variant alloy construction when ``calculator is None``, skipping
   redundant filter passes when already verified,
-  bucketed ``max_atoms_to_try`` in ``batch_static``, and pre-flight
-  ``skip_existing`` short-circuiting before ``prepare_substrate``.
+  bucketed ``max_atoms_to_try`` in ``batch_static``, pre-flight
+  ``skip_existing`` short-circuiting before ``prepare_substrate``, vectorized
+  simplex edge distances and direct ``support_positions`` emission in
+  ``site_topology``, singleton-skipping openness rays and cached
+  ``framework_radii`` / ``support_positions`` in ``rolling_probe``, hoisted
+  reduced PBC bases in ``resolve_rigid_clash``, cached batch full-slab/dissociative
+  pairs in pose materialization, precomputed array-level covalent ratios in
+  lateral packing and BO occupancy scoring, and avoiding duplicate
+  ``_SITE_CONTEXT_CACHE`` / rotated-box symmetry evaluations.
 
 ### Removed
 
@@ -285,14 +344,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``placement_z_scale_by_covalent_radius``, ``stage1_steps``, ``stage2_steps``,
   ``optimize_isolated_sequentially``, ``saturation_autobatcher_reuse``,
   ``saturation_autobatcher_reuse_growth_atoms``, and
-  ``saturation_autobatcher_reuse_growth_fraction`` (with actionable migration
-  errors).
+  ``saturation_autobatcher_reuse_growth_fraction`` (along with legacy
+  ``_BO_RENAMED_KEYS`` / ``_REMOVED_CONFIG_KEYS`` migration tables).
 - ``minimum_image_fractional_delta``, ``BO_CUMULATIVE_REFIT_WEIGHT_CAP_DEFAULT``,
   unused ``molecule`` / ``surface_id`` parameters of
   ``build_spec_features_geometry_aware``, ``write_run_metadata_from_out``,
   ``placement.cutoffs.clear_of_cutoff``, ``examples/compare_adaptive_grid_ab.py``,
   private ``_capped_prior_weights`` re-export from ``metalsurfer.ml.bayesian``,
-  and redundant ``clear_capacity`` parameter on ``clear_autobatcher_cache``.
+  redundant ``clear_capacity`` parameter on ``clear_autobatcher_cache``, dead
+  pre-0.7 ``initialize_state`` fallback, unused ``inv_cell`` / ``dot_min`` /
+  ``local_tree`` / ``surface_type`` / ``slab`` internal parameters, and
+  zero-caller shims (``overlap_penalty``, ``project_supported_anchor``,
+  ``resolve_site_generator``, ``_com_height_from_frame``,
+  ``_deduplicate_points_with_mapping``, and private binder wrappers in
+  ``placement.orientation``).
 - Redundant placement modules ``placement/site_wall_common.py``,
   ``placement/site_np.py``, and the 5-file ``placement/site_plugins/`` package
   (consolidated into ``placement/site_plugins.py``,

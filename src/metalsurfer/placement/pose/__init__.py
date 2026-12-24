@@ -34,9 +34,6 @@ from .height import (
     _allowed_clearances as _allowed_clearances,
 )
 from .height import (
-    _com_height_from_frame as _com_height_from_frame,
-)
-from .height import (
     _com_height_from_z_fraction as _com_height_from_z_fraction,
 )
 from .height import (

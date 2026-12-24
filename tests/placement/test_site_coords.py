@@ -10,11 +10,12 @@ from metalsurfer.placement.site_coords import (
     _pbc_merge_pair_set,
     _pbc_pair_min_distances,
     _periodic_image_offsets,
+    deduplicate_points_hemisphere_aware,
     mic_nn_distances,
     mic_support_positions,
     periodic_accessibility_tree_with_shifts,
     project_anchor_to_support_plane,
-    project_supported_anchor,
+    project_supported_anchor_with_supports,
     top_layer_mask_by_normal,
 )
 from metalsurfer.placement.site_types import SiteCandidateBatch
@@ -81,10 +82,9 @@ def test_project_supported_anchor_is_mic_stable():
     normal /= np.linalg.norm(normal)
     support = (0, 1, 2)
     xyz = np.array([3.0, 4.0, 4.0], dtype=float)
-    stable = project_supported_anchor(
+    stable, supp = project_supported_anchor_with_supports(
         xyz, normal, positions, support, cell=cell, pbc=pbc
     )
-    supp = mic_support_positions(stable, positions, support, cell=cell, pbc=pbc)
     assert float(np.dot(stable, normal)) == pytest.approx(
         float(np.max(supp @ normal)), abs=1e-9
     )
@@ -247,3 +247,25 @@ def test_batch_clearances_exact_and_hemisphere_dedup_nontransitive():
         normals=norms,
     )
     assert bool(keep[0]) and bool(np.any(norms[keep, 0] < -0.5))
+
+
+def test_periodic_dedup_wraps_multi_cell_unwrapped_duplicates():
+    """Points separated by >= 2 unit cells must still merge as periodic duplicates."""
+    cell = np.diag([5.0, 5.0, 20.0])
+    pbc = np.array([True, True, False], dtype=bool)
+    pts = np.array([[0.1, 0.1, 10.0], [10.12, 0.1, 10.0]], dtype=float)
+    assert int(np.sum(_deduplicate_points(pts, 0.05, cell=cell, pbc=pbc))) == 1
+    assert (
+        int(
+            np.sum(
+                deduplicate_points_hemisphere_aware(
+                    pts,
+                    0.05,
+                    cell=cell,
+                    pbc=pbc,
+                    normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                )
+            )
+        )
+        == 1
+    )

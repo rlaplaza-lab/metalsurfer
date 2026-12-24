@@ -1287,27 +1287,18 @@ def test_resolve_materialize_workers_joblib_semantics():
         resolve_materialize_workers(0, cpu_count=8)
 
 
-def test_placement_workers_inherit_global_n_jobs():
+def test_placement_workers_inherit_global_n_jobs(monkeypatch):
     """placement_materialize_workers=None must inherit the global n_jobs knob."""
-    from metalsurfer.placement.generators import (
-        generate_placements_from_specs,
-        resolve_materialize_workers,
-    )
+    from metalsurfer.placement import generators as gen_mod
 
-    config = AdsorptionConfig(n_jobs=3, placement_materialize_workers=None)
-    inherited = (
-        config.n_jobs
-        if config.placement_materialize_workers is None
-        else config.placement_materialize_workers
-    )
-    assert inherited == 3
-    assert resolve_materialize_workers(inherited, n_tasks=10, cpu_count=8) == 3
-    assert (
-        AdsorptionConfig(
-            n_jobs=3, placement_materialize_workers=1
-        ).placement_materialize_workers
-        == 1
-    )
+    seen_n_jobs: list[int] = []
+    orig_parallel_map = gen_mod.parallel_map
+
+    def _spy_parallel_map(fn, items, *, n_jobs, **kwargs):
+        seen_n_jobs.append(int(n_jobs))
+        return orig_parallel_map(fn, items, n_jobs=n_jobs, **kwargs)
+
+    monkeypatch.setattr(gen_mod, "parallel_map", _spy_parallel_map)
 
     slab = Atoms("Cu2", positions=[[0, 0, 0], [0, 0, 1.8]])
     slab.set_cell([8.0, 8.0, 20.0])
@@ -1316,25 +1307,24 @@ def test_placement_workers_inherit_global_n_jobs():
     specs = [_round_atop_placement_spec(i) for i in range(2)]
     for i, spec in enumerate(specs):
         spec.placement_index = i
-    results_a = generate_placements_from_specs(
+    results_a = gen_mod.generate_placements_from_specs(
         specs,
         [adsorbate],
         slab,
-        AdsorptionConfig(n_jobs=1),
+        AdsorptionConfig(n_jobs=3, placement_materialize_workers=None),
         material_type="slab",
     )
-    results_b = generate_placements_from_specs(
+    results_b = gen_mod.generate_placements_from_specs(
         specs,
         [adsorbate],
         slab,
-        AdsorptionConfig(n_jobs=-1),
+        AdsorptionConfig(n_jobs=3, placement_materialize_workers=1),
         material_type="slab",
     )
+    assert seen_n_jobs == [3, 1]
     assert len(results_a) == len(results_b) == 2
     for (res_a, _), (res_b, _) in zip(results_a, results_b, strict=True):
-        if res_a is None or res_b is None:
-            assert res_a is None and res_b is None
-            continue
+        assert res_a is not None and res_b is not None
         assert np.allclose(res_a[0].get_positions(), res_b[0].get_positions())
 
 

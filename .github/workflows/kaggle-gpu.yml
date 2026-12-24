@@ -121,17 +121,17 @@ jobs:
           )
           PY
 
-      - name: Configure Kaggle credentials
-        id: kaggle_creds
+      - name: Configure Kaggle credentials and CLI
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
-        run: python .github/scripts/setup_kaggle_auth.py --emit-outputs
+        run: |
+          python -m pip install --upgrade kaggle
+          python .github/scripts/setup_kaggle_auth.py
 
       - name: Publish CI source bundle to Kaggle dataset
         env:
           GIT_REF: ${{ needs.plan.outputs.ref }}
         run: |
-          python -m pip install --upgrade kaggle
           tar -czf /tmp/metalsurfer-src.tar.gz \
             --exclude=.git \
             --exclude=./dist \
@@ -158,19 +158,24 @@ jobs:
             kaggle datasets version -p metalsurfer-dataset -m "CI bundle for ${GIT_REF}"
           fi
           echo "Waiting for dataset version to finish processing..."
+          ready=0
           for attempt in $(seq 1 60); do
             status="$(kaggle datasets status rlaplaza/metalsurfercisrc 2>&1 || true)"
             echo "[$attempt] $status"
             if echo "$status" | grep -Eqi 'complete|ready|done'; then
+              ready=1
               break
             fi
             sleep 5
           done
+          if [ "$ready" -ne 1 ]; then
+            echo "Timed out waiting for Kaggle dataset rlaplaza/metalsurfercisrc to become ready." >&2
+            exit 1
+          fi
           kaggle datasets files rlaplaza/metalsurfercisrc
 
       - name: Run tests on Kaggle GPU
         run: |
-          python -m pip install --upgrade kaggle
           python .github/scripts/kaggle_run_kernel.py \
             --code-file .github/scripts/kaggle_gpu_runner.py \
             --machine-shape NvidiaTeslaT4 \
@@ -182,7 +187,6 @@ jobs:
         if: failure()
         continue-on-error: true
         run: |
-          python -m pip install --upgrade kaggle
           python .github/scripts/setup_kaggle_auth.py --require-existing
           python .github/scripts/dump_kaggle_kernel_log.py \
             "metalsurfergpuci-${{ matrix.slug_suffix }}" /tmp/kaggle-log

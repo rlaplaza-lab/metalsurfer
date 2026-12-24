@@ -14,6 +14,8 @@ import numpy as np
 from ase import Atoms
 from scipy.optimize import minimize
 
+from .._geom_pbc import _cached_reduced_periodic_basis, project_out_normal
+from .._utils import cell_has_volume
 from ..config import AdsorptionConfig
 from . import geometry as geom
 from ._constants import (
@@ -36,7 +38,6 @@ __all__ = [
     "atom_radii_for_symbols",
     "clash_bounds_for_adsorbate",
     "compose_quaternion_with_azimuth",
-    "overlap_penalty",
     "resolve_rigid_clash",
     "tuplet_clash_rescue_floor",
 ]
@@ -207,52 +208,32 @@ def _acceptance_thresholds(
     return _pair_thresholds(moving_radii, fixed_radii, scales)
 
 
-def overlap_penalty(
-    moving_pos: np.ndarray,
-    moving_radii: np.ndarray,
-    fixed_pos: np.ndarray,
-    fixed_radii: np.ndarray,
-    *,
+def _resolve_periodic_basis(
     cell: np.ndarray,
-    pbc: list[bool],
-    pair_scales: np.ndarray | Sequence[float] | float | None = None,
-    thresholds: np.ndarray | None = None,
-) -> float:
-    """Packmol distance-term merit: sum of squared positive overlaps.
+    pbc: Sequence[bool],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Precompute the reduced periodic basis once for repeated MIC evaluations."""
+    pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
+    cell_arr = np.asarray(cell, dtype=float)
+    if not np.any(pbc_arr) or not cell_has_volume(cell_arr):
+        return None
+    return _cached_reduced_periodic_basis(cell_arr, pbc_arr)
 
-    ``f = sum_ij [max(0, merit_ij^2 - d_ij^2)]^2``. Acceptance thresholds are
-    ``scale_j * (r_i + r_j)`` or an explicit matrix. The merit target is those
-    thresholds plus :data:`_MERIT_CLEARANCE_PAD_ANGSTROM`, so a zero merit is
-    strictly outside the closed cutoff.
 
-    Parameters
-    ----------
-    moving_pos
-        Moving atom positions ``(n, 3)``.
-    moving_radii
-        Radii for moving atoms ``(n,)``.
-    fixed_pos
-        Fixed atom positions ``(m, 3)``.
-    fixed_radii
-        Radii for fixed atoms ``(m,)``.
-    cell
-        Unit cell matrix.
-    pbc
-        Periodic boundary flags.
-    pair_scales
-        Optional per-fixed-atom (or scalar) multiplier on ``r_i + r_j``.
-    """
-    f, _grad = _overlap_penalty_and_pos_grad(
-        moving_pos,
-        moving_radii,
-        fixed_pos,
-        fixed_radii,
-        cell=cell,
-        pbc=pbc,
-        pair_scales=pair_scales,
-        thresholds=thresholds,
-    )
-    return f
+def _pairwise_mic_vectors_with_basis(
+    mov: np.ndarray,
+    fix: np.ndarray,
+    basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+) -> np.ndarray:
+    """Compute ``mov[:, None, :] - fix[None, :, :]`` under a precomputed reduced basis."""
+    deltas = mov[:, None, :] - fix[None, :, :]
+    if basis is None or deltas.size == 0:
+        return deltas
+    b_red, pinv_b, corr_cart, corr_norm_sq = basis
+    flat = deltas.reshape(-1, 3)
+    rem_cart = flat - np.rint(flat @ pinv_b) @ b_red
+    best = np.argmin(corr_norm_sq[None, :] - 2.0 * (rem_cart @ corr_cart.T), axis=1)
+    return (rem_cart - corr_cart[best]).reshape(deltas.shape)
 
 
 def _overlap_merit_and_grad(
@@ -261,9 +242,16 @@ def _overlap_merit_and_grad(
     merit_sq: np.ndarray,
     cell: np.ndarray,
     pbc: list[bool],
+    *,
+    basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+    use_basis: bool = False,
 ) -> tuple[float, np.ndarray]:
     """Return Packmol ``(merit_f, df/dmov)`` for squared target matrix *merit_sq*."""
-    mic_vecs = geom._mol_slab_pairwise_mic_vectors(mov, fix, cell, pbc)
+    mic_vecs = (
+        _pairwise_mic_vectors_with_basis(mov, fix, basis)
+        if use_basis
+        else geom._mol_slab_pairwise_mic_vectors(mov, fix, cell, pbc)
+    )
     dists_sq = np.einsum("ijk,ijk->ij", mic_vecs, mic_vecs)
     overlap = merit_sq - dists_sq
     active = overlap > 0.0
@@ -313,11 +301,17 @@ def _overlap_f_and_max_violation(
     *,
     cell: np.ndarray,
     pbc: list[bool],
+    basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+    use_basis: bool = False,
 ) -> tuple[float, float, bool]:
     """Return ``(overlap_penalty_f, max_pair_violation, all_clear)`` from one MIC."""
     if mov.size == 0 or fix.size == 0:
         return 0.0, 0.0, True
-    mic_vecs = geom._mol_slab_pairwise_mic_vectors(mov, fix, cell, pbc)
+    mic_vecs = (
+        _pairwise_mic_vectors_with_basis(mov, fix, basis)
+        if use_basis
+        else geom._mol_slab_pairwise_mic_vectors(mov, fix, cell, pbc)
+    )
     dists_sq = np.einsum("ijk,ijk->ij", mic_vecs, mic_vecs)
     overlap = np.maximum(0.0, merit_sq - dists_sq)
     f = float(np.sum(overlap * overlap))
@@ -376,15 +370,22 @@ def resolve_rigid_clash(
         moving_radii, fix_r, fixed_pair_scales, thresholds
     )
     acceptance_sq = acceptance * acceptance
+    merit = acceptance + _MERIT_CLEARANCE_PAD_ANGSTROM
+    merit_sq = merit * merit
+    periodic_basis = _resolve_periodic_basis(cell, pbc)
 
-    def _pairs_clear(pos: np.ndarray) -> bool:
-        if pos.size == 0 or fix.size == 0:
-            return True
-        mic_vecs = geom._mol_slab_pairwise_mic_vectors(pos, fix, cell, pbc)
-        dists_sq = np.einsum("ijk,ijk->ij", mic_vecs, mic_vecs)
-        return bool(np.all(dists_sq > acceptance_sq))
-
-    if _pairs_clear(base_pos):
+    _, _, already_clear = _overlap_f_and_max_violation(
+        base_pos,
+        fix,
+        acceptance,
+        acceptance_sq,
+        merit_sq,
+        cell=cell,
+        pbc=pbc,
+        basis=periodic_basis,
+        use_basis=True,
+    )
+    if already_clear:
         return base_pos.copy(), 0.0 if rotate_azimuth else None, True
 
     x_range, y_range, dz_b = bounds or clash_bounds_for_adsorbate(
@@ -396,7 +397,7 @@ def resolve_rigid_clash(
         else (-float(dz_b), float(dz_b))
     )
     centered0 = base_pos - origin_arr
-    perp0 = centered0 - np.outer(centered0 @ normal, normal)
+    perp0 = project_out_normal(centered0, normal)
     r_gyr = (
         float(np.sqrt(np.mean(np.einsum("ij,ij->i", perp0, perp0))))
         if centered0.size > 0
@@ -415,8 +416,6 @@ def resolve_rigid_clash(
         z_range,
         (-arc_b, arc_b),
     ]
-    merit = acceptance + _MERIT_CLEARANCE_PAD_ANGSTROM
-    merit_sq = merit * merit
     nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
     K = np.array(
         [[0.0, -nz, ny], [nz, 0.0, -nx], [-ny, nx, 0.0]],
@@ -447,7 +446,9 @@ def resolve_rigid_clash(
 
     def objective(state: np.ndarray) -> tuple[float, np.ndarray]:
         pos, c_t, s_t = _positions_for_state(state)
-        f_val, pos_grad = _overlap_merit_and_grad(pos, fix, merit_sq, cell, pbc)
+        f_val, pos_grad = _overlap_merit_and_grad(
+            pos, fix, merit_sq, cell, pbc, basis=periodic_basis, use_basis=True
+        )
         if f_val == 0.0:
             return 0.0, np.zeros(4, dtype=float)
         jac = np.zeros(4, dtype=float)
@@ -482,6 +483,8 @@ def resolve_rigid_clash(
         merit_sq,
         cell=cell,
         pbc=pbc,
+        basis=periodic_basis,
+        use_basis=True,
     )
     az_delta = best_az_deg if rotate_azimuth else None
     if not ok:

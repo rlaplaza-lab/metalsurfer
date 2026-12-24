@@ -179,32 +179,6 @@ def _resolve_spec_grid_and_capacity(
     return grid_info, capacity, resolved_site_context
 
 
-def _estimate_capacity_int(
-    *,
-    conformers: list[Atoms],
-    slab_for_sites: Atoms,
-    config: AdsorptionConfig,
-    smiles: str,
-    site_context: SiteContext | None,
-    slab_atoms: Atoms,
-    material_type: str,
-    grid_info: _SpecGridInfo | None = None,
-) -> int:
-    return max(
-        0,
-        estimate_placement_spec_capacity(
-            conformers,
-            slab_for_sites,
-            config,
-            smiles,
-            site_context=site_context,
-            full_slab=slab_atoms,
-            grid_info=grid_info,
-            material_type=material_type,
-        ),
-    )
-
-
 def _clamp_target_to_capacity(
     *,
     n_target: int,
@@ -222,14 +196,17 @@ def _clamp_target_to_capacity(
     if not config.placement_fill_clamp_to_capacity:
         return n_target
     if capacity is None:
-        capacity = _estimate_capacity_int(
-            conformers=conformers,
-            slab_for_sites=slab_for_sites,
-            config=config,
-            smiles=smiles,
-            site_context=site_context,
-            slab_atoms=slab_atoms,
-            material_type=material_type,
+        capacity = max(
+            0,
+            estimate_placement_spec_capacity(
+                conformers,
+                slab_for_sites,
+                config,
+                smiles,
+                site_context=site_context,
+                full_slab=slab_atoms,
+                material_type=material_type,
+            ),
         )
     if capacity >= n_target:
         return n_target

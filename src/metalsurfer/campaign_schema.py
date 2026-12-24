@@ -11,7 +11,6 @@ from ase import Atoms
 from ._csv_coerce import parse_int_strict
 from ._utils import require_unique_molecule_names
 from .config import (
-    _REMOVED_CONFIG_KEYS,
     AdsorptionConfig,
     _check_bool,
     _check_choice,
@@ -236,21 +235,13 @@ def _parse_campaign_kind(raw: Any) -> CampaignKind:
     return raw
 
 
-def _format_config_unknown_key(key: str) -> str:
-    removed = _REMOVED_CONFIG_KEYS.get(key)
-    if removed is not None:
-        version, note = removed
-        return f"{key!r} (removed in {version}; {note})"
-    return _format_unknown_key(key, _CONFIG_KEYS)
-
-
 def _validate_config_keys(config_raw: dict[str, Any]) -> None:
     """Reject unknown ``config:`` keys with a helpful "did you mean" hint."""
     _reject_unknown_keys(
         config_raw,
         _CONFIG_KEYS,
         context="config",
-        format_unknown=_format_config_unknown_key,
+        format_unknown=lambda key: _format_unknown_key(key, _CONFIG_KEYS),
     )
 
 

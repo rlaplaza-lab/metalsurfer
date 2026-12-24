@@ -293,8 +293,8 @@ def test_porous_clustered_sites_prefer_pores_first():
     pore_indices = [i for i, s in enumerate(sites) if s.site_type == "pore"]
     assert pore_indices, "SiO₂ porous fixture must expose pore-classified sites"
     non_pore_indices = [i for i, s in enumerate(sites) if s.site_type != "pore"]
-    if non_pore_indices:
-        assert max(pore_indices) < min(non_pore_indices)
+    assert non_pore_indices
+    assert max(pore_indices) < min(non_pore_indices)
     # Within pores, larger free-volume (nn_distance) comes first.
     pore_nns = [
         float(s.nn_distance) if s.nn_distance is not None else -1.0

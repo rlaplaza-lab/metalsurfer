@@ -207,96 +207,12 @@ _BO_TOP_FIELDS: frozenset[str] = frozenset(
     f.name for f in fields(BOConfig) if f.name != "transfer"
 )
 
-# Keys renamed in a past release: new name and the version that introduced it.
-_BO_RENAMED_KEYS: dict[str, tuple[str, str]] = {
-    "total_budget": ("total_batches", "0.10.0"),
-}
-
-# Keys removed in a past release: version that removed them and migration note.
-_REMOVED_CONFIG_KEYS: dict[str, tuple[str, str]] = {
-    "optimize_isolated_sequentially": (
-        "0.12.0",
-        "TorchSim 0.7 autobatching handles isolated conformers automatically",
-    ),
-    "saturation_autobatcher_reuse": (
-        "0.12.0",
-        "TorchSim 0.7 memory scalers are reused automatically",
-    ),
-    "saturation_autobatcher_reuse_growth_atoms": (
-        "0.12.0",
-        "TorchSim 0.7 memory scalers no longer depend on per-step atom growth",
-    ),
-    "saturation_autobatcher_reuse_growth_fraction": (
-        "0.12.0",
-        "TorchSim 0.7 memory scalers no longer depend on per-step atom growth",
-    ),
-    "placement_z_range": (
-        "0.12.0",
-        "initial placement heights are solved from pairwise contact clearances",
-    ),
-    "placement_z_scale_by_covalent_radius": (
-        "0.12.0",
-        "initial placement heights are solved from pairwise contact clearances",
-    ),
-    "stage1_steps": (
-        "0.12.0",
-        "use relaxation_steps for single-pass TorchSim relaxation",
-    ),
-    "stage2_steps": (
-        "0.12.0",
-        "use relaxation_steps for single-pass TorchSim relaxation",
-    ),
-    "voronoi_probe_radius": (
-        "0.12.0",
-        "use site_probe_radius (radius-subtracted rolling-probe clearance in Å)",
-    ),
-    "voronoi_max_site_distance": (
-        "0.12.0",
-        "wall contacts are tangent at r_i + site_probe_radius; porous voids are floored by site_void_min_clearance",
-    ),
-    "voronoi_site_enrichment": (
-        "0.12.0",
-        "long porous Voronoi channel ridges are subdivided automatically above 2 * site_void_min_clearance",
-    ),
-    "voronoi_auto_widen": (
-        "0.12.0",
-        "exact radius-subtracted rolling-probe contacts no longer require centre-to-centre window retries",
-    ),
-    "site_classification_method": (
-        "0.12.0",
-        "site_type is always determined directly from geometric support atoms (0=pore, 1=atop, 2=bridge, >=3=hollow)",
-    ),
-    "planar_z_variance_threshold": (
-        "0.12.0",
-        "planar-vs-rough slab branching was retired in favor of unified rolling-probe wall contacts",
-    ),
-    "adaptive_grid_spacing": (
-        "0.12.0",
-        "the adaptive_grid plugin was retired; use site_generator='auto' or 'rolling_probe' with site_probe_radius",
-    ),
-    "adaptive_grid_refine_levels": (
-        "0.12.0",
-        "the adaptive_grid plugin was retired; use site_generator='auto' or 'rolling_probe'",
-    ),
-    "adaptive_grid_nms_framework_scale": (
-        "0.12.0",
-        "the adaptive_grid plugin was retired; use site_equivalence_tolerance for site deduplication",
-    ),
-}
-
 
 def _format_unknown_key(
     key: str,
     allowed: Iterable[str] = (),
-    *,
-    renamed_to: str | None = None,
-    renamed_in: str | None = None,
 ) -> str:
-    """Format one unknown key with a rename / close-match hint."""
-    if renamed_to is not None:
-        if renamed_in is None:
-            raise ValueError("renamed_in is required when renamed_to is set")
-        return f"{key!r} (renamed to {renamed_to!r} in {renamed_in})"
+    """Format one unknown key with a close-match hint."""
     if allowed:
         suggestion = difflib.get_close_matches(key, sorted(allowed), n=1, cutoff=0.6)
         if suggestion:
@@ -346,11 +262,7 @@ def _bo_config_from_mapping(data: Mapping[str, Any] | None) -> BOConfig:
         payload,
         _BO_TOP_FIELDS,
         context="bo",
-        format_unknown=lambda key: (
-            _format_unknown_key(key, renamed_to=rename[0], renamed_in=rename[1])
-            if (rename := _BO_RENAMED_KEYS.get(key)) is not None
-            else _format_unknown_key(key, _BO_TOP_FIELDS)
-        ),
+        format_unknown=lambda key: _format_unknown_key(key, _BO_TOP_FIELDS),
         transfer=transfer,
     )
 

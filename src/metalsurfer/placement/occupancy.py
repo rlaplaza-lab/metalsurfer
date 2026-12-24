@@ -14,6 +14,7 @@ from collections.abc import Sequence
 import numpy as np
 from ase import Atoms
 
+from .._geom_pbc import project_out_normal
 from .._numeric_defaults import OCCUPANCY_FOOTPRINT_SCALE_DEFAULT
 from . import geometry as geom
 from ._constants import (
@@ -22,7 +23,7 @@ from ._constants import (
     _OCCUPANCY_SIGMA_SHELL_SCALE,
     _OCCUPANCY_TAPER_SPAN_FRACTION,
     _PHYSISORPTION_H_SURFACE_CUTOFF_ANGSTROM,
-    _PHYSISORPTION_NEIGHBOR_CUTOFF_ANGSTROM,
+    _PHYSISORPTION_NEIGHBOR_COVALENT_SCALE,
     _PHYSISORPTION_SURFACE_CUTOFF_ANGSTROM,
     _VECTOR_NORM_EPS,
 )
@@ -119,7 +120,7 @@ def bound_adsorbate_cloud(
         _PHYSISORPTION_SURFACE_CUTOFF_ANGSTROM,
         np.maximum(
             _PHYSISORPTION_H_SURFACE_CUTOFF_ANGSTROM,
-            _PHYSISORPTION_NEIGHBOR_CUTOFF_ANGSTROM * r_sum,
+            _PHYSISORPTION_NEIGHBOR_COVALENT_SCALE * r_sum,
         ),
     )
     phys_contact = np.any(dists <= phys_cut, axis=1)
@@ -219,7 +220,7 @@ def incoming_inplane_radius(
     centered = pos - np.mean(pos, axis=0)
     shape, _, eigenvecs = geom._classify_molecule_shape(centered)
     axis = eigenvecs[:, 2] if shape == "flat" else eigenvecs[:, 0]
-    proj = centered - np.outer(centered @ axis, axis)
+    proj = project_out_normal(centered, axis)
     norms = np.linalg.norm(proj, axis=1)
     return float(footprint_scale) * float(np.max(norms))
 

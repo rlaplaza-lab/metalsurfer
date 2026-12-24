@@ -69,7 +69,6 @@ __all__ = [
     "bounding_box_cell",
     "concat_candidate_batches",
     "empty_candidate_batch",
-    "resolve_site_generator",
     "resolve_site_generators",
     "resolved_site_generator_name",
     "resolved_site_generator_names",
@@ -94,6 +93,13 @@ class SiteGenerationContext:
     equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE
     n_jobs: int = DEFAULT_N_JOBS
     side_policy: SidePolicy = "positive"
+    framework_radii: np.ndarray | None = None
+
+    def resolved_framework_radii(self) -> np.ndarray:
+        """Return cached per-atom framework radii, computing them once on demand."""
+        if self.framework_radii is None:
+            self.framework_radii = framework_radii_from_symbols(self.symbols)
+        return self.framework_radii
 
 
 def bounding_box_cell(
@@ -190,6 +196,7 @@ class RollingProbeGenerator:
             contact_tolerance=float(ctx.contact_tolerance),
             equivalence_tolerance=float(ctx.equivalence_tolerance),
             n_jobs=int(ctx.n_jobs),
+            framework_radii=ctx.resolved_framework_radii(),
             symbols=list(ctx.symbols),
             side_policy=ctx.side_policy,
         )
@@ -207,6 +214,7 @@ class VoronoiGenerator:
             ctx.cell,
             ctx.pbc,
             symbols=ctx.symbols,
+            framework_radii=ctx.resolved_framework_radii(),
             void_min_clearance=float(ctx.void_min_clearance),
             void_max_distance=ctx.void_max_distance,
         )
@@ -218,8 +226,9 @@ class VoronoiGenerator:
         normals = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=float), (len(verts), 1))
         if tree is not None and len(tree.data) > 0:
             # Deterministic cage-shell normal: include all framework atoms in the
-            # first coordination shell (within min_d + 0.05 Å) so symmetric 6-/8-
-            # coordinated cages don't tie-break arbitrarily on k=4.
+            # first coordination shell (within min_d + 0.05 Å) so symmetric
+            # high-coordination cages (e.g. 24-vertex sodalite) don't tie-break
+            # arbitrarily on k_shell truncation.
             k_shell = min(12, len(tree.data))
             d_raw, idx_raw = tree.query(
                 np.asarray(verts, dtype=np.float64).reshape(-1, 3), k=k_shell
@@ -228,10 +237,14 @@ class VoronoiGenerator:
             idx_mat = np.asarray(idx_raw, dtype=int).reshape(len(verts), -1)
             tree_data = np.asarray(tree.data, dtype=float)
             for row in range(len(verts)):
-                shell = (
-                    d_mat[row] <= float(d_mat[row, 0]) + _SITE_NEIGHBOR_ABS_TOL_ANGSTROM
-                )
-                centroid = np.mean(tree_data[idx_mat[row, shell]], axis=0)
+                r_shell = float(d_mat[row, 0]) + _SITE_NEIGHBOR_ABS_TOL_ANGSTROM
+                if len(tree.data) > k_shell and float(d_mat[row, -1]) <= r_shell:
+                    shell_idx = np.asarray(
+                        tree.query_ball_point(verts[row], r=r_shell), dtype=int
+                    )
+                else:
+                    shell_idx = idx_mat[row, d_mat[row] <= r_shell]
+                centroid = np.mean(tree_data[shell_idx], axis=0)
                 raw_n = verts[row] - centroid
                 nrm = float(np.linalg.norm(raw_n))
                 if nrm > _SURFACE_NORMAL_FALLBACK_NORM_EPS:
@@ -263,7 +276,7 @@ class TopologyGenerator:
         cell = ctx.cell
         pbc = ctx.pbc
         symbols = ctx.symbols
-        radii = framework_radii_from_symbols(symbols)
+        radii = ctx.resolved_framework_radii()
         max_r = (
             float(np.max(radii)) if len(radii) else _SURFACE_COVALENT_RADIUS_FALLBACK
         )
@@ -304,7 +317,7 @@ class TopologyGenerator:
             mesh_idx = (
                 np.concatenate([top_idx, extra_idx]) if len(extra_idx) > 0 else top_idx
             )
-            topo = _generate_slab_topology_sites(
+            batch = _generate_slab_topology_sites(
                 positions,
                 cell,
                 pbc,
@@ -314,20 +327,10 @@ class TopologyGenerator:
                 probe_radius=float(ctx.probe_radius),
                 face_sign=sign,
                 framework_radii=radii,
+                accessibility_tree_margin=effective_margin,
             )
-            if len(topo.vertices) == 0:
-                continue
-            face_batches.append(
-                SiteCandidateBatch(
-                    vertices=topo.vertices,
-                    source_hints=list(topo.sources),
-                    atom_indices=list(topo.atom_indices),
-                    normals=topo.normals,
-                    clearances=topo.clearances,
-                    accessibility_tree=accessibility_tree,
-                    accessibility_tree_margin=effective_margin,
-                )
-            )
+            if len(batch.vertices) > 0:
+                face_batches.append(batch)
 
         if not face_batches:
             return empty_candidate_batch(
@@ -341,7 +344,7 @@ class TopologyGenerator:
         cell = ctx.cell
         pbc = ctx.pbc
         local_tree = KDTree(positions)
-        radii = framework_radii_from_symbols(ctx.symbols)
+        radii = ctx.resolved_framework_radii()
         max_r = (
             float(np.max(radii)) if len(radii) else _SURFACE_COVALENT_RADIUS_FALLBACK
         )
@@ -358,7 +361,7 @@ class TopologyGenerator:
             ref_positions = positions
         metal_nn = framework_median_nn(ref_positions, cell, pbc)
 
-        topo = _generate_nanoparticle_topology_sites(
+        return _generate_nanoparticle_topology_sites(
             positions,
             local_tree,
             float(ctx.probe_radius),
@@ -369,19 +372,6 @@ class TopologyGenerator:
             hull=hull,
             hull_surface_indices=surface_idx,
             framework_radii=radii,
-        )
-        if len(topo.vertices) == 0 or topo.normals is None:
-            return empty_candidate_batch(
-                accessibility_tree=local_tree,
-                accessibility_tree_margin=margin,
-            )
-        return SiteCandidateBatch(
-            vertices=topo.vertices,
-            source_hints=list(topo.sources),
-            atom_indices=list(topo.atom_indices),
-            normals=topo.normals.copy(),
-            clearances=topo.clearances.copy(),
-            accessibility_tree=local_tree,
             accessibility_tree_margin=margin,
         )
 
@@ -438,8 +428,3 @@ def resolve_site_generators(
         name, material_type, include_voids=include_voids
     )
     return tuple(_SITE_GENERATOR_FACTORY[plugin_id]() for plugin_id in resolved)
-
-
-def resolve_site_generator(name: str, material_type: str) -> SiteGenerator:
-    """Return the single plugin for an explicit plugin *name* (or primary for ``auto``)."""
-    return resolve_site_generators(name, material_type, include_voids=False)[0]

@@ -97,7 +97,7 @@ __all__ = [
     "screen_joint_tuplet_multi",
 ]
 
-TopologyCheck = Callable[[Atoms, list[str]], tuple[bool, str]]
+TopologyCheck = Callable[[Atoms, list[str], list[tuple[int, int]]], tuple[bool, str]]
 
 
 @dataclass
@@ -321,13 +321,19 @@ def _materialize_pose_pool(
     E_mol: float,
     pool_size: int,
     site_base: Atoms | None = None,
+    slab_for_sites: Atoms | None = None,
 ) -> list[ScreeningResult]:
     site_ref = site_base if site_base is not None else base_slab
+    ref_slab = (
+        slab_for_sites
+        if slab_for_sites is not None
+        else _build_surface_reference_slab(
+            slab.atoms, site_ref, material_type=slab.material_type
+        )
+    )
     fill = fill_materialized_placements(
         conformers=conformers,
-        slab_for_sites=_build_surface_reference_slab(
-            slab.atoms, site_ref, material_type=slab.material_type
-        ),
+        slab_for_sites=ref_slab,
         config=replace(config, num_placements=pool_size),
         smiles=smiles,
         site_context=site_context,
@@ -433,6 +439,11 @@ def _relax_groups(
                 n_optimized=0,
                 n_optimization_failed=n_opt_failed,
                 validation_failures=dict(Counter(batch.failures)),
+            )
+        elif batch.failures and all(f.startswith("topology:") for f in batch.failures):
+            failure_summary = FilterFailure(
+                n_before_filter=len(batch.failures),
+                n_after_filter=0,
             )
         else:
             failure_summary = ValidationFailure(
@@ -593,6 +604,7 @@ def screen_joint_tuplet_multi(
             E_mol=E_mol,
             pool_size=pool_size,
             site_base=site_ref,
+            slab_for_sites=slab_for_sites,
         )
         if not pools[mol]:
             per_molecule_failures[mol] = PlacementFailure(
@@ -669,6 +681,7 @@ def screen_joint_tuplet_multi(
                 E_mol=E_mol,
                 pool_size=target_pool_size,
                 site_base=site_ref,
+                slab_for_sites=slab_for_sites,
             )
             if len(topped) > len(pools[mol]):
                 pools[mol] = topped
@@ -920,10 +933,29 @@ def _assemble_bo_joint_groups_from_specs(
         return stub_cache[pos]
 
     n_pool = len(valid_spec_indices)
-    if catalog is None:
+    resolved_positions = catalog
+    resolved_table = catalog_table
+    if resolved_positions is None:
+        all_stubs: list[ScreeningResult] = []
         for pos in range(n_pool):
             if pos not in stub_cache:
                 stub_cache[pos] = _stub_from_pool(pos)
+            stub = stub_cache[pos]
+            if stub is not None:
+                all_stubs.append(stub)
+        resolved_positions = _site_positions(
+            all_stubs, material_type=slab.material_type
+        )
+        resolved_table = (
+            build_site_neighbor_table(
+                resolved_positions,
+                cell=np.asarray(slab.atoms.get_cell(), dtype=float),
+                pbc=material_aware_pbc(slab.material_type),
+                site_types=catalog_types,
+            )
+            if resolved_positions
+            else None
+        )
 
     frag_cache = p_state.frag_cache
     frame_cache = p_state.frame_cache
@@ -964,17 +996,6 @@ def _assemble_bo_joint_groups_from_specs(
         for cand_slice in (non_anchor_cands, fallback_cands):
             if len(group) >= n_per_config or not cand_slice:
                 break
-            positions = (
-                catalog
-                if catalog is not None
-                else _site_positions(
-                    [
-                        stub
-                        for pos in (*tentative, *cand_slice)
-                        if (stub := _pose_at(pos)) is not None
-                    ]
-                )
-            )
             group, chosen, next_phase = _grow_packed_group(
                 group,
                 cand_slice,
@@ -986,9 +1007,9 @@ def _assemble_bo_joint_groups_from_specs(
                 n_substrate=n_substrate,
                 count_phase=count_phase,
                 n_target=n_per_config,
-                positions=positions,
+                positions=resolved_positions,
                 site_types=catalog_types,
-                neighbor_table=catalog_table,
+                neighbor_table=resolved_table,
                 site_context=site_context,
                 frag_cache=frag_cache,
                 peek_adsorbate=_peek_ads,

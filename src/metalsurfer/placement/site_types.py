@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 __all__ = [
     "Site",
     "SiteCandidateBatch",
+    "_rounded_normal_key",
     "empty_candidate_batch",
     "site_kind_from_type_and_supports",
     "site_sort_key",
@@ -103,20 +104,27 @@ class Site:
         return float(self.xyz[2])
 
 
+def _rounded_normal_key(normal: np.ndarray) -> tuple[float, float, float]:
+    """Stable rounded normal tuple with ``-0.0`` canonicalized to ``+0.0``."""
+    arr = np.asarray(normal, dtype=float).reshape(3)
+    return (
+        round(float(arr[0]), _XYZ_HASH_DECIMALS) + 0.0,
+        round(float(arr[1]), _XYZ_HASH_DECIMALS) + 0.0,
+        round(float(arr[2]), _XYZ_HASH_DECIMALS) + 0.0,
+    )
+
+
 def site_sort_key(
     site: Site,
 ) -> tuple[float, float, float, str, float, float, float]:
     """Stable sort key: Cartesian xyz, site type string, then rounded normal."""
     xyz = np.asarray(site.xyz, dtype=float).reshape(3)
-    normal = np.asarray(site.normal, dtype=float).reshape(3)
     return (
         float(xyz[0]),
         float(xyz[1]),
         float(xyz[2]),
         str(site.site_type),
-        round(float(normal[0]), _XYZ_HASH_DECIMALS) + 0.0,
-        round(float(normal[1]), _XYZ_HASH_DECIMALS) + 0.0,
-        round(float(normal[2]), _XYZ_HASH_DECIMALS) + 0.0,
+        *_rounded_normal_key(site.normal),
     )
 
 

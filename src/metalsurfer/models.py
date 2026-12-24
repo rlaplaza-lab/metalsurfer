@@ -298,19 +298,7 @@ _RICH_FIELD_COERCERS: dict[str, Callable[[Mapping[str, Any]], Any]] = {
 }
 
 
-_RESOLVED_LEAN_PLACEHOLDERS: dict[str, Any] = {}
-
-
 def _lean_placeholder_values() -> dict[str, Any]:
-    if not _RESOLVED_LEAN_PLACEHOLDERS:
-        _RESOLVED_LEAN_PLACEHOLDERS.update(
-            {
-                f.name: f.default
-                for f in fields(PlacementDescriptor)
-                if f.default is not MISSING
-            }
-        )
-        _RESOLVED_LEAN_PLACEHOLDERS.update(_LEAN_PLACEHOLDER_DEFAULTS)
     return dict(_RESOLVED_LEAN_PLACEHOLDERS)
 
 
@@ -469,6 +457,16 @@ class PlacementDescriptor:
                 )
             values[f.name] = coercer(row)
         return cls(**values)
+
+
+_RESOLVED_LEAN_PLACEHOLDERS: dict[str, Any] = {
+    **{
+        f.name: f.default
+        for f in fields(PlacementDescriptor)
+        if f.default is not MISSING
+    },
+    **_LEAN_PLACEHOLDER_DEFAULTS,
+}
 
 
 @dataclass

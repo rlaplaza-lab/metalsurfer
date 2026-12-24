@@ -12,10 +12,8 @@ import logging
 import sys
 from io import StringIO
 
-import numpy as np
 import pandas as pd
 import pytest
-from ase import Atoms
 
 from metalsurfer._logging import (
     _LOG_CTX,
@@ -25,19 +23,10 @@ from metalsurfer._logging import (
     torchsim_output_capture,
 )
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.filters import (
-    _adjacency_mask,
-    _bond_counts_from_dist,
-    _coordination_fingerprint_from_dist,
-    _covalent_threshold_matrix,
-    _is_molecule_connected_from_dist,
-    _nonsurface_distance_and_threshold,
-)
 from metalsurfer.io_results import write_run_metadata
 from metalsurfer.workflow import load_molecules
 
-from ._logging_helpers import CaptureHandler, configured_logger
-from .conftest import make_slab, make_water, place_molecule_on_slab
+from ._logging_helpers import CaptureHandler, configured_logger, isolated_root_logger
 
 # ---------------------------------------------------------------------------
 # load_molecules — single CSV read
@@ -45,7 +34,7 @@ from .conftest import make_slab, make_water, place_molecule_on_slab
 
 
 class TestLoadMoleculesCaching:
-    def test_reads_csv_once_with_skip_existing(self, workdir):
+    def test_reads_csv_once_with_skip_existing(self, workdir, monkeypatch):
         """Ensure the summary CSV is read at most once, not per molecule."""
         csv_path = workdir / "smiles.csv"
         csv_path.write_text("O,water\nCCO,ethanol\nCO,methanol\n")
@@ -63,11 +52,21 @@ class TestLoadMoleculesCaching:
             index=False,
         )
 
+        read_calls = 0
+        orig_read_csv = pd.read_csv
+
+        def _counting_read_csv(*args, **kwargs):
+            nonlocal read_calls
+            read_calls += 1
+            return orig_read_csv(*args, **kwargs)
+
+        monkeypatch.setattr(pd, "read_csv", _counting_read_csv)
         molecules, smiles, _ = load_molecules(
             str(csv_path),
             skip_existing=True,
             surface_type="manual",
         )
+        assert read_calls == 1
         assert "water" not in molecules
         assert set(molecules) == {"ethanol", "methanol"}
         assert len(smiles) == 2
@@ -88,24 +87,6 @@ class TestLoadMoleculesCaching:
             surface_type="manual",
         )
         assert molecules == ["water"]
-
-    def test_corrupt_saturation_summary_raises(self, workdir):
-        csv_path = workdir / "smiles.csv"
-        csv_path.write_text("O,water\n")
-
-        results_dir = workdir / "results_manual"
-        results_dir.mkdir()
-        (results_dir / "saturation_summary.csv").write_text(
-            'a,b\n"unterminated,water\n'
-        )
-
-        with pytest.raises(OSError, match="unreadable"):
-            load_molecules(
-                str(csv_path),
-                skip_existing=False,
-                skip_saturation_file=True,
-                surface_type="manual",
-            )
 
     def test_no_summary_file_loads_all(self, workdir):
         csv_path = workdir / "smiles.csv"
@@ -310,19 +291,9 @@ class TestLogContext:
         monkeypatch.setattr(sys, "stdout", stdout)
         monkeypatch.setenv("METALSURFER_FORCE_STDOUT_LOGS", "1")
 
-        root = logging.getLogger()
-        old_root_handlers = list(root.handlers)
-        old_root_filters = list(root.filters)
-        old_root_level = root.level
-
         # Ensure we don't depend on test-runner prior logging configuration.
-        try:
-            for handler in list(root.handlers):
-                root.removeHandler(handler)
-            for filt in list(root.filters):
-                root.removeFilter(filt)
+        with isolated_root_logger() as root:
             root.setLevel(logging.WARNING)
-
             configure_logging(default_level="INFO")
 
             logger = logging.getLogger("metalsurfer.stdout_route_test")
@@ -352,16 +323,6 @@ class TestLogContext:
                 logger.handlers = old_logger_handlers
                 logger.setLevel(old_logger_level)
                 logger.propagate = old_logger_propagate
-        finally:
-            for handler in list(root.handlers):
-                root.removeHandler(handler)
-            for handler in old_root_handlers:
-                root.addHandler(handler)
-            for filt in list(root.filters):
-                root.removeFilter(filt)
-            for filt in old_root_filters:
-                root.addFilter(filt)
-            root.setLevel(old_root_level)
 
     @pytest.mark.parametrize(
         ("to_stderr", "expected_level", "message"),
@@ -453,81 +414,3 @@ class TestLogContext:
             record = factory("test", logging.INFO, "", 0, "hello", (), None)
         assert hasattr(record, "ctx_prefix")
         assert "molecule=water" in record.ctx_prefix
-
-
-# ---------------------------------------------------------------------------
-# Vectorized helpers — correctness edge cases
-# ---------------------------------------------------------------------------
-
-
-class TestVectorizedHelpers:
-    def test_threshold_matrix_symmetry(self):
-        syms = np.array(["C", "O", "H"])
-        mat = _covalent_threshold_matrix(syms, 1.3)
-        assert mat.shape == (3, 3)
-        np.testing.assert_array_equal(mat, mat.T)
-        assert np.all(mat > 0)
-
-    def test_adjacency_mask_upper_triangle(self):
-        dist = np.array(
-            [
-                [0.0, 1.0, 5.0],
-                [1.0, 0.0, 1.0],
-                [5.0, 1.0, 0.0],
-            ]
-        )
-        threshold = np.full((3, 3), 2.0)
-        mask = _adjacency_mask(dist, threshold)
-        assert mask[0, 1]
-        assert mask[1, 2]
-        assert not mask[0, 2]
-        assert not mask[1, 0]  # lower triangle is zero
-
-    def test_disconnected_adsorbate_connectivity(self):
-        """Two far-apart adsorbate atoms must not count as connected."""
-        slab = make_slab()
-        slab_z = max(slab.get_positions()[:, 2])
-        mol = Atoms(
-            "OH",
-            positions=[[5.0, 5.0, slab_z + 3.0], [8.0, 8.0, slab_z + 3.0]],
-        )
-        combined = slab + mol
-        combined.set_cell(slab.get_cell())
-        combined.set_pbc(slab.get_pbc())
-        syms, dist, thresh = _nonsurface_distance_and_threshold(
-            combined, ["Ru"], 1.3, material_type="slab"
-        )
-        assert not _is_molecule_connected_from_dist(syms, dist, thresh)
-
-    def test_single_atom_connectivity(self):
-        slab = make_slab()
-        slab_z = max(slab.get_positions()[:, 2])
-        mol = Atoms("O", positions=[[5.0, 5.0, slab_z + 3.0]])
-        combined = slab + mol
-        combined.set_cell(slab.get_cell())
-        combined.set_pbc(slab.get_pbc())
-        syms, dist, thresh = _nonsurface_distance_and_threshold(
-            combined, ["Ru"], 1.3, material_type="slab"
-        )
-        assert _is_molecule_connected_from_dist(syms, dist, thresh)
-
-    def test_vectorized_bond_counts_match_manual(self):
-        """Verify vectorized bond counting matches a manually constructed case."""
-        slab = make_slab()
-        combined = place_molecule_on_slab(slab, make_water())
-        syms, dist, thresh = _nonsurface_distance_and_threshold(
-            combined, ["Ru"], 1.3, material_type="slab"
-        )
-        bonds = _bond_counts_from_dist(syms, dist, thresh)
-        assert frozenset({"O", "H"}) in bonds
-        assert bonds[frozenset({"O", "H"})] == 2
-
-    def test_vectorized_coord_fingerprint_water(self):
-        slab = make_slab()
-        combined = place_molecule_on_slab(slab, make_water())
-        syms, dist, thresh = _nonsurface_distance_and_threshold(
-            combined, ["Ru"], 1.3, material_type="slab"
-        )
-        fp = _coordination_fingerprint_from_dist(syms, dist, thresh)
-        assert fp["O"] == [2]
-        assert fp["H"] == [1, 1]

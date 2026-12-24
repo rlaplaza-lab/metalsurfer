@@ -91,16 +91,19 @@ def _canonical_wall_anchor_and_dists(
     pbc: np.ndarray,
 ) -> tuple[np.ndarray, tuple[float, ...]]:
     """Anchor wall site on atom / MIC midpoint / MIC support plane and return support dists."""
-    supp = mic_support_positions(xyz, positions, support_idx, cell=cell, pbc=pbc)
-    if len(supp) == 0:
+    if len(support_idx) == 0:
         return xyz, ()
-    if site_type == "atop" and len(supp) == 1:
-        return supp[0], (0.0,)
+    if site_type == "atop" and len(support_idx) == 1:
+        supp = mic_support_positions(xyz, positions, support_idx, cell=cell, pbc=pbc)
+        return (supp[0], (0.0,)) if len(supp) == 1 else (xyz, ())
     if (
         site_type == "bridge"
-        and len(supp) == 2
+        and len(support_idx) == 2
         and int(support_idx[0]) != int(support_idx[1])
     ):
+        supp = mic_support_positions(xyz, positions, support_idx, cell=cell, pbc=pbc)
+        if len(supp) != 2:
+            return xyz, ()
         anchor = 0.5 * (supp[0] + supp[1])
     else:
         anchor, supp = project_supported_anchor_with_supports(

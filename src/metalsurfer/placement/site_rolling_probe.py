@@ -25,7 +25,7 @@ atom (e.g. Ti–Ti beneath bridging O on rutile TiO2) are never emitted.
 from __future__ import annotations
 
 import math
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -96,6 +96,7 @@ class CandidateSite:
     normal: np.ndarray
     score: float
     probe_position: np.ndarray | None = None
+    support_positions: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -155,9 +156,13 @@ def build_wall_framework_setup(
             )
     max_r = float(np.max(radii)) if n_atoms else 0.0
     tol = max(0.0, float(contact_tolerance))
+    open_reach = 3.0 * max(0.5 * r_probe, _OPENNESS_STEP_MIN_ANGSTROM)
     tree_dist = (
-        max(2.0 * max_r + 2.0 * r_probe, max_r + r_probe + tol)
-        + r_probe
+        max(
+            2.0 * max_r + 3.0 * r_probe,
+            max_r + 2.0 * r_probe + tol,
+            max_r + r_probe + open_reach,
+        )
         + _TREE_MARGIN_EXTRA_PAD_ANGSTROM
     )
     tree, tree_image_shifts = periodic_accessibility_tree_with_shifts(
@@ -241,7 +246,6 @@ def _side_policy_mask(
     pbc: np.ndarray,
     side_policy: SidePolicy,
     positions: np.ndarray | None = None,
-    dot_min: float = 0.0,
 ) -> np.ndarray:
     """Apply face policy from validated atoms PBC (2D slab only; 0D/3D unfiltered).
 
@@ -262,20 +266,18 @@ def _side_policy_mask(
     if n_periodic == 2 and cell_has_volume(cell):
         if positions is None:
             raise ValueError("slab side_policy requires framework positions")
-        if side_policy == "external" or (side_policy == "all" and dot_min <= 0.0):
+        if side_policy in ("external", "all"):
             return keep
         non_p = next(i for i in range(3) if not bool(pbc_arr[i]))
         perm = [(non_p + 1) % 3, (non_p + 2) % 3, non_p]
         n_hat = slab_outward_normal(positions, np.asarray(cell, dtype=float)[perm])
         dots = np.zeros(n, dtype=float)
         dots[valid_normals] = np.einsum("ij,j->i", unit_normals[valid_normals], n_hat)
-        tol = float(dot_min) - _VECTOR_NORM_EPS
+        tol = -_VECTOR_NORM_EPS
         if side_policy == "positive":
             keep &= dots >= tol
         elif side_policy == "negative":
             keep &= dots <= -tol
-        elif side_policy == "all":
-            keep &= np.abs(dots) >= tol
     return keep
 
 
@@ -292,7 +294,6 @@ def wall_exposure_mask(
     n_steps: int,
     side_policy: SidePolicy = "positive",
     positions: np.ndarray | None = None,
-    dot_min: float = 0.0,
 ) -> np.ndarray:
     """Ray-exposure check along *normals* plus PBC-aware face policy."""
     n = len(probe_positions)
@@ -321,7 +322,6 @@ def wall_exposure_mask(
             pbc=pbc,
             side_policy=side_policy,
             positions=positions,
-            dot_min=dot_min,
         )
     return keep
 
@@ -882,18 +882,11 @@ def _atom_contacts(
             / np.maximum(2.0 * r_i * d_nbr, _VECTOR_NORM_EPS),
             2.0,
         )
-        c_tol_all = np.where(
-            valid_n,
-            (r_i * r_i + d_nbr * d_nbr - nbr_r_tol * nbr_r_tol)
-            / np.maximum(2.0 * r_i * d_nbr, _VECTOR_NORM_EPS),
-            2.0,
-        )
         clip_exact = valid_n & (c_exact_all > -1.0) & (c_exact_all < 1.0)
-        clip_tol = valid_n & (c_tol_all > -1.0) & (c_tol_all < 1.0)
         v_exact = v_all[clip_exact]
         c_exact = c_exact_all[clip_exact]
-        v_tol = v_all[clip_tol]
-        c_tol = c_tol_all[clip_tol]
+        v_tol: np.ndarray | None = None
+        c_tol: np.ndarray | None = None
 
         for cap in _connected_sphere_caps(free_atop, atop_adj):
             centroid = np.mean(atop_dirs[cap], axis=0)
@@ -911,10 +904,22 @@ def _atom_contacts(
             # Refine seed direction to the exact analytic center of the open cap.
             if len(v_exact) > 0 and float(np.min(c_exact - v_exact @ seed_u)) > 1e-9:
                 u_opt = _refine_atop_cap_direction(seed_u, v_exact, c_exact)
-            elif len(v_tol) > 0 and float(np.min(c_tol - v_tol @ seed_u)) > 1e-9:
-                u_opt = _refine_atop_cap_direction(seed_u, v_tol, c_tol)
             else:
-                u_opt = seed_u
+                if v_tol is None:
+                    c_tol_all = np.where(
+                        valid_n,
+                        (r_i * r_i + d_nbr * d_nbr - nbr_r_tol * nbr_r_tol)
+                        / np.maximum(2.0 * r_i * d_nbr, _VECTOR_NORM_EPS),
+                        2.0,
+                    )
+                    clip_tol = valid_n & (c_tol_all > -1.0) & (c_tol_all < 1.0)
+                    v_tol = v_all[clip_tol]
+                    c_tol = c_tol_all[clip_tol]
+                assert c_tol is not None
+                if len(v_tol) > 0 and float(np.min(c_tol - v_tol @ seed_u)) > 1e-9:
+                    u_opt = _refine_atop_cap_direction(seed_u, v_tol, c_tol)
+                else:
+                    u_opt = seed_u
             chosen = pos_i + r_i * u_opt
             if not _point_clash_free_local(chosen, nbr_pos, nbr_r_tol_sq):
                 chosen = pos_i + r_i * seed_u
@@ -1177,6 +1182,7 @@ def _contacts_to_candidates(
                     normal=emit_normal.copy(),
                     score=float(score),
                     probe_position=vert_shifted.copy(),
+                    support_positions=supp_pos,
                 )
             )
     return out
@@ -1339,41 +1345,53 @@ def generate_rolling_probe_sites(
         n_steps=exp_steps,
         side_policy=setup.side_policy,
         positions=setup.positions,
-        dot_min=0.0,
     )
     candidates = [c for c, ok in zip(candidates, keep, strict=True) if ok]
     if not candidates:
         return setup.empty
 
-    # Rank candidates sharing the same support motif by outward openness.
-    probe_pos = np.asarray([c.position for c in candidates], dtype=float).reshape(-1, 3)
-    cand_normals = np.asarray([c.normal for c in candidates], dtype=float).reshape(
-        -1, 3
-    )
-    open_step = max(0.5 * skin, _OPENNESS_STEP_MIN_ANGSTROM)
-    ray_pts = wrap_if_periodic(
-        (
-            probe_pos[:, None, :]
-            + np.array([1.0, 2.0, 3.0], dtype=float)[None, :, None]
-            * open_step
-            * cand_normals[:, None, :]
-        ).reshape(-1, 3),
-        setup.cell,
-        setup.pbc,
-    )
-    openness = np.mean(
-        batch_clearances(
-            ray_pts,
-            setup.tree,
-            setup.framework_radii,
-            setup.n_atoms,
-        ).reshape(len(candidates), 3),
-        axis=1,
-    )
-    candidates = [
-        replace(c, score=float(c.score) + _OPENNESS_SCORE_WEIGHT * float(openness[idx]))
+    # Rank candidates that compete in _best_per_support_key or coincident-anchor
+    # dedup by outward openness; skip ray queries for singleton support motifs.
+    support_counts = Counter(tuple(sorted(c.support_indices)) for c in candidates)
+    rank_idx = [
+        idx
         for idx, c in enumerate(candidates)
+        if support_counts[tuple(sorted(c.support_indices))] > 1
     ]
+    if rank_idx:
+        rank_pos = np.asarray(
+            [candidates[i].position for i in rank_idx], dtype=float
+        ).reshape(-1, 3)
+        rank_norms = np.asarray(
+            [candidates[i].normal for i in rank_idx], dtype=float
+        ).reshape(-1, 3)
+        open_step = max(0.5 * skin, _OPENNESS_STEP_MIN_ANGSTROM)
+        ray_pts = wrap_if_periodic(
+            (
+                rank_pos[:, None, :]
+                + np.array([1.0, 2.0, 3.0], dtype=float)[None, :, None]
+                * open_step
+                * rank_norms[:, None, :]
+            ).reshape(-1, 3),
+            setup.cell,
+            setup.pbc,
+        )
+        openness = np.mean(
+            batch_clearances(
+                ray_pts,
+                setup.tree,
+                setup.framework_radii,
+                setup.n_atoms,
+            ).reshape(len(rank_idx), 3),
+            axis=1,
+        )
+        for local_i, cand_i in enumerate(rank_idx):
+            c = candidates[cand_i]
+            candidates[cand_i] = replace(
+                c,
+                score=float(c.score)
+                + _OPENNESS_SCORE_WEIGHT * float(openness[local_i]),
+            )
 
     unique_contacts = _best_per_support_key(candidates)
 
@@ -1381,8 +1399,12 @@ def generate_rolling_probe_sites(
     raw_probes: list[np.ndarray] = []
     raw_supp_pos: list[np.ndarray] = []
     for c in unique_contacts:
-        supp_pos = support_positions_for_candidate(
-            c.support_indices, c.support_image_shifts, setup.positions, setup.cell
+        supp_pos = (
+            c.support_positions
+            if c.support_positions is not None
+            else support_positions_for_candidate(
+                c.support_indices, c.support_image_shifts, setup.positions, setup.cell
+            )
         )
         probe_local = (
             np.asarray(c.probe_position, dtype=float)

@@ -22,7 +22,6 @@ from metalsurfer.placement.site_plugins import (
     SiteGenerationContext,
     TopologyGenerator,
     VoronoiGenerator,
-    resolve_site_generator,
     resolve_site_generators,
     resolved_site_generator_name,
     resolved_site_generator_names,
@@ -67,7 +66,9 @@ def test_auto_defaults_and_composition_by_material():
     ],
 )
 def test_resolve_plugin(name, material_type, cls):
-    assert isinstance(resolve_site_generator(name, material_type), cls)
+    assert isinstance(
+        resolve_site_generators(name, material_type, include_voids=False)[0], cls
+    )
 
 
 def test_resolve_site_generators_composes_porous_auto():
@@ -79,15 +80,15 @@ def test_resolve_site_generators_composes_porous_auto():
 
 def test_unknown_and_incompatible_raise():
     with pytest.raises(ValueError, match="Unknown site_generator"):
-        resolve_site_generator("not_a_real_plugin", "slab")
+        resolve_site_generators("not_a_real_plugin", "slab")
     with pytest.raises(ValueError, match="Unknown site_generator"):
-        resolve_site_generator("adaptive_grid", "slab")
+        resolve_site_generators("adaptive_grid", "slab")
     with pytest.raises(ValueError, match="incompatible"):
-        resolve_site_generator("topology", "porous")
+        resolve_site_generators("topology", "porous")
     with pytest.raises(ValueError, match="incompatible"):
-        resolve_site_generator("voronoi", "slab")
+        resolve_site_generators("voronoi", "slab")
     with pytest.raises(ValueError, match="incompatible"):
-        resolve_site_generator("voronoi", "nanoparticle")
+        resolve_site_generators("voronoi", "nanoparticle")
 
 
 @pytest.mark.parametrize(
@@ -157,7 +158,9 @@ def test_all_plugins_share_batch_and_site_contract(material_type, name, factory)
         top_layer_tolerance=1.0,
         n_jobs=1,
     )
-    batch = resolve_site_generator(name, material_type).generate(ctx)
+    batch = resolve_site_generators(name, material_type, include_voids=False)[
+        0
+    ].generate(ctx)
     assert isinstance(batch, SiteCandidateBatch)
     n = len(batch.vertices)
     assert n > 0
@@ -195,7 +198,9 @@ def test_slab_topology_emits_nonempty_supports():
         top_layer_tolerance=1.0,
         n_jobs=1,
     )
-    batch = resolve_site_generator("topology", "slab").generate(ctx)
+    batch = resolve_site_generators("topology", "slab", include_voids=False)[
+        0
+    ].generate(ctx)
     assert any(h.startswith("topology_") for h in batch.source_hints)
     for hint, atoms in zip(batch.source_hints, batch.atom_indices, strict=True):
         if hint.startswith("topology_"):
@@ -254,7 +259,9 @@ def test_wall_plugins_emit_unlifted_anchors(plugin, material_type, factory):
         material_type=material_type,
         n_jobs=1,
     )
-    batch = resolve_site_generator(plugin, material_type).generate(ctx)
+    batch = resolve_site_generators(plugin, material_type, include_voids=False)[
+        0
+    ].generate(ctx)
     lifts = _support_plane_lifts(batch, pos, cell=cell, pbc=pbc)
     assert lifts, f"{plugin} emitted no supported anchors"
     assert max(lifts) <= 1e-5
@@ -271,7 +278,9 @@ def test_voronoi_porous_emits_only_free_volume_voids():
         void_min_clearance=1.5,
         n_jobs=1,
     )
-    batch = resolve_site_generator("voronoi", "porous").generate(ctx)
+    batch = resolve_site_generators("voronoi", "porous", include_voids=False)[
+        0
+    ].generate(ctx)
     assert len(batch.vertices) > 0
     assert all(len(support) == 0 for support in batch.atom_indices)
     sites = get_unified_sites(
@@ -531,3 +540,32 @@ def test_porous_rolling_probe_materializes_with_contact_solve():
         ) @ n_hat
         assert float(np.min(atom_h)) >= support_h - 0.05
     assert materialized >= max(1, len(sample_indices) // 2)
+
+
+def test_voronoi_generator_24_vertex_symmetric_cage_normal_not_truncated():
+    """First coordination shell > 12 atoms must not truncate at k_shell=12."""
+    from itertools import permutations, product
+
+    # 24-vertex truncated octahedron centered at (6, 6, 6) inside a 12 Å cubic cell.
+    offsets: set[tuple[float, float, float]] = set()
+    for perm in set(permutations((0.0, 1.5, 3.0))):
+        for signs in product((-1.0, 1.0), repeat=3):
+            offsets.add((perm[0] * signs[0], perm[1] * signs[1], perm[2] * signs[2]))
+    pts = np.array(sorted(offsets), dtype=float) + np.array([6.0, 6.0, 6.0])
+    assert len(pts) == 24
+    ctx = SiteGenerationContext(
+        positions=pts,
+        cell=np.diag([12.0, 12.0, 12.0]),
+        pbc=np.array([True, True, True]),
+        symbols=["C"] * len(pts),
+        material_type="porous",
+        void_min_clearance=2.0,
+    )
+    batch = VoronoiGenerator().generate(ctx)
+    assert len(batch.vertices) >= 1
+    center_idx = int(
+        np.argmin(np.linalg.norm(batch.vertices - [6.0, 6.0, 6.0], axis=1))
+    )
+    assert batch.normals is not None
+    # Symmetric cage has zero raw offset -> deterministic fallback normal [0, 0, 1].
+    np.testing.assert_allclose(batch.normals[center_idx], [0.0, 0.0, 1.0], atol=1e-9)

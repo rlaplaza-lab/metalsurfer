@@ -141,7 +141,10 @@ def _cached_reduced_periodic_basis(
             arr.flags.writeable = False
 
     with _REDUCED_BASIS_LOCK:
-        if len(_REDUCED_BASIS_CACHE) >= _REDUCED_BASIS_MAX_ENTRIES:
+        if (
+            key not in _REDUCED_BASIS_CACHE
+            and len(_REDUCED_BASIS_CACHE) >= _REDUCED_BASIS_MAX_ENTRIES
+        ):
             _REDUCED_BASIS_CACHE.pop(next(iter(_REDUCED_BASIS_CACHE)))
         _REDUCED_BASIS_CACHE[key] = result
     return result
@@ -255,8 +258,6 @@ def minimum_image_cartesian_delta(
     delta: np.ndarray,
     cell: np.ndarray,
     pbc: Sequence[bool] | np.ndarray,
-    *,
-    inv_cell: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return the shortest Cartesian image of *delta* under general PBC.
 
@@ -274,8 +275,6 @@ def minimum_image_cartesian_delta(
         3x3 cell matrix with lattice vectors as rows.
     pbc
         Boolean periodic-boundary flags for each axis.
-    inv_cell
-        Ignored (retained for API compatibility; cached reduced basis is O(1)).
     """
     arr = np.asarray(delta, dtype=float)
     pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
@@ -292,7 +291,6 @@ def minimum_image_cartesian_delta(
     single = arr.ndim == 1
     flat = arr.reshape(-1, 3)
 
-    _ = inv_cell  # Retained for API compatibility; cached reduced basis is O(1).
     basis_entry = _cached_reduced_periodic_basis(cell_arr, pbc_arr)
     if basis_entry is None:
         return arr.copy()

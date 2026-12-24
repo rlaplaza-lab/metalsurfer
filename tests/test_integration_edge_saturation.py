@@ -22,14 +22,11 @@ from tests.edge_chemistry_helpers import (
     p_nearer_au_than_carbons,
 )
 from tests.edge_placement_snapshots import frame_atoms, load_snapshot, pose_atoms
+from tests.edge_placement_snapshots import (
+    snapshot_placements as _placements,
+)
 
 pytestmark = pytest.mark.integration
-
-
-def _placements(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
-    placements = snapshot["placements"]
-    assert isinstance(placements, list)
-    return placements
 
 
 def _assert_neighbor_snapshot(

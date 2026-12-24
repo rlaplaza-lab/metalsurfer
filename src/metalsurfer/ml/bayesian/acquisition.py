@@ -321,6 +321,7 @@ def _greedy_farthest_fill(
     rng: np.random.RandomState,
 ) -> list[int]:
     """Extend *chosen* up to *n_pick* indices via greedy farthest-point sampling."""
+    chosen = list(chosen)
     n_pool = scaled.shape[0]
     target = min(n_pick, n_pool)
     if len(chosen) >= target:
@@ -330,10 +331,10 @@ def _greedy_farthest_fill(
     finite_chosen = [idx for idx in chosen if bool(finite_rows[idx])]
     if len(finite_chosen) == 1:
         d0 = np.linalg.norm(scaled - scaled[finite_chosen[0]], axis=1)
-        min_dists = np.where(finite_rows & np.isfinite(d0), d0, -1.0)
+        min_dists = np.where(finite_rows, np.where(np.isfinite(d0), d0, np.inf), -1.0)
     elif len(finite_chosen) > 1:
         d0 = cdist(scaled, scaled[finite_chosen]).min(axis=1)
-        min_dists = np.where(finite_rows & np.isfinite(d0), d0, -1.0)
+        min_dists = np.where(finite_rows, np.where(np.isfinite(d0), d0, np.inf), -1.0)
     min_dists[chosen] = -1.0
     chosen_set = set(chosen)
     while len(chosen) < target:
@@ -390,8 +391,12 @@ def _stratified_conformer_indices(
         )
 
     groups: dict[int, list[int]] = {}
-    for i, value in enumerate(features["conformer_index"].astype(int)):
-        groups.setdefault(int(value), []).append(i)
+    conf_vals = pd.to_numeric(features["conformer_index"], errors="coerce").to_numpy(
+        dtype=float
+    )
+    for i, value in enumerate(conf_vals):
+        if np.isfinite(value):
+            groups.setdefault(int(value), []).append(i)
     keys = list(groups.keys())
     rng.shuffle(keys)
 
@@ -507,12 +512,13 @@ def select_candidates(
     if batch_size <= 0:
         return []
     s = np.asarray(scores, dtype=float).ravel()
+    is_nan = np.isnan(s)
     if higher_is_better:
-        safe = np.where(np.isnan(s), -np.inf, s)
-        order = np.argsort(-safe, kind="mergesort")
+        safe = np.where(is_nan, -np.inf, s)
+        order = np.lexsort((-safe, is_nan))
     else:
-        safe = np.where(np.isnan(s), np.inf, s)
-        order = np.argsort(safe, kind="mergesort")
+        safe = np.where(is_nan, np.inf, s)
+        order = np.lexsort((safe, is_nan))
     selected: list[int] = []
     for idx in order:
         if evaluated_indices is not None and int(idx) in evaluated_indices:
@@ -641,12 +647,19 @@ def select_candidates_batch_diverse(
 
     chosen: list[int] = []
     rem = np.asarray(available, dtype=np.intp)
+    is_nan = np.isnan(s)
     nan_sentinel = -np.inf if higher_is_better else np.inf
-    working = np.where(np.isnan(s), nan_sentinel, s).copy()
+    working = np.where(is_nan, nan_sentinel, s).copy()
     inv_ls_sq = 0.5 / (lengthscale * lengthscale)
     for _ in range(min(batch_size, len(available))):
-        vals = working[rem]
-        best_pos = int(np.argmax(vals) if higher_is_better else np.argmin(vals))
+        rem_valid = np.flatnonzero(~is_nan[rem])
+        if rem_valid.size > 0:
+            vals = working[rem[rem_valid]]
+            best_pos = int(
+                rem_valid[int(np.argmax(vals) if higher_is_better else np.argmin(vals))]
+            )
+        else:
+            best_pos = 0
         pick = int(rem[best_pos])
         chosen.append(pick)
         rem = np.delete(rem, best_pos)
@@ -748,7 +761,7 @@ def build_spec_features_geometry_aware(
             and int(descriptor.placement_index) not in materialization_cache
         ):
             materialization_cache[int(descriptor.placement_index)] = (
-                adsorbate.copy(),
+                adsorbate,
                 descriptor,
             )
         rows.append(extract_descriptor_features(descriptor))

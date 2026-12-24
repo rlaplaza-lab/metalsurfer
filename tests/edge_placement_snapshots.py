@@ -177,6 +177,13 @@ def screening_result(snapshot: dict[str, Any], pose: dict[str, Any]) -> Screenin
     )
 
 
+def snapshot_placements(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the validated ``placements`` list from a materialized snapshot."""
+    placements = snapshot["placements"]
+    assert isinstance(placements, list)
+    return placements
+
+
 if __name__ == "__main__":
     root = Path(__file__).resolve().parent.parent
     if str(root) not in sys.path:

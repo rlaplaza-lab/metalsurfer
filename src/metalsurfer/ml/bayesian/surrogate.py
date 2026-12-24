@@ -43,6 +43,12 @@ from ..regression import (
 )
 from .types import DEFAULT_ENSEMBLE_MEMBERS, SurrogateType
 
+_RESIDUAL_STD_FLOOR = 1e-3
+# Lower bound on the median-NN lengthscale (distinct from the residual-σ floor).
+_NN_LENGTHSCALE_FLOOR = 1e-3
+_RESIDUAL_STD_RELATIVE_FLOOR = 0.05
+_RESIDUAL_OOF_MAX_FOLDS = 3
+
 logger = logging.getLogger(__name__)
 
 _PARALLEL_TREE_PREDICT_MIN_WORK = 250_000
@@ -286,16 +292,6 @@ def _pipeline_fit_kwargs(
     return kwargs
 
 
-_RESIDUAL_STD_FLOOR = 1e-3
-
-# Lower bound on the median-NN lengthscale (distinct from the residual-σ floor).
-_NN_LENGTHSCALE_FLOOR = 1e-3
-
-_RESIDUAL_STD_RELATIVE_FLOOR = 0.05
-
-_RESIDUAL_OOF_MAX_FOLDS = 3
-
-
 def _residual_oof_kfold(n: int, random_state: int) -> KFold:
     """Shuffled K-fold splitter capped for residual out-of-fold estimation."""
     n_splits = min(_RESIDUAL_OOF_MAX_FOLDS, n)
@@ -508,14 +504,11 @@ def _attach_residual_uncertainty(
         regressor.bo_sigma_scaler_ = sigma_scaler
         X_anchor_scaled = np.asarray(sigma_scaler.transform(X_anchor), dtype=np.float64)
 
-    regressor.bo_X_train_scaled_ = X_anchor_scaled
-    kdtree = (
-        KDTree(X_anchor_scaled)
-        if len(X_anchor_scaled) > 0 and bool(np.all(np.isfinite(X_anchor_scaled)))
-        else None
-    )
+    finite_anchors = X_anchor_scaled[np.all(np.isfinite(X_anchor_scaled), axis=1)]
+    regressor.bo_X_train_scaled_ = finite_anchors
+    kdtree = KDTree(finite_anchors) if len(finite_anchors) > 0 else None
     regressor.bo_X_train_kdtree_ = kdtree
-    regressor.bo_lengthscale_ = _median_nn_lengthscale(X_anchor_scaled, kdtree=kdtree)
+    regressor.bo_lengthscale_ = _median_nn_lengthscale(finite_anchors, kdtree=kdtree)
 
 
 def _sigma_from_residual(

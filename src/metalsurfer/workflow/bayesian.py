@@ -24,10 +24,12 @@ from ..config import (
 )
 from ..filters import (
     _fingerprint_from_mol,
+    _min_covalent_ratio_from_arrays,
     _mol_from_smiles,
+    _pbc_for_cell,
     _ReferenceFingerprint,
     check_decomposition,
-    interadsorbate_clearance,
+    occupancy_sigma_scale,
     require_rdkit_chem,
 )
 from ..ml.bayesian import (
@@ -49,6 +51,7 @@ from ..models import (
     ReferenceEnergies,
     ScreeningResult,
 )
+from ..placement.cutoffs import tabulated_radii
 from ..placement.generators import (
     enumerate_placement_specs,
     estimate_placement_spec_capacity,
@@ -81,6 +84,7 @@ logger = logging.getLogger(__name__)
 
 _BO_RNG_SLAB_SEED_MIXER = 1_000_003
 _BO_RNG_MOL_SEED_MIXER = 7_385_609
+_INT32_SEED_MODULUS = 2**31
 
 
 def _evaluate_placement_batch(
@@ -358,6 +362,12 @@ def _occupancy_sigma_scales(
     sigma_scale = np.ones(len(candidate_features), dtype=float)
     if len(occupied) == 0:
         return sigma_scale
+    cell_arr = np.asarray(cell, dtype=float)
+    pbc = _pbc_for_cell(material_type, cell_arr)
+    occ_pos = np.asarray(occupied.get_positions(), dtype=float)
+    occ_radii = tabulated_radii(list(occupied.get_chemical_symbols()), kind="covalent")
+    cov_cache: dict[tuple[str, ...], np.ndarray] = {}
+    mult = float(connectivity_multiplier)
     for pool_i, spec_i in enumerate(valid_spec_indices):
         spec = all_specs[spec_i]
         placement_index = int(spec.placement_index)
@@ -368,14 +378,22 @@ def _occupancy_sigma_scales(
                 f"placement_index={placement_index} when the slab is occupied"
             )
         ads, _desc = cached
-        _, _, scale = interadsorbate_clearance(
-            ads,
-            occupied,
-            float(connectivity_multiplier),
-            material_type=material_type,
-            cell=cell,
+        if len(ads) == 0:
+            continue
+        syms_key = tuple(ads.get_chemical_symbols())
+        ads_radii = cov_cache.get(syms_key)
+        if ads_radii is None:
+            ads_radii = tabulated_radii(list(syms_key), kind="covalent")
+            cov_cache[syms_key] = ads_radii
+        ratio = _min_covalent_ratio_from_arrays(
+            np.asarray(ads.get_positions(), dtype=float),
+            ads_radii,
+            occ_pos,
+            occ_radii,
+            cell=cell_arr,
+            pbc=pbc,
         )
-        sigma_scale[pool_i] = scale
+        sigma_scale[pool_i] = occupancy_sigma_scale(ratio, mult)
     return sigma_scale
 
 
@@ -420,7 +438,7 @@ def bo_exploration_rng(
         + _BO_RNG_SLAB_SEED_MIXER * int(n_slab_atoms)
         + _BO_RNG_MOL_SEED_MIXER * mol_key
     )
-    return np.random.RandomState(combined % (2**31))
+    return np.random.RandomState(combined % _INT32_SEED_MODULUS)
 
 
 @dataclass
@@ -630,7 +648,7 @@ def run_bo_acquisition_loop(
     # Separate stream from *rng* so initial sampling does not advance exploration.
     initial_seed = int(
         bo_exploration_rng(config.seed, n_slab, molecule=molecule_name).randint(
-            0, 2**31 - 1
+            0, _INT32_SEED_MODULUS - 1
         )
     )
     n_initial = min(initial_random, n_pool)

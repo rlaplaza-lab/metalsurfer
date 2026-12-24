@@ -64,8 +64,25 @@ def _device_is_cuda(device: Any) -> bool:
 
 
 def _device_key(device: Any) -> str:
-    """Return a stable string key for cache entries (``None`` -> ``'unknown'``)."""
-    return str(device) if device is not None else "unknown"
+    """Return a stable string key for cache entries (``None`` -> ``'unknown'``).
+
+    Canonicalizes bare ``"cuda"`` to ``"cuda:<current_device>"`` (defaulting to
+    ``"cuda:0"`` when CUDA is unavailable) so ``"cuda"`` and ``"cuda:0"`` match
+    consistently across calculator reuse checks and autobatcher caches.
+    """
+    if device is None:
+        return "unknown"
+    raw = str(device)
+    if raw.lower() == "cuda":
+        torch = _deps.torch
+        if torch is not None:
+            try:
+                if torch.cuda.is_available():
+                    return f"cuda:{int(torch.cuda.current_device())}"
+            except (RuntimeError, AttributeError):
+                pass
+        return "cuda:0"
+    return raw
 
 
 def _resolve_device(device: str | None) -> str | None:
@@ -112,9 +129,6 @@ def _atoms_to_sim_state(
     ts = _deps.ts
     atoms_to_state_fn = getattr(getattr(ts, "io", None), "atoms_to_state", None)
     if not callable(atoms_to_state_fn):
-        init_fn = getattr(ts, "initialize_state", None)
-        if callable(init_fn):
-            return init_fn(atoms_or_list, device=device, dtype=dtype)
         return atoms_or_list
     atoms_list = (
         [atoms_or_list] if isinstance(atoms_or_list, Atoms) else list(atoms_or_list)
@@ -502,7 +516,7 @@ class TorchSimCalculator(Calculator):
         model_name: str | None = None,
         device: str | None = None,
         task_name: str | None = None,
-        dispersion: str = "none",
+        dispersion: str = DEFAULT_DISPERSION,
         compute_stress: bool = False,
     ) -> None:
         """Wrap a TorchSim model instance for ASE compatibility.

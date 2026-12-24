@@ -848,7 +848,6 @@ def _write_saturation_run_structures(
 
 def _persist_saturation_outputs(
     *,
-    surface_type: str,
     config: AdsorptionConfig,
     results_dir: str,
     detail_rows: list[dict[str, Any]],
@@ -1020,7 +1019,6 @@ def _persist_saturation_run(
         detail_rows.extend(d_rows)
         placement_rows.extend(p_rows)
     _persist_saturation_outputs(
-        surface_type=surface_type,
         config=config,
         results_dir=results_dir,
         detail_rows=detail_rows,

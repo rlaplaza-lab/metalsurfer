@@ -72,6 +72,7 @@ class _SlabDistanceScratch:
     slab_cov_r: np.ndarray | None = None
     slab_vdw_r: np.ndarray | None = None
     pre_ads_pos: np.ndarray | None = None
+    pre_ads_syms: list[str] | None = None
     pre_ads_cov_r: np.ndarray | None = None
 
 
@@ -1265,6 +1266,7 @@ def calculate_contact_quality(
     material_type: str,
     pairwise_distances: np.ndarray | None = None,
     slab_scratch: _SlabDistanceScratch | None = None,
+    mol_cov_r: np.ndarray | None = None,
 ) -> dict[str, float | int]:
     """Contact metrics: min distance, covalent ratio at closest pair, and pair counts.
 
@@ -1312,7 +1314,7 @@ def calculate_contact_quality(
     flat_idx = int(np.argmin(dists.ravel()))
     i_closest, j_closest = divmod(flat_idx, slab_size)
     contact_distance = float(dists[i_closest, j_closest])
-    mol_r = tabulated_radii(mol_syms, kind="covalent")
+    mol_r = radii_or_cached(mol_syms, mol_cov_r, kind="covalent")
     slab_r = radii_or_cached(
         slab_syms,
         None if slab_scratch is None else slab_scratch.slab_cov_r,
@@ -1515,11 +1517,7 @@ def check_initial_placement_distance(
     if dists.size == 0 or dists.shape[0] == 0 or dists.shape[1] == 0:
         return False, float("inf"), "empty_geometry"
 
-    mol_r = (
-        radii_or_cached(mol_syms, mol_cov_r, kind="covalent")
-        if mol_cov_r is not None
-        else tabulated_radii(mol_syms, kind="covalent")
-    )
+    mol_r = radii_or_cached(mol_syms, mol_cov_r, kind="covalent")
     slab_r = radii_or_cached(
         slab_syms,
         None if slab_scratch is None else slab_scratch.slab_cov_r,
@@ -1564,6 +1562,7 @@ def check_initial_contact_quality(
     material_type: str,
     pairwise_distances: np.ndarray | None = None,
     slab_scratch: _SlabDistanceScratch | None = None,
+    mol_cov_r: np.ndarray | None = None,
 ) -> tuple[bool, str]:
     """Return contact-quality gate result as ``(ok, reason_token)``.
 
@@ -1598,6 +1597,7 @@ def check_initial_contact_quality(
         material_type=material_type,
         pairwise_distances=pairwise_distances,
         slab_scratch=slab_scratch,
+        mol_cov_r=mol_cov_r,
     )
 
     contact_dist = float(metrics["contact_distance"])

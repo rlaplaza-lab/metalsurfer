@@ -88,11 +88,9 @@ def test_slab_catalog_xyz_is_support_plane_anchor():
         assert sites
         pos = np.asarray(slab.get_positions(), dtype=float)
         for s in sites:
-            if str(s.site_type) == "pore":
-                continue
+            assert str(s.site_type) != "pore"
             assert s.slab_indices, f"{plugin} wall-near site missing supports"
             n_hat = np.asarray(s.normal, dtype=float)
-            n_hat = n_hat / float(np.linalg.norm(n_hat))
             assert float(np.linalg.norm(n_hat)) == pytest.approx(1.0, abs=1e-6)
             xyz = np.asarray(s.xyz, dtype=float)
             supp = mic_support_positions(xyz, pos, s.slab_indices, cell=cell, pbc=pbc)
@@ -303,7 +301,7 @@ def test_topology_bridges_keep_distinct_pbc_midpoints():
     )
     bridge_xy = [
         (round(float(v[0]), 3), round(float(v[1]), 3))
-        for v, src in zip(res.vertices, res.sources, strict=True)
+        for v, src in zip(res.vertices, res.source_hints, strict=True)
         if src == "topology_bridge"
     ]
     # Interior midpoints and the distinct PBC midpoints on each boundary.
@@ -638,7 +636,6 @@ def test_issue6_ni55_and_ni13_expose_atop_bridge_hollow():
             idx = [int(i) for i in s.slab_indices if 0 <= int(i) < len(pos)]
             assert idx, name
             n_hat = np.asarray(s.normal, dtype=float)
-            n_hat = n_hat / float(np.linalg.norm(n_hat))
             assert float(np.linalg.norm(n_hat)) == pytest.approx(1.0, abs=1e-6)
             assert float(np.dot(n_hat, np.asarray(s.xyz, dtype=float) - com)) > 0.0, (
                 name
@@ -677,8 +674,7 @@ def test_nanoparticle_asymmetric_cluster_still_has_typed_sites():
     # Catalog anchors sit on the support plane; probe along normal exits hull.
     for s in sites:
         n_hat = np.asarray(s.normal, dtype=float)
-        n_hat = n_hat / float(np.linalg.norm(n_hat))
-        assert float(np.linalg.norm(n_hat)) > 0.5
+        assert float(np.linalg.norm(n_hat)) == pytest.approx(1.0, abs=1e-6)
         if s.site_type == "atop":
             assert float(np.dot(n_hat, s.xyz - com)) > 0.0
         eps = float(s.clearance) if s.clearance is not None else 0.5
@@ -939,3 +935,36 @@ def test_cluster_equivalent_sites_preserves_opposing_porous_faces():
     ]
     clustered = _cluster_equivalent_sites(sites, cell, tolerance=0.2)
     assert sorted(int(np.sign(s.normal[2])) for s in clustered) == [-1, 1]
+
+
+def test_topology_rejects_occupied_111_hexagons_and_handles_sheared_cell():
+    """Buckled (111) emits no spurious 6-fold hollows; sheared cell stays invariant."""
+    from ase.build import fcc111
+
+    from metalsurfer.surface_prep import apply_material_pbc
+
+    slab = fcc111("Cu", size=(3, 3, 3), vacuum=10.0, periodic=True)
+    apply_material_pbc(slab, "slab")
+    pos = slab.get_positions()
+    top_z = float(np.max(pos[:, 2]))
+    top_idx = [i for i, z in enumerate(pos[:, 2]) if abs(z - top_z) < 0.2]
+    pos[top_idx[4], 2] += 0.15  # buckle interior atom > 0.10 Å dedup tol
+    slab.set_positions(pos)
+    sites = get_unified_sites(
+        slab, material_type="slab", site_generator="topology", n_jobs=1
+    )
+    assert not any(s.site_type == "hollow" and len(s.slab_indices) == 6 for s in sites)
+
+    unit = fcc111("Cu", size=(1, 1, 3), vacuum=10.0, periodic=True)
+    apply_material_pbc(unit, "slab")
+    base_sites = get_unified_sites(
+        unit, material_type="slab", site_generator="topology", n_jobs=1
+    )
+    sheared = unit.copy()
+    cell = sheared.get_cell().array.copy()
+    cell[1] = cell[1] + 2.0 * cell[0]
+    sheared.set_cell(cell, scale_atoms=False)
+    sheared_sites = get_unified_sites(
+        sheared, material_type="slab", site_generator="topology", n_jobs=1
+    )
+    assert len(sheared_sites) == len(base_sites) == 6

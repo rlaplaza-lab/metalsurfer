@@ -117,6 +117,12 @@ def _extract_dataset_archive(archive: Path) -> None:
         _safe_extractall(tar, WORKDIR)
 
 
+def _is_dataset_dir(cand: Path) -> bool:
+    return cand.is_dir() and (
+        (cand / "pyproject.toml").is_file() or (cand / SOURCE_ARCHIVE).is_file()
+    )
+
+
 def _resolve_dataset_dir() -> Path | None:
     """Locate the mounted CI source dataset regardless of Kaggle's mount layout."""
     candidates = [
@@ -124,12 +130,12 @@ def _resolve_dataset_dir() -> Path | None:
         Path("/kaggle/input/datasets") / DATASET_OWNER / DATASET_SLUG,
     ]
     for cand in candidates:
-        if cand.is_dir() and (cand / "pyproject.toml").is_file():
+        if _is_dataset_dir(cand):
             return cand
     root = Path("/kaggle/input")
     if root.is_dir():
         for match in sorted(root.rglob(DATASET_SLUG)):
-            if match.is_dir() and (match / "pyproject.toml").is_file():
+            if _is_dataset_dir(match):
                 return match
     return None
 
@@ -194,16 +200,14 @@ def _numpy_requirement() -> str:
     raise RuntimeError("numpy requirement missing from pyproject.toml")
 
 
-def _install_numpy(py: list[str], pip: list[str]) -> None:
+def _install_numpy(pip: list[str]) -> None:
     """Install project NumPy before torch (Kaggle base image ships 2.0.x)."""
-    del py
     spec = _numpy_requirement()
     run([*pip, "install", "--no-cache-dir", spec])
 
 
-def _install_torch_stack(py: list[str], pip: list[str]) -> None:
+def _install_torch_stack(pip: list[str]) -> None:
     """Install CUDA torch on Kaggle where cu124 wheels may be 2.4--2.6 only."""
-    del py
     attempts = (
         [
             *pip,
@@ -235,7 +239,7 @@ def _install_torch_stack(py: list[str], pip: list[str]) -> None:
     raise subprocess.CalledProcessError(1, attempts[-1])
 
 
-def _install_metalsurfer_mlip(py: list[str], pip: list[str]) -> None:
+def _install_metalsurfer_mlip(pip: list[str]) -> None:
     """Install metalsurfer[mlip,dev]; torch is already installed from the CUDA index.
 
     IMPORTANT: pip install -e .[mlip,dev] --no-deps only installs the package
@@ -244,7 +248,6 @@ def _install_metalsurfer_mlip(py: list[str], pip: list[str]) -> None:
     The filter must only strip bare torch (the package itself), never
     torch-sim-atomistic or other torch-* packages.
     """
-    del py
     data = tomllib.loads((WORKDIR / "pyproject.toml").read_text(encoding="utf-8"))
     deps = list(data["project"]["dependencies"])
     deps.extend(data["project"]["optional-dependencies"]["mlip"])
@@ -456,10 +459,10 @@ def main() -> int:
         pip = [*py, "-m", "pip"]
         run([*pip, "install", "--upgrade", "pip"])
         run([*pip, "install", "--upgrade", "setuptools>=65,<81"])
-        _install_numpy(py, pip)
-        _install_torch_stack(py, pip)
+        _install_numpy(pip)
+        _install_torch_stack(pip)
         log("Installing metalsurfer[mlip,dev] for GPU suite")
-        _install_metalsurfer_mlip(py, pip)
+        _install_metalsurfer_mlip(pip)
         # After all installs (torch can pull setuptools>=81, which no longer
         # ships pkg_resources): shadow the Python-3.12-incompatible system
         # pkg_resources with a healthy pip-installed one.
@@ -481,6 +484,8 @@ def main() -> int:
             )
 
         marker_override = (PYTEST_MARKER or "").strip()
+        if marker_override == "__PYTEST_MARKER__":
+            marker_override = ""
         if marker_override:
             pytest_cmd = [
                 *py,

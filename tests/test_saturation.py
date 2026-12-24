@@ -3612,3 +3612,45 @@ def test_saturation_activity_and_multi_mol_joint_bo_preflight(monkeypatch):
             skip_existing=False,
         )
     assert called is False
+
+
+def test_joint_topology_check_validates_per_unit_when_rearrange_disabled():
+    """Per-unit check_decomposition still runs when discard_rearrangements=False."""
+    from metalsurfer.workflow.saturation import _joint_topology_check
+
+    slab = make_slab(nx=3, ny=3, n_layers=2)
+    check = _joint_topology_check(
+        base_slab=slab,
+        reference_unit_smiles=[],
+        smiles_by_molecule={"water": "O"},
+        config=AdsorptionConfig(
+            skip_topology_check=False,
+            saturation_discard_topology_rearrangements=False,
+        ),
+        material_type="slab",
+    )
+    assert check is not None
+    # Two waters, second dissociated (H pulled 5 Å away) -> must fail unit 1.
+    w1 = place_molecule_on_slab(slab, make_water(), z_offset=2.5, x_shift=1.0)
+    w2 = make_water()
+    w2_pos = w2.get_positions()
+    w2_pos[2] += np.array([5.0, 0.0, 0.0])
+    w2.set_positions(w2_pos)
+    combined = place_molecule_on_slab(w1, w2, z_offset=2.5, x_shift=4.0)
+    n0 = len(slab)
+    ok, reason = check(combined, ["water", "water"], [(n0, n0 + 3), (n0 + 3, n0 + 6)])
+    assert not ok
+    assert "unit 1" in reason
+
+
+def test_bare_slab_unfrozen_top_layer_emits_no_permanent_covered_warning(caplog):
+    """Standard bare slab with unfrozen top layer must not warn about covered slab."""
+    from metalsurfer.surface_prep import apply_surface_constraints
+    from metalsurfer.workflow.saturation import resolve_saturation_slab_refs
+
+    bare = apply_surface_constraints(
+        make_slab(nx=2, ny=2, n_layers=3), relax_top_layer=True, material_type="slab"
+    )
+    with caplog.at_level("WARNING", logger="metalsurfer.workflow.saturation"):
+        resolve_saturation_slab_refs(bare, None)
+    assert not any("permanent covered slab" in r.message for r in caplog.records)

@@ -25,7 +25,6 @@ from .._utils import cell_has_volume
 from ..config import AdsorptionConfig
 from ..exceptions import GeometryValidationError
 from ..symmetry import SymmetryAnalyzer
-from ._constants import _XYZ_HASH_DECIMALS
 from ._material import (
     material_aware_pbc,
     require_atoms_pbc_matches_material,
@@ -38,9 +37,6 @@ from .site_coords import (
     _cart_to_frac,
     _height_along_slab_normal,
     _minimum_image_cartesian_delta,
-    _normals_distinct,
-    _pbc_merge_pair_set,
-    _periodic_image_offsets,
     _require_side_policy,
     _slab_normal,
     _slab_plane_projectors,
@@ -57,7 +53,7 @@ from .site_plugins import (
 from .site_plugins import (
     bounding_box_cell as _bounding_box_cell,
 )
-from .site_types import Site, site_sort_key
+from .site_types import Site, _rounded_normal_key, site_sort_key
 
 logger = logging.getLogger(__name__)
 
@@ -269,15 +265,12 @@ def _get_unified_sites_with_plugin_vertices(
 
         def _site_frac_key(i: int) -> tuple:
             frac = all_frac[i]
-            norm = sites[i].normal
             return (
                 float(frac[0]),
                 float(frac[1]),
                 float(frac[2]),
                 str(sites[i].site_type),
-                round(float(norm[0]), _XYZ_HASH_DECIMALS) + 0.0,
-                round(float(norm[1]), _XYZ_HASH_DECIMALS) + 0.0,
-                round(float(norm[2]), _XYZ_HASH_DECIMALS) + 0.0,
+                *_rounded_normal_key(sites[i].normal),
             )
 
         order = sorted(range(len(sites)), key=_site_frac_key)
@@ -391,43 +384,27 @@ def _cluster_equivalent_sites(
         z_tol = float(z_abs_tolerance)
         heights = _height_along_slab_normal(coords, cell)
         r_search = float(np.hypot(float(tolerance), z_tol))
-        image_offsets = _periodic_image_offsets(cell, pbc, r_search)
         n_hat = _slab_normal(cell)
-        raw_pairs = _pbc_merge_pair_set(coords, r_search, image_offsets=image_offsets)
-        kept_pairs = [
-            (a, b)
-            for a, b in raw_pairs
-            if _pair_fp_ok(a, b)
-            and abs(float(heights[a]) - float(heights[b])) < z_tol
-            and not _normals_distinct(normals[a], normals[b])
-        ]
-        neighbors: list[list[int]] = [[] for _ in range(n)]
-        if kept_pairs:
-            idx_a = np.fromiter(
-                (a for a, _ in kept_pairs), dtype=int, count=len(kept_pairs)
-            )
-            idx_b = np.fromiter(
-                (b for _, b in kept_pairs), dtype=int, count=len(kept_pairs)
-            )
-            deltas = _minimum_image_cartesian_delta(
-                coords[idx_b] - coords[idx_a], cell, pbc
-            )
-            proj = project_out_normal(deltas, n_hat)
-            dxy_sq = np.einsum("ij,ij->i", proj, proj)
-            tol_sq = float(tolerance) * float(tolerance)
-            for (a, b), d2 in zip(kept_pairs, dxy_sq, strict=True):
-                if float(d2) < tol_sq:
-                    neighbors[a].append(b)
-                    neighbors[b].append(a)
-        suppressed = np.zeros(n, dtype=bool)
-        keep_mask = np.zeros(n, dtype=bool)
-        for i in range(n):
-            if suppressed[i]:
-                continue
-            keep_mask[i] = True
-            for j in neighbors[i]:
-                if j > i:
-                    suppressed[j] = True
+        tol_sq = float(tolerance) * float(tolerance)
+
+        def _cylindrical_pair_ok(a: int, b: int) -> bool:
+            if (
+                not _pair_fp_ok(a, b)
+                or abs(float(heights[a]) - float(heights[b])) >= z_tol
+            ):
+                return False
+            delta = _minimum_image_cartesian_delta(coords[b] - coords[a], cell, pbc)
+            proj = project_out_normal(delta, n_hat)
+            return float(np.dot(proj, proj)) < tol_sq
+
+        keep_mask = deduplicate_points_hemisphere_aware(
+            coords,
+            r_search,
+            cell=cell,
+            pbc=pbc,
+            normals=normals,
+            pair_compatible=_cylindrical_pair_ok,
+        )
     else:
         keep_mask = deduplicate_points_hemisphere_aware(
             coords,
@@ -447,7 +424,6 @@ def _cluster_equivalent_sites(
 
         def _void_priority(s: Site) -> tuple:
             xyz = np.asarray(s.xyz, dtype=float)
-            norm = np.asarray(s.normal, dtype=float).reshape(3)
             nn = float(s.nn_distance) if s.nn_distance is not None else -1.0
             void_rank = 0 if s.kind == "void" else 1
             return (
@@ -456,9 +432,7 @@ def _cluster_equivalent_sites(
                 float(xyz[0]),
                 float(xyz[1]),
                 float(xyz[2]),
-                round(float(norm[0]), _XYZ_HASH_DECIMALS) + 0.0,
-                round(float(norm[1]), _XYZ_HASH_DECIMALS) + 0.0,
-                round(float(norm[2]), _XYZ_HASH_DECIMALS) + 0.0,
+                *_rounded_normal_key(s.normal),
             )
 
         return sorted(result, key=_void_priority)
@@ -471,15 +445,12 @@ def _cluster_equivalent_sites(
         frac2 = rep_xyz[i] @ pinv_ab_T
         frac2 = frac2 - np.floor(frac2)
         frac2 = np.where((frac2 >= 1.0 - FRAC_WRAP_EPS) | (frac2 < 0.0), 0.0, frac2)
-        norm = result[i].normal
         return (
             float(frac2[0]),
             float(frac2[1]),
             float(rep_heights[i]),
             str(result[i].site_type),
-            round(float(norm[0]), _XYZ_HASH_DECIMALS) + 0.0,
-            round(float(norm[1]), _XYZ_HASH_DECIMALS) + 0.0,
-            round(float(norm[2]), _XYZ_HASH_DECIMALS) + 0.0,
+            *_rounded_normal_key(result[i].normal),
         )
 
     order_by_slab = sorted(range(len(result)), key=_slab_key)

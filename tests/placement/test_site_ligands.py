@@ -191,3 +191,17 @@ def test_water_monolayer_discovers_bilayer_sites_and_places_second_layer():
         assert 1.0 <= d_l1 <= 3.5, (
             f"Second-layer water not in physical contact with first layer (d={d_l1:.2f} Å)"
         )
+
+
+def test_ligand_local_sites_preserves_symmetric_1x1_periodic_bridges():
+    """A ligand bridging two periodic images of atom 0 on a 1x1 cell emits both bridges."""
+    from metalsurfer.placement.site_ligands import ligand_local_sites
+
+    cell = np.diag([3.0, 3.0, 15.0])
+    slab = Atoms("Cu", positions=[[0.0, 0.0, 0.0]], cell=cell, pbc=[True, True, False])
+    full = slab + Atoms("O", positions=[[1.5, 0.0, 1.6]])
+    sites = ligand_local_sites(slab, full, material_type="slab")
+    bridges = [s for s in sites if s.site_type == "bridge"]
+    assert len(bridges) == 2
+    xs = sorted(round(float(b.xyz[0]), 2) for b in bridges)
+    assert xs == [0.75, 2.25]

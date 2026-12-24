@@ -56,10 +56,7 @@ def test_frozen_indices_by_symbol():
     slab.set_chemical_symbols(syms)
 
     frozen = compute_frozen_indices(slab, freeze_symbols=["Ru"], material_type="slab")
-    for idx in frozen:
-        assert slab.get_chemical_symbols()[idx] == "Ru"
-    cu_indices = [i for i, s in enumerate(slab.get_chemical_symbols()) if s == "Cu"]
-    assert all(ci not in frozen for ci in cu_indices)
+    assert frozen == [1, 3, 5, 7]
 
 
 def test_freeze_symbols_no_match_raises():
@@ -382,3 +379,19 @@ def test_deposit_adatoms_refreshes_fixatoms_for_new_atoms(tmp_path):
     n_total = len(deposited.atoms)
     assert n_total > n_base
     assert frozen_indices_from_constraints(deposited.atoms) == list(range(n_total))
+
+
+def test_check_frozen_substrate_displacement_rejects_nan_positions():
+    """Non-finite frozen coordinates must fail instead of slipping past NaN > tol."""
+    from metalsurfer.surface_prep.freeze import check_frozen_substrate_displacement
+
+    slab = apply_surface_constraints(
+        make_slab(nx=2, ny=2, n_layers=2), relax_top_layer=True, material_type="slab"
+    )
+    bad = slab.copy()
+    pos = bad.get_positions()
+    pos[0, 0] = float("nan")
+    bad.set_positions(pos, apply_constraint=False)
+    ok, reason = check_frozen_substrate_displacement(bad, slab)
+    assert not ok
+    assert "non-finite" in reason

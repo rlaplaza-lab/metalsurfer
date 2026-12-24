@@ -200,33 +200,32 @@ def resolve_site_context_for_sampling(
     if not core_ctx.use_sites or not core_ctx.sites or effective_broken:
         if core_ctx.use_sites and core_ctx.sites and effective_broken:
             logger.debug("Site context: symmetry broken, using clustered site set")
-        result = core_ctx
-    else:
-        try:
-            symmetry_aware_sites = get_symmetry_aware_sites(
-                slab_atoms,
-                symmetry_tolerance=config.symmetry_tolerance,
-                material_type=material_type,
-                raw_sites=core_ctx.sites,
-                side_policy=config.side_policy,
-            )
-        except SymmetryAnalysisError as exc:
-            logger.warning(
-                "Symmetry site reduction failed; using clustered sites (%s)",
-                exc,
-            )
-            symmetry_aware_sites = []
+        # Already cached under the geometry key in _get_unique_sites_for_specs;
+        # avoid occupying a second slot in the bounded cache.
+        return core_ctx
+    try:
+        symmetry_aware_sites = get_symmetry_aware_sites(
+            slab_atoms,
+            symmetry_tolerance=config.symmetry_tolerance,
+            material_type=material_type,
+            raw_sites=core_ctx.sites,
+            side_policy=config.side_policy,
+        )
+    except SymmetryAnalysisError as exc:
+        logger.warning(
+            "Symmetry site reduction failed; using clustered sites (%s)",
+            exc,
+        )
+        symmetry_aware_sites = []
 
-        if symmetry_aware_sites:
-            logger.debug(
-                "Using symmetry-reduced sites (%d sites)", len(symmetry_aware_sites)
-            )
-            result = replace(
-                core_ctx, sites=symmetry_aware_sites, source="symmetry_aware"
-            )
-        else:
-            logger.debug("Using clustered sites (no symmetry-reduced set)")
-            result = core_ctx
+    if symmetry_aware_sites:
+        logger.debug(
+            "Using symmetry-reduced sites (%d sites)", len(symmetry_aware_sites)
+        )
+        result = replace(core_ctx, sites=symmetry_aware_sites, source="symmetry_aware")
+    else:
+        logger.debug("Using clustered sites (no symmetry-reduced set)")
+        result = core_ctx
 
     return _store_site_context_cache(cache_key, result)
 
@@ -424,12 +423,19 @@ def site_context_for_sampling(
         config=config,
     )
     if skip and (site_context is None or site_context.source == "symmetry_aware"):
-        ctx = resolve_site_context_for_sampling(
-            slab,
-            config,
-            material_type=material_type,
-            symmetry_broken=True,
-        )
+        if site_context is not None and site_context.clustered_sites:
+            ctx = replace(
+                site_context,
+                sites=list(site_context.clustered_sites),
+                source="clustered",
+            )
+        else:
+            ctx = resolve_site_context_for_sampling(
+                slab,
+                config,
+                material_type=material_type,
+                symmetry_broken=True,
+            )
     elif site_context is not None:
         ctx = site_context
     else:
@@ -465,27 +471,27 @@ def _get_unique_sites_for_specs(
 
     validate_material_type(material_type)
 
-    mat_type = material_type
     if len(slab) == 0:
         return _store_site_context_cache(cache_key, _no_sites_context())
 
-    opts = enumeration_options_from_config(config, material_type=mat_type)
+    opts = enumeration_options_from_config(config, material_type=material_type)
     raw_sites, plugin_vertices = _get_unified_sites_with_plugin_vertices(slab, opts)
     if not raw_sites:
-        logger.warning(
-            "%s",
-            no_accessible_sites_message(
-                len(slab),
-                probe_radius=float(config.site_probe_radius),
-                void_min_clearance=(
-                    opts.void_min_clearance
-                    if config.site_void_min_clearance is None
-                    else float(config.site_void_min_clearance)
+        if len(plugin_vertices) > 0:
+            logger.warning(
+                "%s",
+                no_accessible_sites_message(
+                    len(slab),
+                    probe_radius=float(config.site_probe_radius),
+                    void_min_clearance=(
+                        opts.void_min_clearance
+                        if config.site_void_min_clearance is None
+                        else float(config.site_void_min_clearance)
+                    ),
+                    material_type=material_type,
+                    unified=True,
                 ),
-                material_type=mat_type,
-                unified=True,
-            ),
-        )
+            )
         return _store_site_context_cache(
             cache_key,
             _no_sites_context(plugin_vertices=plugin_vertices),
@@ -504,7 +510,7 @@ def _get_unique_sites_for_specs(
             len(raw_sites),
             len(slab),
             config.site_equivalence_tolerance,
-            mat_type,
+            material_type,
         )
         return _store_site_context_cache(
             cache_key,

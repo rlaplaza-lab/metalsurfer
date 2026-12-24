@@ -1127,3 +1127,32 @@ def test_symmetry_opposing_normals_asymmetric_sheet_and_prolate_d4h():
     )
     assert an._dataset is not None
     assert len(an._frac_ops_from_dataset()) == 16
+
+
+def test_orbit_verification_accepts_order_two_merge_within_symtol():
+    """Sites within symmetry_tolerance merged via an order-2 op (g*g=I) verify cleanly."""
+    from metalsurfer.placement.site_types import Site
+
+    slab = Atoms(
+        "Cu4",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [2.5, 2.5, 0.0]],
+        cell=[5.0, 5.0, 15.0],
+        pbc=[True, True, False],
+    )
+    sites = [
+        Site(
+            xyz=np.array([x, 0.0, 0.0]),
+            normal=np.array([0.0, 0.0, 1.0]),
+            site_type="atop",
+            slab_indices=(0,),
+            material_type="slab",
+            site_source="rolling_probe",
+            env_fingerprint=(("Cu",), (0.0,), 0),
+        )
+        for x in (0.0, 0.06, 2.53)
+    ]
+    reduced = SymmetryAnalyzer(
+        slab, symmetry_tolerance=0.10, mode="periodic"
+    ).analyze_site_symmetry(sites, planar=True)
+    assert len(reduced) == 1
+    assert reduced[0].symmetry_multiplicity == 3

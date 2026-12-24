@@ -6,6 +6,7 @@ from collections.abc import Mapping
 
 import numpy as np
 from ase import Atoms
+from ase.calculators.calculator import CalculatorError
 
 from .._logging import warn_once
 from .._numeric_defaults import DEFAULT_ZERO_SLAB_ENERGY_EPS_EV
@@ -191,7 +192,13 @@ def calculate_reference_energies(
                             f"Non-finite single-atom calculator energy for "
                             f"{mol_name} (Z={z}): {candidate}"
                         )
-                except Exception as exc:
+                except (
+                    CalculatorError,
+                    OptimizationError,
+                    RuntimeError,
+                    ValueError,
+                    OSError,
+                ) as exc:
                     single_atom_reason = (
                         f"Single-atom calculator evaluation failed for "
                         f"{mol_name} (Z={z}): {exc}"

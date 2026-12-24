@@ -114,8 +114,10 @@ def _min_feature_distances(
     concatenated prior+ref matrix with ``POSE_SCALER_STD_FLOOR`` and pose
     quaternions map to antipodal-invariant ``0.5 * vec(R(q))`` coordinates.
     """
-    if len(X_prior) == 0 or len(X_ref) == 0:
+    if len(X_prior) == 0:
         return np.array([], dtype=float)
+    if len(X_ref) == 0:
+        return np.full(len(X_prior), np.nan, dtype=float)
     cols = [c for c in X_ref.columns if c != "conformer_index"]
     if not cols:
         return np.zeros(len(X_prior), dtype=float)
@@ -322,6 +324,12 @@ def cumulative_refit_training_set(
         proximity_lengthscale=proximity_lengthscale,
         proximity_floor=proximity_floor,
     )
+    if n_current == 0:
+        return (
+            X_prior_aligned.reset_index(drop=True),
+            np.asarray(y_prior),
+            prior_weights,
+        )
     X_combined = pd.concat([X_prior_aligned, X_current], ignore_index=True)
     y_combined = np.concatenate([np.asarray(y_prior), np.asarray(y_current)])
     weights = np.concatenate([prior_weights, current_weights])
@@ -401,20 +409,16 @@ def _transfer_trust_gate(
             y_tr = y_current[train_idx]
             X_te = X_current.iloc[test_idx]
 
-            # Match ensemble member set between base and transfer folds:
-            # EnsembleRegressor excludes GP whenever sample_weight is provided.
-            base_fold_weight = (
-                np.ones(len(train_idx), dtype=float)
-                if surrogate == "ensemble"
-                else None
-            )
+            # Compare against the deployable baseline (unweighted, including GP
+            # for ensemble) so transfer is accepted only when it beats what
+            # would actually be deployed on rejection.
             base_fold = train_surrogate(
                 X_tr,
                 y_tr,
                 surrogate=surrogate,
                 n_estimators=n_estimators,
                 random_state=random_state,
-                sample_weight=base_fold_weight,
+                sample_weight=None,
                 attach_uncertainty=False,
                 n_jobs=n_jobs,
             )
@@ -588,20 +592,17 @@ def _cumulative_refit_weights(
     proximity_floor: float,
 ) -> _TransferWeightResult | None:
     """Proximity-weight the cumulative prior+current training set."""
-    if len(X_prior) == 0:
-        return None
-    prox = prior_proximity_weights(
+    prior_weights = _cumulative_prior_weights(
         X_prior,
         X_current,
-        lengthscale=proximity_lengthscale,
-        floor=proximity_floor,
+        weight_cap=weight_cap,
+        proximity_lengthscale=proximity_lengthscale,
+        proximity_floor=proximity_floor,
     )
-    finalized = _finalize_prior_weights(
-        prox, n_current=len(X_current), weight_cap=weight_cap
-    )
-    if finalized is None:
+    prior_sum = float(np.sum(prior_weights))
+    if prior_sum <= 0.0:
         return None
-    prior_weights, transfer_weight_share = finalized
+    transfer_weight_share = prior_sum / (prior_sum + float(len(X_current)))
     return X_prior, y_prior, prior_weights, transfer_weight_share, None
 
 
@@ -712,8 +713,8 @@ def _run_transfer_round(
     current_columns = set(X_current.columns)
     if raw_columns != current_columns:
         logger.warning(
-            "Transfer surrogate: prior feature columns {%s} differ from current {%s}; "
-            "missing columns zero-padded",
+            "Transfer surrogate: prior/current feature columns differ "
+            "(extra_in_prior={%s}, zero_padded_missing={%s})",
             ", ".join(sorted(raw_columns - current_columns)),
             ", ".join(sorted(current_columns - raw_columns)),
         )

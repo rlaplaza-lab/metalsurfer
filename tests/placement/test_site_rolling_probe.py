@@ -203,9 +203,9 @@ def test_porous_wall_near_not_pore_centres():
         framework, material_type="porous", site_generator="voronoi", n_jobs=1
     )
     pore_nn = [float(s.nn_distance or 0.0) for s in vor if s.site_type == "pore"]
+    assert pore_nn
     rp_nn = float(np.median([float(s.nn_distance or 0.0) for s in rp]))
-    if pore_nn:
-        assert rp_nn < float(np.median(pore_nn))
+    assert rp_nn < float(np.median(pore_nn))
 
     ads = Atoms("CO2", positions=[[0.0, 0.0, 0.0], [1.16, 0.0, 0.0], [-1.16, 0.0, 0.0]])
     cfg = AdsorptionConfig(

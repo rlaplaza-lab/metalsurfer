@@ -22,11 +22,13 @@ from ase.data import atomic_numbers, covalent_radii
 
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.filters import (
+    _adjacency_mask,
     _adsorbate_assignment_rmsd,
     _bond_counts_from_dist,
     _bond_counts_from_mol,
     _coordination_fingerprint_from_dist,
     _coordination_fingerprint_from_mol,
+    _covalent_threshold_matrix,
     _formula_from_mol,
     _is_molecule_connected_from_dist,
     _mic_pairwise_distances,
@@ -1960,3 +1962,39 @@ def test_check_decomposition_empty_adsorbate_without_smiles_returns_false():
     )
     assert not ok
     assert reason == "no adsorbate atoms found"
+
+
+def test_threshold_matrix_and_adjacency_mask_invariants():
+    syms = np.array(["C", "O", "H"])
+    mat = _covalent_threshold_matrix(syms, 1.3)
+    assert mat.shape == (3, 3)
+    np.testing.assert_array_equal(mat, mat.T)
+    assert np.all(mat > 0)
+
+    dist = np.array([[0.0, 1.0, 5.0], [1.0, 0.0, 1.0], [5.0, 1.0, 0.0]])
+    mask = _adjacency_mask(dist, np.full((3, 3), 2.0))
+    assert mask[0, 1] and mask[1, 2]
+    assert not mask[0, 2] and not mask[1, 0]
+
+
+def test_nan_adsorbate_positions_rejected_by_desorption_and_rmsd_dedup():
+    """NaN adsorbate coordinates must fail desorption and not crash RMSD dedup."""
+    slab = _slab()
+    bad = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
+    pos = bad.get_positions().copy()
+    pos[-1, 0] = float("nan")
+    bad.set_positions(pos)
+
+    ok, reason = check_desorption(bad, slab, material_type="slab")
+    assert not ok
+    assert "non-finite" in reason
+
+    good = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
+    kept = filter_results(
+        [_sr(bad, -1.0, 0), _sr(good, -1.0, 1)],
+        slab=slab,
+        reference_smiles=None,
+        config=AdsorptionConfig(skip_topology_check=True, skip_desorption_check=True),
+        material_type="slab",
+    )
+    assert len(kept) == 2

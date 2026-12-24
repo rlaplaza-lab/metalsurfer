@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from kaggle_log_common import parse_kaggle_log, redact_text
+from kaggle_log_common import dump_log_files, redact_text
 
 
 def main() -> int:
@@ -40,21 +40,9 @@ def main() -> int:
             file=sys.stderr,
         )
 
-    log_files = sorted(output_dir.glob("*.log"))
-    if not log_files:
-        log_files = sorted(output_dir.rglob("*.log"))
-    if not log_files:
+    if not dump_log_files(output_dir):
         print(f"No .log files under {output_dir}", file=sys.stderr)
         return 1
-
-    for log_path in log_files:
-        print(f"::group::Kaggle kernel log ({log_path.name})")
-        print(
-            redact_text(
-                parse_kaggle_log(log_path.read_text(encoding="utf-8", errors="replace"))
-            )
-        )
-        print("::endgroup::")
     return 0
 
 

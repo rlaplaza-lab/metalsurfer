@@ -22,7 +22,7 @@ from metalsurfer.ml import (
 from metalsurfer.ml import (
     extract_features as public_extract_features,
 )
-from metalsurfer.ml.bayesian import ei_scores, lcb_scores, pi_scores
+from metalsurfer.ml.bayesian import ei_scores, pi_scores
 from metalsurfer.ml.features import (
     FEATURE_NAMES,
     extract_features,
@@ -637,40 +637,28 @@ class TestRecordReplay:
     def test_record_to_descriptor_requires_finite_geometry(self):
         r = make_placement_record()
         r.descriptor.z_abs = float("nan")
-        with pytest.raises(
-            ValueError, match="missing finite deterministic geometry fields"
-        ):
+        with pytest.raises(ValueError, match="z_abs must be finite"):
             r.to_placement_descriptor()
 
 
 class TestAcquisitionMinimization:
     """LCB / EI / PI for minimisation (lower binding energy is better)."""
 
-    def test_lcb_scores(self):
-        from metalsurfer._numeric_defaults import DEFAULT_UCB_KAPPA
-
-        mu = np.array([0.0, 1.0])
-        sig = np.array([1.0, 2.0])
-        out = lcb_scores(mu, sig)
-        assert_allclose(out, mu - DEFAULT_UCB_KAPPA * sig)
-
-    def test_ei_scores_sigma_zero_no_improvement(self):
-        mu = np.array([-1.0])
-        sig = np.array([0.0])
+    @pytest.mark.parametrize(
+        ("mu", "f_best"),
+        [
+            ([-1.0], -3.0),
+            ([-3.0], -1.0),
+            ([1.0, 2.0, -0.5], 0.0),
+        ],
+    )
+    def test_ei_scores_sigma_zero_ranks_by_negative_mu(self, mu, f_best):
+        mu_arr = np.array(mu, dtype=float)
+        sig = np.zeros_like(mu_arr)
         out = ei_scores(
-            mu, sig, f_best=-3.0, xi=numeric_defaults.ACQUISITION_XI_DEFAULT
+            mu_arr, sig, f_best=f_best, xi=numeric_defaults.ACQUISITION_XI_DEFAULT
         )
-        # Near-zero sigma ranks by -mu (avoid pool collapse).
-        assert_allclose(out, [1.0], atol=1e-5)
-
-    def test_ei_scores_sigma_zero_improvement(self):
-        mu = np.array([-3.0])
-        sig = np.array([0.0])
-        f_best = -1.0
-        out = ei_scores(
-            mu, sig, f_best=f_best, xi=numeric_defaults.ACQUISITION_XI_DEFAULT
-        )
-        assert_allclose(out, np.array([-float(mu[0])]), rtol=1e-5)
+        assert_allclose(out, -mu_arr, atol=1e-5)
 
     def test_pi_scores_sigma_zero(self):
         mu = np.array([-2.0, 0.0])
@@ -680,13 +668,6 @@ class TestAcquisitionMinimization:
         out = pi_scores(mu, sig, f_best=f_best, xi=xi)
         assert_allclose(out, -mu)
         assert out[0] > out[1]
-
-    def test_ei_scores_sigma_zero_ranks_by_negative_mu(self):
-        mu = np.array([1.0, 2.0, -0.5])
-        sig = np.array([0.0, 0.0, 0.0])
-        out = ei_scores(mu, sig, f_best=0.0, xi=numeric_defaults.ACQUISITION_XI_DEFAULT)
-        assert_allclose(out, -mu)
-        assert int(np.argmax(out)) == 2
 
     def test_ei_matches_analytic_normal(self):
         mu = np.array([0.5])
@@ -1171,3 +1152,21 @@ def test_placeholder_record_and_pose_scaler_quats_floor_nan_parity():
         s_arr.transform(arr[:2]).shape
         == s_df.transform(pd.DataFrame(arr[:2], columns=list(FEATURE_NAMES))).shape
     )
+
+
+def test_computation_context_coerces_int_float_fields_and_roundtrips():
+    """AdsorptionConfig(fmax=1) and fmax=1.0 must produce identical settings_hash."""
+    ctx_int = ComputationContext.from_config(
+        AdsorptionConfig(fmax=1), material_type="slab"
+    )
+    ctx_flt = ComputationContext.from_config(
+        AdsorptionConfig(fmax=1.0), material_type="slab"
+    )
+    assert isinstance(ctx_int.fmax, float)
+    assert ctx_int.settings_hash() == ctx_flt.settings_hash()
+
+    # Zero-norm quaternion in _quat_to_half_rotmat_vec raises (no identity fallback).
+    from metalsurfer.ml.regression import _quat_to_half_rotmat_vec
+
+    with pytest.raises(ValueError, match="non-zero norm"):
+        _quat_to_half_rotmat_vec(np.array([[0.0, 0.0, 0.0, 0.0]], dtype=float))

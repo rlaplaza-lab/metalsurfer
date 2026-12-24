@@ -102,7 +102,6 @@ __all__ = [
     "deduplicate_points_hemisphere_aware",
     "_build_periodic_images",
     "_deduplicate_points",
-    "_deduplicate_points_with_mapping",
     "_mean_covalent_radius",
     "_pbc_merge_pair_set",
     "_pbc_pair_min_distances",
@@ -451,11 +450,10 @@ def deduplicate_points_hemisphere_aware(
     )
     cell_arr = np.asarray(cell, dtype=float)
     pbc_arr = np.asarray(pbc, dtype=bool)
-    offsets = (
-        _periodic_image_offsets(cell_arr, pbc_arr, tol)
-        if np.any(pbc_arr) and cell_has_volume(cell_arr)
-        else None
-    )
+    is_periodic = bool(np.any(pbc_arr) and cell_has_volume(cell_arr))
+    if is_periodic:
+        pts = wrap_if_periodic(pts, cell_arr, pbc_arr)
+    offsets = _periodic_image_offsets(cell_arr, pbc_arr, tol) if is_periodic else None
     merge_pairs = _pbc_merge_pair_set(
         pts,
         tol + _DISTANCE_ZERO_EPS,
@@ -759,50 +757,6 @@ def _pbc_merge_pair_set(
     }
 
 
-def _deduplicate_points_with_mapping(
-    points: np.ndarray,
-    tolerance: float,
-    *,
-    cell: np.ndarray | None = None,
-    pbc: np.ndarray | None = None,
-    image_offsets: list[np.ndarray] | None = None,
-    pair_filter: Callable[[int, int], bool] | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(keep_mask, point_to_kept_index)`` from periodic union-find dedup."""
-    pts = np.asarray(points, dtype=float)
-    n = len(pts)
-    if n == 0:
-        return np.ones(0, dtype=bool), np.empty(0, dtype=int)
-
-    offsets = image_offsets
-    if (
-        offsets is None
-        and cell is not None
-        and pbc is not None
-        and np.any(pbc)
-        and cell_has_volume(np.asarray(cell, dtype=float))
-    ):
-        offsets = _periodic_image_offsets(
-            np.asarray(cell, dtype=float), np.asarray(pbc, dtype=bool), tolerance
-        )
-    merge_set = _pbc_merge_pair_set(pts, tolerance, image_offsets=offsets)
-    pairs = (
-        [p for p in merge_set if pair_filter(p[0], p[1])]
-        if pair_filter is not None
-        else list(merge_set)
-    )
-    components = _union_find_cluster(n, pairs)
-    keep = np.zeros(n, dtype=bool)
-    rep_of = np.empty(n, dtype=int)
-    for comp in components:
-        rep = min(comp)
-        keep[rep] = True
-        for member in comp:
-            rep_of[member] = rep
-    compact_for_rep = np.cumsum(keep) - 1
-    return keep, compact_for_rep[rep_of]
-
-
 def _deduplicate_points(
     points: np.ndarray,
     tolerance: float,
@@ -817,13 +771,24 @@ def _deduplicate_points(
     boundary are also merged. Pass *image_offsets* to reuse a precomputed
     offset list for the same ``(cell, pbc, tolerance)`` margin.
     """
-    keep, _ = _deduplicate_points_with_mapping(
-        points,
-        tolerance,
-        cell=cell,
-        pbc=pbc,
-        image_offsets=image_offsets,
-    )
+    pts = np.asarray(points, dtype=float).reshape(-1, 3)
+    n = len(pts)
+    if n == 0:
+        return np.ones(0, dtype=bool)
+
+    offsets = image_offsets
+    if cell is not None and pbc is not None:
+        cell_arr = np.asarray(cell, dtype=float)
+        pbc_arr = np.asarray(pbc, dtype=bool)
+        if np.any(pbc_arr) and cell_has_volume(cell_arr):
+            pts = wrap_if_periodic(pts, cell_arr, pbc_arr)
+            if offsets is None:
+                offsets = _periodic_image_offsets(cell_arr, pbc_arr, tolerance)
+    merge_set = _pbc_merge_pair_set(pts, tolerance, image_offsets=offsets)
+    components = _union_find_cluster(n, list(merge_set))
+    keep = np.zeros(n, dtype=bool)
+    for comp in components:
+        keep[min(comp)] = True
     return keep
 
 
@@ -838,8 +803,6 @@ def mic_support_positions(
     support: Sequence[int] | np.ndarray,
     cell: np.ndarray | None = None,
     pbc: Sequence[bool] | np.ndarray | None = None,
-    *,
-    inv_cell: np.ndarray | None = None,
 ) -> np.ndarray:
     """Support atom coordinates as MIC images of *vertex* (primary if no PBC)."""
     vert = np.asarray(vertex, dtype=float).reshape(3)
@@ -855,9 +818,7 @@ def mic_support_positions(
     cell_arr = np.asarray(cell, dtype=float)
     if not np.any(pbc_arr) or not cell_has_volume(cell_arr):
         return primary
-    return vert + _minimum_image_cartesian_delta(
-        primary - vert, cell_arr, pbc_arr, inv_cell=inv_cell
-    )
+    return vert + _minimum_image_cartesian_delta(primary - vert, cell_arr, pbc_arr)
 
 
 def project_anchor_to_support_plane(
@@ -891,7 +852,6 @@ def project_supported_anchor_with_supports(
     *,
     cell: np.ndarray | None = None,
     pbc: Sequence[bool] | np.ndarray | None = None,
-    inv_cell: np.ndarray | None = None,
     max_iters: int = 5,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Project *xyz* onto its MIC support plane and return ``(anchor, supp)``."""
@@ -899,9 +859,7 @@ def project_supported_anchor_with_supports(
     pos = np.asarray(positions, dtype=float)
     supp = np.empty((0, 3), dtype=float)
     for _ in range(int(max_iters)):
-        supp = mic_support_positions(
-            vert, pos, support, cell=cell, pbc=pbc, inv_cell=inv_cell
-        )
+        supp = mic_support_positions(vert, pos, support, cell=cell, pbc=pbc)
         if len(supp) == 0:
             return vert, supp
         updated = project_anchor_to_support_plane(vert, normal, supp)
@@ -909,31 +867,6 @@ def project_supported_anchor_with_supports(
             return updated, supp
         vert = updated
     return vert, supp
-
-
-def project_supported_anchor(
-    xyz: np.ndarray,
-    normal: np.ndarray,
-    positions: np.ndarray,
-    support: np.ndarray | list[int] | tuple[int, ...],
-    *,
-    cell: np.ndarray | None = None,
-    pbc: Sequence[bool] | np.ndarray | None = None,
-    inv_cell: np.ndarray | None = None,
-    max_iters: int = 5,
-) -> np.ndarray:
-    """Project *xyz* onto its MIC support plane until the MIC image is stable."""
-    anchor, _ = project_supported_anchor_with_supports(
-        xyz,
-        normal,
-        positions,
-        support,
-        cell=cell,
-        pbc=pbc,
-        inv_cell=inv_cell,
-        max_iters=max_iters,
-    )
-    return anchor
 
 
 def _mean_covalent_radius(

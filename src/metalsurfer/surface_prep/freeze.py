@@ -6,6 +6,7 @@ live here. Site-enumeration top-layer masks are separate — see
 """
 
 import logging
+import math
 from collections import Counter
 
 import numpy as np
@@ -377,6 +378,8 @@ def check_frozen_substrate_displacement(
         slab_size=slab_size,
         frozen_indices=frozen,
     )
+    if not math.isfinite(max_disp):
+        return False, "non-finite frozen substrate displacement"
     if max_disp > tolerance_ang:
         return (
             False,

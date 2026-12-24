@@ -39,6 +39,7 @@ def generate_voronoi_void_sites(
     pbc: np.ndarray,
     *,
     symbols: Sequence[str],
+    framework_radii: np.ndarray | None = None,
     void_min_clearance: float = DEFAULT_SITE_VOID_MIN_CLEARANCE,
     void_max_distance: float | None = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
     dedup_tolerance: float = _VORONOI_DEDUP_TOLERANCE,
@@ -74,7 +75,11 @@ def generate_voronoi_void_sites(
         )
 
     pos = wrap_if_periodic(pos, cell_arr, pbc_arr)
-    radii = framework_radii_from_symbols(list(symbols))
+    radii = (
+        np.asarray(framework_radii, dtype=float)
+        if framework_radii is not None
+        else framework_radii_from_symbols(list(symbols))
+    )
     max_r = float(np.max(radii))
     spacings = _reciprocal_plane_spacings(cell_arr)
     # Per-axis margins avoid quadratic/cubic replica blow-up on anisotropic MOFs.
@@ -168,8 +173,30 @@ def generate_voronoi_void_sites(
                     continue
                 raw_edges.add((r0, r1) if r0 < r1 else (r1, r0))
 
+        # Require BOTH endpoints of a subdivided ridge to pass void acceptance
+        # gates so ridges leading to rejected wall/outer vertices are skipped.
+        accepted_endpoints: set[int] = {int(v) for v in acc_raw_idx}
+        extra_endpoints = sorted(
+            {ep for edge in raw_edges for ep in edge if ep not in accepted_endpoints}
+        )
+        if extra_endpoints:
+            ep_wrapped = wrap_if_periodic(
+                raw_vertices[extra_endpoints], cell_arr, pbc_arr, inv_cell=inv_cell
+            )
+            ep_clears, ep_nn = batch_clearances(
+                ep_wrapped, tree, radii, len(pos), return_nn=True
+            )
+            ep_ok = ep_clears >= min_clear - 1e-9
+            if void_max_distance is not None:
+                ep_ok &= ep_nn <= float(void_max_distance) + 1e-9
+            for ep_idx, ok in zip(extra_endpoints, ep_ok, strict=True):
+                if bool(ok):
+                    accepted_endpoints.add(ep_idx)
+
         mid_pts: list[np.ndarray] = []
         for r0, r1 in sorted(raw_edges):
+            if r0 not in accepted_endpoints or r1 not in accepted_endpoints:
+                continue
             v0 = raw_vertices[r0]
             edge_vec = raw_vertices[r1] - v0
             edge_len = float(np.linalg.norm(edge_vec))

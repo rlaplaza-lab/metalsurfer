@@ -32,7 +32,6 @@ from ._model import (
     _atoms_to_sim_state,
     _device_is_cuda,
     _device_key,
-    _resolve_device,
     _resolve_model_device,
     _to_numpy,
     _unpack_static_energy_forces,
@@ -163,15 +162,11 @@ def _put_bounded_cache(
         if keep_min:
             prev = cache.get(key)
             scaler = min(prev, scaler) if prev is not None else scaler
-            if key not in cache:
-                while len(cache) >= _MAX_CACHE_ENTRIES:
-                    cache.pop(next(iter(cache)))
+        if key in cache:
+            del cache[key]
         else:
-            if key in cache:
-                del cache[key]
-            else:
-                while len(cache) >= _MAX_CACHE_ENTRIES:
-                    cache.pop(next(iter(cache)))
+            while len(cache) >= _MAX_CACHE_ENTRIES:
+                cache.pop(next(iter(cache)))
         cache[key] = scaler
 
 
@@ -257,6 +252,16 @@ def clear_autobatcher_cache(drain_cuda: bool = False) -> None:
 
 
 _VALID_TS_OPTIMIZERS: tuple[str, ...] = ("bfgs", "fire", "lbfgs")
+_OOM_BACKOFF_STEPS: int = 2
+
+
+def _validate_ts_optimizer(name: str) -> str:
+    """Validate *name* against :data:`_VALID_TS_OPTIMIZERS`."""
+    if name not in _VALID_TS_OPTIMIZERS:
+        raise ValueError(
+            f"Unknown ts_optimizer {name!r}; expected one of {list(_VALID_TS_OPTIMIZERS)}"
+        )
+    return name
 
 
 def _resolve_ts_optimizer(name: str) -> Any:
@@ -264,11 +269,7 @@ def _resolve_ts_optimizer(name: str) -> Any:
     ts = _deps.ts
     if ts is None:
         raise _deps.missing_torch_sim("_resolve_ts_optimizer")
-    if name not in _VALID_TS_OPTIMIZERS:
-        raise ValueError(
-            f"Unknown ts_optimizer {name!r}; expected one of {list(_VALID_TS_OPTIMIZERS)}"
-        )
-    return getattr(ts.Optimizer, name)
+    return getattr(ts.Optimizer, _validate_ts_optimizer(name))
 
 
 def _is_cuda_oom_error(exc: BaseException) -> bool:
@@ -560,13 +561,28 @@ def estimate_parallel_relaxation_capacity(
                 else _DYNAMIC_AUTOBATCHER_CAP_MAX
             )
             try:
-                probed = _deps.determine_max_batch_size(
-                    state,
-                    ts_model,
-                    max_atoms=resolved_max_atoms_to_try,
-                )
+                with torchsim_output_capture():
+                    probed = _deps.determine_max_batch_size(
+                        state,
+                        ts_model,
+                        max_atoms=resolved_max_atoms_to_try,
+                    )
             finally:
                 _drain_cuda()
+            if (
+                isinstance(probed, bool)
+                or not isinstance(probed, (int, float))
+                or not math.isfinite(float(probed))
+                or float(probed) <= 0.0
+            ):
+                logger.warning(
+                    "TorchSim determine_max_batch_size returned invalid value %r; "
+                    "using capacity=1 (not cached)",
+                    probed,
+                )
+                return ParallelCapacity(
+                    n_systems=1, max_memory_scaler=float(max(1, max_n_atoms))
+                )
             n_systems = max(1, int(probed * padding))
             scaler = max(float(n_systems) * first_metric, first_metric)
             _record_scaler(key, scaler, ts_model=ts_model)
@@ -632,12 +648,15 @@ def _invoke_with_autobatcher_backoff(
         or seeded_scaler
     )
     floor = float(max(1, max_n_atoms))
-    halved = (
-        max(floor, OOM_BACKOFF_FACTOR * failed)
-        if failed is not None and failed > floor
-        else floor
-    )
-    retry_targets = [halved, floor] if halved > floor else [floor]
+    retry_targets: list[float] = []
+    if failed is not None and failed > floor:
+        target = failed
+        for _ in range(_OOM_BACKOFF_STEPS):
+            target = max(floor, OOM_BACKOFF_FACTOR * target)
+            if target <= floor:
+                break
+            retry_targets.append(target)
+    retry_targets.append(floor)
     _pop_scaler(key)
     for idx, attempt_scaler in enumerate(retry_targets):
         _drain_cuda()
@@ -792,9 +811,11 @@ def batch_static(
     if validate_pbc:
         _validate_systems_pbc(atoms_list, "batch_static system")
 
-    model_dev = getattr(ts_model, "device", None)
-    if model_dev is None and config is not None:
-        model_dev = _resolve_device(config.device)
+    model_dev = (
+        _resolve_model_device(ts_model, config)
+        if config is not None
+        else getattr(ts_model, "device", None)
+    )
     dtype = getattr(ts_model, "dtype", None)
     padding = (
         float(config.autobatcher_max_memory_padding)
@@ -981,12 +1002,9 @@ def _run_batched_optimize(
     if not systems:
         return [], np.empty(0, dtype=float), [], _resolve_model_device(ts_model, config)
     items = list(systems)
-    resolved_opt_name = str(optimizer_name or config.ts_optimizer)
-    if resolved_opt_name not in _VALID_TS_OPTIMIZERS:
-        raise ValueError(
-            f"Unknown ts_optimizer {resolved_opt_name!r}; "
-            f"expected one of {list(_VALID_TS_OPTIMIZERS)}"
-        )
+    resolved_opt_name = _validate_ts_optimizer(
+        str(optimizer_name or config.ts_optimizer)
+    )
     global_frozen = _validate_frozen_indices(items, frozen_indices_per_system)
     ts = _deps.ts
     if ts is None or (

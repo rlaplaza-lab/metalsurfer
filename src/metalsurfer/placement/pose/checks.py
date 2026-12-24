@@ -34,12 +34,14 @@ def _build_slab_distance_scratch(
         slab_pos = all_pos[:exclude_n]
         slab_syms = all_syms[:exclude_n]
         pre_ads_pos = all_pos[exclude_n:]
-        pre_ads_syms = all_syms[exclude_n:]
-        pre_ads_cov_r = tabulated_radii(pre_ads_syms, kind="covalent")
+        pre_syms_list = all_syms[exclude_n:]
+        pre_ads_syms: list[str] | None = pre_syms_list
+        pre_ads_cov_r = tabulated_radii(pre_syms_list, kind="covalent")
     else:
         slab_pos = all_pos
         slab_syms = all_syms
         pre_ads_pos = None
+        pre_ads_syms = None
         pre_ads_cov_r = None
     cell = np.asarray(slab.get_cell(), dtype=float)
     pbc = material_aware_pbc(mat_type)
@@ -53,6 +55,7 @@ def _build_slab_distance_scratch(
         slab_cov_r=slab_cov_r,
         slab_vdw_r=slab_vdw_r,
         pre_ads_pos=pre_ads_pos,
+        pre_ads_syms=pre_ads_syms,
         pre_ads_cov_r=pre_ads_cov_r,
     )
 
@@ -124,10 +127,17 @@ def _validate_posed_adsorbate(
         and len(_mol_pos) > 0
         and mol_cov_r is not None
     ):
-        pre_cov_r = radii_or_cached(
-            list(slab.get_chemical_symbols()[exclude_n:]),
-            slab_scratch.pre_ads_cov_r,
-            kind="covalent",
+        pre_cov_r = (
+            slab_scratch.pre_ads_cov_r
+            if slab_scratch.pre_ads_cov_r is not None
+            and len(slab_scratch.pre_ads_cov_r) == len(slab_scratch.pre_ads_pos)
+            else radii_or_cached(
+                slab_scratch.pre_ads_syms
+                if slab_scratch.pre_ads_syms is not None
+                else list(slab.get_chemical_symbols()[exclude_n:]),
+                None,
+                kind="covalent",
+            )
         )
         pre_dists = geom._mol_slab_pairwise_distances(
             _mol_pos,
@@ -160,6 +170,7 @@ def _validate_posed_adsorbate(
             material_type=mat_type,
             pairwise_distances=dists,
             slab_scratch=slab_scratch,
+            mol_cov_r=mol_cov_r,
         )
         if not contact_ok:
             return contact_reason

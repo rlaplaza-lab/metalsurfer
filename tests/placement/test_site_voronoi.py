@@ -6,7 +6,6 @@ from ase.build import fcc100, fcc111
 from scipy.spatial import KDTree, Voronoi
 
 import metalsurfer.placement.site_voronoi as site_voronoi_module
-from metalsurfer._geom_pbc import slab_plane_projectors
 from metalsurfer.placement.geometry import framework_radii_from_symbols
 from metalsurfer.placement.site_coords import (
     _project_to_slab_plane,
@@ -164,18 +163,22 @@ def test_expand_top_layer_ab_images_matches_projection():
     top_3d = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]], dtype=float)
 
     import metalsurfer.placement.site_topology as site_topology_module
+    from metalsurfer._geom_pbc import _cached_reduced_periodic_basis
 
+    pbc = np.array([True, True, False])
     exp_xy, _, _ = site_topology_module._expand_top_layer_ab_images(
         top_xy,
         cell=cell,
-        pbc=np.array([True, True, False]),
+        pbc=pbc,
         top_positions_3d=top_3d,
     )
-    _, _ortho = slab_plane_projectors(cell)
+    reduced = _cached_reduced_periodic_basis(cell, pbc)
+    assert reduced is not None
+    vec_a, vec_b = reduced[0][0], reduced[0][1]
     ref_xy = []
     for ia in (-1, 0, 1):
         for ib in (-1, 0, 1):
-            offset = ia * cell[0] + ib * cell[1]
+            offset = ia * vec_a + ib * vec_b
             off_2d = _project_to_slab_plane(offset.reshape(1, 3), cell)[0]
             for li in range(len(top_xy)):
                 ref_xy.append(top_xy[li] + off_2d)
@@ -274,3 +277,24 @@ def test_voronoi_extension_margin_and_custom_void_min_clearance():
         cage, material_type="porous", site_generator="voronoi", void_min_clearance=1.2
     )
     assert sites and all(s.site_type == "pore" for s in sites)
+
+
+def test_voronoi_ridge_subdivision_skips_edges_to_rejected_endpoints():
+    """Ridges connecting an accepted pore center to a rejected wall vertex are not subdivided."""
+    from metalsurfer.placement.site_voronoi import generate_voronoi_void_sites
+
+    cell = np.diag([10.0, 10.0, 10.0])
+    pos = np.array(
+        [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0], [0.0, 0.0, 1.5]],
+        dtype=float,
+    )
+    verts, _, clears, _, _ = generate_voronoi_void_sites(
+        pos,
+        cell,
+        np.array([True, True, True]),
+        symbols=["C"] * 4,
+        void_min_clearance=3.0,
+        void_max_distance=None,
+    )
+    assert len(verts) > 0
+    assert float(np.min(clears)) >= 3.0 - 1e-6

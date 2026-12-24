@@ -353,6 +353,22 @@ def adsorbate_connected_components(
     return [ads[mask] for mask in masks]
 
 
+def _min_covalent_ratio_from_arrays(
+    pos_a: np.ndarray,
+    rad_a: np.ndarray,
+    pos_b: np.ndarray,
+    rad_b: np.ndarray,
+    *,
+    cell: np.ndarray,
+    pbc: list[bool],
+) -> float:
+    """Return minimum pairwise ``d_ij / (r_i + r_j)`` from precomputed arrays."""
+    if len(pos_a) == 0 or len(pos_b) == 0:
+        return float("inf")
+    dists = _mol_slab_pairwise_distances(pos_a, pos_b, cell, pbc)
+    return float(np.min(dists / (rad_a[:, None] + rad_b[None, :])))
+
+
 def min_interadsorbate_covalent_ratio(
     a: Atoms,
     b: Atoms,
@@ -373,16 +389,14 @@ def min_interadsorbate_covalent_ratio(
         dtype=float,
     )
     pbc = _pbc_for_cell(material_type, cell_arr)
-    dists = _mol_slab_pairwise_distances(
+    return _min_covalent_ratio_from_arrays(
         np.asarray(a.get_positions(), dtype=float),
+        tabulated_radii(list(a.get_chemical_symbols()), kind="covalent"),
         np.asarray(b.get_positions(), dtype=float),
-        cell_arr,
-        pbc,
+        tabulated_radii(list(b.get_chemical_symbols()), kind="covalent"),
+        cell=cell_arr,
+        pbc=pbc,
     )
-    r_a = tabulated_radii(list(a.get_chemical_symbols()), kind="covalent")
-    r_b = tabulated_radii(list(b.get_chemical_symbols()), kind="covalent")
-    r_sum = r_a[:, None] + r_b[None, :]
-    return float(np.min(dists / r_sum))
 
 
 def occupancy_sigma_scale(
@@ -702,6 +716,8 @@ def check_desorption(
     )
     if min_d is None:
         return False, "no adsorbate atoms found"
+    if not math.isfinite(min_d):
+        return False, "non-finite adsorbate-surface distance"
     if min_d > binding_threshold:
         return False, f"adsorbate too far from surface ({min_d:.2f} A)"
 
@@ -750,6 +766,8 @@ def _prepare_cached_local_pose(
     if prefix_atoms < 0 or len(atoms) <= prefix_atoms:
         return None
     pos = np.asarray(atoms.get_positions()[prefix_atoms:], dtype=float)
+    if not np.all(np.isfinite(pos)):
+        return None
     syms = list(atoms.get_chemical_symbols()[prefix_atoms:])
     composition = tuple(sorted(Counter(syms).items()))
     local_pos, local_syms = _local_pose_atoms(pos, syms)

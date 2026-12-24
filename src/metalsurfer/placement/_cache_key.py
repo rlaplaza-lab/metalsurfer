@@ -27,7 +27,7 @@ def pack_site_config_bytes(
     )
     top_layer_tol = (
         float(config.top_layer_tolerance)
-        if config.site_generator == "topology"
+        if (config.site_generator == "topology" or append_min_adsorbate_separation)
         else 0.0
     )
     head = struct.pack(

@@ -307,6 +307,8 @@ def max_pair_gate(
     fix_cov = radii_or_cached(fixed_symbols, fixed_cov_radii, kind="covalent")
     max_mov_cov = float(np.max(mov_cov))
     n_sub = len(fixed_symbols) if n_substrate is None else int(n_substrate)
+    if n_sub < 0 or n_sub > len(fixed_symbols):
+        raise ValueError(f"n_substrate ({n_sub}) must be in [0, {len(fixed_symbols)}]")
     gate = float(min_distance)
     if n_sub > 0:
         max_sub_cov = float(np.max(fix_cov[:n_sub]))

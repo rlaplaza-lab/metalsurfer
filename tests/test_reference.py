@@ -79,27 +79,21 @@ class TestCalculateReferenceEnergies:
         assert len(cache_calls) == 1
         assert cache_calls[0].get("drain_cuda") is True
 
-    def test_non_finite_slab_energy_raises(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("energy", "match"),
+        [
+            (float("nan"), "not finite"),
+            (float("inf"), "not finite"),
+            (1e-7, "effectively zero"),
+            (0.0, "effectively zero"),
+        ],
+    )
+    def test_invalid_slab_energy_raises(self, monkeypatch, energy, match):
         slab = Substrate(make_slab(), material_type="slab")
-        calc = mock_calculator(energy=float("nan"), n_atoms=len(slab.atoms))
+        calc = mock_calculator(energy=energy, n_atoms=len(slab.atoms))
         _patch_reference_helpers(monkeypatch)
 
-        with pytest.raises(OptimizationError, match="not finite"):
-            reference.calculate_reference_energies(
-                slab,
-                calc,
-                ["water"],
-                ["O"],
-                ts_model=object(),
-                config=AdsorptionConfig(),
-            )
-
-    def test_zero_slab_energy_raises(self, monkeypatch):
-        slab = Substrate(make_slab(), material_type="slab")
-        calc = mock_calculator(energy=1e-7, n_atoms=len(slab.atoms))
-        _patch_reference_helpers(monkeypatch)
-
-        with pytest.raises(OptimizationError, match="effectively zero"):
+        with pytest.raises(OptimizationError, match=match):
             reference.calculate_reference_energies(
                 slab,
                 calc,
@@ -128,34 +122,6 @@ class TestCalculateReferenceEnergies:
             config=AdsorptionConfig(),
         )
         assert ref.slab_energy == pytest.approx(1e-6)
-
-    def test_zero_exact_slab_energy_raises(self, monkeypatch):
-        slab = Substrate(make_slab(), material_type="slab")
-        calc = mock_calculator(energy=0.0, n_atoms=len(slab.atoms))
-        _patch_reference_helpers(monkeypatch)
-        with pytest.raises(OptimizationError, match="effectively zero"):
-            reference.calculate_reference_energies(
-                slab,
-                calc,
-                ["water"],
-                ["O"],
-                ts_model=object(),
-                config=AdsorptionConfig(),
-            )
-
-    def test_inf_slab_energy_raises(self, monkeypatch):
-        slab = Substrate(make_slab(), material_type="slab")
-        calc = mock_calculator(energy=float("inf"), n_atoms=len(slab.atoms))
-        _patch_reference_helpers(monkeypatch)
-        with pytest.raises(OptimizationError, match="not finite"):
-            reference.calculate_reference_energies(
-                slab,
-                calc,
-                ["water"],
-                ["O"],
-                ts_model=object(),
-                config=AdsorptionConfig(),
-            )
 
     def test_empty_slab_n_atoms_zero_path(self, monkeypatch):
         """Calculator with n_atoms=0 still goes through energy gates on returned energy."""
