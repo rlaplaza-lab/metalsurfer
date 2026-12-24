@@ -47,7 +47,6 @@ from ._constants import (
     _SURFACE_COVALENT_RADIUS_FALLBACK,
     _VECTOR_NORM_EPS,
     _VORONOI_DEDUP_TOLERANCE,
-    _XYZ_HASH_DECIMALS,
 )
 from ._parallel import DEFAULT_N_JOBS, parallel_map
 from .geometry import _normalize_rows, framework_radii_from_symbols, unit_normal
@@ -334,22 +333,6 @@ def _support_key(
     return frozenset(zip(indices, shifts, strict=True))
 
 
-def _candidate_rank_key(
-    c: CandidateSite,
-) -> tuple[float, float, float, float, float, float, float]:
-    pos = np.asarray(c.position, dtype=float).reshape(3)
-    nrm = np.asarray(c.normal, dtype=float).reshape(3)
-    return (
-        -float(c.score),
-        round(float(pos[0]), _XYZ_HASH_DECIMALS),
-        round(float(pos[1]), _XYZ_HASH_DECIMALS),
-        round(float(pos[2]), _XYZ_HASH_DECIMALS),
-        -round(float(nrm[2]), _XYZ_HASH_DECIMALS),
-        -round(float(nrm[1]), _XYZ_HASH_DECIMALS),
-        -round(float(nrm[0]), _XYZ_HASH_DECIMALS),
-    )
-
-
 def _best_per_support_key(
     candidates: list[CandidateSite],
 ) -> list[CandidateSite]:
@@ -367,7 +350,7 @@ def _best_per_support_key(
         groups.setdefault(key, []).append(c)
     picked_all: list[CandidateSite] = []
     for group in groups.values():
-        group_sorted = sorted(group, key=_candidate_rank_key)
+        group_sorted = sorted(group, key=lambda c: -float(c.score))
         is_atop = len(group_sorted[0].support_indices) == 1
         # Atop caps come from S^2 sampling; require >= 90° separation so
         # narrow single-face crevices never split into rotation-dependent twins
@@ -1464,9 +1447,7 @@ def generate_rolling_probe_sites(
     if len(projected) > 1 and coincident_tol > 0.0:
         proj_verts = np.asarray([c.position for c in projected], dtype=float)
         proj_norms = np.asarray([c.normal for c in projected], dtype=float)
-        order = sorted(
-            range(len(projected)), key=lambda i: _candidate_rank_key(projected[i])
-        )
+        order = sorted(range(len(projected)), key=lambda i: -float(projected[i].score))
         ordered = [projected[i] for i in order]
         ordered_supp = [wrapped_supp_pos[i] for i in order]
         keep_dedup = deduplicate_points_hemisphere_aware(

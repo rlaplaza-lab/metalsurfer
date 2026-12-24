@@ -232,10 +232,18 @@ def wrap_cartesian(
     inv_cell
         Optional precomputed ``inv(cell)`` shared with :func:`cart_to_frac`.
     """
+    pts = np.asarray(points, dtype=float)
     if not np.any(pbc):
-        return np.asarray(points, dtype=float).copy()
-    frac = cart_to_frac(points, cell, inv_cell=inv_cell)
-    return frac_to_cart(wrap_fractional(frac, pbc), cell)
+        return pts.copy()
+    frac = cart_to_frac(pts, cell, inv_cell=inv_cell)
+    shift = np.zeros_like(frac)
+    for dim in range(3):
+        if bool(pbc[dim]):
+            col = frac[..., dim]
+            fl = np.floor(col)
+            rem = col - fl
+            shift[..., dim] = np.where(rem >= 1.0 - CELL_DET_EPS, fl + 1.0, fl)
+    return pts - shift @ np.asarray(cell, dtype=float)
 
 
 def minimum_image_cartesian_delta(

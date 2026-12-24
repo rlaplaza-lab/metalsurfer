@@ -243,13 +243,18 @@ def calculate_reference_energies(
                 steps=config.reference_optimization_steps,
                 config=config,
             )
-            if len(batched_opt) != len(batched_conformers):
-                raise OptimizationError(
-                    f"Isolated molecule batch optimization returned {len(batched_opt)} "
-                    f"results for {len(batched_conformers)} conformers"
+            if len(batched_opt) == len(batched_conformers):
+                for smiles, start, end in slices:
+                    opt_by_smiles[smiles] = batched_opt[start:end]
+            else:
+                logger.warning(
+                    "Isolated molecule batch optimization returned %d results for %d "
+                    "conformers; discarding mismatched batch",
+                    len(batched_opt),
+                    len(batched_conformers),
                 )
-            for smiles, start, end in slices:
-                opt_by_smiles[smiles] = batched_opt[start:end]
+                for smiles, _, _ in slices:
+                    opt_by_smiles[smiles] = []
 
     for smiles, mol_names in multi_atom_mols_by_smiles.items():
         opt_results = opt_by_smiles.get(smiles, [])

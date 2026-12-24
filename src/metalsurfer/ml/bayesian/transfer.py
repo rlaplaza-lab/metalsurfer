@@ -541,8 +541,8 @@ def _similarity_transfer_weights(
     y_prior: np.ndarray,
     X_current: pd.DataFrame,
     _y_current: np.ndarray,
-    prior_recency: np.ndarray | None,
     *,
+    prior_recency: np.ndarray | None = None,
     similarity_lengthscale: float,
     min_similarity: float,
     weight_cap: float,
@@ -585,13 +585,14 @@ def _cumulative_refit_weights(
     y_prior: np.ndarray,
     X_current: pd.DataFrame,
     _y_current: np.ndarray,
-    _prior_recency: np.ndarray | None,
     *,
+    prior_recency: np.ndarray | None = None,
     weight_cap: float,
     proximity_lengthscale: float,
     proximity_floor: float,
 ) -> _TransferWeightResult | None:
     """Proximity-weight the cumulative prior+current training set."""
+    del prior_recency
     if len(X_prior) == 0:
         return None
     prox = prior_proximity_weights(
@@ -891,7 +892,7 @@ def build_transfer_surrogate(
             y_p,
             X_c,
             y_c,
-            rec,
+            prior_recency=rec,
             similarity_lengthscale=similarity_lengthscale,
             min_similarity=min_similarity,
             weight_cap=weight_cap,
@@ -954,7 +955,7 @@ def build_cumulative_refit_surrogate(
             y_p,
             X_c,
             y_c,
-            rec,
+            prior_recency=rec,
             weight_cap=weight_cap,
             proximity_lengthscale=proximity_lengthscale,
             proximity_floor=proximity_floor,

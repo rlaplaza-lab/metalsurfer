@@ -493,6 +493,10 @@ def prepare_substrate(
             config=config,
             **slab_relax.as_kwargs(),
         )
+        # Clear any FairChem auto-attached partial FixAtoms so default
+        # finalize_substrate applies the configured freeze policy instead of
+        # treating them as caller-supplied constraints.
+        slab_container.atoms.set_constraint()
 
     geometry_modified = False
     if from_loaded and slab_relax_mode != "none":

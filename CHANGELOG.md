@@ -40,8 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     metadata files; ``PlacementRecord.to_flat_dict(include_provenance=False)``
     rejects unmaterialized ``spec_placeholder`` records.
   - ``prepare_atoms_for_calculator`` checks ``cell_has_volume`` and
-    perpendicular cell height; ``pack_site_config_bytes`` always hashes
-    ``top_layer_tolerance``; ``parallel_map`` validates ``n_jobs`` before the
+    perpendicular cell height; ``wrap_cartesian`` shifts by exact integer
+    lattice vectors without round-tripping in-cell points through
+    ``inv_cell @ cell``; ``parallel_map`` validates ``n_jobs`` before the
     small-list shortcut; ``ensure_slab_z_alignment`` computes top vacuum
     correctly on left-handed cells.
   - ``_surfaces.py`` restores constraints and original PBC before attaching
@@ -83,10 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     eliminates fragile ``partial.keywords`` / ``DataFrame.attrs`` side-channels;
     ``acquisition.py`` avoids seeding farthest-point sampling on non-finite rows.
   - ``workflow/reference.py`` filters non-finite coordinates, guards empty
-    post-dedup packs, reports true single-atom calculator errors, and raises
-    ``OptimizationError`` on batch-length mismatch; ``workflow/saturation.py``
-    validates incompatible multi-molecule joint BO configs before loading
-    models, guards empty conformer packs, and honors ``fail_on_conformer_failure``.
+    post-dedup packs, and reports true single-atom calculator errors;
+    ``workflow/saturation.py`` validates incompatible multi-molecule joint BO
+    configs before loading models, guards empty conformer packs, and honors
+    ``fail_on_conformer_failure``.
   - ``workflow/composite.py`` preserves ``count_phase`` on incomplete packs and
     uses PBC-unwrapped centroids; ``workflow/joint_tuplet.py`` tops up
     surviving species pools after budget redistribution and reports accurate

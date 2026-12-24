@@ -449,10 +449,11 @@ def _build_constrained_sim_state(
         state.constraints = []
         return state
     torch = _deps.torch
-    if torch is None or _deps.ts_constraints is None:
-        raise _deps.missing_torch_sim("_build_constrained_sim_state")
-    idx_t = torch.tensor(global_frozen, dtype=torch.long, device=state.positions.device)
-    state.constraints = [_deps.ts_constraints.FixAtoms(atom_idx=idx_t)]
+    if torch is not None and _deps.ts_constraints is not None:
+        idx_t = torch.tensor(
+            global_frozen, dtype=torch.long, device=state.positions.device
+        )
+        state.constraints = [_deps.ts_constraints.FixAtoms(atom_idx=idx_t)]
     return state
 
 
