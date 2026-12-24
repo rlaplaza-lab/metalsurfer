@@ -40,9 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     metadata files; ``PlacementRecord.to_flat_dict(include_provenance=False)``
     rejects unmaterialized ``spec_placeholder`` records.
   - ``prepare_atoms_for_calculator`` checks ``cell_has_volume`` and
-    perpendicular cell height; ``wrap_cartesian`` shifts by exact integer
-    lattice vectors without round-tripping in-cell points through
-    ``inv_cell @ cell``; ``parallel_map`` validates ``n_jobs`` before the
+    perpendicular cell height; ``wrap_cartesian`` preserves in-cell coordinates
+    without ``inv_cell @ cell`` round-trip drift while snapping boundary
+    coordinates cleanly; ``parallel_map`` validates ``n_jobs`` before the
     small-list shortcut; ``ensure_slab_z_alignment`` computes top vacuum
     correctly on left-handed cells.
   - ``_surfaces.py`` restores constraints and original PBC before attaching

@@ -236,14 +236,18 @@ def wrap_cartesian(
     if not np.any(pbc):
         return pts.copy()
     frac = cart_to_frac(pts, cell, inv_cell=inv_cell)
-    shift = np.zeros_like(frac)
+    pbc_arr = np.asarray(pbc, dtype=bool)
+    in_cell = np.ones(frac.shape[:-1], dtype=bool)
     for dim in range(3):
-        if bool(pbc[dim]):
+        if bool(pbc_arr[dim]):
             col = frac[..., dim]
-            fl = np.floor(col)
-            rem = col - fl
-            shift[..., dim] = np.where(rem >= 1.0 - CELL_DET_EPS, fl + 1.0, fl)
-    return pts - shift @ np.asarray(cell, dtype=float)
+            in_cell &= (col >= 0.0) & (col < 1.0 - CELL_DET_EPS)
+    if bool(np.all(in_cell)):
+        return pts.copy()
+    wrapped = frac_to_cart(wrap_fractional(frac, pbc_arr), cell)
+    if bool(np.any(in_cell)):
+        return np.where(in_cell[..., None], pts, wrapped)
+    return wrapped
 
 
 def minimum_image_cartesian_delta(
