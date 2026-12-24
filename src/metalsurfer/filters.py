@@ -40,7 +40,7 @@ from ._rdkit import (
 )
 from ._utils import cell_has_volume, deduplicate_sorted_by_energy_window
 from .config import AdsorptionConfig
-from .exceptions import GeometryValidationError
+from .exceptions import DependencyMissingError, GeometryValidationError
 from .models import ScreeningResult
 from .placement._constants import _OCCUPANCY_SIGMA_SHELL_SCALE
 from .placement._material import material_aware_pbc
@@ -179,10 +179,13 @@ def _fingerprint_from_mol(mol) -> _ReferenceFingerprint:
     )
 
 
-def _mol_from_smiles(smiles: str, *, feature: str = "_mol_from_smiles"):
-    """Parse SMILES to an RDKit mol with Hs; ``None`` only if unparseable/empty."""
-    chem = require_rdkit_chem(feature)
-    mol = parse_smiles_preserving_mapped_hs(smiles, feature=feature)
+def _mol_from_smiles(smiles: str):
+    """Parse SMILES to an RDKit mol with Hs; ``None`` if RDKit missing or unparseable."""
+    try:
+        chem = require_rdkit_chem("_mol_from_smiles")
+    except DependencyMissingError:
+        return None
+    mol = parse_smiles_preserving_mapped_hs(smiles, feature="_mol_from_smiles")
     if mol is None or mol.GetNumAtoms() == 0:
         return None
     return chem.AddHs(mol)
@@ -192,7 +195,8 @@ def compile_reference_fingerprint(
     smiles: str, *, feature: str = "check_decomposition"
 ) -> _ReferenceFingerprint | None:
     """Parse *smiles* with RDKit and return its reference fingerprint, or ``None``."""
-    ref_mol = _mol_from_smiles(smiles, feature=feature)
+    require_rdkit_chem(feature)
+    ref_mol = _mol_from_smiles(smiles)
     return _fingerprint_from_mol(ref_mol) if ref_mol is not None else None
 
 

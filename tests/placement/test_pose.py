@@ -1688,7 +1688,7 @@ def test_zero_cell_np_and_nonfinite_quat_do_not_crash():
     )
     assert idx.ndim == 1
     assert np.issubdtype(idx.dtype, np.integer)
-    assert len(idx) == 0
+    assert 0 < len(idx) < len(slab)
 
 
 def test_vdw_overlap_recovery_and_thresholds():

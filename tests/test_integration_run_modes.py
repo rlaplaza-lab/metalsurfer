@@ -398,14 +398,14 @@ def _assert_survivor_physics(
         and desc.z_abs is not None
         and desc.surface_ref_z_abs is not None
     ):
-        if material_type == "slab":
+        if material_type == "slab" and n_substrate == len(slab_part):
             assert float(desc.z_abs) >= float(desc.surface_ref_z_abs) - 0.05, (
                 f"z_abs={desc.z_abs:.3f} below surface_ref_z_abs={desc.surface_ref_z_abs:.3f}"
             )
         else:
-            # Wall-near COM sits above the support plane. Pore z_offset is
-            # the site-normal displacement, which is not the cartesian
-            # distance to the void centre; contact is the distance gate.
+            # Wall-near / oblique local-site COM sits above the support plane
+            # along the site normal (surface_ref_z_abs is dot(supp, n_hat),
+            # not Cartesian z when n_hat is tilted on a covered slab).
             assert desc.z_offset is not None
             assert np.isfinite(float(desc.z_offset))
             if desc.site_type != "pore":

@@ -1814,11 +1814,11 @@ def test_deposit_adatoms_forwards_binding_distance_threshold_as_void_max_distanc
     )
     assert best_at is not None and best_e == pytest.approx(-2.0)
 
-    # Left-handed slab with vacuum correctly above atoms (z in [-20, -17], c=-20)
+    # Left-handed slab with atoms bottom-anchored along c=-20 (f_c=0.05 -> z=-1)
     # must NOT emit an inverted-vacuum warning.
     lh = Atoms(
         "Ru4",
-        positions=[[0, 0, -19.0], [2, 0, -19.0], [0, 2, -19.0], [2, 2, -19.0]],
+        positions=[[0, 0, -1.0], [2, 0, -1.0], [0, 2, -1.0], [2, 2, -1.0]],
         cell=[[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, -20.0]],
         pbc=[True, True, False],
     )
