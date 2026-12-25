@@ -51,7 +51,7 @@ def test_pme3_au4_short_draw_keeps_every_site_type() -> None:
     hits = sum(
         p_nearer_au_than_carbons(pose_atoms(snapshot, pose), au_pos) for pose in poses
     )
-    assert hits == 7
+    assert hits == 8
     for pose in poses:
         assert_intact(pose_atoms(snapshot, pose), _PME3_FORMULA, config)
 
@@ -98,7 +98,7 @@ def test_oleic_step2_short_draw_has_a_carboxyl_down_neighbor() -> None:
         and int(pose["descriptor"]["site_index"]) in positive
         for pose in poses
     )
-    assert hits == 4
+    assert hits == 6
     for pose in poses:
         assert_intact(pose_atoms(snapshot, pose), _OLEIC_FORMULA, config)
-    _assert_neighbor_snapshot(snapshot, n_positive=3, n_open=4)
+    _assert_neighbor_snapshot(snapshot, n_positive=4, n_open=3)

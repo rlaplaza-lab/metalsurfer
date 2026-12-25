@@ -1502,12 +1502,7 @@ def _run_multi_molecule_saturation(
             mol: estimate_conformer_count(conformer_cache[mol][0])
             for mol in active_molecules
         }
-        funding_budget = (
-            max(num_placements, int(step_config.bo.initial_random or 0))
-            if ctx.bo_enabled
-            else num_placements
-        )
-        budgets = distribute_placement_budget(step_complexities, funding_budget)
+        budgets = distribute_placement_budget(step_complexities, num_placements)
         funded = {mol: count for mol, count in budgets.items() if count > 0}
         bo_init_budgets: dict[str, int] = {}
         bo_batch_budgets: dict[str, int] = {}
