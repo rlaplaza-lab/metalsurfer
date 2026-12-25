@@ -1951,15 +1951,8 @@ def test_porous_deposit_adatoms_rank_alloy_and_null_results_guards(monkeypatch):
     )
     np.testing.assert_allclose(deposited.atoms.positions[-1], pore_xyz, atol=1e-9)
 
-    # 2. _rank_alloy_variants re-raises OptimizationError and skips serial loop on NaN.
+    # 2. _rank_alloy_variants re-raises OptimizationError instead of falling back.
     from metalsurfer import optimization as opt_mod
-
-    serial_calls: list[int] = []
-    monkeypatch.setattr(
-        surf_mod,
-        "_consider_variant",
-        lambda *_a, **_k: serial_calls.append(1) or (float("inf"), None, None),
-    )
 
     class _FakeTSCalc:
         _model = object()
@@ -1976,16 +1969,6 @@ def test_porous_deposit_adatoms_rank_alloy_and_null_results_guards(monkeypatch):
             config=AdsorptionConfig(),
             context="Alloy variant",
         )
-    monkeypatch.setattr(
-        opt_mod, "batch_static", lambda *_a, **_k: [(float("nan"), None)]
-    )
-    _, best_atoms, err = surf_mod._rank_alloy_variants(
-        [cage],
-        calculator=_FakeTSCalc(),
-        config=AdsorptionConfig(),
-        context="Alloy variant",
-    )
-    assert best_atoms is None and isinstance(err, ValueError) and serial_calls == []
 
     # 3. _has_valid_cached_energy handles calc.results = None cleanly.
     class _NullResultsCalc:

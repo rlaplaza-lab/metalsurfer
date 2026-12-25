@@ -411,8 +411,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - Additional pre-v1.0.0 audit hardening & LOC reduction:
       kept porous void adatoms at pore centers in ``deposit_adatoms`` (instead
       of shifting ``+adsorption_height`` along ``+z``), re-raised typed errors
-      and stopped serial fallback on all-non-finite ``batch_static`` outputs in
-      ``_rank_alloy_variants``, rejected ``miller_indices``/``supercell`` when
+      in ``_rank_alloy_variants``, rejected ``miller_indices``/``supercell`` when
       ``bulk_id`` is unset in ``prepare_substrate``, and guarded ``calc.results``
       being ``None`` and ``None`` relaxation fields in ``surface_prep``;
       enforced ``min_distance`` in ``mic_nn_distances`` widening/``n == 1``

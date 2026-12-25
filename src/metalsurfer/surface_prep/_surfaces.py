@@ -1319,13 +1319,6 @@ def _rank_alloy_variants(
                     best_atoms = variants[v].copy()
             if best_atoms is not None:
                 return best_energy, best_atoms, None
-            return (
-                best_energy,
-                None,
-                ValueError(
-                    f"All {len(results)} {context.lower()}s produced non-finite energies"
-                ),
-            )
 
     for v, variant in enumerate(variants):
         best_energy, best_atoms, err = _consider_variant(
