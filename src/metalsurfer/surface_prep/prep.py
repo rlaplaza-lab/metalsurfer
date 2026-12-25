@@ -286,8 +286,8 @@ def finalize_substrate(
 def prepare_substrate(
     *,
     bulk_id: str | None = None,
-    miller_indices: tuple[int, int, int] = (0, 0, 1),
-    supercell: tuple[int, int, int] = (2, 2, 1),
+    miller_indices: tuple[int, int, int] | None = None,
+    supercell: tuple[int, int, int] | None = None,
     slab_file: str | None = None,
     slab: Substrate | Atoms | None = None,
     results_dir: str = "results_manual",
@@ -403,6 +403,10 @@ def prepare_substrate(
         raise ValueError(
             "Exactly one of 'bulk_id', 'slab_file', or 'slab' must be provided"
         )
+    if bulk_id is None and (miller_indices is not None or supercell is not None):
+        raise ValueError(
+            "'miller_indices' and 'supercell' are only valid with 'bulk_id'"
+        )
 
     should_align = align if align is not None else material_type == "slab"
     from_loaded = slab is not None or slab_file is not None
@@ -495,8 +499,8 @@ def prepare_substrate(
         assert bulk_id is not None
         slab_container = create_slab_from_bulk(
             bulk_id=bulk_id,
-            miller_indices=miller_indices,
-            supercell=supercell,
+            miller_indices=(0, 0, 1) if miller_indices is None else miller_indices,
+            supercell=(2, 2, 1) if supercell is None else supercell,
             results_dir=results_dir,
             calculator=calculator,
             material_type=material_type,

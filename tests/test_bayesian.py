@@ -1165,7 +1165,6 @@ def test_transfer_gate_rejects_a_misleading_prior():
     current step, the delta came out at ~1e-4 (far below ``mae_tolerance``), and
     a prior encoding the opposite relationship was trusted indefinitely.
     """
-    from metalsurfer.ml.bayesian import build_transfer_surrogate
 
     rng_c = np.random.default_rng(2)
     X_current = pd.DataFrame(
@@ -1199,9 +1198,6 @@ def test_transfer_gate_rejects_a_misleading_prior():
 
 def test_transfer_trust_gate_oof_failure_rejects_transfer(monkeypatch):
     """OOF gate failures must reject transfer, not fall back to in-sample MAE."""
-    from metalsurfer.ml.bayesian import (
-        build_transfer_surrogate,
-    )
     from metalsurfer.ml.bayesian import (
         transfer as transfer_mod,
     )
@@ -1242,9 +1238,6 @@ def test_transfer_trust_gate_oof_failure_rejects_transfer(monkeypatch):
 def test_transfer_trust_gate_oof_weights_use_train_anchors_only(monkeypatch):
     """Held-out current rows must not enter prior-weight similarity during OOF."""
     from metalsurfer.ml.bayesian import (
-        build_transfer_surrogate,
-    )
-    from metalsurfer.ml.bayesian import (
         transfer as transfer_mod,
     )
 
@@ -1283,7 +1276,6 @@ def test_transfer_trust_gate_oof_weights_use_train_anchors_only(monkeypatch):
 
 
 def test_transfer_gate_accepts_a_consistent_prior():
-    from metalsurfer.ml.bayesian import build_transfer_surrogate
 
     def _sample(seed):
         rng = np.random.default_rng(seed)
@@ -1430,7 +1422,6 @@ def test_cumulative_refit_oof_gate_uses_baseline_on_bad_round():
     assert state.bad_rounds >= 1
     assert state.used_rounds == 0
     # Baseline-only fit: predicting on current should match a fresh ridge.
-    from metalsurfer.ml.bayesian import train_surrogate
 
     baseline = train_surrogate(
         X_current, y_current, surrogate="ridge", random_state=config.seed
@@ -1465,11 +1456,7 @@ def test_acquisition_loop_warmup_uses_independent_trials(monkeypatch):
                 continue
             state.evaluated.add(p)
             state.total_evaluated += 1
-            for _ in range(3):
-                state.observed_X_rows.append(_feature_row(x=float(p)))
-                state.observed_y.append(-1.0)
-            state.n_independent_trials += 1
-            state.best_energy = -1.0
+            state.record_trial([_feature_row(x=float(p)) for _ in range(3)], -1.0)
 
     def _fake_score_and_select(*_a, **_k):
         model_batches.append(1)
@@ -1524,14 +1511,11 @@ def test_acquisition_loop_caps_the_last_batch_at_the_eval_budget():
         batch_sizes.append(len(positions))
         for position in positions:
             state.evaluated.add(int(position))
-            state.observed_X_rows.append(_feature_row(x=float(position)))
-            state.observed_y.append(-1.0)
-            state.n_independent_trials += 1
+            state.record_trial([_feature_row(x=float(position))], -1.0)
         if len(batch_sizes) == 1:
             state.total_evaluated = budget - 1
         else:
             state.total_evaluated += len(positions)
-        state.best_energy = -1.0
 
     run_bo_acquisition_loop(
         config=config,
@@ -2131,7 +2115,6 @@ def test_transfer_validation_min_distances_column_alignment_and_patience():
     assert res.transfer_mae_delta is None
 
     # weight_cap=0 short-circuits both similarity and cumulative refit before CV.
-    from metalsurfer.ml.bayesian import build_cumulative_refit_surrogate
 
     X_cur = X_full.iloc[:6].reset_index(drop=True)
     y_cur = y_full.iloc[:6].to_numpy(dtype=float)
@@ -2157,21 +2140,11 @@ def test_transfer_validation_min_distances_column_alignment_and_patience():
 
 def test_bo_nonfinite_seeds_diverse_tail_forest_and_gp_penalties(monkeypatch):
     from sklearn.ensemble import RandomForestRegressor
-    from sklearn.pipeline import Pipeline
 
-    from metalsurfer.config import AdsorptionConfig, BOConfig, BOTransferConfig
-    from metalsurfer.ml.bayesian import (
-        build_cumulative_refit_surrogate,
-    )
     from metalsurfer.ml.bayesian import (
         transfer as transfer_mod,
     )
     from metalsurfer.ml.bayesian.acquisition import _greedy_farthest_fill
-    from metalsurfer.models import BOStepMemory
-    from metalsurfer.workflow.bayesian import (
-        _build_round_surrogate,
-        _TransferRoundState,
-    )
 
     # Spread-xyz and greedy farthest fill skip non-finite seed rows.
     df_nf = pd.DataFrame(
@@ -2418,12 +2391,6 @@ def test_transfer_handles_nan_zero_quat_rows_and_penalty_in_trust_gate():
     assert res.transfer_used_this_round is False and res.surrogate is not None
 
     # _build_round_surrogate guards BOStepMemory.label_kind and RESIDUAL_OOF_MIN_SAMPLES.
-    from metalsurfer.config import BOTransferConfig
-    from metalsurfer.models import BOStepMemory
-    from metalsurfer.workflow.bayesian import (
-        _build_round_surrogate,
-        _TransferRoundState,
-    )
 
     cfg = AdsorptionConfig(
         bo=BOConfig(
@@ -2460,3 +2427,43 @@ def test_transfer_handles_nan_zero_quat_rows_and_penalty_in_trust_gate():
         expected_label_kind="e_ads",
     )
     assert active is False
+
+
+def test_surrogate_empty_ensemble_recency_and_gp_warning(monkeypatch):
+    """Empty EnsembleRegressor, mismatched prior_recency, and GP warning forwarding."""
+    from metalsurfer.ml.bayesian.surrogate import EnsembleRegressor
+    from metalsurfer.ml.bayesian.transfer import _similarity_transfer_weights
+
+    X_cur = pd.DataFrame([_feature_row(x=float(i)) for i in range(4)])
+    y_cur = np.array([-1.0, -1.2, -0.8, -1.5])
+
+    with pytest.raises(ValueError, match="member_surrogates must not be empty"):
+        EnsembleRegressor(member_surrogates=()).fit(X_cur.iloc[:3], y_cur[:3])
+
+    with pytest.raises(ValueError, match="prior_recency length"):
+        _similarity_transfer_weights(
+            X_cur.iloc[:3],
+            y_cur[:3],
+            X_cur.iloc[:3],
+            y_cur[:3],
+            prior_recency=np.ones(2),
+            similarity_lengthscale=1.0,
+            min_similarity=0.0,
+            weight_cap=0.35,
+        )
+
+    import warnings
+
+    from sklearn.gaussian_process import GaussianProcessRegressor
+
+    orig_fit = GaussianProcessRegressor.fit
+
+    def _warn_fit(self, X, y):
+        warnings.warn("synthetic runtime overflow", RuntimeWarning, stacklevel=2)
+        return orig_fit(self, X, y)
+
+    monkeypatch.setattr(GaussianProcessRegressor, "fit", _warn_fit)
+    with pytest.warns(RuntimeWarning, match="synthetic runtime overflow"):
+        train_surrogate(
+            X_cur.iloc[:4], y_cur[:4], surrogate="gaussian_process", random_state=0
+        )

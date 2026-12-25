@@ -17,7 +17,6 @@ from ase.io import read
 
 from metalsurfer._geom_pbc import minimum_image_cartesian_delta
 from metalsurfer._logging import reset_warned_once
-from metalsurfer.config import AdsorptionConfig
 from metalsurfer.models import PlacementDescriptor, PlacementSpec, ScreeningResult
 from metalsurfer.placement.dissociative import _DISSOCIATIVE_PAIR_CACHE
 from metalsurfer.placement.geometry import _SHELL_GRAPH_CACHE
@@ -166,11 +165,6 @@ def workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Run a test in an isolated temporary working directory."""
     monkeypatch.chdir(tmp_path)
     return tmp_path
-
-
-def adsorption_config_factory(**overrides: Any) -> AdsorptionConfig:
-    """Build AdsorptionConfig with compact test overrides."""
-    return AdsorptionConfig(**overrides)
 
 
 def water_conformers() -> list[Atoms]:

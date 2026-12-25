@@ -148,11 +148,13 @@ def assert_site_invariants(
     return outward_ok, outward_n
 
 
-def _exposed_atoms(atoms: Atoms, material_type: str) -> np.ndarray:
+def _exposed_atoms(
+    atoms: Atoms, material_type: str, *, slab_tol: float = 0.5
+) -> np.ndarray:
     pos = np.asarray(atoms.get_positions(), dtype=float)
     cell = np.asarray(atoms.get_cell(), dtype=float)
     if material_type == "slab":
-        return np.nonzero(top_layer_mask_by_normal(pos, cell, 0.5))[0]
+        return np.nonzero(top_layer_mask_by_normal(pos, cell, slab_tol))[0]
     if material_type == "nanoparticle":
         if len(pos) < 4:
             return np.arange(len(pos), dtype=int)

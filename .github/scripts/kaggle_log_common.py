@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Shared helpers for redacting and parsing Kaggle kernel logs.
 
-Both kaggle_run_kernel.py and dump_kaggle_kernel_log.py consume kernel logs
-that may contain secrets (Kaggle API tokens, KGAT_* auth strings, HuggingFace
-``hf_`` tokens); keep the redaction/parsing logic here so the two call sites
-stay in sync.
+Consumed by kaggle_run_kernel.py to redact secrets (Kaggle API tokens, KGAT_*
+auth strings, HuggingFace ``hf_`` tokens) before writing kernel logs to CI.
 """
 
 from __future__ import annotations

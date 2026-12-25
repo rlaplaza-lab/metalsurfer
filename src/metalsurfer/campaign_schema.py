@@ -156,7 +156,7 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
         )
     if substrate.get("freeze_symbols") is not None:
         fs = substrate["freeze_symbols"]
-        if isinstance(fs, (str, bytes)) or not isinstance(fs, (list, tuple)):
+        if not isinstance(fs, (list, tuple)):
             raise ValueError(
                 "substrate.freeze_symbols must be a list of element symbols, "
                 f"got {type(fs).__name__}"

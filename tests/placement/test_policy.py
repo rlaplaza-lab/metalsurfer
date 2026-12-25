@@ -657,7 +657,6 @@ def test_build_batch_specs_placement_indices_are_unique():
 
 
 def test_policy_subsample_covers_multiple_site_types():
-    from metalsurfer.placement.policy import build_batch_placement_specs
 
     site_types = {0: "atop", 1: "bridge", 2: "hollow"}
 
@@ -680,7 +679,6 @@ def test_policy_subsample_covers_multiple_site_types():
 
 
 def test_policy_stratified_is_seed_deterministic():
-    from metalsurfer.placement.policy import build_batch_placement_specs
 
     kwargs = dict(
         n_conformers=1,

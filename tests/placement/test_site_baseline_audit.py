@@ -63,11 +63,11 @@ _COMMITTED = load_committed_baselines(BASELINE_PATH)
 _SYSTEMS_BY_NAME = {s.name: s for s in BASELINE_AUDIT_SYSTEMS}
 
 
-def _make_pme3() -> Atoms:
+def _make_rdkit_mol(smiles: str) -> Atoms:
     from rdkit import Chem
     from rdkit.Chem import AllChem
 
-    mol = Chem.AddHs(Chem.MolFromSmiles("CP(C)C"))
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
     AllChem.EmbedMolecule(mol, randomSeed=42)
     AllChem.MMFFOptimizeMolecule(mol)
     conf = mol.GetConformer()
@@ -434,7 +434,7 @@ def test_multi_adsorbate_end_to_end_placement_matrix() -> None:
         "C2H4": (molecule("C2H4"), "C=C"),
         "CH4": (molecule("CH4"), "C"),
         "C6H6": (molecule("C6H6"), "c1ccccc1"),
-        "PMe3": (_make_pme3(), "CP(C)C"),
+        "PMe3": (_make_rdkit_mol("CP(C)C"), "CP(C)C"),
     }
     open_substrates = (
         "pt111_slab",
@@ -594,19 +594,6 @@ def _make_tight_sio_channel() -> Atoms:
     return Atoms(symbols=symbols, positions=positions, cell=[lx, ly, lz], pbc=True)
 
 
-def _make_camphor() -> Atoms:
-    from rdkit import Chem
-    from rdkit.Chem import AllChem
-
-    mol = Chem.AddHs(Chem.MolFromSmiles("CC1(C)C2CCC1(C)C(=O)C2"))
-    AllChem.EmbedMolecule(mol, randomSeed=42)
-    AllChem.MMFFOptimizeMolecule(mol)
-    conf = mol.GetConformer()
-    syms = [a.GetSymbol() for a in mol.GetAtoms()]
-    pos = [list(conf.GetAtomPosition(i)) for i in range(mol.GetNumAtoms())]
-    return Atoms(syms, positions=pos)
-
-
 def test_adsorbate_aware_auto_void_clearance() -> None:
     """Auto site_void_min_clearance=None adapts pores to adsorbate size; explicit float overrides."""
     from metalsurfer.placement.site_context import (
@@ -615,8 +602,8 @@ def test_adsorbate_aware_auto_void_clearance() -> None:
     )
 
     h2 = molecule("H2")
-    pme3 = _make_pme3()
-    camphor = _make_camphor()
+    pme3 = _make_rdkit_mol("CP(C)C")
+    camphor = _make_rdkit_mol("CC1(C)C2CCC1(C)C(=O)C2")
 
     # 1. Monotone physical cross-section bounds: H2 < PMe3 < camphor.
     h2_cyl, _ = _adsorbate_auto_void_clearance_bounds([h2], min_contact_ratio=0.8)

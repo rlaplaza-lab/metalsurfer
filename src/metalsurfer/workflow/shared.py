@@ -573,7 +573,9 @@ def _validate_geometry(
             min_dist = float(np.min(np.asarray(dists, dtype=float).ravel()))
             return False, f"atoms too close: {min_dist:.3f} A"
 
-    forces = np.asarray(atoms.get_forces(), dtype=float)
+    forces = np.asarray(
+        atoms.get_forces(apply_constraint=(frozen_indices is None)), dtype=float
+    )
     n_atoms = len(forces)
     if frozen_indices is not None:
         frozen_set = {int(i) for i in frozen_indices if 0 <= int(i) < n_atoms}
@@ -621,9 +623,7 @@ def _validate_relaxed_structure_common(
         logger.warning("frozen substrate drift: %s", reason)
         return False, "frozen_drift", reason
 
-    frozen_idx: Sequence[int] | None = (
-        frozen_indices_from_constraints(frozen_reference) or None
-    )
+    frozen_idx = frozen_indices_from_constraints(frozen_reference)
 
     ok, reason = _validate_geometry(
         opt_atoms,
@@ -868,6 +868,7 @@ def _finalize_screen_results(
 
     Returns ``(filtered_results, t_filtering, filter_failure_or_None, duplicates)``.
     """
+    t0 = time.perf_counter()
     n_before_filter = len(results)
     candidates = results
     if (
@@ -889,7 +890,6 @@ def _finalize_screen_results(
                 material_type=material_type,
             )[0]
         ]
-    t0 = time.perf_counter()
     duplicates: list[ScreeningResult] = []
     filtered = filter_results(
         candidates,

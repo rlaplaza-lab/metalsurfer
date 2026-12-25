@@ -5,6 +5,8 @@ user-facing API. Kept outside ``placement`` so ``config`` can import without
 loading ``placement.generators`` (circular import).
 """
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Literal
 
 DEFAULT_SYMMETRY_TOLERANCE: float = 0.1
@@ -100,16 +102,19 @@ ACQUISITION_SIGMA_FLOOR: float = 1e-9
 RESIDUAL_SIGMA_DISTANCE_TEMPER: float = 0.25
 RESIDUAL_SIGMA_MAX_INFLATION: float = 2.0
 RESIDUAL_OOF_MIN_SAMPLES: int = 4
+RESIDUAL_OOF_MAX_FOLDS: int = 3
 POSE_SCALER_STD_FLOOR: float = 1e-2
 DEFAULT_BO_PRIOR_STEP_WINDOW: int = 2
 DEFAULT_BO_FAILURE_PENALTY: float = 10.0
-DEFAULT_BO_FAILURE_PENALTY_OVERRIDES: dict[str, float] = {
-    "generation": 18.0,
-    "optimization": 20.0,
-    "validation": 14.0,
-    "energy_cap": 12.0,
-    "filter": 11.0,
-}
+DEFAULT_BO_FAILURE_PENALTY_OVERRIDES: Mapping[str, float] = MappingProxyType(
+    {
+        "generation": 18.0,
+        "optimization": 20.0,
+        "validation": 14.0,
+        "energy_cap": 12.0,
+        "filter": 11.0,
+    }
+)
 DEFAULT_BO_SURROGATE_WARMUP_TRIALS: int = 3
 PORE_VOID_MIN_CLEARANCE_FLOOR_ANG: float = 0.5
 CONFIG_KEY_SUGGESTION_CUTOFF: float = 0.6
@@ -122,6 +127,7 @@ GP_PENALTY_ALPHA: float = 0.25
 GP_CONSTANT_BOUNDS: tuple[float, float] = (1e-2, 1e2)
 GP_LENGTH_SCALE_BOUNDS: tuple[float, float] = (1e-1, 1e2)
 GP_MATERN_NU: float = 2.5
+GP_N_RESTARTS_OPTIMIZER: int = 2
 OOM_BACKOFF_FACTOR: float = 0.5
 OOM_BACKOFF_STEPS: int = 2
 FRAC_WRAP_EPS: float = 1e-12

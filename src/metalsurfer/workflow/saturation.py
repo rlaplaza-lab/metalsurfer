@@ -1054,7 +1054,15 @@ def _resolve_joint_tuplet_step(
                 joint_out.per_molecule_failures[mol],
                 clear_on_none=False,
             )
-        elif can_record_failure and joint_out.failure_summary is not None:
+        elif (
+            can_record_failure
+            and joint_out.failure_summary is not None
+            and (
+                not multi
+                or joint_out.slots_by_molecule is None
+                or joint_out.slots_by_molecule.get(mol, 0) > 0
+            )
+        ):
             _record_saturation_failure(
                 ctx.failure_summary_out,
                 mol,

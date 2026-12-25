@@ -599,7 +599,6 @@ def test_canonical_frame_3d_rotation_invariance_and_so3_site_frame() -> None:
 
 
 def test_negative_exclude_slab_atoms_cache_keys_and_parallel_guards() -> None:
-    from ase import Atoms
 
     from metalsurfer.config import AdsorptionConfig
     from metalsurfer.placement._cache_key import (

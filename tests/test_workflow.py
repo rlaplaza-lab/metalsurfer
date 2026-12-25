@@ -980,9 +980,9 @@ class TestLoadMolecules:
         molecules, smiles, status = load_molecules(
             str(csv_path), skip_existing=True, surface_type="manual"
         )
-        assert "water" not in molecules
+        assert molecules == ["ethanol"]
+        assert smiles == ["CCO"]
         assert status == "ok"
-        assert "ethanol" in molecules
 
     def test_single_row_csv_returns_one_molecule(self, workdir):
         """Single-row CSV returns one molecule and one SMILES."""
@@ -1737,6 +1737,25 @@ def test_charge_spin_forwarding_and_unconstrained_substrate_forces():
         unc, AdsorptionConfig(max_force_convergence=0.05), material_type="slab"
     )
     assert not ok and "high unfrozen forces" in reason
+
+    # Unconstrained frozen_reference must not fall back to stale FixAtoms on opt_atoms.
+    from ase.constraints import FixAtoms
+
+    from metalsurfer.workflow.shared import _validate_relaxed_structure_common
+
+    constrained_opt = unc.copy()
+    constrained_opt.set_constraint(FixAtoms(indices=list(range(len(slab)))))
+    constrained_opt.calc = SinglePointCalculator(
+        constrained_opt, energy=-10.0, forces=forces
+    )
+    ok_common, stage_common, reason_common = _validate_relaxed_structure_common(
+        constrained_opt,
+        slab,
+        AdsorptionConfig(max_force_convergence=0.05),
+        material_type="slab",
+    )
+    assert not ok_common and stage_common == "geometry"
+    assert "high unfrozen forces" in reason_common
 
 
 def test_read_molecules_csv_strips_utf8_bom_header(tmp_path):

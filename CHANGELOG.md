@@ -408,6 +408,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       prefix validation, and stale ``ERROR``/``CANCELLED`` + ``null``-username
       Kaggle CI guards; removed dead helpers and consolidated duplicated code
       and tests across the repository.
+    - Additional pre-v1.0.0 audit hardening & LOC reduction:
+      kept porous void adatoms at pore centers in ``deposit_adatoms`` (instead
+      of shifting ``+adsorption_height`` along ``+z``), re-raised typed errors
+      and stopped serial fallback on all-non-finite ``batch_static`` outputs in
+      ``_rank_alloy_variants``, rejected ``miller_indices``/``supercell`` when
+      ``bulk_id`` is unset in ``prepare_substrate``, and guarded ``calc.results``
+      being ``None`` and ``None`` relaxation fields in ``surface_prep``;
+      enforced ``min_distance`` in ``mic_nn_distances`` widening/``n == 1``
+      branches, preserved symmetry reduction on auto-void relaxation from
+      ``source="no_sites"``, fixed ``_context_from_pose`` negative-``site_index``
+      descriptors, skipped per-spec coverage SHA-256 rehashing in
+      ``_pose_from_spec``, enabled the KDTree fast path for non-periodic
+      ``ray_exposure_mask``, broke the ``site_coords``/``geometry`` circular
+      import, and removed the unused ``z_abs_tolerance`` branch; preserved
+      unconstrained ``frozen_reference`` force checks in
+      ``_validate_relaxed_structure_common``, rejected ``spec_placeholder``
+      rows in ``extract_features_from_dataset``, re-emitted non-``ConvergenceWarning``
+      warnings during GP fitting, rejected empty ``EnsembleRegressor`` member
+      lists and mismatched ``prior_recency`` lengths, fixed KDTree feature-dim
+      rebuilding in ``_sigma_from_residual``, stopped blaming unfunded species
+      for funded failures in multi-mol joint-tuplet saturation, unified
+      FairChem single-atom backbone detection in ``calculate_reference_energies``,
+      and included unit-count filtering in ``t_filtering``; fixed stale-log
+      refusal, dataset concurrency serialization, redundant failure log-dump,
+      and pytest ``-v`` OOM-line matching in Kaggle CI scripts; froze
+      module-level default mappings with ``MappingProxyType`` and consolidated
+      duplicated helpers, validators, and tests.
 
 ### Performance
 

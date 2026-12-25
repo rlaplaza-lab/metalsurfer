@@ -33,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 _VOID_RIDGE_MAX_SUBDIVISIONS: int = 4
 _VOID_PRIMARY_CELL_FRAC_PAD: float = 0.20
+_VOID_GATE_TOL_ANG: float = 1e-9
+_VOID_PRIMARY_CELL_EPS: float = 1e-6
 
 
 def generate_voronoi_void_sites(
@@ -148,9 +150,9 @@ def generate_voronoi_void_sites(
         cand_clears, cand_nn = batch_clearances(
             wrapped_pts, tree, radii, len(pos), return_nn=True
         )
-        ok = cand_clears >= min_clear - 1e-9
+        ok = cand_clears >= min_clear - _VOID_GATE_TOL_ANG
         if void_max_distance is not None:
-            ok &= cand_nn <= float(void_max_distance) + 1e-9
+            ok &= cand_nn <= float(void_max_distance) + _VOID_GATE_TOL_ANG
         return wrapped_pts, cand_clears, cand_nn, ok
 
     near_raw_idx = finite_idx[near_primary]
@@ -177,7 +179,11 @@ def generate_voronoi_void_sites(
         in_primary_acc = set(
             int(acc_raw_idx[i])
             for i in np.nonzero(
-                np.all((acc_frac >= -1e-6) & (acc_frac <= 1.0 + 1e-6), axis=1)
+                np.all(
+                    (acc_frac >= -_VOID_PRIMARY_CELL_EPS)
+                    & (acc_frac <= 1.0 + _VOID_PRIMARY_CELL_EPS),
+                    axis=1,
+                )
             )[0]
         )
         if not in_primary_acc:

@@ -25,105 +25,40 @@ from ._logging_helpers import (
 
 
 class TestLogStreamToLogger:
-    def test_cr_rate_limited_not_duplicated(self):
-        """Rapid CR-only updates within the rate window are coalesced."""
-        with capturing_log_records("test.cr.ratelimit") as sink:
+    @pytest.mark.parametrize(
+        ("name", "rate_limit_s", "chunks", "before_flush", "after_flush"),
+        [
+            ("ratelimit", 100.0, ["a\r", "b\r", "c\r"], [], ["c"]),
+            ("zerolimit", 0.0, ["a\r", "b\r"], ["a", "b"], ["a", "b"]),
+            ("newline", 100.0, ["hello", "\n"], ["hello"], ["hello"]),
+            ("flush", 100.0, ["status\r"], [], ["status"]),
+            (
+                "split",
+                100.0,
+                ["line1\nline2\n"],
+                ["line1", "line2"],
+                ["line1", "line2"],
+            ),
+            ("partial", 100.0, ["partial"], [], ["partial"]),
+            ("crlf", 0.0, ["50%\r", "100%\r\n"], ["50%", "100%"], ["50%", "100%"]),
+        ],
+        ids=["ratelimit", "zerolimit", "newline", "flush", "split", "partial", "crlf"],
+    )
+    def test_stream_buffering_and_cr_handling(
+        self, name, rate_limit_s, chunks, before_flush, after_flush
+    ):
+        logger_name = f"test.cr.{name}"
+        with capturing_log_records(logger_name) as sink:
             stream = _LogStreamToLogger(
-                logger=logging.getLogger("test.cr.ratelimit"),
+                logger=logging.getLogger(logger_name),
                 level=logging.INFO,
-                carriage_return_rate_limit_s=100.0,
+                carriage_return_rate_limit_s=rate_limit_s,
             )
-            stream.write("a\r")
-            stream.write("b\r")
-            stream.write("c\r")
-            # Within the rate window, nothing is emitted yet.
-            assert len(sink) == 0
-            # Flush emits only the latest snapshot, exactly once.
+            for chunk in chunks:
+                stream.write(chunk)
+            assert [rec.getMessage() for rec in sink] == before_flush
             stream.flush()
-            assert len(sink) == 1
-            assert sink[0].getMessage() == "c"
-
-    def test_cr_emitted_immediately_when_rate_limit_zero(self):
-        """With a zero rate limit each CR snapshot is emitted once."""
-        with capturing_log_records("test.cr.zerolimit") as sink:
-            stream = _LogStreamToLogger(
-                logger=logging.getLogger("test.cr.zerolimit"),
-                level=logging.INFO,
-                carriage_return_rate_limit_s=0.0,
-            )
-            stream.write("a\r")
-            stream.write("b\r")
-            assert len(sink) == 2
-            assert sink[0].getMessage() == "a"
-            assert sink[1].getMessage() == "b"
-
-    def test_trailing_newline_flushes_pending(self):
-        """A trailing newline flushes any buffered (non-CR) content."""
-        with capturing_log_records("test.cr.newline") as sink:
-            stream = _LogStreamToLogger(
-                logger=logging.getLogger("test.cr.newline"),
-                level=logging.INFO,
-                carriage_return_rate_limit_s=100.0,
-            )
-            stream.write("hello")
-            assert len(sink) == 0
-            stream.write("\n")
-            assert len(sink) == 1
-            assert sink[0].getMessage() == "hello"
-
-    def test_flush_emits_trailing_cr_text(self):
-        """flush emits the last CR snapshot when no pending line exists."""
-        with capturing_log_records("test.cr.flush") as sink:
-            stream = _LogStreamToLogger(
-                logger=logging.getLogger("test.cr.flush"),
-                level=logging.INFO,
-                carriage_return_rate_limit_s=100.0,
-            )
-            stream.write("status\r")
-            assert len(sink) == 0
-            stream.flush()
-            assert len(sink) == 1
-            assert sink[0].getMessage() == "status"
-
-    def test_newlines_split_records(self):
-        """Each newline-terminated chunk becomes its own log record."""
-        with capturing_log_records("test.cr.split") as sink:
-            stream = _LogStreamToLogger(
-                logger=logging.getLogger("test.cr.split"),
-                level=logging.INFO,
-                carriage_return_rate_limit_s=100.0,
-            )
-            stream.write("line1\nline2\n")
-            assert len(sink) == 2
-            assert sink[0].getMessage() == "line1"
-            assert sink[1].getMessage() == "line2"
-
-    def test_incomplete_line_buffered_until_flush(self):
-        """Content without a trailing newline is buffered until flush."""
-        with capturing_log_records("test.cr.partial") as sink:
-            stream = _LogStreamToLogger(
-                logger=logging.getLogger("test.cr.partial"),
-                level=logging.INFO,
-                carriage_return_rate_limit_s=100.0,
-            )
-            stream.write("partial")
-            assert len(sink) == 0
-            stream.flush()
-            assert len(sink) == 1
-            assert sink[0].getMessage() == "partial"
-
-    def test_crlf_preserves_progress_snapshot_without_duplicate(self):
-        """A final ``\\r\\n`` emits the CR snapshot once and does not re-emit on flush."""
-        with capturing_log_records("test.cr.crlf") as sink:
-            stream = _LogStreamToLogger(
-                logger=logging.getLogger("test.cr.crlf"),
-                level=logging.INFO,
-                carriage_return_rate_limit_s=0.0,
-            )
-            stream.write("50%\r")
-            stream.write("100%\r\n")
-            stream.flush()
-            assert [rec.getMessage() for rec in sink] == ["50%", "100%"]
+            assert [rec.getMessage() for rec in sink] == after_flush
 
 
 def test_configure_logging_inside_torchsim_output_capture_no_recursion(monkeypatch):

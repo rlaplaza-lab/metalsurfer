@@ -65,7 +65,6 @@ def test_enumerate_specs_empty_sites_returns_empty():
 
 
 def test_enumerate_specs_skips_occupied_site_indices():
-    from metalsurfer.placement.generators import enumerate_placement_specs
     from metalsurfer.placement.site_context import resolve_site_context_for_sampling
 
     slab = make_slab()
@@ -385,8 +384,6 @@ def test_boltzmann_weighting_is_deterministic_and_proportional():
     conformer relative to the uniform draw.
     """
     from collections import Counter
-
-    from metalsurfer.placement.generators import enumerate_placement_specs
 
     slab = make_slab()
     n_conformers = 4

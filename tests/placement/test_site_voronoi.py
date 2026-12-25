@@ -252,8 +252,6 @@ def test_primitive_1x1_fcc100_preserves_fourfold_hollow_order(site_generator):
 def test_voronoi_extension_margin_and_custom_void_min_clearance():
     from ase import Atoms
 
-    from metalsurfer.placement.site_voronoi import generate_voronoi_void_sites
-
     cell = np.diag([10.0, 10.0, 20.0])
     pos = np.array([[0.0, 0.0, 0.0], [5.0, 5.0, 10.0]])
     _, _, _, _, ext_margin = generate_voronoi_void_sites(
@@ -279,7 +277,6 @@ def test_voronoi_extension_margin_and_custom_void_min_clearance():
 
 def test_voronoi_ridge_subdivision_skips_edges_to_rejected_endpoints():
     """Ridges connecting an accepted pore center to a rejected wall vertex are not subdivided."""
-    from metalsurfer.placement.site_voronoi import generate_voronoi_void_sites
 
     cell = np.diag([10.0, 10.0, 10.0])
     pos = np.array(

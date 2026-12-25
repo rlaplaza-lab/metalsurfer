@@ -245,23 +245,11 @@ def _coordination_fingerprint_from_mol(mol) -> dict[str, list[int]]:
     return fingerprint
 
 
-def _adsorbate_component_labels(
-    coords: np.ndarray,
-    syms: np.ndarray,
-    atoms: Atoms,
-    multiplier: float,
-    *,
-    material_type: str,
-) -> tuple[int, np.ndarray]:
-    """Return ``(n_components, labels)`` for bonded clusters in *coords*."""
-    n = len(coords)
-    if n <= 1:
-        return n, np.zeros(n, dtype=int)
-    dist_matrix = _mic_pairwise_distances(coords, atoms, material_type=material_type)
-    threshold = _covalent_threshold_matrix(syms, multiplier)
-    bonded = _bonded_matrix(dist_matrix, threshold)
-    n_components, labels = connected_components(bonded, directed=False)
-    return int(n_components), labels
+def _unparseable_smiles_reason(reference_smiles: str) -> str:
+    return (
+        f"unparseable reference SMILES {reference_smiles!r}; "
+        "cannot verify formula/bond/coordination fingerprint"
+    )
 
 
 def _validate_base_slab_len(atoms: Atoms, base_slab_len: int) -> None:
@@ -304,14 +292,11 @@ def count_adsorbate_connected_components(
 
     coords = np.asarray(atoms.get_positions()[base_slab_len:], dtype=float)
     syms = np.asarray(atoms.get_chemical_symbols()[base_slab_len:])
-    n_components, _ = _adsorbate_component_labels(
-        coords,
-        syms,
-        atoms,
-        connectivity_multiplier,
-        material_type=material_type,
-    )
-    return n_components
+    dist_matrix = _mic_pairwise_distances(coords, atoms, material_type=material_type)
+    threshold = _covalent_threshold_matrix(syms, connectivity_multiplier)
+    bonded = _bonded_matrix(dist_matrix, threshold)
+    n_components, _ = connected_components(bonded, directed=False)
+    return int(n_components)
 
 
 def _min_covalent_ratio_from_arrays(
@@ -551,11 +536,7 @@ def check_decomposition(
         )
 
     if ref_fp is None:
-        return (
-            False,
-            f"unparseable reference SMILES {reference_smiles!r}; "
-            "cannot verify formula/bond/coordination fingerprint",
-        )
+        return False, _unparseable_smiles_reason(reference_smiles)
 
     actual_formula = Counter(syms.tolist())
     if actual_formula != ref_fp.formula:
@@ -796,8 +777,9 @@ def _deduplicate_by_energy_and_rmsd(
 
     sorted_results = sorted(finite_results, key=lambda r: float(r.energy_adsorption))
     ref_cell = np.asarray(sorted_results[0].atoms.get_cell(), dtype=float)
+    base_pbc = material_aware_pbc(material_type)
     # Periodic unwrapping shares one cell; non-periodic 0D clusters ignore the cell.
-    if any(material_aware_pbc(material_type)):
+    if any(base_pbc):
         for entry in sorted_results[1:]:
             other = np.asarray(entry.atoms.get_cell(), dtype=float)
             if other.shape != ref_cell.shape or not np.allclose(other, ref_cell):
@@ -816,9 +798,9 @@ def _deduplicate_by_energy_and_rmsd(
 
     has_adsorbates = any(len(entry.atoms) > prefix_atoms for entry in sorted_results)
     pbc = (
-        _pbc_for_cell(material_type, ref_cell)
-        if has_adsorbates
-        else material_aware_pbc(material_type)
+        base_pbc
+        if not has_adsorbates or cell_has_volume(ref_cell)
+        else [False, False, False]
     )
 
     prepared_records: list[tuple[ScreeningResult, float, _CachedLocalPose | None]] = []
@@ -965,10 +947,7 @@ def filter_results(
         if reference_smiles is not None:
             ref_fp = compile_reference_fingerprint(reference_smiles)
             if ref_fp is None:
-                unparseable_reason = (
-                    f"unparseable reference SMILES {reference_smiles!r}; "
-                    "cannot verify formula/bond/coordination fingerprint"
-                )
+                unparseable_reason = _unparseable_smiles_reason(reference_smiles)
                 decomp_pred = lambda _entry: (False, unparseable_reason)  # noqa: E731
             else:
                 expected_suffix = sum(ref_fp.formula.values())

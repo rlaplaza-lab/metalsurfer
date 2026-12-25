@@ -211,7 +211,6 @@ def test_pbc_pair_helpers_and_tree_shifts_match_periodic_geometry():
 
 
 def test_batch_clearances_exact_and_hemisphere_dedup_nontransitive():
-    from scipy.spatial import KDTree
 
     from metalsurfer.placement.site_coords import (
         batch_clearances,
@@ -397,3 +396,19 @@ def test_all_site_plugins_explore_vacuum_richer_face_on_inverted_slab():
             [float(np.dot(np.asarray(s.normal, dtype=float), outward)) for s in sites]
         )
         assert float(np.mean(dots >= -1e-6)) == 1.0
+
+
+def test_mic_nn_distances_respects_min_distance_on_large_coincident_cluster():
+    """n > 128 periodic branch must keep min_distance filter when coincident points exceed k."""
+    from metalsurfer.placement.site_coords import mic_nn_distances
+
+    cell = np.diag([20.0, 20.0, 20.0])
+    pbc = np.array([True, True, False])
+    # 5 coincident points at origin + 135 spaced grid points -> triggers n > 128 fallback.
+    coincident = np.zeros((5, 3), dtype=float)
+    xs, ys = np.meshgrid(np.linspace(2.0, 18.0, 15), np.linspace(2.0, 18.0, 9))
+    grid = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+    pts = np.vstack([coincident, grid])
+    dists = mic_nn_distances(pts, cell, pbc, min_distance=1e-12)
+    assert np.all(dists > 1e-12)
+    assert dists[0] == pytest.approx(float(np.hypot(2.0, 2.0)), abs=1e-6)

@@ -467,32 +467,15 @@ def test_prepare_substrate_relaxes_loaded_slab_before_mods(monkeypatch):
     assert order == ["relax", "alloy", "deposit"]
 
 
-def test_prepare_substrate_reuses_matching_torchsim_calculator(monkeypatch):
-    config = AdsorptionConfig(model_name="uma-s-1p1", device="cpu", task_name="oc20")
-    base, calc = _slab_with_calc(
-        model_name=config.model_name,
-        device=config.device,
-        task_name=config.task_name,
-    )
-    setup_called = _patch_setup(monkeypatch)
-    monkeypatch.setattr(
-        "metalsurfer.surface_prep.prep.relax_substrate",
-        lambda slab, *args, **kwargs: slab,
-    )
-
-    result = prepare_substrate(
-        slab=base,
-        config=config,
-        slab_relaxation_mode="ionic_only",
-        material_type="slab",
-    )
-
-    assert setup_called["value"] is False
-    assert result.atoms.calc is calc
-
-
-def test_prepare_substrate_reloads_on_calculator_mismatch(monkeypatch):
-    base, _attached = _slab_with_calc(
+@pytest.mark.parametrize(
+    ("config_model", "expect_reload"),
+    [("uma-s-1p1", False), ("uma-s-1p2", True)],
+    ids=["reuse_matching", "reload_mismatch"],
+)
+def test_prepare_substrate_torchsim_calculator_reuse(
+    monkeypatch, config_model, expect_reload
+):
+    base, attached = _slab_with_calc(
         model_name="uma-s-1p1", device="cpu", task_name="oc20"
     )
     fresh_calc = object()
@@ -504,13 +487,15 @@ def test_prepare_substrate_reloads_on_calculator_mismatch(monkeypatch):
 
     result = prepare_substrate(
         slab=base,
-        config=AdsorptionConfig(model_name="uma-s-1p2", device="cpu", task_name="oc20"),
+        config=AdsorptionConfig(
+            model_name=config_model, device="cpu", task_name="oc20"
+        ),
         slab_relaxation_mode="ionic_only",
         material_type="slab",
     )
 
-    assert setup_called["value"] is True
-    assert result.atoms.calc is fresh_calc
+    assert setup_called["value"] is expect_reload
+    assert result.atoms.calc is (fresh_calc if expect_reload else attached)
 
 
 def test_prepare_substrate_preserves_calc_when_relaxation_none(monkeypatch):
@@ -795,3 +780,16 @@ def test_anchor_atoms_bottom_rejects_empty_atoms():
 
     with pytest.raises(GeometryValidationError, match="Substrate has no atoms"):
         _anchor_atoms_bottom(Atoms())
+
+
+def test_prepare_substrate_rejects_miller_or_supercell_without_bulk_id():
+    cfg = AdsorptionConfig(slab_relaxation_mode="none")
+    slab = make_slab(symbol="Ru", n_layers=2)
+    with pytest.raises(ValueError, match="bulk_id"):
+        prepare_substrate(
+            slab=slab, material_type="slab", config=cfg, supercell=(3, 3, 1)
+        )
+    with pytest.raises(ValueError, match="bulk_id"):
+        prepare_substrate(
+            slab=slab, material_type="slab", config=cfg, miller_indices=(1, 1, 1)
+        )

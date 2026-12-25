@@ -335,7 +335,6 @@ def test_rolling_probe_site_context_uses_shared_symmetry_path():
 
 def test_three_sphere_intersections_degenerate_h_zero_checks_y3():
     """Degenerate h==0 branch accounts for y3**2 before accepting midpoint."""
-    from metalsurfer.placement.site_rolling_probe import _three_sphere_intersections
 
     # Spheres 1 and 2 touch tangentially at mid=(1, 0, 0) (h=0); sphere 3 at (1, 3, 0)
     # has distance 3 from mid, NOT 0, so r3=0.5 must return [] (not [mid]).

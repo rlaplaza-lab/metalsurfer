@@ -76,14 +76,16 @@ def _lookup_atom_ref(
     return value if math.isfinite(value) else None
 
 
+def _calculator_model(calculator: object) -> object:
+    if isinstance(calculator, TorchSimCalculator) or "_model" in getattr(
+        calculator, "__dict__", {}
+    ):
+        return getattr(calculator, "_model", None)
+    return None
+
+
 def _predictor_atom_refs(ts_model: object, calculator: object) -> object:
-    calc_model = (
-        getattr(calculator, "_model", None)
-        if isinstance(calculator, TorchSimCalculator)
-        or "_model" in getattr(calculator, "__dict__", {})
-        else None
-    )
-    for obj in (ts_model, calc_model):
+    for obj in (ts_model, _calculator_model(calculator)):
         backbone = fairchem_backbone(obj)
         if backbone is None:
             continue
@@ -141,6 +143,10 @@ def calculate_reference_energies(
     molecule_energies: dict[str, float] = {}
     conformer_packs: dict[str, tuple[list[Atoms], list[float]]] = {}
     atom_refs = _predictor_atom_refs(resolved_ts_model, calculator)
+    has_fairchem_backbone = any(
+        fairchem_backbone(obj) is not None
+        for obj in (resolved_ts_model, _calculator_model(calculator))
+    )
     raw_by_smiles: dict[str, tuple[list[Atoms], list[float]] | None] = {}
     multi_atom_mols_by_smiles: dict[str, list[str]] = {}
 
@@ -177,7 +183,7 @@ def calculate_reference_energies(
             if (
                 energy is None
                 and atom_refs is None
-                and fairchem_backbone(resolved_ts_model) is None
+                and not has_fairchem_backbone
                 and calculator is not None
             ):
                 try:

@@ -59,6 +59,7 @@ from .composite import (
     _MotifHistory,
     _neighbor_table_for_poses,
     _pose_site,
+    _record_motifs,
     _site_positions,
     _SpeciesPairKey,
     assemble_joint_config_groups,
@@ -1001,8 +1002,7 @@ def _assemble_bo_joint_groups_from_specs(
             )
             tentative.update(chosen)
         if len(group) == n_per_config:
-            for pair_key, motif in pending_motifs:
-                seen_motifs.setdefault(pair_key, []).append(motif)
+            _record_motifs(seen_motifs, pending_motifs)
             count_phase = next_phase
             groups.append(group)
             pool_index_sets.append(set(tentative))
@@ -1123,15 +1123,13 @@ def process_joint_tuplet_bayesian(
                 temperature=temperature,
                 pressure=pressure,
             ) / len(group)
-            for row in group:
-                features = extract_descriptor_features(row.placement_descriptor)
-                acq_state.observed_X_rows.append(features)
-                acq_state.observed_y.append(label)
-                acq_state.observed_is_penalty.append(False)
-                if label < acq_state.best_energy:
-                    acq_state.best_energy = label
-                    acq_state.best_X_row = dict(features)
-            acq_state.n_independent_trials += 1
+            acq_state.record_trial(
+                [
+                    extract_descriptor_features(row.placement_descriptor)
+                    for row in group
+                ],
+                label,
+            )
 
         def _eval_anchor_batch(anchor_positions: list[int]) -> None:
             fresh = [p for p in anchor_positions if p not in acq_state.evaluated]
@@ -1191,13 +1189,14 @@ def process_joint_tuplet_bayesian(
                     penalty = adsorption_ranking_energy(
                         raw_penalty, activity, temperature, pressure
                     )
-                    for row in failed_group:
-                        acq_state.observed_X_rows.append(
+                    acq_state.record_trial(
+                        [
                             extract_descriptor_features(row.placement_descriptor)
-                        )
-                        acq_state.observed_y.append(penalty)
-                        acq_state.observed_is_penalty.append(True)
-                    acq_state.n_independent_trials += 1
+                            for row in failed_group
+                        ],
+                        penalty,
+                        is_penalty=True,
+                    )
 
         run_bo_acquisition_loop(
             config=config,

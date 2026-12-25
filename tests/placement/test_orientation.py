@@ -145,9 +145,18 @@ def test_flat_aromatic_charged_ring_counts_as_en_for_parallel_detection():
     assert _is_flat_aromatic_with_en("c1ccccc1") is False
 
 
-def test_marked_indices_address_conformer_atoms():
-    """Heavy-atom SMILES indices address conformer atom lists after AddHs."""
-    smiles = "c1ccc(C[CH2+])cc1"
+@pytest.mark.parametrize(
+    ("smiles", "expected_tagged", "expected_charged"),
+    [
+        ("c1ccc(C[CH2+])cc1", (), (5,)),
+        ("c1ccc(C[CH3:1])cc1", (5,), ()),
+    ],
+    ids=["charged", "tagged"],
+)
+def test_marked_and_tagged_indices_address_conformer_atoms(
+    smiles, expected_tagged, expected_charged
+):
+    """Heavy-atom SMILES indices survive conformer generation (AddHs)."""
     result = create_conformers_from_smiles(
         smiles, config=AdsorptionConfig(num_conformers=2, seed=0)
     )
@@ -157,32 +166,11 @@ def test_marked_indices_address_conformer_atoms():
     meta = _parse_smiles_metadata(smiles)
     assert meta is not None
     tagged, charged = meta[2], meta[3]
-    assert tagged == ()
-    assert charged == (5,)
+    assert tagged == expected_tagged
+    assert charged == expected_charged
     for conformer in conformers:
         symbols = list(conformer.get_chemical_symbols())
-        for idx in charged:
-            assert 0 <= idx < len(symbols)
-            assert symbols[idx] == "C"
-
-
-def test_tagged_indices_address_conformer_atoms():
-    """``[atom:map]`` tag indices survive conformer generation (AddHs)."""
-    smiles = "c1ccc(C[CH3:1])cc1"
-    result = create_conformers_from_smiles(
-        smiles, config=AdsorptionConfig(num_conformers=2, seed=0)
-    )
-    assert result is not None
-    conformers, _ = result
-    assert conformers
-    meta = _parse_smiles_metadata(smiles)
-    assert meta is not None
-    tagged, charged = meta[2], meta[3]
-    assert tagged == (5,)
-    assert charged == ()
-    for conformer in conformers:
-        symbols = list(conformer.get_chemical_symbols())
-        for idx in tagged:
+        for idx in (*tagged, *charged):
             assert 0 <= idx < len(symbols)
             assert symbols[idx] == "C"
 

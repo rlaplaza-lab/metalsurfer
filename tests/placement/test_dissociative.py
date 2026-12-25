@@ -130,9 +130,6 @@ def test_porous_dissociative_places_fragment2_on_mic_image():
 
 def test_dissociative_pairs_ignore_calculator_ttt_on_slabs():
     """Slab pairs and occupancy follow material PBC, not calculator [T, T, T]."""
-    from ase import Atoms
-
-    from metalsurfer.placement.dissociative import _compute_dissociative_site_pairs
 
     slab = Atoms(
         "H2",
@@ -548,7 +545,6 @@ def test_dissociative_site_context_does_not_reenumerate(monkeypatch):
 
     # Without site_context, slab dissociative site catalog matches site_context.clustered_sites.
     monkeypatch.undo()
-    from metalsurfer.placement.site_context import site_context_for_sampling
 
     auto_ctx = site_context_for_sampling(slab, config, material_type="slab")
     with_ctx = _resolve_dissociative_site_entries(

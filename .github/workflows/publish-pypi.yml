@@ -21,6 +21,7 @@ permissions:
 
 jobs:
   test:
+    if: github.event.inputs.confirm == 'publish'
     runs-on: ubuntu-latest
     env:
       CUDA_VISIBLE_DEVICES: ""
@@ -52,6 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ github.event.inputs.target }}
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v4

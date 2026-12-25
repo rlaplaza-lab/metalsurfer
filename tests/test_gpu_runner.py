@@ -239,3 +239,33 @@ def test_kaggle_status_timeout_redaction_and_auth_guards(monkeypatch) -> None:
     for raw_json in ('{"key": "legacy-secret"}', '{"username": null, "key": "secret"}'):
         with pytest.raises(SystemExit, match="(?i)username"):
             auth.parse_secret(raw_json)
+
+    # Stale kernel status must not download or dump the previous run's log.
+    runner_tmpl = _load_ci_script("kaggle_gpu_runner.template")
+    assert not runner_tmpl._is_unexpected_oom_line(
+        "tests/test_optimization.py::test_cuda_out_of_memory_backoff PASSED [ 12%]"
+    )
+    assert runner_tmpl._is_unexpected_oom_line(
+        "torch.OutOfMemoryError: CUDA out of memory."
+    )
+
+    import sys
+
+    dump_calls: list[str] = []
+    fake_code = _SCRIPTS / "kaggle_gpu_runner.template.py"
+    monkeypatch.setattr(
+        _KAGGLE_RUN,
+        "write_kernel_metadata",
+        lambda **_k: ("owner/slug", "Kernel version 1 pushed."),
+    )
+    monkeypatch.setattr(_KAGGLE_RUN, "wait_for_kernel", lambda *_a, **_k: "stale")
+    monkeypatch.setattr(
+        _KAGGLE_RUN,
+        "download_and_dump_kernel_logs",
+        lambda *_a, **_k: dump_calls.append("called") or ("", []),
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["kaggle_run_kernel.py", "--code-file", str(fake_code)]
+    )
+    assert _KAGGLE_RUN.main() == 1
+    assert dump_calls == []

@@ -38,7 +38,6 @@ from metalsurfer.placement.site_enumeration import (
 )
 
 from ..conftest import (
-    adsorption_config_factory,
     make_nanoparticle,
     make_porous_framework,
     make_slab,
@@ -96,7 +95,7 @@ def test_prepare_atoms_for_calculator_maps_slab_pbc():
 
 def test_slab_placements_are_above_surface_reference():
     slab = make_slab()
-    config = adsorption_config_factory(num_placements=50)
+    config = AdsorptionConfig(num_placements=50)
     results = _generate_placements(
         water_conformers(), slab, config, smiles="O", n_desired=50
     )
@@ -124,7 +123,7 @@ def test_local_site_material_enumeration_generation_and_reproducibility(
     material_type, factory, num_placements, n_desired
 ):
     structure = factory()
-    config = adsorption_config_factory(
+    config = AdsorptionConfig(
         num_placements=num_placements,
         reject_vdw_overlaps=True,
     )
@@ -214,7 +213,7 @@ def test_local_site_material_placement_center_matches_site_geometry(
     material_type, factory, num_placements, n_desired
 ):
     structure = factory()
-    config = adsorption_config_factory(
+    config = AdsorptionConfig(
         num_placements=num_placements,
         # Recovery can laterally nudge abs coords away from pure site+offset.
         placement_distance_recovery=False,

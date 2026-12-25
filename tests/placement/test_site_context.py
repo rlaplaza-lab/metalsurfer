@@ -25,7 +25,6 @@ from metalsurfer.placement.site_coords import _wrapped_slab_fractional
 from metalsurfer.placement.site_enumeration import get_hollow_sites_for_adatoms
 
 from ..conftest import (
-    adsorption_config_factory,
     make_nanoparticle,
     make_placement_descriptor,
     make_slab,
@@ -341,7 +340,7 @@ def test_surface_reference_uses_prefix_not_symbols():
 def test_tilted_slab_site_xy_frac_uses_full_3d_projection():
     """Descriptor frac a/b are crystal fractions of the full COM, not [x, y, 0]."""
     slab = _tilted_make_slab()
-    config = adsorption_config_factory(num_placements=20)
+    config = AdsorptionConfig(num_placements=20)
     spec, result = _first_successful_placement(
         water_conformers(), slab, config, "O", n_desired=20
     )
@@ -979,3 +978,31 @@ def test_site_context_is_frozen_and_cache_isolated():
     d_before = _base_context_digest(fresh)
     fresh.sites.pop()
     assert _base_context_digest(fresh) != d_before
+
+
+def test_auto_void_relax_preserves_symmetry_from_no_sites_context():
+    """Pre-resolved source='no_sites' must not disable symmetry reduction on auto-void relax."""
+    from metalsurfer.placement.site_context import (
+        SiteContext,
+        _resolve_site_context_for_conformers,
+    )
+
+    cage = Atoms(
+        "C8",
+        positions=[
+            [x, y, z] for x in (0.0, 2.5) for y in (0.0, 2.5) for z in (0.0, 2.5)
+        ],
+        cell=[5.0, 5.0, 5.0],
+        pbc=True,
+    )
+    h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    cfg = AdsorptionConfig(site_probe_radius=2.0, site_void_min_clearance=None)
+    empty_ctx = SiteContext(sites=[], use_sites=False, source="no_sites")
+    ctx_fresh, _ = _resolve_site_context_for_conformers(
+        cage, [h2], cfg, None, material_type="porous"
+    )
+    ctx_from_empty, _ = _resolve_site_context_for_conformers(
+        cage, [h2], cfg, empty_ctx, material_type="porous"
+    )
+    assert ctx_from_empty.source == ctx_fresh.source == "symmetry_aware"
+    assert len(ctx_from_empty.sites) == len(ctx_fresh.sites)

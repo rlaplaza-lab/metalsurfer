@@ -1229,7 +1229,6 @@ def test_resolve_joint_tuplet_step_preserves_failure_for_failed_species(monkeypa
     """Multi-mol joint step clears failures only for species present in valid_configs."""
     from types import SimpleNamespace
 
-    from metalsurfer.reporting import PlacementFailure
     from metalsurfer.workflow import saturation as sat_mod
 
     slab = make_slab(nx=2, ny=2)
@@ -1362,7 +1361,6 @@ def test_bo_joint_groups_tries_fallback_cands_when_non_anchor_cands_empty():
     assert len(groups) == 1 and len(groups[0]) == 2
 
     # Unindexed sentinel site_index=-1 must not collide with itself during packing.
-    from metalsurfer.workflow.composite import assemble_joint_config_groups
 
     r0 = make_screening_result(
         placement_id=0,

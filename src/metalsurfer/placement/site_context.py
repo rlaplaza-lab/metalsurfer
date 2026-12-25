@@ -34,7 +34,7 @@ from .site_enumeration import (
 )
 from .site_ligands import drop_sites_near_catalog, ligand_local_sites
 from .site_plugins import resolved_site_generator_name
-from .site_types import Site
+from .site_types import Site, is_ligand_site
 
 logger = logging.getLogger(__name__)
 
@@ -267,10 +267,6 @@ def skip_symmetry_for_sampling(
     return broken or (full_slab is not None and len(full_slab) > len(slab_for_sites))
 
 
-def _indexes_ligand(site: Site, n_substrate: int) -> bool:
-    return any(int(i) >= int(n_substrate) for i in site.slab_indices)
-
-
 def _base_context_digest(ctx: SiteContext) -> bytes:
     hasher = hashlib.sha256()
     hasher.update(struct.pack("<?", bool(ctx.use_sites)))
@@ -328,11 +324,11 @@ def _base_context_digest(ctx: SiteContext) -> bytes:
 
 
 def _strip_ligand_sites(ctx: SiteContext, n_substrate: int) -> SiteContext:
-    base_sites = [s for s in ctx.sites if not _indexes_ligand(s, n_substrate)]
+    base_sites = [s for s in ctx.sites if not is_ligand_site(s, n_substrate)]
     base_clustered = (
         None
         if ctx.clustered_sites is None
-        else [s for s in ctx.clustered_sites if not _indexes_ligand(s, n_substrate)]
+        else [s for s in ctx.clustered_sites if not is_ligand_site(s, n_substrate)]
     )
     use_sites = bool(base_sites)
     source = ctx.source
@@ -365,10 +361,10 @@ def attach_ligand_sites(
     n_sub = len(slab)
     has_existing_ligand = (
         ctx.ligand_geometry_key is not None
-        or any(_indexes_ligand(site, n_sub) for site in ctx.sites)
+        or any(is_ligand_site(site, n_sub) for site in ctx.sites)
         or (
             ctx.clustered_sites is not None
-            and any(_indexes_ligand(site, n_sub) for site in ctx.clustered_sites)
+            and any(is_ligand_site(site, n_sub) for site in ctx.clustered_sites)
         )
     )
     if full_slab is None or len(full_slab) <= n_sub:
@@ -567,8 +563,9 @@ def _resolve_site_context_for_conformers(
         < DEFAULT_SITE_VOID_MIN_CLEARANCE - _CONTACT_CLEARANCE_PAD_ANGSTROM
         and not any(s.kind == "void" for s in ctx.sites)
     ):
-        preserve_broken = (
-            site_context is not None and site_context.source != "symmetry_aware"
+        preserve_broken = site_context is not None and site_context.source not in (
+            "symmetry_aware",
+            "no_sites",
         )
         ctx = site_context_for_sampling(
             slab,

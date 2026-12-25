@@ -1442,6 +1442,7 @@ def generate_placement_from_spec_with_reason(
         slab_for_sites=slab_for_sites,
         pose_cache=pose_cache,
         material_type=material_type,
+        _site_context_resolved=(resolved_ctx is not None),
     )
     if placement_ctx is None:
         return None, pose_fail

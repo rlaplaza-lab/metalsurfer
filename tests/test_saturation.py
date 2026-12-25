@@ -27,6 +27,7 @@ from metalsurfer.models import (
     BOTransferInfo,
     MultiMolSaturationRunResult,
     MultiMolSaturationStepResult,
+    ReferenceEnergies,
     SaturationRunResult,
     SaturationStepResult,
     _saturation_step_eads_xyz_name,
@@ -1915,45 +1916,20 @@ def test_saturation_topology_guard_rejects_coupled_waters():
     assert "expected 2 adsorbate units" in reason
 
 
-def test_filter_saturation_topology_results_keeps_lower_energy_intact():
-    slab, slab_plus_one, separated = _slab_with_two_waters(separated=True)
+@pytest.mark.parametrize(
+    ("discard", "expected_len", "expected_best_pid"),
+    [(True, 1, 1), (False, 2, 0)],
+    ids=["discard_rearranged", "preserve_rearranged"],
+)
+def test_filter_saturation_topology_guard_toggle(
+    discard, expected_len, expected_best_pid
+):
+    slab, _, separated = _slab_with_two_waters(separated=True)
     _, _, coupled = _slab_with_two_waters(separated=False)
-    config = AdsorptionConfig(connectivity_multiplier=1.3, saturation_max_steps=2)
-    bad = make_screening_result(
-        molecule="water",
-        placement_id=0,
-        energy_adsorption=-2.0,
-        atoms=coupled,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
-    good = make_screening_result(
-        molecule="water",
-        placement_id=1,
-        energy_adsorption=-1.0,
-        atoms=separated,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=1),
-    )
-    filtered = _filter_saturation_topology_results(
-        [bad, good],
-        base_slab_len=len(slab),
-        reference_unit_smiles=["O", "O"],
-        config=config,
-        material_type="slab",
-    )
-    assert len(filtered) == 1
-    assert filtered[0].placement_id == 1
-
-
-def test_saturation_topology_guard_disabled_preserves_ranking():
-    slab, _, coupled = _slab_with_two_waters(separated=False)
-    _, _, separated = _slab_with_two_waters(separated=True)
     config = AdsorptionConfig(
         connectivity_multiplier=1.3,
-        saturation_discard_topology_rearrangements=False,
+        saturation_max_steps=2,
+        saturation_discard_topology_rearrangements=discard,
     )
     bad = make_screening_result(
         molecule="water",
@@ -1980,8 +1956,10 @@ def test_saturation_topology_guard_disabled_preserves_ranking():
         config=config,
         material_type="slab",
     )
-    assert len(filtered) == 2
-    assert min(filtered, key=lambda r: r.energy_adsorption).placement_id == 0
+    assert len(filtered) == expected_len
+    assert min(filtered, key=lambda r: r.energy_adsorption).placement_id == (
+        expected_best_pid
+    )
 
 
 def test_saturation_step2_selects_intact_not_rearranged(monkeypatch):
@@ -2179,7 +2157,6 @@ def test_saturation_topology_guard_all_filtered_stops(monkeypatch, caplog):
 
 def test_single_mol_saturation_resolves_workload_config_once(monkeypatch):
     """Unset placement sizes must autotune once, then reuse the written-back config."""
-    from dataclasses import replace
 
     slab = Substrate(make_slab(), material_type="slab")
     bare = slab.atoms.copy()
@@ -2427,7 +2404,6 @@ def test_run_saturation_screening_n_tuplet_single_molecule_path(monkeypatch, wor
 
 def test_n_tuplet_unbound_composite_commits_nothing(monkeypatch, workdir, caplog):
     """Ω_tuplet ≥ 0 after joint relax commits nothing (no single-winner fallback)."""
-    import logging
 
     slab = make_slab()
     base_n = len(slab)
@@ -2885,7 +2861,6 @@ def test_saturation_partial_resume_resolves_activities_against_full_list(
 def test_multi_mol_bo_distributes_bo_budget_and_skips_missing_reference(monkeypatch):
     """Multi-mol BO splits initial_random/batch_size by complexity and drops missing refs."""
     from metalsurfer.models import ReferenceEnergies
-    from metalsurfer.reporting import ReferenceFailure
 
     slab = Substrate(make_slab(), material_type="slab")
     ref = ReferenceEnergies(
@@ -2893,30 +2868,12 @@ def test_multi_mol_bo_distributes_bo_budget_and_skips_missing_reference(monkeypa
     )
     seen_bo: dict[str, tuple[int | None, int | None]] = {}
 
-    def _fake_bo(_smi, mol, current_slab, *_a, config, **_kw):
-        seen_bo[mol] = (config.bo.initial_random, config.bo.batch_size)
-        return MoleculeScreenOutcome(
-            results=[
-                make_screening_result(
-                    molecule=mol,
-                    placement_id=0,
-                    energy_adsorption=0.5,
-                    atoms=current_slab.atoms.copy(),
-                    slab_size=len(current_slab.atoms),
-                    distance=2.5,
-                    placement_descriptor=make_placement_descriptor(placement_id=0),
-                )
-            ],
-            bo_memory=BOStepMemory(observed_X_rows=[{"x": 0.0}], observed_y=[0.5]),
-            transfer_info=BOTransferInfo(),
-        )
-
     _patch_saturation_mocks(
         monkeypatch,
         molecules=["water", "CO2", "missing"],
         smiles_list=["O", "O=C=O", "N"],
         ref=ref,
-        process_molecule_bayesian=_fake_bo,
+        process_molecule_bayesian=_make_recording_bo_fn(seen_bo),
         budget_fn=distribute_placement_budget,
     )
     monkeypatch.setattr(
@@ -3060,19 +3017,9 @@ def test_commit_bo_memory_state_modes_and_disabled():
     assert state_w.prior_step_memories == [mem1, None, mem2]
 
 
-def test_multi_mol_bo_budget_respects_funded_cap_and_initializes_all_molecule_counts(
-    monkeypatch,
+def _make_recording_bo_fn(
+    seen_bo: dict[str, tuple[int | None, int | None]],
 ):
-    """Omitted molecules must not inflate BO init/batch totals; molecule_counts covers all."""
-    from metalsurfer.models import ReferenceEnergies
-
-    slab = Substrate(make_slab(), material_type="slab")
-    ref = ReferenceEnergies(
-        slab_energy=-100.0,
-        molecule_energies={"A": -10.0, "B": -10.0, "C": -10.0},
-    )
-    seen_bo: dict[str, tuple[int | None, int | None]] = {}
-
     def _fake_bo(_smi, mol, current_slab, *_a, config, **_kw):
         seen_bo[mol] = (config.bo.initial_random, config.bo.batch_size)
         return MoleculeScreenOutcome(
@@ -3091,12 +3038,26 @@ def test_multi_mol_bo_budget_respects_funded_cap_and_initializes_all_molecule_co
             transfer_info=BOTransferInfo(),
         )
 
+    return _fake_bo
+
+
+def test_multi_mol_bo_budget_respects_funded_cap_and_initializes_all_molecule_counts(
+    monkeypatch,
+):
+    """Omitted molecules must not inflate BO init/batch totals; molecule_counts covers all."""
+    slab = Substrate(make_slab(), material_type="slab")
+    ref = ReferenceEnergies(
+        slab_energy=-100.0,
+        molecule_energies={"A": -10.0, "B": -10.0, "C": -10.0},
+    )
+    seen_bo: dict[str, tuple[int | None, int | None]] = {}
+
     _patch_saturation_mocks(
         monkeypatch,
         molecules=["A", "B", "C", "missing"],
         smiles_list=["O", "O=C=O", "C", "N"],
         ref=ref,
-        process_molecule_bayesian=_fake_bo,
+        process_molecule_bayesian=_make_recording_bo_fn(seen_bo),
         budget_fn=distribute_placement_budget,
     )
     out = run_saturation_screening(
@@ -3165,7 +3126,6 @@ def test_saturation_clears_earlier_failure_summary_on_later_success(monkeypatch)
 
 
 def test_saturation_activity_and_multi_mol_joint_bo_preflight(monkeypatch):
-    from metalsurfer.workflow.shared import resolve_saturation_activities
 
     for bad_act in (np.bool_(True), True, None, float("nan")):
         with pytest.raises(ValueError, match="saturation_activities"):
@@ -3260,3 +3220,56 @@ def test_step2_steric_stop_does_not_pollute_failure_summary(monkeypatch):
     )
     assert len(out) == 1 and out[0].n_molecules_at_saturation == 1
     assert "water" not in failures
+
+
+def test_multi_mol_joint_tuplet_does_not_blame_unfunded_species(monkeypatch):
+    """Funded species relaxation failure must not be attributed to unfunded species."""
+    from metalsurfer.reporting import ValidationFailure
+    from metalsurfer.workflow import saturation as sat_mod
+    from metalsurfer.workflow.joint_tuplet import JointTupletScreenOutcome
+
+    slab = Substrate(make_slab(), material_type="slab")
+    ref = ReferenceEnergies(
+        slab_energy=-100.0, molecule_energies={"A": -10.0, "B": -10.0}
+    )
+    _patch_saturation_mocks(
+        monkeypatch,
+        molecules=["A", "B"],
+        smiles_list=["O", "C"],
+        ref=ref,
+        process_molecule=lambda *_a, **_k: None,
+        budget_fn=distribute_placement_budget,
+    )
+    monkeypatch.setattr(
+        sat_mod,
+        "screen_joint_tuplet_multi",
+        lambda *_a, **_k: JointTupletScreenOutcome(
+            valid_configs=[],
+            flat_results=[],
+            failure_summary=ValidationFailure(
+                n_initial_placements=1,
+                n_optimized=1,
+                n_optimization_failed=0,
+                validation_failures={"geometry": 1},
+            ),
+            slots_by_molecule={"A": 1, "B": 0},
+        ),
+    )
+    failures: dict = {}
+    out = run_saturation_screening(
+        slab,
+        molecules="unused.csv",
+        config=AdsorptionConfig(
+            multi_molecule_saturation=True,
+            saturation_molecules_per_step=2,
+            saturation_max_steps=1,
+            num_placements=1,
+            saturation_discard_topology_rearrangements=False,
+        ),
+        surface_type="joint_unfunded",
+        skip_existing=False,
+        failure_summary_out=failures,
+    )
+    assert out == []
+    assert isinstance(failures.get("A"), ValidationFailure)
+    assert "B" not in failures

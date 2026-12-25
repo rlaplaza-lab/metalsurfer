@@ -161,6 +161,7 @@ def _pose_from_spec(
     pose_cache: _PoseBatchCache | None = None,
     *,
     material_type: str,
+    _site_context_resolved: bool = False,
 ) -> tuple[_PlacementContext | None, str | None]:
     """Build a placement context (pose + resolved geometry) from a spec.
 
@@ -178,8 +179,12 @@ def _pose_from_spec(
     )
 
     reference = slab_for_sites if slab_for_sites is not None else slab
-    ctx = _sampling_site_context(
-        slab, config, site_context, slab_for_sites, material_type=material_type
+    ctx = (
+        site_context
+        if _site_context_resolved and site_context is not None
+        else _sampling_site_context(
+            slab, config, site_context, slab_for_sites, material_type=material_type
+        )
     )
     if not ctx.use_sites or len(ctx.sites) == 0:
         logger.debug(
@@ -398,22 +403,26 @@ def _context_from_pose(
     rotated_pos = (geom.quaternion_to_rotation_matrix(quat) @ canonical_pos.T).T
 
     reference = slab_for_sites if slab_for_sites is not None else slab
-    if conformers:
-        ctx, _ = _resolve_site_context_for_conformers(
-            reference,
-            conformers,
-            config,
-            site_context,
-            material_type=material_type,
-            full_slab=slab if slab_for_sites is not None else None,
-        )
-    else:
-        ctx = _sampling_site_context(
-            slab, config, site_context, slab_for_sites, material_type=material_type
-        )
     site = None
-    if ctx.use_sites and 0 <= pose.site_index < len(ctx.sites):
-        site = ctx.sites[pose.site_index]
+    source = "no_sites"
+    if int(pose.site_index) >= 0:
+        if conformers:
+            ctx, _ = _resolve_site_context_for_conformers(
+                reference,
+                conformers,
+                config,
+                site_context,
+                material_type=material_type,
+                full_slab=slab if slab_for_sites is not None else None,
+            )
+        else:
+            ctx = _sampling_site_context(
+                slab, config, site_context, slab_for_sites, material_type=material_type
+            )
+        if ctx.use_sites and 0 <= pose.site_index < len(ctx.sites):
+            site = ctx.sites[pose.site_index]
+            source = ctx.source
+    has_site = site is not None
     mat_type, surface_ref, normal = _resolve_site_frame_with_suffix(
         material_type=material_type,
         site=site,
@@ -436,8 +445,8 @@ def _context_from_pose(
         site=site,
         mat_type=mat_type,
         surface_ref=float(surface_ref),
-        source=ctx.source if ctx.use_sites else "no_sites",
-        use_sites=ctx.use_sites,
+        source=source,
+        use_sites=has_site,
         rotated_pos=rotated_pos,
         normal=normal,
         shape=(

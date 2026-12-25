@@ -23,6 +23,8 @@ from .._numeric_defaults import (
     CONTACT_COVALENT_SCALE_DEFAULT,
 )
 from ._constants import (
+    _DISTANCE_ZERO_EPS,
+    _GRID_AXIS_KEY_DECIMALS,
     _NP_HULL_SURFACE_EPS,
     _NP_NN_BOND_MAX_SCALE,
     _NP_PLANAR_4RING_TOL_SCALE,
@@ -157,13 +159,17 @@ def _is_planar_2d_cluster(positions: np.ndarray) -> tuple[bool, np.ndarray]:
         return False, np.array([0.0, 0.0, 1.0], dtype=float)
     centered = pos - np.mean(pos, axis=0)
     eigvals, eigvecs = np.linalg.eigh(centered.T @ centered)
-    top_eig = max(float(eigvals[2]), 1e-12)
-    if float(eigvals[0]) <= 1e-6 * top_eig and float(eigvals[1]) > 1e-6 * top_eig:
+    top_eig = max(float(eigvals[2]), _DISTANCE_ZERO_EPS)
+    if (
+        float(eigvals[0]) <= _NP_HULL_SURFACE_EPS * top_eig
+        and float(eigvals[1]) > _NP_HULL_SURFACE_EPS * top_eig
+    ):
         n_hat = np.asarray(eigvecs[:, 0], dtype=float)
+        eps = _SURFACE_NORMAL_FALLBACK_NORM_EPS
         if (
-            n_hat[2] < -1e-8
-            or (abs(n_hat[2]) <= 1e-8 and n_hat[1] < -1e-8)
-            or (abs(n_hat[2]) <= 1e-8 and abs(n_hat[1]) <= 1e-8 and n_hat[0] < 0.0)
+            n_hat[2] < -eps
+            or (abs(n_hat[2]) <= eps and n_hat[1] < -eps)
+            or (abs(n_hat[2]) <= eps and abs(n_hat[1]) <= eps and n_hat[0] < 0.0)
         ):
             n_hat = -n_hat
         return True, n_hat
@@ -621,7 +627,10 @@ def _iter_unique_simplex_sites(
             pair = (lj, li)
             supp_pts = base_arr[[j_exp, i_exp]]
         mid = 0.5 * (base_arr[i_exp] + base_arr[j_exp])
-        edge_key = (pair, tuple(round(float(v), 5) for v in mid))
+        edge_key = (
+            pair,
+            tuple(round(float(v), _GRID_AXIS_KEY_DECIMALS) for v in mid),
+        )
         if edge_key in seen_edges:
             continue
         seen_edges.add(edge_key)
@@ -650,7 +659,10 @@ def _iter_unique_simplex_sites(
         exp_ordered = sorted(poly, key=lambda idx: origin_local[idx])
         local_ids = tuple(origin_local[idx] for idx in exp_ordered)
         centroid = np.mean(base_arr[list(poly)], axis=0)
-        poly_key = (local_ids, tuple(round(float(v_c), 5) for v_c in centroid))
+        poly_key = (
+            local_ids,
+            tuple(round(float(v_c), _GRID_AXIS_KEY_DECIMALS) for v_c in centroid),
+        )
         if poly_key in seen_hollows:
             continue
         seen_hollows.add(poly_key)

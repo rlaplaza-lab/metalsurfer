@@ -903,7 +903,15 @@ def _resolve_slab_relaxation_settings(
         if relaxation_steps is not None
         else config.slab_relaxation_steps
     )
-    _validate_relaxation_settings(mode, opt, fmax, steps, prefix="relaxation_")
+    _validate_relaxation_settings(
+        mode,
+        opt,
+        fmax,
+        steps,
+        prefix="relaxation_",
+        require_mode_opt_steps=True,
+        require_fmax=True,
+    )
     return mode, opt, float(fmax), int(steps)
 
 
@@ -914,8 +922,8 @@ def _has_valid_cached_energy(
     calc = atoms.calc
     if calc is None or not callable(getattr(calc, "check_state", None)):
         return False
-    results = getattr(calc, "results", {})
-    if "energy" not in results:
+    results = getattr(calc, "results", None)
+    if not isinstance(results, dict) or "energy" not in results:
         return False
     try:
         energy = float(results["energy"])
@@ -1183,8 +1191,6 @@ def _relax_slab_structure(
     context: str = "slab",
 ) -> Atoms:
     """Relax a slab using the selected mode and optimizer preset."""
-    if mode is None:
-        raise ValueError("mode must be a valid relaxation mode, got None")
     if mode == "none":
         return atoms
     _validate_relaxation_settings(
@@ -1292,6 +1298,12 @@ def _rank_alloy_variants(
                 require_energy=False,
                 require_finite_energy=False,
             )
+        except (
+            OptimizationError,
+            DependencyMissingError,
+            GeometryValidationError,
+        ):
+            raise
         except (RuntimeError, OSError) as exc:
             logger.warning("Batched %s scoring failed: %s", context.lower(), exc)
             ranking_failure = exc
@@ -1307,6 +1319,13 @@ def _rank_alloy_variants(
                     best_atoms = variants[v].copy()
             if best_atoms is not None:
                 return best_energy, best_atoms, None
+            return (
+                best_energy,
+                None,
+                ValueError(
+                    f"All {len(results)} {context.lower()}s produced non-finite energies"
+                ),
+            )
 
     for v, variant in enumerate(variants):
         best_energy, best_atoms, err = _consider_variant(
@@ -1805,7 +1824,12 @@ def deposit_adatoms(
     n_cand = len(candidate_sites)
     cand_pos = np.empty((n_cand, 3), dtype=float)
     for idx_s, site in enumerate(candidate_sites):
-        cand_pos[idx_s] = site.xyz + float(adsorption_height) * unit_normal(site.normal)
+        if site.kind == "void" or site.site_type == "pore":
+            cand_pos[idx_s] = np.asarray(site.xyz, dtype=float)
+        else:
+            cand_pos[idx_s] = site.xyz + float(adsorption_height) * unit_normal(
+                site.normal
+            )
 
     sep_sq = float(min_adatom_separation) * float(min_adatom_separation)
     diffs = cand_pos[:, None, :] - cand_pos[None, :, :]

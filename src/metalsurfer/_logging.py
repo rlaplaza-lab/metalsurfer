@@ -351,17 +351,18 @@ def configure_logging(
         name.startswith("pytest") for name in sys.modules
     )
     force_stdout = os.getenv("METALSURFER_FORCE_STDOUT_LOGS", "") == "1"
-    raw_target = sys.stdout if (force_stdout or not running_pytest) else sys.stderr
-    fallback_target = (
-        sys.__stdout__ if (force_stdout or not running_pytest) else sys.__stderr__
+    configure_streams = force_stdout or not running_pytest
+    target_stream = (
+        _unwrap_capture_stream(sys.stdout, sys.__stdout__)
+        if configure_streams
+        else None
     )
-    target_stream = _unwrap_capture_stream(raw_target, fallback_target)
 
     resolved_level = _parse_level(level_name, logging.INFO)
     root.setLevel(resolved_level)
 
     # Avoid touching stream handlers under pytest unless explicitly forced.
-    if not (running_pytest and not force_stdout):
+    if configure_streams:
         console_handlers = [
             handler
             for handler in list(root.handlers)
@@ -390,7 +391,7 @@ def configure_logging(
         # When there are no handlers, propagation ensures logs reach our root setup.
         if not torch_logger.handlers:
             torch_logger.propagate = True
-        if not (running_pytest and not force_stdout):
+        if configure_streams:
             for handler in torch_logger.handlers:
                 if _is_console_stream_handler(handler):
                     handler.setStream(target_stream)

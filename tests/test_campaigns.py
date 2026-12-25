@@ -277,6 +277,8 @@ def test_run_saturation_write_settings_persists_json(workdir, monkeypatch):
     assert path.exists()
     with open(path) as f:
         meta = json.load(f)
+    assert meta["campaign"] == "saturation"
+    assert meta["mode"] == "non_bo"
     assert meta["input"]["n_molecules"] == 2
     assert meta["molecules"] == ["demo", "other"]
     assert meta["results"]["total_configurations"] == 7
@@ -286,8 +288,6 @@ def test_run_saturation_write_settings_persists_json(workdir, monkeypatch):
 
 def test_run_adsorption_csv_path_unified_with_inline(workdir, monkeypatch):
     """CSV input uses the same binding path as in-memory lists."""
-    from metalsurfer.surface_prep import Substrate
-    from tests.conftest import make_slab
 
     csv_path = workdir / "demo.csv"
     csv_path.write_text("C,demo\n")
@@ -342,9 +342,6 @@ def test_run_adsorption_csv_path_unified_with_inline(workdir, monkeypatch):
 def test_run_adsorption_skip_existing_inline_list(workdir, monkeypatch):
     """In-memory molecule lists honor skip_existing via summary CSV."""
     import pandas as pd
-
-    from metalsurfer.surface_prep import Substrate
-    from tests.conftest import make_slab
 
     results_dir = workdir / "results_skip_inline"
     results_dir.mkdir(parents=True)
@@ -412,9 +409,6 @@ def test_run_adsorption_warns_when_all_skipped(workdir, caplog):
 def test_run_saturation_skip_existing_inline_list(workdir, monkeypatch):
     import pandas as pd
 
-    from metalsurfer.surface_prep import Substrate
-    from tests.conftest import make_slab
-
     surface_type = "skip_saturation_inline"
     results_dir = workdir / f"results_{surface_type}"
     results_dir.mkdir(parents=True)
@@ -451,9 +445,6 @@ def test_run_saturation_skip_existing_inline_list(workdir, monkeypatch):
 
 def test_run_saturation_logs_when_all_skipped(workdir, monkeypatch, caplog):
     import pandas as pd
-
-    from metalsurfer.surface_prep import Substrate
-    from tests.conftest import make_slab
 
     surface_type = "skip_saturation_all"
     results_dir = workdir / f"results_{surface_type}"
@@ -507,49 +498,8 @@ def test_run_adsorption_warns_when_input_empty(workdir, caplog):
     assert campaign.n_molecules == 0
 
 
-def test_run_saturation_write_settings_includes_campaign_metadata(monkeypatch):
-    captured: dict[str, object] = {}
-
-    def fake_write_settings(surface_type, config, **run_info):
-        captured["surface_type"] = surface_type
-        captured["run_info"] = run_info
-
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.write_run_settings",
-        fake_write_settings,
-    )
-    _patch_saturation_campaign(
-        monkeypatch,
-        screening_fn=lambda **kwargs: [
-            SaturationRunResult(
-                molecule="demo",
-                steps=[],
-                n_molecules_at_saturation=0,
-                final_slab_atoms=make_slab(),
-            )
-        ],
-    )
-
-    run_saturation(
-        substrate=_dummy_substrate(),
-        molecules=[("C", "demo")],
-        config=AdsorptionConfig(seed=1),
-        surface_type="st_meta_settings",
-        skip_existing=False,
-        write_settings=True,
-    )
-
-    run_info = captured["run_info"]
-    assert run_info["campaign"] == "saturation"
-    assert run_info["mode"] == "non_bo"
-    assert run_info["n_molecules"] == 1
-    assert run_info["molecules"] == ["demo"]
-
-
 def test_run_adsorption_save_results_false_skips_disk_writes(workdir, monkeypatch):
     """save_results=False skips structure and summary writes for CSV input."""
-    from metalsurfer.surface_prep import Substrate
-    from tests.conftest import make_slab
 
     csv_path = workdir / "demo.csv"
     csv_path.write_text("C,demo\n")
@@ -680,9 +630,6 @@ def test_bootstrap_screening_run_calculator_reuse_or_reload(
 def test_write_settings_alone_writes_timing_metadata(workdir, monkeypatch):
     """write_settings=True (default) also persists timing into run_metadata.json."""
     import json
-
-    from metalsurfer.surface_prep import Substrate
-    from tests.conftest import make_slab
 
     placement = make_screening_result(molecule="demo", energy_adsorption=-1.0)
     slab_container = Substrate(make_slab(), material_type="slab")

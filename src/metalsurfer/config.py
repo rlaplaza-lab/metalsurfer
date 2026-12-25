@@ -407,7 +407,7 @@ def _coerce_float_sequence(
                 kind = "positive" if require_positive else "finite"
                 raise ValueError(f"{name} must be {kind}, got {raw!r}")
             return value
-    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+    if not isinstance(raw, (list, tuple)):
         kind = (
             "a sequence of positive floats or None"
             if require_positive and not allow_scalar
@@ -451,7 +451,7 @@ def _check_device(value: str) -> None:
 
 
 def _check_range_tuple(name: str, value: tuple[float, float]) -> tuple[float, float]:
-    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+    if not isinstance(value, (list, tuple)):
         raise ValueError(f"{name} must be a 2-tuple (low, high), got {value!r}")
     if len(value) != 2:
         raise ValueError(
@@ -954,11 +954,7 @@ def _validate_io(root: "AdsorptionConfig") -> None:
         raise ValueError(
             f"vasp_ediffg must be finite and nonzero, got {root.vasp_ediffg!r}"
         )
-    if (
-        isinstance(root.vasp_kpoints, (str, bytes))
-        or not isinstance(root.vasp_kpoints, (list, tuple))
-        or len(root.vasp_kpoints) != 3
-    ):
+    if not isinstance(root.vasp_kpoints, (list, tuple)) or len(root.vasp_kpoints) != 3:
         raise ValueError(f"vasp_kpoints must be a 3-tuple, got {root.vasp_kpoints!r}")
     for i, k in enumerate(root.vasp_kpoints):
         _check_positive_int(f"vasp_kpoints[{i}]", k)

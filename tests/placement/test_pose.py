@@ -57,7 +57,6 @@ from metalsurfer.placement.site_types import Site
 from metalsurfer.surface_prep import apply_surface_constraints
 
 from ..conftest import (
-    adsorption_config_factory,
     make_ethanol,
     make_porous_framework,
     make_slab,
@@ -315,7 +314,7 @@ def test_strict_initial_placement_e2e_reason():
 @pytest.mark.parametrize("mode", ["spec", "pose"])
 def test_slab_replay_reproduces_positions(mode):
     slab = make_slab()
-    config = adsorption_config_factory(num_placements=10)
+    config = AdsorptionConfig(num_placements=10)
     conformers = water_conformers()
     spec, result = _first_successful_placement(
         conformers, slab, config, "O", n_desired=10
@@ -334,7 +333,7 @@ def test_rotated_slab_pose_round_trip():
     )
     cell[:3] = rot @ cell[:3]
     slab.set_cell(cell)
-    config = adsorption_config_factory(num_placements=20)
+    config = AdsorptionConfig(num_placements=20)
     spec, result = _first_successful_placement(
         water_conformers(), slab, config, "O", n_desired=20
     )
@@ -348,7 +347,7 @@ def test_rotated_slab_pose_round_trip():
 def test_tilted_slab_pose_round_trip():
     """Slab tilted so the surface normal is not Cartesian +z."""
     slab = _tilted_make_slab()
-    config = adsorption_config_factory(num_placements=20)
+    config = AdsorptionConfig(num_placements=20)
     spec, result = _first_successful_placement(
         water_conformers(), slab, config, "O", n_desired=20
     )
@@ -743,7 +742,6 @@ def test_water_en_down_contact_atom_is_oxygen():
         _binding_atom_candidates,
         min_pair_clearance_angstrom,
     )
-    from metalsurfer.placement.pose import _pose_from_spec
     from metalsurfer.placement.pose.height import _height_above_supports
 
     slab = make_slab()
@@ -814,7 +812,6 @@ def test_water_en_down_contact_atom_is_oxygen():
 def test_pairwise_contact_raises_com_when_non_binder_is_closest():
     """Tilted molecule: pairwise 1D raises COM so a low H clears the gate."""
     from metalsurfer.placement.geometry import check_initial_placement_distance
-    from metalsurfer.placement.pose import _pose_from_spec
 
     slab = make_slab()
     # Linear-ish OH with H sticking below O along -z before orientation.
@@ -1086,7 +1083,6 @@ def test_analytic_height_recovery_z_fraction_replays_nudged_com(monkeypatch):
 
 def test_z_fraction_offsets_com_around_pairwise_contact():
     """z_fraction ≤ 0.5 clips to contact; values above explore the upper window."""
-    from metalsurfer.placement.pose import _pose_from_spec
 
     slab = make_slab()
     water = make_water()
@@ -1136,13 +1132,11 @@ def test_z_fraction_offsets_com_around_pairwise_contact():
 def test_contact_height_uses_support_atoms_not_lifted_site_vertex(source):
     """Catalog xyz is the support-plane anchor; contact ignores bogus lift."""
     from metalsurfer.placement.geometry import min_pair_clearance_angstrom
-    from metalsurfer.placement.pose import _pose_from_spec
     from metalsurfer.placement.pose.height import (
         _framework_plane_height,
         _height_above_supports,
         _resolve_surface_ref,
     )
-    from metalsurfer.placement.site_types import Site
 
     # Two-height top layer (bridging O above metal).
     a = 2.7
@@ -1252,7 +1246,6 @@ def test_contact_height_uses_support_atoms_not_lifted_site_vertex(source):
 def test_framework_plane_height_uses_mic_supports_on_porous_wall():
     """Primary-cell support height must not pick the far periodic image."""
     from metalsurfer.placement.pose.height import _framework_plane_height
-    from metalsurfer.placement.site_types import Site
 
     cell = np.diag([10.0, 10.0, 10.0])
     positions = np.array([[0.5, 5.0, 5.0], [9.5, 5.0, 5.0]], dtype=float)
@@ -1655,7 +1648,6 @@ def test_zero_cell_np_and_nonfinite_quat_do_not_crash():
     """Zero-volume NP cells emit None xy_frac and non-finite quaternions return None."""
     from metalsurfer.placement.pose.build import _context_from_pose
     from metalsurfer.placement.pose.finalize import _optional_slab_xy_frac
-    from metalsurfer.placement.pose.height import _contact_shell_indices
 
     assert _optional_slab_xy_frac(np.array([1.0, 2.0, 3.0]), np.zeros((3, 3))) == (
         None,
@@ -1955,10 +1947,6 @@ def test_3d_pbc_wall_does_not_tunnel_through_thin_blocking_wall():
 
 def test_valid_wall_includes_floor_d_above_protruding_support():
     """Multi-atom adsorbate must not land in a pocket below protruding support atoms."""
-    from metalsurfer.placement.pose.height import (
-        _contact_frame,
-        _wall_cleared_bounds_from_frame,
-    )
 
     # Support plane protrudes to z = 2.0 above site_xyz (z = 0), with a blocking
     # atom at z = 2.8; upright diatom (floor_d = 0.6) has d_support = 2.6.
@@ -2251,3 +2239,14 @@ def test_generate_placement_from_pose_rejects_invalid_inputs_and_missing_z():
     )
     res, reason = _finalize_placement(ctx, water.copy(), slab, config)
     assert res is None and reason == "missing_z_abs"
+
+    # Negative site_index replay emits consistent no_sites / global_top_layer metadata.
+    global_pose = dataclasses.replace(base_pose, site_index=-1)
+    replayed = generate_placement_from_pose(
+        global_pose, [water], slab, config, material_type="slab"
+    )
+    assert replayed is not None
+    _, desc = replayed
+    assert desc.site_reference_frame == "global_top_layer"
+    assert desc.placement_mode_resolved == "no_sites"
+    assert desc.site_source == "no_sites"

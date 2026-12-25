@@ -38,7 +38,7 @@ from ._site_systems import (
     catalog_physics_cases,
     make_sio_channel,
 )
-from .site_baseline_audit import assert_site_invariants
+from .site_baseline_audit import _exposed_atoms, assert_site_invariants
 
 _WALL_NEAR = frozenset({"rolling_probe"})
 _MOTIF_PLUGINS = frozenset({"auto", "topology", "rolling_probe"})
@@ -85,17 +85,6 @@ def _bond_cover_radius(symbols: list[str], *, median_nn: float | None = None) ->
     return base
 
 
-def _exposed_atom_indices(atoms: Atoms, material_type: str) -> np.ndarray:
-    pos = np.asarray(atoms.get_positions(), dtype=float)
-    cell = np.asarray(atoms.get_cell(), dtype=float)
-    if material_type == "slab":
-        return np.nonzero(top_layer_mask_by_normal(pos, cell, 0.6))[0]
-    if material_type == "nanoparticle":
-        hull = ConvexHull(pos)
-        return np.unique(hull.vertices)
-    return np.arange(len(atoms), dtype=int)
-
-
 def _assert_shared(
     sites: list[Site], atoms: Atoms, system: SiteSystem, plugin: str
 ) -> None:
@@ -131,7 +120,7 @@ def _assert_shared(
         ), label
 
     if plugin in ("auto", "rolling_probe", "topology"):
-        exposed = _exposed_atom_indices(atoms, system.material_type)
+        exposed = _exposed_atoms(atoms, system.material_type, slab_tol=0.6)
         wall = [s for s in sites if str(s.site_type) != "pore"]
         assert wall, label
         wxyz = np.asarray([s.xyz for s in wall], dtype=float)

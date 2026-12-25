@@ -287,19 +287,7 @@ def test_is_connected_intact_water():
 
 
 def test_is_connected_fragmented():
-    slab = _slab()
-    slab_z = max(slab.get_positions()[:, 2])
-    mol = Atoms(
-        "OH2",
-        positions=[
-            [5.0, 5.0, slab_z + 3.0],
-            [0.0, 0.0, slab_z + 11.0],
-            [9.0, 9.0, slab_z + 11.0],
-        ],
-    )
-    combined = slab + mol
-    combined.set_cell(slab.get_cell())
-    combined.set_pbc(slab.get_pbc())
+    combined = _fragmented_water_on_slab(_slab())
     syms, dist, thresh = _nonsurface_graph(combined, ["Ru"], 1.3)
     assert not _is_molecule_connected_from_dist(syms, dist, thresh)
 
@@ -477,9 +465,8 @@ def test_decomposition_unparseable_smiles_fails_closed():
 # ---------------------------------------------------------------------------
 
 
-def test_decomposition_fragmented_water():
-    slab = _slab()
-    slab_z = max(slab.get_positions()[:, 2])
+def _fragmented_water_on_slab(slab: Atoms) -> Atoms:
+    slab_z = float(np.max(slab.get_positions()[:, 2]))
     mol = Atoms(
         "OH2",
         positions=[
@@ -491,6 +478,27 @@ def test_decomposition_fragmented_water():
     combined = slab + mol
     combined.set_cell(slab.get_cell())
     combined.set_pbc(slab.get_pbc())
+    return combined
+
+
+def _desorbed_coverage_case(
+    substrate: Atoms, *, x_shift: float = 5.0, y_shift: float = 5.0
+) -> tuple[Atoms, Atoms]:
+    """Build ``(coverage_slab, combined)`` with a high water next to a C pre-adsorbate."""
+    water = place_molecule_on_slab(
+        substrate, make_water(), z_offset=10.0, x_shift=x_shift, y_shift=y_shift
+    )[len(substrate) :]
+    coverage = substrate + Atoms("C", positions=[water.get_positions()[0].copy()])
+    coverage.set_cell(substrate.get_cell())
+    coverage.set_pbc(substrate.get_pbc())
+    combined = coverage + water
+    combined.set_cell(coverage.get_cell())
+    combined.set_pbc(coverage.get_pbc())
+    return coverage, combined
+
+
+def test_decomposition_fragmented_water():
+    combined = _fragmented_water_on_slab(_slab())
     ok, reason = check_decomposition(
         combined,
         reference_smiles="O",
@@ -508,16 +516,10 @@ def _combined_slab_two_waters_far_apart():
     first = place_molecule_on_slab(
         slab, make_water(), z_offset=3.0, x_shift=2.0, y_shift=2.0
     )
-    w2 = make_water().copy()
-    slab_z = float(np.max(slab.get_positions()[:, 2]))
-    z_offset = 3.0
-    pos2 = w2.get_positions().copy()
-    pos2 -= np.mean(pos2, axis=0)
-    pos2[:, 0] += 7.0
-    pos2[:, 1] += 2.0
-    pos2[:, 2] += slab_z + z_offset
-    w2.set_positions(pos2)
-    combined = first + w2
+    second = place_molecule_on_slab(
+        slab, make_water(), z_offset=3.0, x_shift=7.0, y_shift=2.0
+    )[len(slab) :]
+    combined = first + second
     combined.set_cell(slab.get_cell())
     combined.set_pbc(slab.get_pbc())
     return slab, first, combined
@@ -525,7 +527,7 @@ def _combined_slab_two_waters_far_apart():
 
 def test_check_decomposition_prefix_ignores_prior_adsorbate():
     """Only the trailing adsorbate is validated (sequential saturation)."""
-    slab, slab_plus_first, combined = _combined_slab_two_waters_far_apart()
+    _, slab_plus_first, combined = _combined_slab_two_waters_far_apart()
     prefix = len(slab_plus_first)
     ok, reason = check_decomposition(
         combined,
@@ -928,75 +930,28 @@ def test_desorption_no_adsorbate():
     assert "no adsorbate" in reason
 
 
-def test_desorption_ignores_pre_adsorbed_atoms_with_surface_prefix():
-    """Saturation coverage slabs include prior adsorbates; use bare prefix."""
-    slab_metal = _slab()
-    x_shift = 5.0
-    y_shift = 5.0
-    z_offset = 10.0
-
-    slab_metal_z = float(np.max(slab_metal.get_positions()[:, 2]))
-    water = make_water().copy()
-    pos = water.get_positions().copy()
-    pos -= np.mean(pos, axis=0)
-    pos[:, 0] += x_shift
-    pos[:, 1] += y_shift
-    pos[:, 2] += slab_metal_z + z_offset
-    water.set_positions(pos)
-
-    o_pos = water.get_positions()[0].copy()
-    pre_adsorbed = Atoms("C", positions=[o_pos])
-    slab_with_pre_adsorbate = slab_metal + pre_adsorbed
-    slab_with_pre_adsorbate.set_cell(slab_metal.get_cell())
-    slab_with_pre_adsorbate.set_pbc(slab_metal.get_pbc())
-
-    combined = slab_with_pre_adsorbate + water
-    combined.set_cell(slab_with_pre_adsorbate.get_cell())
-    combined.set_pbc(slab_with_pre_adsorbate.get_pbc())
-
-    ok, _ = check_desorption(
-        combined,
-        slab_with_pre_adsorbate,
-        binding_threshold=4.0,
-        material_type="slab",
+@pytest.mark.parametrize(
+    ("substrate_fn", "shift"),
+    [
+        (_slab, 5.0),
+        (
+            lambda: Atoms(
+                "CCC",
+                positions=[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.75, 1.3, 0.0]],
+                cell=[12.0, 12.0, 20.0],
+                pbc=True,
+            ),
+            4.0,
+        ),
+    ],
+    ids=["metal_slab", "shared_symbol_framework"],
+)
+def test_desorption_ignores_pre_adsorbed_atoms_with_surface_prefix(substrate_fn, shift):
+    """Coverage slabs include prior adsorbates; bare prefix prevents masking."""
+    substrate = substrate_fn()
+    coverage, combined = _desorbed_coverage_case(
+        substrate, x_shift=shift, y_shift=shift
     )
-    assert ok, "Without surface_prefix_atoms, prior adsorbates can mask desorption"
-
-    ok, reason = check_desorption(
-        combined,
-        slab_with_pre_adsorbate,
-        binding_threshold=4.0,
-        surface_prefix_atoms=len(slab_metal),
-        material_type="slab",
-    )
-    assert not ok
-    assert "too far" in reason
-
-
-def test_desorption_prefix_ignores_shared_symbol_pre_adsorbate():
-    """Organic/porous substrates share C/H/O with adsorbates; use bare prefix."""
-    framework = Atoms(
-        "CCC",
-        positions=[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.75, 1.3, 0.0]],
-        cell=[12.0, 12.0, 20.0],
-        pbc=True,
-    )
-    z_top = float(np.max(framework.get_positions()[:, 2]))
-    water = make_water().copy()
-    pos = water.get_positions().copy()
-    pos -= np.mean(pos, axis=0)
-    pos[:, 0] += 4.0
-    pos[:, 1] += 4.0
-    pos[:, 2] += z_top + 10.0
-    water.set_positions(pos)
-    o_pos = water.get_positions()[0].copy()
-    pre_adsorbed = Atoms("C", positions=[o_pos])
-    coverage = framework + pre_adsorbed
-    coverage.set_cell(framework.get_cell())
-    coverage.set_pbc(framework.get_pbc())
-    combined = coverage + water
-    combined.set_cell(coverage.get_cell())
-    combined.set_pbc(coverage.get_pbc())
 
     ok, _ = check_desorption(
         combined,
@@ -1010,7 +965,7 @@ def test_desorption_prefix_ignores_shared_symbol_pre_adsorbate():
         combined,
         coverage,
         binding_threshold=4.0,
-        surface_prefix_atoms=len(framework),
+        surface_prefix_atoms=len(substrate),
         material_type="slab",
     )
     assert not ok
@@ -1125,28 +1080,7 @@ def test_check_desorption_nanoparticle_and_porous():
 def test_filter_results_desorption_uses_surface_prefix():
     """filter_results desorption uses surface_prefix_atoms for coverage slabs."""
     slab_metal = _slab()
-    x_shift = 5.0
-    y_shift = 5.0
-    z_offset = 10.0
-
-    slab_metal_z = float(np.max(slab_metal.get_positions()[:, 2]))
-    water = make_water().copy()
-    pos = water.get_positions().copy()
-    pos -= np.mean(pos, axis=0)
-    pos[:, 0] += x_shift
-    pos[:, 1] += y_shift
-    pos[:, 2] += slab_metal_z + z_offset
-    water.set_positions(pos)
-
-    o_pos = water.get_positions()[0].copy()
-    pre_adsorbed = Atoms("C", positions=[o_pos])
-    slab_with_pre_adsorbate = slab_metal + pre_adsorbed
-    slab_with_pre_adsorbate.set_cell(slab_metal.get_cell())
-    slab_with_pre_adsorbate.set_pbc(slab_metal.get_pbc())
-
-    combined = slab_with_pre_adsorbate + water
-    combined.set_cell(slab_with_pre_adsorbate.get_cell())
-    combined.set_pbc(slab_with_pre_adsorbate.get_pbc())
+    slab_with_pre_adsorbate, combined = _desorbed_coverage_case(slab_metal)
     results = [_sr(combined, -1.0, 0)]
 
     config = AdsorptionConfig(skip_topology_check=True, connectivity_multiplier=1.3)
@@ -1173,20 +1107,6 @@ def test_filter_results_desorption_uses_surface_prefix():
 # ---------------------------------------------------------------------------
 # duplicate detection
 # ---------------------------------------------------------------------------
-
-
-def test_duplicate_removal():
-    slab = _slab()
-    combined1 = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
-    combined2 = combined1.copy()
-
-    results = [
-        _sr(combined1, -1.0, 0),
-        _sr(combined2, -1.01, 1),
-    ]
-    config = _filter_config()
-    filtered = filter_results(results, slab=slab, config=config, material_type="slab")
-    assert len(filtered) == 1
 
 
 def test_duplicate_removal_rejects_mixed_cells():
@@ -1227,8 +1147,9 @@ def test_duplicate_removal_tracks_removed_duplicates():
     )
 
     assert len(filtered) == 1
+    assert filtered[0].placement_id == 1
     assert len(removed) == 1
-    assert removed[0].placement_id != filtered[0].placement_id
+    assert removed[0].placement_id == 0
 
 
 def test_duplicate_removal_lattice_image_poses():
@@ -1255,19 +1176,17 @@ def test_duplicate_removal_lattice_image_poses():
     assert len(filtered) == 1
 
 
-def test_distinct_kept():
-    """A translated copy is kept when the adsorption energies differ."""
+def test_distinct_rotated_pose_kept_at_equal_energy():
+    """A genuinely rotated orientation at equal energy is not deduplicated."""
     slab = _slab()
     combined1 = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
-    combined2 = combined1.copy()
-    pos = combined2.get_positions().copy()
-    slab_size = len(slab)
-    pos[slab_size:, 0] += 3.0
-    combined2.set_positions(pos)
+    rotated = make_water().copy()
+    rotated.rotate(180.0, "x", center="COM")
+    combined2 = place_molecule_on_slab(slab, rotated, z_offset=2.5)
 
     results = [
         _sr(combined1, -1.0, 0),
-        _sr(combined2, -2.0, 1),
+        _sr(combined2, -1.01, 1),
     ]
     config = _filter_config()
     filtered = filter_results(results, slab=slab, config=config, material_type="slab")
@@ -1607,18 +1526,7 @@ def test_filter_pipeline_removes_decomposed_and_desorbed():
     """Unified filter drops both decomposed and desorbed."""
     slab = _slab()
     good = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
-    slab_z = max(slab.get_positions()[:, 2])
-    decomposed_mol = Atoms(
-        "OH2",
-        positions=[
-            [5.0, 5.0, slab_z + 3.0],
-            [0.0, 0.0, slab_z + 11.0],
-            [9.0, 9.0, slab_z + 11.0],
-        ],
-    )
-    decomposed = slab + decomposed_mol
-    decomposed.set_cell(slab.get_cell())
-    decomposed.set_pbc(slab.get_pbc())
+    decomposed = _fragmented_water_on_slab(slab)
     desorbed = place_molecule_on_slab(slab, make_water(), z_offset=10.0)
 
     results = [
@@ -1712,17 +1620,7 @@ def test_filter_pipeline_empty_input():
 def test_filter_pipeline_all_rejected():
     """When every result is bad, return an empty list."""
     slab = _slab()
-    decomposed_mol = Atoms(
-        "OH2",
-        positions=[
-            [5.0, 5.0, 3.0],
-            [0.0, 0.0, 11.0],
-            [9.0, 9.0, 11.0],
-        ],
-    )
-    combined = slab + decomposed_mol
-    combined.set_cell(slab.get_cell())
-    combined.set_pbc(slab.get_pbc())
+    combined = _fragmented_water_on_slab(slab)
 
     results = [_sr(combined, -1.0, 0)]
     config = AdsorptionConfig(connectivity_multiplier=1.3)
@@ -1740,18 +1638,7 @@ def test_filter_pipeline_skip_topology_check_allows_decomposed():
     """When skip_topology_check=True, decomposed structures pass through."""
     slab = _slab()
     good = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
-    slab_z = max(slab.get_positions()[:, 2])
-    decomposed_mol = Atoms(
-        "OH2",
-        positions=[
-            [5.0, 5.0, slab_z + 3.0],
-            [0.0, 0.0, slab_z + 11.0],
-            [9.0, 9.0, slab_z + 11.0],
-        ],
-    )
-    decomposed = slab + decomposed_mol
-    decomposed.set_cell(slab.get_cell())
-    decomposed.set_pbc(slab.get_pbc())
+    decomposed = _fragmented_water_on_slab(slab)
 
     results = [
         _sr(good, -1.0, 0),
@@ -1848,7 +1735,6 @@ def test_connected_molecule_across_pbc():
 
 
 def test_filters_mic_distances_use_left_handed_cells():
-    from ase import Atoms
 
     cell = np.diag([6.0, 6.0, -20.0])
     atoms = Atoms("H2", positions=[[0.5, 0.5, 0.0], [5.5, 0.5, 0.0]], cell=cell)

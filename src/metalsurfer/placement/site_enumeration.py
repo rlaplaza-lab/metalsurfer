@@ -9,7 +9,7 @@ from typing import cast
 import numpy as np
 from ase import Atoms
 
-from .._geom_pbc import FRAC_WRAP_EPS, project_out_normal, slab_plane_projectors
+from .._geom_pbc import FRAC_WRAP_EPS, slab_plane_projectors
 from .._messages import no_accessible_sites_message
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
@@ -36,9 +36,7 @@ from .site_coords import (
     SidePolicy,
     _cart_to_frac,
     _height_along_slab_normal,
-    _minimum_image_cartesian_delta,
     _require_side_policy,
-    _slab_normal,
     _wrap_cartesian,
     _wrap_fractional,
     deduplicate_points_hemisphere_aware,
@@ -345,15 +343,13 @@ def _cluster_equivalent_sites(
     sites: list[Site],
     cell: np.ndarray,
     tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
-    z_abs_tolerance: float | None = None,
 ) -> list[Site]:
     """Group equivalent sites; return unique representatives.
 
     Uses non-transitive hemisphere-aware greedy clustering across 0D, 2D, and
     3D materials, merging only when spatially close (PBC-aware MIC),
     ``env_fingerprint`` is compatible (±1 distance-bin boundary drift), and
-    wall normals do not oppose. Passing an explicit *z_abs_tolerance* on a 2D
-    slab switches to cylindrical ``(d_xy < tolerance, |dz| < z_abs_tolerance)``.
+    wall normals do not oppose.
     """
     if not sites:
         return []
@@ -381,42 +377,14 @@ def _cluster_equivalent_sites(
         return _fps_compatible(fps[a], fps[b])
 
     eff_pbc = pbc if cell_has_volume(cell) else np.zeros(3, dtype=bool)
-
-    if n_periodic == 2 and cell_has_volume(cell) and z_abs_tolerance is not None:
-        # Explicit cylindrical slab tolerance (non-transitive, normal-aware).
-        z_tol = float(z_abs_tolerance)
-        heights = _height_along_slab_normal(coords, cell)
-        r_search = float(np.hypot(float(tolerance), z_tol))
-        n_hat = _slab_normal(cell)
-        tol_sq = float(tolerance) * float(tolerance)
-
-        def _cylindrical_pair_ok(a: int, b: int) -> bool:
-            if (
-                not _pair_fp_ok(a, b)
-                or abs(float(heights[a]) - float(heights[b])) >= z_tol
-            ):
-                return False
-            delta = _minimum_image_cartesian_delta(coords[b] - coords[a], cell, pbc)
-            proj = project_out_normal(delta, n_hat)
-            return float(np.dot(proj, proj)) < tol_sq
-
-        keep_mask = deduplicate_points_hemisphere_aware(
-            coords,
-            r_search,
-            cell=cell,
-            pbc=pbc,
-            normals=normals,
-            pair_compatible=_cylindrical_pair_ok,
-        )
-    else:
-        keep_mask = deduplicate_points_hemisphere_aware(
-            coords,
-            float(tolerance),
-            cell=cell,
-            pbc=eff_pbc,
-            normals=normals,
-            pair_compatible=_pair_fp_ok,
-        )
+    keep_mask = deduplicate_points_hemisphere_aware(
+        coords,
+        float(tolerance),
+        cell=cell,
+        pbc=eff_pbc,
+        normals=normals,
+        pair_compatible=_pair_fp_ok,
+    )
 
     result = [sorted_sites[i] for i in np.flatnonzero(keep_mask)]
 

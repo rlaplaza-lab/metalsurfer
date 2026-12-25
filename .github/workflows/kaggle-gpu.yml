@@ -38,8 +38,8 @@ on:
     - cron: "0 6 * * 0"
 
 concurrency:
-  group: kaggle-gpu-${{ github.workflow }}-${{ github.event.inputs.ref || github.ref }}-${{ github.event.inputs.mode || 'smoke' }}
-  cancel-in-progress: true
+  group: kaggle-gpu-dataset-rlaplaza-metalsurfercisrc
+  cancel-in-progress: false
 
 jobs:
   plan:
@@ -189,11 +189,3 @@ jobs:
             --fetch-seconds 15 \
             --slug-suffix "${{ matrix.slug_suffix }}" \
             --timeout-seconds "${{ matrix.timeout_seconds }}"
-
-      - name: Dump Kaggle kernel log on failure
-        if: failure()
-        continue-on-error: true
-        run: |
-          python .github/scripts/setup_kaggle_auth.py --require-existing
-          python .github/scripts/dump_kaggle_kernel_log.py \
-            "metalsurfergpuci-${{ matrix.slug_suffix }}" /tmp/kaggle-log

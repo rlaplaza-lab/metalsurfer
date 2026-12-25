@@ -52,7 +52,6 @@ from .pose.height import (
 )
 from .site_context import SiteContext
 from .site_coords import (
-    _mean_covalent_radius,
     _slab_normal,
     _slab_outward_normal,
     mic_nn_distances,
@@ -402,8 +401,10 @@ def _compute_dissociative_site_pairs(
         if not radius_indices:
             radius_indices = list(range(len(top_positions)))
     top_radii_symbols = [symbols[int(i)] for i in radius_indices]
-    mean_top_radius = _mean_covalent_radius(
-        top_radii_symbols, fallback=_SURFACE_COVALENT_RADIUS_FALLBACK
+    mean_top_radius = (
+        float(np.mean(geom.framework_radii_from_symbols(top_radii_symbols)))
+        if top_radii_symbols
+        else _SURFACE_COVALENT_RADIUS_FALLBACK
     )
 
     site_3d = site_xyz

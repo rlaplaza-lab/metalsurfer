@@ -481,11 +481,11 @@ def _similarity_transfer_weights(
     """Similarity-gate prior rows, then build capped recency-modulated weights."""
     if not is_finite_number(min_similarity):
         raise ValueError(f"min_similarity must be finite, got {min_similarity!r}")
-    recency_all = (
-        prior_recency
-        if prior_recency is not None and len(prior_recency) == len(X_prior)
-        else None
-    )
+    if prior_recency is not None and len(prior_recency) != len(X_prior):
+        raise ValueError(
+            f"prior_recency length ({len(prior_recency)}) must match X_prior ({len(X_prior)})"
+        )
+    recency_all = prior_recency
 
     similarity = prior_similarity_to_current(
         X_prior,

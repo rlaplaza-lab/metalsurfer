@@ -143,23 +143,12 @@ def _resolve_dataset_dir() -> Path | None:
     return None
 
 
-def _find_dataset_archive(dataset_dir: Path) -> Path | None:
-    direct = dataset_dir / SOURCE_ARCHIVE
-    if direct.is_file():
-        return direct
-    matches = sorted(dataset_dir.rglob(SOURCE_ARCHIVE))
-    return matches[0] if matches else None
-
-
 def _fetch_repo_from_dataset() -> bool:
     dataset_dir = _resolve_dataset_dir()
     if dataset_dir is None:
         return False
-    archive = _find_dataset_archive(dataset_dir)
-    if archive is not None:
-        _extract_dataset_archive(archive)
-        return True
-    return False
+    _extract_dataset_archive(dataset_dir / SOURCE_ARCHIVE)
+    return True
 
 
 def _fetch_repo() -> None:
@@ -205,9 +194,9 @@ def _install_torch_stack(pip: list[str]) -> None:
 
 
 def _install_metalsurfer_mlip(pip: list[str]) -> None:
-    """Install metalsurfer[mlip,dev]; torch is already installed from the CUDA index.
+    """Install metalsurfer[mlip] + pytest; torch is already installed from CUDA index.
 
-    IMPORTANT: pip install -e .[mlip,dev] --no-deps only installs the package
+    IMPORTANT: pip install -e .[mlip] --no-deps only installs the package
     entry point; all dependencies (including torch-sim-atomistic, fairchem-core,
     e3nn, etc.) must be installed explicitly from the combined dependency list.
     The filter must only strip torch itself, never torch-sim-atomistic or other
@@ -351,11 +340,12 @@ def _resolve_python_bin(py: list[str]) -> str:
     return path
 
 
+_PYTEST_OK_TAIL_RE = re.compile(r"\b(?:PASSED|SKIPPED|XFAIL|XPASS)(?:\s+\[\s*\d+%\])?$")
+
+
 def _is_unexpected_oom_line(line: str) -> bool:
     stripped = line.strip()
-    if stripped.startswith("tests/") and any(
-        stripped.endswith(suffix) for suffix in ("PASSED", "SKIPPED", "XFAIL", "XPASS")
-    ):
+    if stripped.startswith("tests/") and _PYTEST_OK_TAIL_RE.search(stripped):
         return False
     lowered = stripped.lower()
     return (
@@ -400,7 +390,7 @@ def main() -> int:
         run([*pip, "install", "--upgrade", "setuptools>=65,<81"])
         _install_numpy(pip)
         _install_torch_stack(pip)
-        log("Installing metalsurfer[mlip,dev] for GPU suite")
+        log("Installing metalsurfer[mlip] + pytest for GPU suite")
         _install_metalsurfer_mlip(pip)
         # After all installs (torch can pull setuptools>=81, which no longer
         # ships pkg_resources): shadow the Python-3.12-incompatible system

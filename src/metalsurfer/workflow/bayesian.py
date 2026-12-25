@@ -2,7 +2,7 @@
 
 import logging
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -518,13 +518,7 @@ def _build_round_surrogate(
             "transfer_bad_rounds": state.bad_rounds,
             "trust_patience": transfer.trust_patience,
             "current_is_penalty": current_is_penalty,
-            "prior_is_penalty": (
-                transfer_memory.observed_is_penalty
-                if transfer_memory.observed_is_penalty is not None
-                and len(transfer_memory.observed_is_penalty)
-                == len(transfer_memory.observed_y)
-                else None
-            ),
+            "prior_is_penalty": transfer_memory.observed_is_penalty,
         }
         if transfer.mode == "cumulative_refit":
             transfer_result = build_cumulative_refit_surrogate(
@@ -581,6 +575,36 @@ class _BOAcquisitionState:
     total_evaluated: int = 0
     n_independent_trials: int = 0
 
+    def record_trial(
+        self,
+        rows: Sequence[Mapping[str, float]],
+        y: float,
+        *,
+        is_penalty: bool = False,
+    ) -> None:
+        """Append one trial's feature row(s) and label, updating best on valid trials."""
+        y_val = float(y)
+        for row in rows:
+            feat = dict(row)
+            self.observed_X_rows.append(feat)
+            self.observed_y.append(y_val)
+            self.observed_is_penalty.append(bool(is_penalty))
+            if not is_penalty and y_val < self.best_energy:
+                self.best_energy = y_val
+                self.best_X_row = dict(feat)
+        self.n_independent_trials += 1
+
+    def penalty_flags(self) -> list[bool] | None:
+        """Return aligned penalty flags, or None when none were tracked."""
+        if not self.observed_is_penalty:
+            return None
+        if len(self.observed_is_penalty) != len(self.observed_y):
+            raise ValueError(
+                f"observed_is_penalty length ({len(self.observed_is_penalty)}) "
+                f"must match observed_y ({len(self.observed_y)})"
+            )
+        return self.observed_is_penalty
+
 
 def _bo_failure_penalty(config: AdsorptionConfig, stage: str, reason: str) -> float:
     """Resolve BO penalty label from reason/stage overrides or default."""
@@ -601,9 +625,7 @@ def _pack_bo_outputs(
     smiles: str | None = None,
 ) -> tuple[BOStepMemory, BOTransferInfo]:
     """Build step memory and transfer diagnostics from acquisition bookkeeping."""
-    has_pen = len(state.observed_is_penalty) == len(state.observed_y) and any(
-        state.observed_is_penalty
-    )
+    pen_flags = state.penalty_flags()
     memory = BOStepMemory(
         observed_X_rows=[dict(r) for r in state.observed_X_rows],
         observed_y=[float(v) for v in state.observed_y],
@@ -613,7 +635,9 @@ def _pack_bo_outputs(
         smiles=smiles,
         label_kind=label_kind,
         observed_is_penalty=(
-            [bool(p) for p in state.observed_is_penalty] if has_pen else None
+            [bool(p) for p in pen_flags]
+            if pen_flags is not None and any(pen_flags)
+            else None
         ),
     )
     info = BOTransferInfo(
@@ -681,18 +705,13 @@ def run_bo_acquisition_loop(
                 unevaluated, size=n_extra, replace=False
             ).tolist()
         else:
-            cur_pen = (
-                state.observed_is_penalty
-                if len(state.observed_is_penalty) == len(state.observed_y)
-                else None
-            )
             surrogate, transfer_active = _build_round_surrogate(
                 X_current=pd.DataFrame(state.observed_X_rows),
                 y_current=np.array(state.observed_y),
                 transfer_memory=bo_step_memory_in,
                 state=transfer_state,
                 config=config,
-                current_is_penalty=cur_pen,
+                current_is_penalty=state.penalty_flags(),
                 expected_label_kind=expected_label_kind,
             )
             batch_size = min(bo_batch_size, len(unevaluated), room)
@@ -936,10 +955,7 @@ def process_molecule_bayesian(
                 else:
                     continue
                 penalty = _bo_failure_penalty(config, event.stage, event.reason)
-                acq_state.observed_X_rows.append(fail_features)
-                acq_state.observed_y.append(penalty)
-                acq_state.observed_is_penalty.append(True)
-                acq_state.n_independent_trials += 1
+                acq_state.record_trial([fail_features], penalty, is_penalty=True)
 
         ref_fp: _ReferenceFingerprint | None = None
         if not config.skip_topology_check and reference_smiles is not None:
@@ -1030,13 +1046,7 @@ def process_molecule_bayesian(
                     if pool_pos is not None
                     else extract_descriptor_features(r.placement_descriptor)
                 )
-                acq_state.observed_X_rows.append(features)
-                acq_state.observed_y.append(r.energy_adsorption)
-                acq_state.observed_is_penalty.append(False)
-                acq_state.n_independent_trials += 1
-                if r.energy_adsorption < acq_state.best_energy:
-                    acq_state.best_energy = r.energy_adsorption
-                    acq_state.best_X_row = dict(features)
+                acq_state.record_trial([features], r.energy_adsorption)
 
             if config.bo.include_failure_negatives:
                 _record_failure_penalties(batch_failures)

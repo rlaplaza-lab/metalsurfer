@@ -142,7 +142,6 @@ def test_cell_has_volume_accepts_left_handed_cells():
     determinant but is perfectly valid and periodic. Treating it as degenerate
     silently dropped PBC from distance checks and site enumeration.
     """
-    from metalsurfer._utils import cell_has_volume
 
     right_handed = np.diag([4.0, 4.0, 12.0])
     left_handed = right_handed.copy()

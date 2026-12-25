@@ -625,7 +625,6 @@ class ScreeningRunResult:
         include_provenance
             If True, include pre-relax provenance columns.
         """
-        rows: list[dict[str, Any]] = []
         xyz_dir: Path | None = None
         vasp_dir: Path | None = None
         if results_dir is not None:
@@ -634,23 +633,15 @@ class ScreeningRunResult:
             if write_vasp_inputs:
                 vasp_dir = molecule_all_vasp_dir(base, self.molecule)
 
-        for sr in self.results:
-            pid = sr.placement_id
-            xyz_path = str(xyz_dir / conformer_xyz_name(pid)) if xyz_dir else None
-            poscar_path = (
-                str(vasp_dir / conformer_poscar_relpath(pid))
-                if vasp_dir is not None and _has_valid_poscar_cell(sr.atoms)
-                else None
-            )
-            row = sr.to_row(
-                xyz_path=xyz_path,
-                poscar_path=poscar_path,
-                context_row=context_row,
-                include_provenance=include_provenance,
-            )
-            row["molecule"] = self.molecule
-            rows.append(row)
-        return rows
+        return _placement_rows_for_results(
+            self.results,
+            step=None,
+            step_xyz=xyz_dir,
+            step_vasp=vasp_dir,
+            context_row=context_row,
+            include_provenance=include_provenance,
+            extra={"molecule": self.molecule},
+        )
 
     def to_summary_row(self) -> dict[str, Any] | None:
         """Return one summary row for this molecule."""
@@ -768,16 +759,21 @@ def _saturation_detail_row(
 def _placement_rows_for_results(
     results: Sequence[ScreeningResult],
     *,
-    step: int,
-    step_xyz: Path,
+    step: int | None,
+    step_xyz: Path | None,
     step_vasp: Path | None,
     context_row: Mapping[str, Any] | None,
     include_provenance: bool,
     extra: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
+    tail = ({"step": step} if step is not None else {}) | dict(extra)
     return [
         r.to_row(
-            xyz_path=str(step_xyz / conformer_xyz_name(r.placement_id)),
+            xyz_path=(
+                str(step_xyz / conformer_xyz_name(r.placement_id))
+                if step_xyz is not None
+                else None
+            ),
             poscar_path=(
                 str(step_vasp / conformer_poscar_relpath(r.placement_id))
                 if step_vasp is not None and _has_valid_poscar_cell(r.atoms)
@@ -786,7 +782,7 @@ def _placement_rows_for_results(
             context_row=context_row,
             include_provenance=include_provenance,
         )
-        | {"step": step, **dict(extra)}
+        | tail
         for r in results
     ]
 

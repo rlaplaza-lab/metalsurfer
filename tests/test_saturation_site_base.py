@@ -150,19 +150,44 @@ def test_freeze_mask_keeps_permanent_suffix_when_only_site_n():
     assert set(range(len(covered))).issubset(set(frozen))
 
 
-def test_run_saturation_forwards_process_kwargs(monkeypatch):
-    captured: dict[str, object] = {}
-
-    def _fake_screening(**kwargs):
-        captured.update(kwargs)
-        return [
-            SaturationRunResult(
+@pytest.mark.parametrize(
+    ("runner", "run_result", "pk", "surface_type", "expect_bo"),
+    [
+        (
+            run_saturation,
+            lambda: SaturationRunResult(
                 molecule="demo",
                 steps=[],
                 n_molecules_at_saturation=0,
                 final_slab_atoms=make_slab(),
-            )
-        ]
+            ),
+            lambda: {"base_slab_for_sites_n": 12},
+            "site_base_fwd",
+            False,
+        ),
+        (
+            run_saturation_bo,
+            lambda: MultiMolSaturationRunResult(
+                molecules=["demo"],
+                steps=[],
+                n_molecules_at_saturation=0,
+                final_slab_atoms=make_slab(),
+            ),
+            lambda: {"base_slab_for_sites": make_slab()[:8].copy()},
+            "site_base_bo_fwd",
+            True,
+        ),
+    ],
+    ids=["non_bo", "bo"],
+)
+def test_run_saturation_forwards_process_kwargs(
+    monkeypatch, runner, run_result, pk, surface_type, expect_bo
+):
+    captured: dict[str, object] = {}
+
+    def _fake_screening(**kwargs):
+        captured.update(kwargs)
+        return [run_result()]
 
     monkeypatch.setattr(
         "metalsurfer.campaigns.run_saturation_screening",
@@ -177,56 +202,19 @@ def test_run_saturation_forwards_process_kwargs(monkeypatch):
         lambda *_a, **_k: None,
     )
 
-    pk = {"base_slab_for_sites_n": 12}
-    run_saturation(
+    process_kwargs = pk()
+    runner(
         substrate=Substrate(make_slab(), material_type="slab"),
         molecules=[("C", "demo")],
         config=AdsorptionConfig(),
-        surface_type="site_base_fwd",
+        surface_type=surface_type,
         save_results=False,
         write_settings=False,
         skip_existing=False,
-        process_kwargs=pk,
+        process_kwargs=process_kwargs,
     )
-    assert captured["process_kwargs"] == pk
-
-
-def test_run_saturation_bo_forwards_process_kwargs(monkeypatch):
-    captured: dict[str, object] = {}
-
-    def _fake_screening(**kwargs):
-        captured.update(kwargs)
-        return [
-            MultiMolSaturationRunResult(
-                molecules=["demo"],
-                steps=[],
-                n_molecules_at_saturation=0,
-                final_slab_atoms=make_slab(),
-            )
-        ]
-
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.run_saturation_screening",
-        _fake_screening,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.setup_directories",
-        lambda *_a, **_k: None,
-    )
-
-    pk = {"base_slab_for_sites": make_slab()[:8].copy()}
-    run_saturation_bo(
-        substrate=Substrate(make_slab(), material_type="slab"),
-        molecules=[("C", "demo")],
-        config=AdsorptionConfig(),
-        surface_type="site_base_bo_fwd",
-        save_results=False,
-        write_settings=False,
-        skip_existing=False,
-        process_kwargs=pk,
-    )
-    assert captured["bo_enabled"] is True
-    assert captured["process_kwargs"] == pk
+    assert captured["bo_enabled"] is expect_bo
+    assert captured["process_kwargs"] == process_kwargs
 
 
 def test_resolve_rejects_out_of_range_site_n():

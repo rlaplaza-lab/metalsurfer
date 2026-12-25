@@ -258,6 +258,8 @@ class TestRemoveDuplicateConformers:
         c, e = self._make_conformer()
         result_c, result_e = remove_duplicate_conformers([c], [e])
         assert len(result_c) == 1
+        assert result_e == [e]
+        np.testing.assert_allclose(result_c[0].positions, c.positions)
 
     def test_empty_list_unchanged(self):
         result_c, result_e = remove_duplicate_conformers([], [])
@@ -297,10 +299,17 @@ class TestRemoveDuplicateConformers:
     def test_threshold_boundary(self):
         c1, e1 = self._make_conformer(0.0, 0.0)
         c2, e2 = self._make_conformer(0.0, 0.04)
-        result_c, _ = remove_duplicate_conformers(
+        c3, e3 = self._make_conformer(0.0, 0.06)
+        result_c, result_e = remove_duplicate_conformers(
             [c1, c2], [e1, e2], distance_threshold=10.0, energy_threshold=0.05
         )
         assert len(result_c) == 1
+        assert result_e == [0.0]
+        result_c2, result_e2 = remove_duplicate_conformers(
+            [c1, c3], [e1, e3], distance_threshold=10.0, energy_threshold=0.05
+        )
+        assert len(result_c2) == 2
+        assert result_e2 == [0.0, 0.06]
 
     def test_sorted_by_energy(self):
         c1, e1 = self._make_conformer(0.0, 2.0)
@@ -309,7 +318,8 @@ class TestRemoveDuplicateConformers:
         result_c, result_e = remove_duplicate_conformers(
             [c1, c2, c3], [e1, e2, e3], distance_threshold=0.5, energy_threshold=0.01
         )
-        assert result_e == sorted(result_e)
+        assert result_e == [1.0, 2.0, 3.0]
+        assert [float(c.positions[0, 0]) for c in result_c] == [5.0, 0.0, 10.0]
 
     def test_rotated_identical_conformer_deduplicated(self):
         """A rotated copy is orientation-equivalent and must be removed (QC #4)."""
@@ -366,8 +376,6 @@ def test_create_conformers_preserves_mapped_h_and_detaches_ase_calc():
     """Atom-mapped explicit Hs preserve index alignment and ASE calc is detached after scoring."""
     from ase.calculators.emt import EMT
 
-    from metalsurfer.conformers import create_conformers_from_smiles
-
     cfg = AdsorptionConfig(num_conformers=2, seed=7)
     res = create_conformers_from_smiles("[H:1][O][H]", calculator=EMT(), config=cfg)
     assert res is not None
@@ -383,8 +391,6 @@ def test_create_conformers_preserves_mapped_h_and_detaches_ase_calc():
 def test_create_conformers_embed_retry_uff_fallback_and_nonfinite_filter(monkeypatch):
     """Cover random-coords retry, MMFF->UFF fallback, UFF error, and NaN coord filtering."""
     from rdkit.Chem import AllChem
-
-    from metalsurfer.conformers import create_conformers_from_smiles
 
     cfg = AdsorptionConfig(num_conformers=2, seed=11)
     orig_embed = AllChem.EmbedMultipleConfs

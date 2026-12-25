@@ -114,25 +114,36 @@ def _assert_op_count_matches_spglib(analyzer: SymmetryAnalyzer, symprec: float) 
     assert len(analyzer._frac_ops_from_dataset()) == len(ds.rotations)
 
 
-def test_bulk_cu_space_group_and_symop_count():
-    """FCC primitive Cu has Fm-3m (225) and 48 symmetry operations."""
-    atoms = bulk("Cu", "fcc", a=3.6)
-    an = SymmetryAnalyzer(atoms, symmetry_tolerance=0.01)
+@pytest.mark.parametrize(
+    ("atoms_fn", "tol", "number", "international", "n_ops", "mode"),
+    [
+        (lambda: bulk("Cu", "fcc", a=3.6), 0.01, 225, "Fm-3m", 48, "periodic"),
+        (lambda: graphene(vacuum=10.0), 0.1, 191, "P6/mmm", 24, None),
+        (lambda: fcc111("Al", size=(2, 2, 3), vacuum=7.0), 0.1, 164, "P-3m1", 48, None),
+        (
+            lambda: fcc111("Pt", size=(2, 2, 3), a=3.92, vacuum=10.0),
+            0.1,
+            164,
+            "P-3m1",
+            48,
+            None,
+        ),
+        (lambda: bulk("Mg", "hcp", a=3.2, c=5.2), 0.1, 194, "P6_3/mmc", 24, None),
+        (lambda: _manual_graphene(), 0.1, 191, "P6/mmm", 24, None),
+    ],
+    ids=["bulk_cu", "graphene", "fcc111_al", "fcc111_pt", "hcp_mg", "manual_graphene"],
+)
+def test_canonical_space_groups_and_symop_counts(
+    atoms_fn, tol, number, international, n_ops, mode
+):
+    """Canonical crystals/slabs yield expected space-group number, symbol, and ops."""
+    an = SymmetryAnalyzer(atoms_fn(), symmetry_tolerance=tol)
     ds = an._ensure_dataset()
-    assert int(ds.number) == 225
-    assert str(ds.international) == "Fm-3m"
-    assert an._mode == "periodic"
-    assert len(an._frac_ops_from_dataset()) == 48
-
-
-def test_hexagonal_cell_not_p1():
-    """Off-diagonal in-plane cell (graphene net) yields P6/mmm symmetry."""
-    atoms = graphene(vacuum=10.0)
-    an = SymmetryAnalyzer(atoms, symmetry_tolerance=0.1)
-    ds = an._ensure_dataset()
-    assert int(ds.number) == 191
-    assert str(ds.international) == "P6/mmm"
-    assert len(an._frac_ops_from_dataset()) == 24
+    assert int(ds.number) == number
+    assert str(ds.international) == international
+    assert len(an._frac_ops_from_dataset()) == n_ops
+    if mode is not None:
+        assert an._mode == mode
 
 
 def test_spglib_symop_roundtrip_bulk_cu():
@@ -143,14 +154,6 @@ def test_spglib_symop_roundtrip_bulk_cu():
     frac = atoms.get_positions() @ inv
     numbers = np.array(atoms.get_atomic_numbers(), dtype=int)
     _symop_roundtrip_preserves_structure(cell, frac, numbers, symprec=1e-4)
-
-
-def test_fcc111_slab_consistent_symmetry():
-    """ASE fcc111 Al slab is P-3m1 (164)."""
-    slab = fcc111("Al", size=(2, 2, 3), vacuum=7.0)
-    an = SymmetryAnalyzer(slab, symmetry_tolerance=0.1)
-    assert int(an._ensure_dataset().number) == 164
-    assert len(an._frac_ops_from_dataset()) == 48
 
 
 def test_equivalent_atoms_bulk_cu():
@@ -424,7 +427,6 @@ def test_get_symmetry_aware_sites_precomputed_raw_matches_internal_fetch():
 
 def test_analyze_site_symmetry_keeps_distinct_site_types_separate():
     """Identical xyz with different site_type must not share an orbit."""
-    from metalsurfer.placement.site_types import Site
 
     slab = make_slab(nx=2, ny=2)
     an = SymmetryAnalyzer(slab, symmetry_tolerance=0.1)
@@ -458,7 +460,6 @@ def test_analyze_site_symmetry_keeps_distinct_site_types_separate():
 
 def test_planar_cylinder_keeps_stacked_sites_apart():
     """A 2 Å normal stack is two orbits; 0.05 Å, inside tolerance, is one."""
-    from metalsurfer.placement.site_types import Site
 
     slab = make_slab(nx=2, ny=2)
     an = SymmetryAnalyzer(slab, symmetry_tolerance=0.1)
@@ -558,35 +559,6 @@ def _manual_graphene() -> Atoms:
     return Atoms("C2", positions=pos, cell=cell, pbc=[True, True, False])
 
 
-def test_fcc111_pt_spacegroup():
-    """Non-orthogonal fcc(111) Pt slab is P-3m1 (164) with 48 operations."""
-    slab = fcc111("Pt", size=(2, 2, 3), a=3.92, vacuum=10.0)
-    an = SymmetryAnalyzer(slab)
-    ds = an._ensure_dataset()
-    assert int(ds.number) == 164
-    assert str(ds.international) == "P-3m1"
-    assert len(an._frac_ops_from_dataset()) == 48
-
-
-def test_bulk_mg_hcp_spacegroup():
-    """Hexagonal bulk Mg is P6_3/mmc (194) with 24 operations."""
-    atoms = bulk("Mg", "hcp", a=3.2, c=5.2)
-    an = SymmetryAnalyzer(atoms)
-    ds = an._ensure_dataset()
-    assert int(ds.number) == 194
-    assert str(ds.international) == "P6_3/mmc"
-    assert len(an._frac_ops_from_dataset()) == 24
-
-
-def test_manual_graphene_spacegroup():
-    """Graphene honeycomb net is P6/mmm (191) with 24 operations."""
-    an = SymmetryAnalyzer(_manual_graphene())
-    ds = an._ensure_dataset()
-    assert int(ds.number) == 191
-    assert str(ds.international) == "P6/mmm"
-    assert len(an._frac_ops_from_dataset()) == 24
-
-
 def test_symmetry_module_imports_without_circular_import():
     """``metalsurfer.symmetry`` imports standalone (pytest masks the import cycle)."""
     proc = subprocess.run(
@@ -625,7 +597,6 @@ def test_geom_pbc_imports_without_placement_or_scipy():
 
 def test_equivalent_site_reduction_nonorthogonal():
     """Top-layer atop sites of a non-orthogonal fcc(111) slab collapse into orbits."""
-    from metalsurfer.placement.site_types import Site
 
     slab = fcc111("Pt", size=(2, 2, 3), a=3.92, vacuum=10.0)
     z = slab.positions[:, 2]
@@ -654,8 +625,6 @@ def test_mode_mismatch_periodic_on_non_pbc_cluster():
     """Periodic mode on a non-PBC cluster must raise a clear ValueError."""
     from ase.cluster import Octahedron
 
-    from metalsurfer.symmetry import SymmetryAnalyzer
-
     cluster = Octahedron("Au", 3, cutoff=1)
     cluster.set_pbc(False)
     with pytest.raises(ValueError, match="Periodic symmetry requires"):
@@ -664,9 +633,6 @@ def test_mode_mismatch_periodic_on_non_pbc_cluster():
 
 def test_symmetry_tolerance_validation_and_small_positive_clamping():
     """Non-positive/non-finite/bool tolerances raise ValueError; tiny positive clamps symprec."""
-    from ase.build import fcc111
-
-    from metalsurfer.symmetry import SymmetryAnalyzer
 
     slab = fcc111("Cu", size=(2, 2, 2), vacuum=5.0)
     for bad_tol in (0.0, -0.1, float("nan"), float("inf"), float("-inf"), True):
@@ -680,9 +646,6 @@ def test_symmetry_tolerance_validation_and_small_positive_clamping():
 
 
 def test_empty_and_single_atom_site_lists():
-    from ase.build import fcc111
-
-    from metalsurfer.symmetry import SymmetryAnalyzer
 
     slab = fcc111("Cu", size=(2, 2, 2), vacuum=5.0)
     analyzer = SymmetryAnalyzer(slab, mode="periodic")
@@ -969,8 +932,6 @@ def test_cluster_alignment_skips_extra_probes_on_c1_and_recovers_large_oh_shell(
 def test_symmetry_opposing_normals_asymmetric_sheet_and_prolate_d4h():
     from scipy.spatial.transform import Rotation
 
-    from metalsurfer.placement.site_types import Site
-
     atoms = Atoms(
         "C4O",
         positions=[
@@ -1026,7 +987,6 @@ def test_symmetry_opposing_normals_asymmetric_sheet_and_prolate_d4h():
 
 def test_orbit_verification_accepts_order_two_merge_within_symtol():
     """Sites within symmetry_tolerance merged via an order-2 op (g*g=I) verify cleanly."""
-    from metalsurfer.placement.site_types import Site
 
     slab = Atoms(
         "Cu4",
@@ -1056,8 +1016,6 @@ def test_orbit_verification_accepts_order_two_merge_within_symtol():
 def test_cluster_symmetry_outside_padded_box_and_rotated_trimer():
     """Cluster sites past the padded box radius do not wrap-split, and rotated Cu3 aligns."""
     from scipy.spatial.transform import Rotation
-
-    from metalsurfer.placement.site_types import Site
 
     # Octahedral Cu6: sites at (±7.5, 0, 0) sit outside half_width ≈ 6.5 Å.
     cu6 = Atoms(

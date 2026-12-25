@@ -146,6 +146,12 @@ class TestPackExactTuplet:
         packed = pack_exact_tuplet(winners, slab, config, material_type="slab")
         assert packed is not None
         assert [w.placement_id for w in packed] == [0, 1]
+        for orig, out in zip(winners, packed, strict=True):
+            np.testing.assert_allclose(
+                out.atoms.positions[out.slab_size :],
+                orig.atoms.positions[orig.slab_size :],
+                atol=1e-9,
+            )
         assert adsorbates_mutually_disconnected(
             packed[0].atoms[packed[0].slab_size :],
             packed[1].atoms[packed[1].slab_size :],
@@ -168,11 +174,11 @@ class TestPackExactTuplet:
 
     def test_near_miss_rescued_when_clash_descent_on(self):
         slab = make_slab()
-        # COM Δx=2.2 Å → min atom distance ~1.26 Å: bonded under connectivity
-        # but above the rescue floor, so clash descent can separate them.
+        # COM Δx=1.55 Å violates min_adsorbate_separation=1.5 Å so clash
+        # descent=False rejects it while clash descent=True rescues it.
         winners = [
             _winner(slab, pid=0, e_ads=-1.0, x_shift=5.0),
-            _winner(slab, pid=1, e_ads=-0.9, x_shift=7.2),
+            _winner(slab, pid=1, e_ads=-0.9, x_shift=6.55),
         ]
         config = AdsorptionConfig(
             placement_clash_descent=True,
@@ -180,9 +186,26 @@ class TestPackExactTuplet:
             placement_y_range=(-1.5, 1.5),
             min_adsorbate_separation=1.5,
         )
+        assert (
+            pack_exact_tuplet(
+                winners,
+                slab,
+                AdsorptionConfig(
+                    placement_clash_descent=False,
+                    min_adsorbate_separation=1.5,
+                ),
+                material_type="slab",
+            )
+            is None
+        )
         packed = pack_exact_tuplet(winners, slab, config, material_type="slab")
         assert packed is not None
         assert [w.placement_id for w in packed] == [0, 1]
+        assert not np.allclose(
+            packed[1].atoms.positions[packed[1].slab_size :],
+            winners[1].atoms.positions[winners[1].slab_size :],
+            atol=1e-4,
+        )
         assert adsorbates_mutually_disconnected(
             packed[0].atoms[packed[0].slab_size :],
             packed[1].atoms[packed[1].slab_size :],
@@ -509,7 +532,7 @@ class TestEvaluateCompositeBatch:
         """evaluate_composite_batch dumps full composite geometries when enabled."""
         from ase.io import read as ase_read
 
-        slab, winners, batch = _evaluate_two_clear_winners(
+        slab, _, batch = _evaluate_two_clear_winners(
             monkeypatch,
             energy=-230.0,
             surface_type="debug_comp",

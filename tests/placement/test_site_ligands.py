@@ -195,7 +195,6 @@ def test_water_monolayer_discovers_bilayer_sites_and_places_second_layer():
 
 def test_ligand_local_sites_preserves_symmetric_1x1_periodic_bridges():
     """A ligand bridging two periodic images of atom 0 on a 1x1 cell emits both bridges."""
-    from metalsurfer.placement.site_ligands import ligand_local_sites
 
     cell = np.diag([3.0, 3.0, 15.0])
     slab = Atoms("Cu", positions=[[0.0, 0.0, 0.0]], cell=cell, pbc=[True, True, False])
@@ -242,6 +241,7 @@ def test_site_context_for_sampling_filters_slab_ligand_sites_by_side_policy():
         material_type="slab",
         full_slab=full,
     )
+    assert ctx_pos.sites
     assert all(float(s.normal[2]) >= -1e-6 for s in ctx_pos.sites)
     ctx_all = site_context_for_sampling(
         slab,
@@ -249,4 +249,5 @@ def test_site_context_for_sampling_filters_slab_ligand_sites_by_side_policy():
         material_type="slab",
         full_slab=full,
     )
+    assert len(ctx_pos.sites) < len(ctx_all.sites)
     assert any(float(s.normal[2]) < -0.5 for s in ctx_all.sites)

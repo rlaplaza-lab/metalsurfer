@@ -97,11 +97,7 @@ def parse_int_strict(value: Any) -> int:
 def _parse_float_nonmissing(value: Any) -> float:
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"float value must not be bool, got {value!r}")
-    if isinstance(value, str):
-        value = value.strip()
-        if not value:
-            raise ValueError(f"invalid float value: {value!r}")
-    if not isinstance(value, (str, *_SCALAR_NUMBER_TYPES)):
+    if not isinstance(value, _SCALAR_NUMBER_TYPES):
         raise ValueError(f"invalid float value: {value!r}")
     try:
         fval = float(value)

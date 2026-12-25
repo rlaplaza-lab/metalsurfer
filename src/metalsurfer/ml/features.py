@@ -35,6 +35,7 @@ from ..models import PlacementDescriptor, PlacementPose
 from ..placement._constants import _QUATERNION_NORM_EPS
 from ..placement.geometry import normalize_quaternions
 from .schema import (
+    _SPEC_PLACEHOLDER_TAG,
     PlacementRecord,
     _is_spec_placeholder,
     _require_conformer_index,
@@ -216,6 +217,15 @@ def extract_features_from_dataset(
                 "Dataset is empty after excluding penalty labels; "
                 "cannot extract training features"
             )
+
+    for source_col in ("initial_site_source", "site_source"):
+        if source_col in df.columns:
+            col_vals = df[source_col].astype(str).str.strip()
+            if bool((col_vals == _SPEC_PLACEHOLDER_TAG).any()):
+                raise ValueError(
+                    f"Dataset contains unmaterialized {_SPEC_PLACEHOLDER_TAG!r} rows "
+                    f"in column '{source_col}'; cannot extract training features"
+                )
 
     required_geometry_cols = tuple(FEATURE_ABS_COLUMNS.values()) + ("conformer_index",)
     missing = [col for col in required_geometry_cols if col not in df.columns]

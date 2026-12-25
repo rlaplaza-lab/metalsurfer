@@ -25,8 +25,10 @@ from ..._numeric_defaults import (
     GP_CONSTANT_BOUNDS,
     GP_LENGTH_SCALE_BOUNDS,
     GP_MATERN_NU,
+    GP_N_RESTARTS_OPTIMIZER,
     GP_PENALTY_ALPHA,
     GP_PHYSICAL_ALPHA,
+    RESIDUAL_OOF_MAX_FOLDS,
     RESIDUAL_OOF_MIN_SAMPLES,
     RESIDUAL_SIGMA_DISTANCE_TEMPER,
     RESIDUAL_SIGMA_MAX_INFLATION,
@@ -48,12 +50,10 @@ _RESIDUAL_STD_FLOOR = 1e-3
 # Lower bound on the median-NN lengthscale (distinct from the residual-σ floor).
 _NN_LENGTHSCALE_FLOOR = 1e-3
 _RESIDUAL_STD_RELATIVE_FLOOR = 0.05
-_RESIDUAL_OOF_MAX_FOLDS = 3
 
 logger = logging.getLogger(__name__)
 
 _PARALLEL_TREE_PREDICT_MIN_WORK = 250_000
-_GP_N_RESTARTS_OPTIMIZER = 2
 _RESIDUAL_ANCHOR_WEIGHT_FRACTION = 0.5
 
 
@@ -92,7 +92,7 @@ def _gaussian_process_regressor(
         alpha=alpha,
         normalize_y=True,
         random_state=random_state,
-        n_restarts_optimizer=_GP_N_RESTARTS_OPTIMIZER,
+        n_restarts_optimizer=GP_N_RESTARTS_OPTIMIZER,
     )
 
 
@@ -166,6 +166,8 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
             Fitted self.
         """
         self.members_: list[Pipeline] = []
+        if not self.member_surrogates:
+            raise ValueError("member_surrogates must not be empty")
         for spec in self.member_surrogates:
             if spec == "ensemble":
                 raise ValueError("EnsembleRegressor cannot nest another ensemble")
@@ -291,7 +293,7 @@ def _pipeline_fit_kwargs(
 
 def _residual_oof_kfold(n: int, random_state: int) -> KFold:
     """Shuffled K-fold splitter capped for residual out-of-fold estimation."""
-    n_splits = min(_RESIDUAL_OOF_MAX_FOLDS, n)
+    n_splits = min(RESIDUAL_OOF_MAX_FOLDS, n)
     return KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
 
 
@@ -330,6 +332,25 @@ def _slice_rows(
     return np.asarray(X)[indices]
 
 
+def _subset_weights(
+    weights: np.ndarray | None,
+    selector: np.ndarray,
+) -> np.ndarray | None:
+    """Slice *weights* by *selector*, returning None when empty or zero-sum."""
+    if weights is None:
+        return None
+    sub = weights[selector]
+    return sub if float(np.sum(sub)) > 0.0 else None
+
+
+def _weighted_rms(values: np.ndarray, weights: np.ndarray | None = None) -> float:
+    """Return weighted (or unweighted) root-mean-square of *values*."""
+    sq = np.square(values)
+    if weights is not None:
+        return float(np.sqrt(np.average(sq, weights=weights)))
+    return float(np.sqrt(np.mean(sq)))
+
+
 def _out_of_fold_residual_std(
     pipeline: Pipeline,
     X: pd.DataFrame | np.ndarray,
@@ -365,9 +386,7 @@ def _out_of_fold_residual_std(
                 )
             X_tr = _slice_rows(X, train_idx)
             X_te = _slice_rows(X, test_idx)
-            w_tr = None if w_arr is None else w_arr[train_idx]
-            if w_tr is not None and float(np.sum(w_tr)) <= 0.0:
-                w_tr = None
+            w_tr = _subset_weights(w_arr, train_idx)
             fold_pipe.fit(
                 X_tr,
                 y_arr[train_idx],
@@ -381,14 +400,10 @@ def _out_of_fold_residual_std(
     w_eval = w_arr
     if eval_mask is not None:
         resid = resid[eval_mask]
-        if w_eval is not None:
-            w_sub = w_eval[eval_mask]
-            w_eval = w_sub if float(np.sum(w_sub)) > 0.0 else None
+        w_eval = _subset_weights(w_arr, eval_mask)
     if not np.all(np.isfinite(resid)):
         return None
-    if w_eval is not None:
-        return float(np.sqrt(np.average(np.square(resid), weights=w_eval)))
-    return float(np.sqrt(np.mean(np.square(resid))))
+    return _weighted_rms(resid, w_eval)
 
 
 def _attach_residual_uncertainty(
@@ -428,17 +443,13 @@ def _attach_residual_uncertainty(
         eval_mask = ~pen
         y_eval = y_arr[eval_mask]
         resid_eval = resid[eval_mask]
-        w_eval = (
-            w_arr[eval_mask]
-            if w_arr is not None and float(np.sum(w_arr[eval_mask])) > 0.0
-            else None
-        )
+        w_eval = _subset_weights(w_arr, eval_mask)
 
     if len(y_eval) <= 1:
         spread = 0.0
     elif w_eval is not None:
         y_mean = float(np.average(y_eval, weights=w_eval))
-        spread = float(np.sqrt(np.average(np.square(y_eval - y_mean), weights=w_eval)))
+        spread = _weighted_rms(y_eval - y_mean, w_eval)
     else:
         spread = float(np.std(y_eval))
 
@@ -533,8 +544,13 @@ def _sigma_from_residual(
         else:
             X_e = np.asarray(X_eval, dtype=np.float64)
     X_train_arr = np.asarray(X_train, dtype=np.float64)
+    if X_train_arr.shape[1] != X_e.shape[1]:
+        raise ValueError(
+            f"Evaluation feature dimension ({X_e.shape[1]}) does not match "
+            f"training feature dimension ({X_train_arr.shape[1]})"
+        )
     kdtree = getattr(regressor, "bo_X_train_kdtree_", None)
-    if kdtree is None or X_train_arr.shape[1] != X_e.shape[1]:
+    if kdtree is None or getattr(kdtree, "m", None) != X_train_arr.shape[1]:
         kdtree = KDTree(X_train_arr)
     d = _kdtree_nn_distances_finite(kdtree, X_e)
     lengthscale = getattr(regressor, "bo_lengthscale_", None)
@@ -686,7 +702,15 @@ def train_surrogate(
             warnings.simplefilter("always", ConvergenceWarning)
             pipeline.fit(X, y)
         for warn_item in caught:
-            logger.debug("GP fit ConvergenceWarning: %s", warn_item.message)
+            if issubclass(warn_item.category, ConvergenceWarning):
+                logger.debug("GP fit ConvergenceWarning: %s", warn_item.message)
+            else:
+                warnings.warn_explicit(
+                    warn_item.message,
+                    warn_item.category,
+                    warn_item.filename,
+                    warn_item.lineno,
+                )
         fitted_reg = pipeline.named_steps["regressor"]
         fitted_ls = float(fitted_reg.kernel_.get_params()["k2__length_scale"])
         logger.info(

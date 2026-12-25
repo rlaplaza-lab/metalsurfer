@@ -336,7 +336,6 @@ def test_substrate_material_type_required():
 
 
 def test_validate_site_generator_for_material_rejects_unknown():
-    from metalsurfer.config import validate_site_generator_for_material
 
     with pytest.raises(ValueError, match="site_generator"):
         validate_site_generator_for_material("bogus_plugin", "slab")

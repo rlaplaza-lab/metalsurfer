@@ -182,7 +182,7 @@ def ligand_local_sites(
                 away = np.zeros(3, dtype=float)
                 for sh in sub_hits:
                     vec = sub_tree_data[int(sh)] - sub_pos[j]
-                    if float(np.linalg.norm(vec)) <= 1e-6:
+                    if float(np.linalg.norm(vec)) <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
                         continue
                     away -= vec
                 perp_away = away - float(np.dot(away, bond_hat)) * bond_hat

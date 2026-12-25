@@ -152,11 +152,6 @@ def bound_adsorbate_cloud(
                 if np.any(cov_bound[comp_idx])
                 else phys_contact[comp_idx]
             )
-    if not np.any(keep):
-        return (
-            np.zeros((0, positions.shape[-1]), dtype=float),
-            np.zeros((0,), dtype=float),
-        )
     return positions[keep], radii[keep]
 
 

@@ -153,35 +153,6 @@ def _empty_campaign_result(
     )
 
 
-def _preflight_empty_worklist(
-    molecules: list[tuple[str, str]] | str,
-    *,
-    is_saturation: bool,
-    surface_type: str,
-    multi_molecule_saturation: bool,
-    skip_existing: bool = True,
-) -> bool:
-    """Return True (after logging) when the worklist has no molecules left to run."""
-    remaining, load_status, _ = _normalize_molecules_input(
-        molecules,
-        skip_existing=skip_existing,
-        surface_type=surface_type,
-        skip_saturation_file=(is_saturation and skip_existing),
-        multi_molecule_saturation=multi_molecule_saturation,
-        warn_skipped=False,
-    )
-    return empty_worklist_early_exit(
-        remaining,
-        load_status,
-        surface_type=surface_type,
-        listed_csv_name=(
-            SATURATION_SUMMARY_CSV
-            if is_saturation
-            else ADSORPTION_ENERGIES_DETAILED_CSV
-        ),
-    )
-
-
 def _early_exit_if_empty_worklist(
     molecules: list[tuple[str, str]] | str,
     *,
@@ -197,12 +168,25 @@ def _early_exit_if_empty_worklist(
         or (isinstance(molecules, (list, tuple)) and len(molecules) == 0)
         or isinstance(molecules, str)
     )
-    if should_preflight and _preflight_empty_worklist(
+    if not should_preflight:
+        return None
+    remaining, load_status, _ = _normalize_molecules_input(
         molecules,
-        is_saturation=is_saturation,
-        surface_type=surface_type,
-        multi_molecule_saturation=multi_molecule_saturation,
         skip_existing=skip_existing,
+        surface_type=surface_type,
+        skip_saturation_file=(is_saturation and skip_existing),
+        multi_molecule_saturation=multi_molecule_saturation,
+        warn_skipped=False,
+    )
+    if empty_worklist_early_exit(
+        remaining,
+        load_status,
+        surface_type=surface_type,
+        listed_csv_name=(
+            SATURATION_SUMMARY_CSV
+            if is_saturation
+            else ADSORPTION_ENERGIES_DETAILED_CSV
+        ),
     ):
         return _empty_campaign_result(
             is_saturation=is_saturation, mode=mode, surface_type=surface_type

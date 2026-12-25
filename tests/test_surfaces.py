@@ -1814,7 +1814,6 @@ def test_deposit_adatoms_forwards_binding_distance_threshold_as_void_max_distanc
 def test_variant_batch_relaxation_and_torchsim_gate(monkeypatch):
     """Cover torchsim gate, empty/failing variant batch fallback, and 0D validation."""
     import metalsurfer.surface_prep._surfaces as surf_mod
-    from metalsurfer.exceptions import OptimizationError
 
     # 1. _can_relax_with_torchsim returns False on mode="none" or non-TorchSim calc.
     slab = make_slab()
@@ -1912,3 +1911,89 @@ def test_variant_batch_relaxation_and_torchsim_gate(monkeypatch):
             config=AdsorptionConfig(),
             context="deposit_adatoms",
         )
+
+
+def test_porous_deposit_adatoms_rank_alloy_and_null_results_guards(monkeypatch):
+    """Porous void adatoms stay at pore center; _rank_alloy_variants & cache guards."""
+    from metalsurfer.placement.site_types import Site
+    from metalsurfer.surface_prep import _surfaces as surf_mod
+
+    # 1. Porous void/pore adatoms must not be offset +adsorption_height along +z.
+    cage = Atoms(
+        "Si2",
+        positions=[[0.0, 0.0, 0.0], [5.0, 5.0, 5.0]],
+        cell=[10.0, 10.0, 20.0],
+        pbc=True,
+    )
+    pore_xyz = np.array([2.5, 2.5, 2.5])
+    pore_site = Site(
+        xyz=pore_xyz,
+        normal=np.zeros(3),
+        site_type="pore",
+        slab_indices=(0,),
+        material_type="porous",
+        site_source="voronoi",
+        env_fingerprint=(("Si",), (), 0),
+        kind="void",
+    )
+    monkeypatch.setattr(
+        surf_mod, "get_hollow_sites_for_adatoms", lambda *_a, **_k: [pore_site]
+    )
+    deposited = deposit_adatoms(
+        Substrate(cage, material_type="porous"),
+        "Cu",
+        coverage_fraction=1.0,
+        calculator=None,
+        adsorption_height=1.8,
+        n_variants=1,
+        relaxation_mode="none",
+        config=AdsorptionConfig(),
+    )
+    np.testing.assert_allclose(deposited.atoms.positions[-1], pore_xyz, atol=1e-9)
+
+    # 2. _rank_alloy_variants re-raises OptimizationError and skips serial loop on NaN.
+    from metalsurfer import optimization as opt_mod
+
+    serial_calls: list[int] = []
+    monkeypatch.setattr(
+        surf_mod,
+        "_consider_variant",
+        lambda *_a, **_k: serial_calls.append(1) or (float("inf"), None, None),
+    )
+
+    class _FakeTSCalc:
+        _model = object()
+
+    monkeypatch.setattr(
+        opt_mod,
+        "batch_static",
+        lambda *_a, **_k: (_ for _ in ()).throw(OptimizationError("boom")),
+    )
+    with pytest.raises(OptimizationError, match="boom"):
+        surf_mod._rank_alloy_variants(
+            [cage],
+            calculator=_FakeTSCalc(),
+            config=AdsorptionConfig(),
+            context="Alloy variant",
+        )
+    monkeypatch.setattr(
+        opt_mod, "batch_static", lambda *_a, **_k: [(float("nan"), None)]
+    )
+    _, best_atoms, err = surf_mod._rank_alloy_variants(
+        [cage],
+        calculator=_FakeTSCalc(),
+        config=AdsorptionConfig(),
+        context="Alloy variant",
+    )
+    assert best_atoms is None and isinstance(err, ValueError) and serial_calls == []
+
+    # 3. _has_valid_cached_energy handles calc.results = None cleanly.
+    class _NullResultsCalc:
+        results = None
+
+        def check_state(self, _atoms):
+            return []
+
+    probe = cage.copy()
+    probe.calc = _NullResultsCalc()
+    assert surf_mod._has_valid_cached_energy(probe) is False

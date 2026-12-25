@@ -7,11 +7,13 @@ Orbit reduction is skipped and site counts are capped for CI speed.
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import pytest
 from ase import Atoms
 
@@ -894,38 +896,19 @@ def _stubbed_process_molecule_bayesian(
     )
 
 
-def test_process_molecule_bayesian_transfer_cumulative_refit(workdir, monkeypatch):
-    """Rec 3b: cumulative_refit transfer runs and records a positive weight share."""
+@pytest.mark.parametrize("transfer_mode", ["cumulative_refit", "weighted"])
+def test_process_molecule_bayesian_transfer_modes(workdir, monkeypatch, transfer_mode):
+    """Rec 3b/3c: transfer modes run and record a positive capped weight share."""
     config = _bo_config(
         initial_random=4,
         batch_size=2,
         total_batches=2,
-        transfer=BOTransferConfig(mode="cumulative_refit"),
+        transfer=BOTransferConfig(mode=transfer_mode),
     )
     _slab, first = _stubbed_process_molecule_bayesian(monkeypatch, config=config)
     assert first.bo_memory is not None
     assert len(first.bo_memory.observed_X_rows) > 0
     assert len(first.bo_memory.observed_y) > 0
-
-    _slab, second = _stubbed_process_molecule_bayesian(
-        monkeypatch,
-        config=config,
-        bo_step_memory_in=first.bo_memory,
-    )
-    assert second.transfer_info.transfer_used is True
-    assert second.transfer_info.transfer_weight_share == pytest.approx(0.35, abs=1e-9)
-
-
-def test_process_molecule_bayesian_transfer_weighted(workdir, monkeypatch):
-    """Rec 3c: weighted transfer branch runs at the workflow level."""
-    config = _bo_config(
-        initial_random=4,
-        batch_size=2,
-        total_batches=2,
-        transfer=BOTransferConfig(mode="weighted"),
-    )
-    _slab, first = _stubbed_process_molecule_bayesian(monkeypatch, config=config)
-    assert first.bo_memory is not None
 
     _slab, second = _stubbed_process_molecule_bayesian(
         monkeypatch,
@@ -987,12 +970,18 @@ def test_run_campaign_yaml_run_mode(
     )
 
     doc = load_campaign_yaml(FIXTURES / yaml_name)
-    run_campaign(doc, skip_existing=False)
+    campaign = run_campaign(doc, skip_existing=False)
 
     results_dir = workdir / f"results_{surface_type}"
     assert results_dir.is_dir(), f"Expected results dir for {campaign_kind}"
-    assert (results_dir / "run_metadata.json").is_file()
+    meta = json.loads((results_dir / "run_metadata.json").read_text())
+    assert meta["surface_type"] == surface_type
     if campaign_kind.startswith("saturation"):
-        assert (results_dir / "saturation_summary.csv").is_file()
+        assert len(campaign.runs) >= 1
+        csv_path = results_dir / "saturation_summary.csv"
     else:
-        assert (results_dir / "adsorption_energies_detailed.csv").is_file()
+        assert campaign.n_molecules >= 1
+        assert campaign.total_configurations >= 1
+        csv_path = results_dir / "adsorption_energies_detailed.csv"
+    assert csv_path.is_file()
+    assert len(pd.read_csv(csv_path)) >= 1

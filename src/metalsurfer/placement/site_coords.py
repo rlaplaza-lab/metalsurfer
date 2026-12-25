@@ -57,9 +57,22 @@ from ._constants import (
     _VORONOI_DEDUP_TOLERANCE,
 )
 from ._material import MATERIAL_PBC
-from .geometry import _get_covalent_radius
 
 logger = logging.getLogger(__name__)
+
+# Periodic image-shell limits by periodicity dimension.
+_MAX_PERIODIC_IMAGES_3D: int = 8
+_MAX_PERIODIC_IMAGES_2D: int = 16
+_MAX_PERIODIC_IMAGES_1D: int = 64
+# Adaptive k-NN expansion thresholds for heterogeneous framework covalent radii.
+_K_FOR_RADII_WIDE_SPREAD: float = 0.5
+_K_FOR_RADII_MED_SPREAD: float = 0.25
+_K_FOR_RADII_WIDE_K: int = 24
+_K_FOR_RADII_MED_K: int = 12
+_SUPPORT_PLANE_CONVERGE_EPS: float = 1e-10
+_RAY_EXPOSURE_MARGIN_MIN_ANG: float = 6.0
+_RAY_EXPOSURE_K_PAD: int = 4
+_RAY_EXPOSURE_MAX_PAIRS: int = 262_144
 
 SidePolicy = Literal["all", "positive", "negative", "external"]
 
@@ -124,7 +137,6 @@ __all__ = [
     "deduplicate_points_hemisphere_aware",
     "_build_periodic_images",
     "_deduplicate_points",
-    "_mean_covalent_radius",
     "_pbc_merge_pair_set",
     "_pbc_pair_min_distances",
     "_periodic_image_offsets",
@@ -254,7 +266,11 @@ def periodic_image_shifts(
         return np.zeros((1, 3), dtype=int)
 
     n_periodic = int(np.count_nonzero(pbc_arr))
-    max_n_img = 8 if n_periodic >= 3 else (16 if n_periodic == 2 else 64)
+    max_n_img = (
+        _MAX_PERIODIC_IMAGES_3D
+        if n_periodic >= 3
+        else (_MAX_PERIODIC_IMAGES_2D if n_periodic == 2 else _MAX_PERIODIC_IMAGES_1D)
+    )
     spacings = _reciprocal_plane_spacings(cell_arr)
     m_raw = np.asarray(margin, dtype=float)
     m_arr = (
@@ -351,9 +367,12 @@ def k_for_radii(
     """Expand k on wide covalent-radius spreads (e.g. H + heavy metal MOFs)."""
     r_spread = float(np.ptp(framework_radii)) if len(framework_radii) > 1 else 0.0
     k_need = (
-        24
-        if r_spread > 0.5
-        else max(12 if r_spread > 0.25 else int(base_k), int(base_k))
+        _K_FOR_RADII_WIDE_K
+        if r_spread > _K_FOR_RADII_WIDE_SPREAD
+        else max(
+            _K_FOR_RADII_MED_K if r_spread > _K_FOR_RADII_MED_SPREAD else int(base_k),
+            int(base_k),
+        )
     )
     return min(max(1, k_need), int(n_data))
 
@@ -395,7 +414,7 @@ def batch_clearances(
         return (empty, empty.copy()) if return_nn else empty
     radii_arr = np.asarray(framework_radii, dtype=float)
     r_spread = float(np.ptp(radii_arr)) if len(radii_arr) > 1 else 0.0
-    if r_spread <= 1e-12:
+    if r_spread <= _DISTANCE_ZERO_EPS:
         r0 = float(radii_arr[0]) if len(radii_arr) else 0.0
         dists_1, _ = tree.query(pts, k=1)
         nn = np.asarray(dists_1, dtype=float).ravel()
@@ -569,7 +588,8 @@ def mic_nn_distances(
         if basis_entry is None:
             return np.array([np.inf], dtype=float)
         _, _, _, corr_norm_sq = basis_entry
-        positive = corr_norm_sq[corr_norm_sq > _DISTANCE_ZERO_EPS * _DISTANCE_ZERO_EPS]
+        min_eff = max(_DISTANCE_ZERO_EPS, min_d)
+        positive = corr_norm_sq[corr_norm_sq > min_eff * min_eff]
         if positive.size == 0:
             return np.array([np.inf], dtype=float)
         return np.array([float(np.sqrt(np.min(positive)))], dtype=float)
@@ -628,7 +648,18 @@ def mic_nn_distances(
             d_m_arr = np.asarray(d_m, dtype=float).reshape(len(missing), -1)
             i_m_arr = np.asarray(i_m, dtype=int).reshape(len(missing), -1)
             valid_m = (i_m_arr % n) != missing[:, None]
+            if min_d > 0.0:
+                valid_m &= d_m_arr > min_d
             out[missing] = np.where(valid_m, d_m_arr, np.inf).min(axis=1)
+    still_missing = np.flatnonzero(~np.isfinite(out))
+    if len(still_missing) > 0 and min_d > 0.0:
+        deltas = _minimum_image_cartesian_delta(
+            pts[still_missing, None, :] - pts[None, :, :], cell_arr, pbc_arr
+        )
+        d_sq = np.einsum("ijk,ijk->ij", deltas, deltas)
+        d_sq[np.arange(len(still_missing)), still_missing] = np.inf
+        d_sq = np.where(d_sq > min_d * min_d, d_sq, np.inf)
+        out[still_missing] = np.sqrt(np.min(d_sq, axis=1))
     return out
 
 
@@ -925,25 +956,10 @@ def project_supported_anchor_with_supports(
         if len(supp) == 0:
             return vert, supp
         updated = project_anchor_to_support_plane(vert, normal, supp)
-        if float(np.linalg.norm(updated - vert)) <= 1e-10:
+        if float(np.linalg.norm(updated - vert)) <= _SUPPORT_PLANE_CONVERGE_EPS:
             return updated, supp
         vert = updated
     return vert, supp
-
-
-def _mean_covalent_radius(
-    symbols: list[str],
-    *,
-    fallback: float | None = None,
-) -> float:
-    """Mean of positive covalent radii for *symbols*."""
-    radii = [_get_covalent_radius(s) for s in symbols]
-    valid = [r for r in radii if r is not None]
-    if not valid:
-        if fallback is not None:
-            return float(fallback)
-        raise ValueError(f"No positive covalent radii for symbols {symbols!r}")
-    return float(np.mean(valid))
 
 
 def _periodic_delta(
@@ -966,7 +982,7 @@ def _periodic_delta(
 def clearance_monotonic_mask(
     clear: np.ndarray,
     *,
-    tolerance: float = 1e-8,
+    tolerance: float = _SURFACE_NORMAL_FALLBACK_NORM_EPS,
 ) -> np.ndarray:
     """Row-wise exposure policy: clearance never decreases along the ray.
 
@@ -1003,7 +1019,7 @@ def ray_exposure_mask(
     pbc: np.ndarray | None = None,
     step: float = 0.25,
     n_steps: int = 4,
-    tolerance: float = 1e-8,
+    tolerance: float = _SURFACE_NORMAL_FALLBACK_NORM_EPS,
 ) -> np.ndarray:
     """Return whether clearance along *normals* is non-decreasing.
 
@@ -1041,12 +1057,13 @@ def ray_exposure_mask(
         has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
         max_r = float(np.max(radii_arr))
         ray_span = float(n_steps_i) * float(step)
-        margin = max(2.0 * max_r + ray_span + 2.0, 6.0)
+        margin = max(2.0 * max_r + ray_span + 2.0, _RAY_EXPOSURE_MARGIN_MIN_ANG)
         tree = periodic_accessibility_tree(framework_arr, cell_arr, pbc_arr, margin)
         n_ex_cols = 0 if excluded is None else int(excluded.shape[1])
         # Periodic self-images + heterogeneity buffer for excluded atoms.
         k_query = min(
-            len(tree.data), k_for_radii(radii_arr, len(tree.data)) + n_ex_cols + 4
+            len(tree.data),
+            k_for_radii(radii_arr, len(tree.data)) + n_ex_cols + _RAY_EXPOSURE_K_PAD,
         )
         all_pts = (
             origins_arr[:, None, :]
@@ -1073,12 +1090,11 @@ def ray_exposure_mask(
         if (
             np.all(np.isfinite(clear))
             and np.all(clear <= d_arr[..., -1] - max_r + _DISTANCE_ZERO_EPS)
-            and np.all(clear <= margin - max_r + _DISTANCE_ZERO_EPS)
+            and (not has_pbc or np.all(clear <= margin - max_r + _DISTANCE_ZERO_EPS))
         ):
             return clearance_monotonic_mask(clear, tolerance=tolerance)
-    max_pairs = 262_144
     denom = max(1, (n_steps_i + 1) * n_fw)
-    chunk_size = max(1, max_pairs // denom)
+    chunk_size = max(1, _RAY_EXPOSURE_MAX_PAIRS // denom)
     clear = np.empty((n, n_steps_i + 1), dtype=float)
     for start in range(0, n, chunk_size):
         stop = min(start + chunk_size, n)

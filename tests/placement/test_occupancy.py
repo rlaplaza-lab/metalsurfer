@@ -104,7 +104,6 @@ def test_env_fingerprint_present_in_unified_sites():
 
 def test_filter_sites_by_occupancy_drops_near_adsorbate():
     from metalsurfer.placement._material import material_aware_pbc
-    from metalsurfer.placement.occupancy import filter_sites_by_occupancy
 
     slab = make_slab()
     near = _make_site([1.0, 1.0, 6.0])
@@ -134,7 +133,6 @@ def test_estimate_complexity_shrinks_under_coverage():
         _spec_grid_info,
         estimate_placement_spec_capacity,
     )
-    from metalsurfer.placement.site_context import resolve_site_context_for_sampling
 
     slab = make_slab()
     config = AdsorptionConfig(seed=0)
@@ -179,7 +177,6 @@ def test_estimate_complexity_shrinks_under_coverage():
 def test_occupancy_pruning_uses_min_adsorbate_separation_not_min_initial_distance():
     """Site pruning must honour min_adsorbate_separation when defaults diverge."""
     from metalsurfer.placement.generators import estimate_placement_spec_capacity
-    from metalsurfer.placement.site_context import resolve_site_context_for_sampling
 
     slab = make_slab()
     ctx = resolve_site_context_for_sampling(
@@ -359,7 +356,6 @@ def test_negative_footprint_clearance_ranks_without_dropping_site():
 
 
 def test_incoming_inplane_radius_drops_thickness_axis():
-    from metalsurfer.placement.occupancy import incoming_inplane_radius
 
     # Flat molecule in xy: radius ~1.0 with scale 1.0.
     flat = Atoms(
@@ -603,7 +599,6 @@ def test_packing_yield_improves_with_occupancy_prune():
 )
 def test_inplane_occupancy_rejects_overhead_adsorbate(plugin):
     """Adsorbate above an unlifted anchor along the site normal still occupies it."""
-    from metalsurfer.placement.occupancy import available_site_indices
 
     slab = make_slab()
     sites = get_unified_sites(
@@ -644,7 +639,6 @@ def test_inplane_occupancy_rejects_overhead_adsorbate(plugin):
 def test_filter_sites_by_occupancy_mic_wrap():
     """Occupancy prune must use MIC so a near-boundary adsorbate blocks the wrapped site."""
     from metalsurfer.placement._material import material_aware_pbc
-    from metalsurfer.placement.occupancy import filter_sites_by_occupancy
 
     slab = make_slab()
     cell = np.asarray(slab.get_cell(), dtype=float)

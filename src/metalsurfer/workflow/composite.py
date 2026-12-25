@@ -1035,9 +1035,17 @@ def _grow_packed_group(
     if out_motifs is not None and (len(packed) == n_target or not commit_motifs):
         out_motifs.extend(group_motifs)
     if len(packed) == n_target and commit_motifs and seen_motifs is not None:
-        for pair_key, motif in group_motifs:
-            seen_motifs.setdefault(pair_key, []).append(motif)
+        _record_motifs(seen_motifs, group_motifs)
     return packed, chosen, next_phase
+
+
+def _record_motifs(
+    history: _MotifHistory,
+    motifs: Sequence[tuple[tuple[str, str], _ContactMotif]],
+) -> None:
+    """Commit accepted lateral-contact motifs into *history*."""
+    for pair_key, motif in motifs:
+        history.setdefault(pair_key, []).append(motif)
 
 
 def _prepare_joint_assembly_state(
@@ -1244,8 +1252,7 @@ def assemble_quota_joint_configs(
                 break
             remaining[seed_mol].pop(0)
             continue
-        for pair_key, motif in pending_motifs:
-            motifs_hist.setdefault(pair_key, []).append(motif)
+        _record_motifs(motifs_hist, pending_motifs)
         count_phase = next_phase
         groups.append(group)
     return groups

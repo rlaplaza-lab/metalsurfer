@@ -25,7 +25,12 @@ from .._numeric_defaults import (
     OOM_BACKOFF_FACTOR,
     OOM_BACKOFF_STEPS,
 )
-from ..config import SLAB_RELAXATION_MODE, AdsorptionConfig
+from ..config import (
+    SLAB_RELAXATION_MODE,
+    SLAB_RELAXATION_MODE_OPTIONS,
+    TS_OPTIMIZER_OPTIONS,
+    AdsorptionConfig,
+)
 from ..exceptions import DependencyMissingError, OptimizationError
 from ..surface_prep.freeze import frozen_indices_from_constraints
 from . import _deps
@@ -261,14 +266,16 @@ def clear_autobatcher_cache(drain_cuda: bool = False) -> None:
         _drain_cuda()
 
 
-_VALID_TS_OPTIMIZERS: tuple[str, ...] = ("bfgs", "fire", "lbfgs")
+_ACTIVE_SLAB_RELAXATION_MODES: tuple[str, ...] = tuple(
+    m for m in SLAB_RELAXATION_MODE_OPTIONS if m != "none"
+)
 
 
 def _validate_ts_optimizer(name: str) -> str:
-    """Validate *name* against :data:`_VALID_TS_OPTIMIZERS`."""
-    if name not in _VALID_TS_OPTIMIZERS:
+    """Validate *name* against :data:`TS_OPTIMIZER_OPTIONS`."""
+    if name not in TS_OPTIMIZER_OPTIONS:
         raise ValueError(
-            f"Unknown ts_optimizer {name!r}; expected one of {list(_VALID_TS_OPTIMIZERS)}"
+            f"Unknown ts_optimizer {name!r}; expected one of {list(TS_OPTIMIZER_OPTIONS)}"
         )
     return name
 
@@ -1252,6 +1259,8 @@ def optimize_adsorbate_slab_batched(
         atoms, e_val, forces_i = item
         if frozen_indices:
             atoms.set_constraint(FixAtoms(indices=list(frozen_indices)))
+        else:
+            atoms.set_constraint()
         atoms.calc = TorchSimCalculator.from_precomputed(
             ts_model,
             atoms,
@@ -1314,10 +1323,10 @@ def relax_structures_batched(
     context
         Diagnostic label for logs and error messages.
     """
-    if mode not in ("ionic_only", "cell_only", "full"):
+    if mode not in _ACTIVE_SLAB_RELAXATION_MODES:
         raise ValueError(
-            f"Unknown relaxation mode {mode!r}; expected 'ionic_only', "
-            "'cell_only', or 'full'"
+            f"Unknown relaxation mode {mode!r}; expected one of "
+            f"{list(_ACTIVE_SLAB_RELAXATION_MODES)}"
         )
     items = list(structures)
     if not items:

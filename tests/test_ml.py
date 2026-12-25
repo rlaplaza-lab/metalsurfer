@@ -464,7 +464,6 @@ class TestFeatureExtraction:
 
     def test_feature_com_moves_with_translation(self):
         """In-plane COM translation changes x/y features (replayable abs pose)."""
-        from metalsurfer.ml.features import extract_features
 
         r0 = make_placement_record()
         f0 = extract_features(r0)
@@ -1102,8 +1101,6 @@ def test_require_unit_quaternion_and_pose_scaler_column_alignment_and_weights():
 
 
 def test_placeholder_record_and_pose_scaler_quats_floor_nan_parity():
-    from metalsurfer.ml.features import FEATURE_NAMES
-    from metalsurfer.models import PlacementSpec
 
     spec = PlacementSpec(0, "round", False, None, 0, "atop", 0.0, 0.0, 0.0, 0.5, 0)
     rec = PlacementRecord.from_spec(
@@ -1111,9 +1108,11 @@ def test_placeholder_record_and_pose_scaler_quats_floor_nan_parity():
     )
     with pytest.raises(ValueError, match="spec_placeholder"):
         rec.to_flat_dict(include_provenance=False)
-    assert rec.to_flat_dict(include_provenance=True)["initial_site_source"] == (
-        "spec_placeholder"
-    )
+    rich_placeholder = rec.to_flat_dict(include_provenance=True)
+    assert rich_placeholder["initial_site_source"] == "spec_placeholder"
+    rich_placeholder["energy_adsorption"] = -1.0
+    with pytest.raises(ValueError, match="spec_placeholder"):
+        extract_features_from_dataset(pd.DataFrame([rich_placeholder]))
 
     # Permuted quaternion columns retain antipodal invariance; smooth 0.01 scale floor.
     rng = np.random.default_rng(1)
@@ -1174,8 +1173,6 @@ def test_computation_context_coerces_int_float_fields_and_roundtrips():
 
 
 def test_extract_features_and_pose_scaler_strict_error_guards():
-    from metalsurfer.ml.features import extract_features_from_dataset
-    from metalsurfer.ml.regression import _PoseMetricScaler
 
     base = pd.DataFrame(
         {

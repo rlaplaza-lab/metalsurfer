@@ -225,9 +225,10 @@ def main() -> int:
         fetch_seconds=args.fetch_seconds,
         timeout_seconds=args.timeout_seconds,
     )
-    _, log_files = download_and_dump_kernel_logs(resolved_id, Path(args.log_dir))
-    if not log_files:
-        print("No Kaggle kernel .log file found", file=sys.stderr)
+    if final_status != "stale":
+        _, log_files = download_and_dump_kernel_logs(resolved_id, Path(args.log_dir))
+        if not log_files:
+            print("No Kaggle kernel .log file found", file=sys.stderr)
 
     if final_status == "complete":
         return 0

@@ -689,7 +689,6 @@ def test_torchsim_calculator_ase_subclass_extras_and_pbc_cache(
 
 def test_voigt_6_mapping_off_diagonal_shear_order(monkeypatch):
     """TorchSimCalculator maps asymmetric 3x3 stress tensor to ASE Voigt-6 (xx,yy,zz,yz,xz,xy)."""
-    from metalsurfer.optimization import _deps
     from metalsurfer.optimization._model import TorchSimCalculator
 
     stress_3x3 = np.array(
@@ -720,7 +719,6 @@ def test_voigt_6_mapping_off_diagonal_shear_order(monkeypatch):
 
 def test_estimate_parallel_capacity_respects_oom_backoff_cap(monkeypatch):
     """OOM backoff caps must constrain subsequent capacity estimates instead of re-probing uncapped."""
-    from metalsurfer.optimization import _optimize
 
     atoms = Atoms(
         "Cu4",
@@ -766,7 +764,6 @@ def test_estimate_parallel_capacity_respects_oom_backoff_cap(monkeypatch):
 
 def test_relax_structures_batched_cell_only_always_freezes_all_atoms(monkeypatch):
     """mode='cell_only' must freeze all atoms even if caller passes empty frozen_indices_per_system."""
-    from metalsurfer.optimization import _deps, _optimize
 
     atoms = Atoms(
         "Cu2", positions=[[0, 0, 0], [1.8, 1.8, 1.8]], cell=[3.6, 3.6, 3.6], pbc=True

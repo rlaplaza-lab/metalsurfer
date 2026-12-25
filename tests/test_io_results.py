@@ -394,7 +394,6 @@ def test_ntuplet_detail_rows_populate_row0_from_committed_unit_and_dedup_atoms(
     monkeypatch,
 ):
     """n-tuplet row 0 uses committed_units[0] (not composite best_result) and aggregates metadata."""
-    from metalsurfer.config import AdsorptionConfig
     from metalsurfer.io_results import _read_csv_or_none, save_saturation_results
     from metalsurfer.models import (
         MultiMolSaturationRunResult,
@@ -543,9 +542,7 @@ def test_ntuplet_detail_rows_populate_row0_from_committed_unit_and_dedup_atoms(
 def test_vasp_incar_system_sanitization_and_invalid_cell_guards(tmp_path):
     """_write_vasp_inputs strips INCAR injection chars and skips degenerate/left-handed cells."""
     import numpy as np
-    from ase import Atoms
 
-    from metalsurfer.config import AdsorptionConfig
     from metalsurfer.io_results import _write_vasp_inputs
 
     slab = fcc111("Cu", size=(2, 2, 2), a=3.6, vacuum=5.0)
@@ -588,21 +585,15 @@ def test_vasp_incar_system_sanitization_and_invalid_cell_guards(tmp_path):
     assert not (lh_dir / "POSCAR").exists()
 
 
-def test_public_io_and_reporting_entrypoints(tmp_path, monkeypatch):
-    """Exercise setup_directories, save_single_molecule_results, save_saturation_results, write_run_settings, and reporting helpers."""
+def test_public_io_and_reporting_entrypoints(workdir):
+    """Exercise setup_directories, write_run_settings, and reporting helpers."""
     from ase.calculators.emt import EMT
 
     from metalsurfer.io_results import (
         _clean_atoms_for_xyz,
         _timing_extra_fields,
-        save_saturation_results,
-        save_single_molecule_results,
         setup_directories,
         write_run_settings,
-    )
-    from metalsurfer.models import (
-        MultiMolSaturationRunResult,
-        MultiMolSaturationStepResult,
     )
     from metalsurfer.reporting import (
         BO_FAILURE_PENALTY_STAGES,
@@ -611,41 +602,14 @@ def test_public_io_and_reporting_entrypoints(tmp_path, monkeypatch):
         format_saturation_completion,
     )
 
-    from .conftest import (
-        make_placement_descriptor,
-        make_screening_result,
-        make_slab,
-        make_water,
-        place_molecule_on_slab,
-    )
-
-    monkeypatch.chdir(tmp_path)
     cfg = AdsorptionConfig()
     setup_directories(["pub_test"], write_vasp_inputs=False)
-    assert (tmp_path / "results_pub_test/xyz_structures").is_dir()
+    assert (workdir / "results_pub_test/xyz_structures").is_dir()
 
-    slab = make_slab()
-    adslab = place_molecule_on_slab(slab, make_water())
     with_calc = fcc111("Cu", size=(1, 1, 1), a=3.6, vacuum=5.0)
     with_calc.calc = EMT()
     assert _clean_atoms_for_xyz(with_calc).calc is None
 
-    sr = make_screening_result(
-        molecule="water",
-        placement_id=0,
-        energy_adsorption=-1.0,
-        atoms=adslab,
-        slab_size=len(slab),
-        distance=2.4,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
-    save_single_molecule_results(
-        "water",
-        [sr],
-        surface_type="pub_test",
-        config=cfg,
-        material_type="slab",
-    )
     write_run_settings(
         "pub_test",
         cfg,
@@ -657,31 +621,10 @@ def test_public_io_and_reporting_entrypoints(tmp_path, monkeypatch):
             t_total_s=0.5,
         ),
     )
-    assert (tmp_path / "results_pub_test/run_metadata.json").is_file()
-
-    mm_run = MultiMolSaturationRunResult(
-        molecules=["water"],
-        steps=[
-            MultiMolSaturationStepResult(
-                step=1,
-                winning_molecule="water",
-                n_molecules_on_slab=1,
-                best_result=sr,
-                per_molecule_results={"water": [sr]},
-                per_molecule_budgets={"water": 4},
-            )
-        ],
-        n_molecules_at_saturation=1,
-        final_slab_atoms=adslab,
-        molecule_counts={"water": 1},
-    )
-    save_saturation_results(
-        [mm_run],
-        surface_type="pub_test",
-        config=cfg,
-        material_type="slab",
-        write_settings=True,
-    )
+    meta = json.loads((workdir / "results_pub_test/run_metadata.json").read_text())
+    assert meta["input"]["n_molecules"] == 1
+    assert meta["input"]["smiles_file"] == "molecules.smi"
+    assert meta["results"]["total_configurations"] == 1
 
     assert "filter" in BO_FAILURE_PENALTY_STAGES
     msg = format_failures_by_molecule({"water": ConformerFailure(reason="bad smiles")})
@@ -764,7 +707,6 @@ def test_io_results_samefile_link_nondeepcopy_filter_and_batched_multis(
 def test_save_saturation_write_settings_false_and_zero_step_prunes_stale_rows(
     tmp_path, monkeypatch
 ):
-    from metalsurfer.config import AdsorptionConfig
     from metalsurfer.io_results import _read_csv_or_none, save_saturation_results
     from metalsurfer.models import SaturationRunResult
 
@@ -829,7 +771,6 @@ def test_save_saturation_write_settings_false_and_zero_step_prunes_stale_rows(
 
 
 def test_atomic_replace_write_respects_process_umask(tmp_path):
-    import os
     import stat
 
     from metalsurfer.io_results import _atomic_replace_write

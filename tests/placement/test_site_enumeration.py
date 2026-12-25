@@ -7,6 +7,7 @@ import pytest
 from ase import Atoms
 from ase.build import fcc100, fcc111, hcp0001
 
+from metalsurfer.config import AdsorptionConfig
 from metalsurfer.placement import (
     check_initial_placement_distance,
     get_unified_sites,
@@ -22,7 +23,6 @@ from metalsurfer.placement.site_enumeration import (
 )
 
 from ..conftest import (
-    adsorption_config_factory,
     make_nanoparticle,
     make_porous_framework,
     make_slab,
@@ -70,7 +70,6 @@ def test_get_unified_sites_slab_nanoparticle_porous_have_expected_metadata():
 
 def test_slab_catalog_xyz_is_support_plane_anchor():
     """Wall-near Site.xyz sits in the coordinating-atom plane after unlift."""
-    from ase.build import fcc111
 
     from metalsurfer.surface_prep import apply_material_pbc
 
@@ -186,7 +185,7 @@ def test_cluster_equivalent_sites_case_matrix(sites, expected_count):
 
 def test_slab_enumeration_and_generation_have_high_success_and_site_coverage():
     slab = make_slab()
-    config = adsorption_config_factory(
+    config = AdsorptionConfig(
         num_placements=50,
         reject_vdw_overlaps=True,
     )
@@ -363,9 +362,7 @@ def test_cluster_equivalent_sites_tilted_slab_uses_in_plane_distance():
         site_type="atop",
         env_fingerprint=(("Cu",), (), 0),
     )
-    unique = _cluster_equivalent_sites(
-        [site_a, site_b], cell, tolerance=0.35, z_abs_tolerance=0.2
-    )
+    unique = _cluster_equivalent_sites([site_a, site_b], cell, tolerance=0.35)
     assert len(unique) == 2
 
     # Same height, truly close in-plane → still merge.
@@ -376,9 +373,7 @@ def test_cluster_equivalent_sites_tilted_slab_uses_in_plane_distance():
         site_type="atop",
         env_fingerprint=(("Cu",), (), 0),
     )
-    unique_near = _cluster_equivalent_sites(
-        [site_a, site_near], cell, tolerance=0.35, z_abs_tolerance=0.2
-    )
+    unique_near = _cluster_equivalent_sites([site_a, site_near], cell, tolerance=0.35)
     assert len(unique_near) == 1
 
 
@@ -399,7 +394,6 @@ def test_top_layer_mask_unchanged_for_bulk_slab():
 
 
 def test_top_layer_mask_includes_step_terrace_for_reconstructed_surface():
-    from metalsurfer.placement.site_coords import top_layer_mask_by_normal
 
     positions = []
     for ix in range(3):
@@ -419,7 +413,6 @@ def test_top_layer_mask_includes_step_terrace_for_reconstructed_surface():
 
 def test_top_layer_mask_includes_step_just_outside_tol():
     """Terrace just below the primary band is included via gap rule."""
-    from metalsurfer.placement.site_coords import top_layer_mask_by_normal
 
     positions = []
     for ix in range(3):
@@ -438,7 +431,6 @@ def test_top_layer_mask_includes_step_just_outside_tol():
 
 
 def test_top_layer_mask_empty_positions():
-    from metalsurfer.placement.site_coords import top_layer_mask_by_normal
 
     mask = top_layer_mask_by_normal(
         np.empty((0, 3)),
@@ -699,7 +691,6 @@ def test_cluster_equivalent_sites_orders_by_slab_normal_height():
     the fixed ``_slab_coord``), reproduced here independently.
     """
     from metalsurfer._geom_pbc import height_along_slab_normal, slab_plane_projectors
-    from metalsurfer.placement.site_enumeration import _cluster_equivalent_sites
 
     slab = _tilted_make_slab()
     sites = get_unified_sites(slab, material_type="slab")
@@ -772,9 +763,7 @@ def test_cluster_equivalent_sites_merges_mic_neighbors_on_skewed_slab():
     )
     gap = float(np.linalg.norm(0.015 * cell[0]))
     assert gap < tol
-    unique = _cluster_equivalent_sites(
-        [site_a, site_b], cell, tolerance=tol, z_abs_tolerance=0.2
-    )
+    unique = _cluster_equivalent_sites([site_a, site_b], cell, tolerance=tol)
     assert len(unique) == 1
 
     site_far = _make_site(
@@ -782,47 +771,7 @@ def test_cluster_equivalent_sites_merges_mic_neighbors_on_skewed_slab():
         site_type="hollow",
         env_fingerprint=(("Cu",), (), 0),
     )
-    unique_far = _cluster_equivalent_sites(
-        [site_a, site_far], cell, tolerance=tol, z_abs_tolerance=0.2
-    )
-    assert len(unique_far) == 2
-
-
-def test_cluster_equivalent_sites_anisotropic_slab_metric_bound():
-    """Pairs that pass dxy/dz but exceed 1.5*tol Cartesian must still merge."""
-    from metalsurfer.placement.site_enumeration import _cluster_equivalent_sites
-
-    cell = np.diag([10.0, 10.0, 20.0])
-    tol = 0.05
-    z_tol = 0.5
-    site_a = _make_site(
-        [1.0, 1.0, 5.0],
-        site_type="atop",
-        env_fingerprint=(("Cu",), (), 0),
-    )
-    site_b = _make_site(
-        [1.04, 1.0, 5.10],
-        site_type="atop",
-        env_fingerprint=(("Cu",), (), 0),
-    )
-    cart = float(np.linalg.norm(np.asarray(site_b.xyz) - np.asarray(site_a.xyz)))
-    assert cart > 1.5 * tol
-    assert cart < float(np.hypot(tol, z_tol))
-    unique = _cluster_equivalent_sites(
-        [site_a, site_b], cell, tolerance=tol, z_abs_tolerance=z_tol
-    )
-    assert len(unique) == 1
-
-    site_far = _make_site(
-        [1.04, 1.0, 5.60],
-        site_type="atop",
-        env_fingerprint=(("Cu",), (), 0),
-    )
-    cart_far = float(np.linalg.norm(np.asarray(site_far.xyz) - np.asarray(site_a.xyz)))
-    assert cart_far > float(np.hypot(tol, z_tol))
-    unique_far = _cluster_equivalent_sites(
-        [site_a, site_far], cell, tolerance=tol, z_abs_tolerance=z_tol
-    )
+    unique_far = _cluster_equivalent_sites([site_a, site_far], cell, tolerance=tol)
     assert len(unique_far) == 2
 
 
@@ -933,7 +882,6 @@ def test_cluster_equivalent_sites_preserves_opposing_porous_faces():
 
 def test_topology_rejects_occupied_111_hexagons_and_handles_sheared_cell():
     """Buckled (111) emits no spurious 6-fold hollows; sheared cell stays invariant."""
-    from ase.build import fcc111
 
     from metalsurfer.surface_prep import apply_material_pbc
 

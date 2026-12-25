@@ -144,84 +144,43 @@ class TestCalculateReferenceEnergies:
         assert ref.slab_energy == pytest.approx(-1.0)
         assert ref.molecule_energies == {"water": -5.0}
 
-    def test_conformer_failure_raises_when_strict(self, monkeypatch):
-        slab = Substrate(make_slab(), material_type="slab")
-        calc = mock_calculator(energy=-100.0, n_atoms=len(slab.atoms))
-        # create_conformers_from_smiles returns None.
-        _patch_reference_helpers(monkeypatch, conformers=None)
-
-        with pytest.raises(RuntimeError, match="Could not create water from SMILES"):
-            reference.calculate_reference_energies(
-                slab,
-                calc,
-                ["water"],
-                ["O"],
-                ts_model=object(),
-                config=AdsorptionConfig(fail_on_conformer_failure=True),
-            )
-
-    def test_conformer_failure_omits_molecule_when_lenient(self, monkeypatch, caplog):
-        slab = Substrate(make_slab(), material_type="slab")
-        calc = mock_calculator(energy=-100.0, n_atoms=len(slab.atoms))
-        _patch_reference_helpers(monkeypatch, conformers=None)
-
-        with caplog.at_level(logging.WARNING):
-            ref = reference.calculate_reference_energies(
-                slab,
-                calc,
-                ["water"],
-                ["O"],
-                ts_model=object(),
-                config=AdsorptionConfig(fail_on_conformer_failure=False),
-            )
-        assert ref.slab_energy == -100.0
-        assert "water" not in ref.molecule_energies
-        assert any(
-            "Could not create water from SMILES" in rec.getMessage()
-            for rec in caplog.records
-        )
-
-    def test_empty_optimization_results_raises_when_strict(self, monkeypatch):
-        slab = Substrate(make_slab(), material_type="slab")
-        calc = mock_calculator(energy=-100.0, n_atoms=len(slab.atoms))
-        confs = [_make_atoms()]
-        # create_conformers succeeds, but optimize returns no results.
-        _patch_reference_helpers(monkeypatch, conformers=(confs, [0.0]), opt_results=[])
-
-        with pytest.raises(OptimizationError, match="any conformers"):
-            reference.calculate_reference_energies(
-                slab,
-                calc,
-                ["water"],
-                ["O"],
-                ts_model=object(),
-                config=AdsorptionConfig(fail_on_conformer_failure=True),
-            )
-
-    def test_empty_optimization_results_omits_molecule_when_lenient(
-        self, monkeypatch, caplog
+    @pytest.mark.parametrize(
+        ("conformers", "opt_results", "strict", "match_msg"),
+        [
+            (None, None, True, "Could not create water from SMILES"),
+            (None, None, False, "Could not create water from SMILES"),
+            ("valid", [], True, "any conformers"),
+            ("valid", [], False, "Failed to optimise any conformers for water"),
+        ],
+        ids=["conformer_strict", "conformer_lenient", "opt_strict", "opt_lenient"],
+    )
+    def test_failure_modes_strict_and_lenient(
+        self, monkeypatch, caplog, conformers, opt_results, strict, match_msg
     ):
         slab = Substrate(make_slab(), material_type="slab")
         calc = mock_calculator(energy=-100.0, n_atoms=len(slab.atoms))
-        confs = [_make_atoms()]
-        _patch_reference_helpers(monkeypatch, conformers=(confs, [0.0]), opt_results=[])
-
-        with caplog.at_level(logging.WARNING):
-            ref = reference.calculate_reference_energies(
-                slab,
-                calc,
-                ["water"],
-                ["O"],
-                ts_model=object(),
-                config=AdsorptionConfig(fail_on_conformer_failure=False),
+        conf_arg = ([_make_atoms()], [0.0]) if conformers == "valid" else None
+        kwargs: dict = {"conformers": conf_arg}
+        if opt_results is not None:
+            kwargs["opt_results"] = opt_results
+        _patch_reference_helpers(monkeypatch, **kwargs)
+        cfg = AdsorptionConfig(fail_on_conformer_failure=strict)
+        if strict:
+            with pytest.raises(OptimizationError, match=match_msg):
+                reference.calculate_reference_energies(
+                    slab, calc, ["water"], ["O"], ts_model=object(), config=cfg
+                )
+        else:
+            with caplog.at_level(logging.WARNING):
+                ref = reference.calculate_reference_energies(
+                    slab, calc, ["water"], ["O"], ts_model=object(), config=cfg
+                )
+            assert ref.slab_energy == -100.0
+            assert "water" not in ref.molecule_energies
+            assert any(
+                rec.levelno == logging.WARNING and match_msg in rec.getMessage()
+                for rec in caplog.records
             )
-        assert ref.slab_energy == -100.0
-        assert "water" not in ref.molecule_energies
-        assert any(
-            rec.levelno == logging.WARNING
-            and "Failed to optimise any conformers for water" in rec.getMessage()
-            for rec in caplog.records
-        )
 
 
 class _StubPredictor:
@@ -288,49 +247,39 @@ class TestSingleAtomUmaRefs:
         assert result.molecule_energies["oxygen"] == pytest.approx(skin)
         assert result.conformer_packs["oxygen"][1] == [pytest.approx(skin)]
 
-    def test_missing_refs_skip_optimize_and_omit(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "strict",
+        [False, True],
+        ids=["lenient_omits", "strict_raises"],
+    )
+    def test_missing_refs_skip_optimize_or_raise(self, monkeypatch, strict):
         slab = Substrate(make_slab(), material_type="slab")
         calc = mock_calculator(energy=-100.0, n_atoms=len(slab.atoms))
         opt_calls: list[int] = []
         _patch_reference_helpers(
-            monkeypatch,
-            conformers=([_make_atoms(1)], [0.0]),
-            opt_results=[],
+            monkeypatch, conformers=([_make_atoms(1)], [0.0]), opt_results=[]
         )
         monkeypatch.setattr(
             reference,
             "optimize_isolated_molecules_batched",
             lambda *_a, **_k: opt_calls.append(1) or [],
         )
-        result = reference.calculate_reference_energies(
-            slab,
-            calc,
-            ["oxygen"],
-            ["[O]"],
-            ts_model=object(),
-            config=AdsorptionConfig(fail_on_conformer_failure=False),
+        cfg = AdsorptionConfig(
+            fail_on_conformer_failure=strict,
+            fail_on_missing_reference=strict,
         )
-        assert opt_calls == []
-        assert "oxygen" not in result.molecule_energies
-        assert "oxygen" not in result.conformer_packs
-
-    def test_missing_refs_raise_when_strict(self, monkeypatch):
-        slab = Substrate(make_slab(), material_type="slab")
-        calc = mock_calculator(energy=-100.0, n_atoms=len(slab.atoms))
-        _patch_reference_helpers(
-            monkeypatch,
-            conformers=([_make_atoms(1)], [0.0]),
-            opt_results=[],
-        )
-        with pytest.raises(OptimizationError, match="isolated-atom"):
-            reference.calculate_reference_energies(
-                slab,
-                calc,
-                ["oxygen"],
-                ["[O]"],
-                ts_model=object(),
-                config=AdsorptionConfig(fail_on_missing_reference=True),
+        if strict:
+            with pytest.raises(OptimizationError, match="isolated-atom"):
+                reference.calculate_reference_energies(
+                    slab, calc, ["oxygen"], ["[O]"], ts_model=object(), config=cfg
+                )
+        else:
+            result = reference.calculate_reference_energies(
+                slab, calc, ["oxygen"], ["[O]"], ts_model=object(), config=cfg
             )
+            assert opt_calls == []
+            assert "oxygen" not in result.molecule_energies
+            assert "oxygen" not in result.conformer_packs
 
     def test_single_atom_non_uma_calculator_falls_back_to_calculator_energy(
         self, monkeypatch
@@ -430,4 +379,29 @@ def test_reference_filters_non_finite_coords_and_reports_single_atom_calc_error(
             ["[H]"],
             ts_model=None,
             config=AdsorptionConfig(fail_on_conformer_failure=True),
+        )
+
+    # Non-TorchSim wrapper carrying FairChem _model without atom_refs must not call calc.
+    class _WrappedFairChemCalc:
+        def __init__(self):
+            self._model = type("FairChemModel", (), {"predictor": object()})()
+
+        def get_potential_energy(self, atoms=None):
+            if atoms is not None and len(atoms) == 1:
+                raise AssertionError("single-atom fallback must be blocked")
+            return -100.0
+
+    monkeypatch.setattr(
+        reference,
+        "fairchem_backbone",
+        lambda obj: obj if obj is not None else None,
+    )
+    with pytest.raises(OptimizationError, match="No UMA isolated-atom energy"):
+        reference.calculate_reference_energies(
+            sub,
+            _WrappedFairChemCalc(),
+            ["H"],
+            ["[H]"],
+            ts_model=None,
+            config=AdsorptionConfig(fail_on_missing_reference=True),
         )

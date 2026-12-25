@@ -438,8 +438,6 @@ def test_site_classify_wraps_snapped_xyz_and_side_policy_arbitrary_2d_pbc():
         assert -1e-9 <= frac[0] < 1.0 + 1e-9
         assert -1e-9 <= frac[1] < 1.0 + 1e-9
 
-    from metalsurfer.placement.site_classify import _side_label_from_normal
-
     slab_box = np.diag([10.0, 10.0, 20.0])
     assert (
         _side_label_from_normal(

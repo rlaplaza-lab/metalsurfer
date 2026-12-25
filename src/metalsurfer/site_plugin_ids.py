@@ -6,6 +6,8 @@ Kept free of ``config`` / ``generators`` imports so ``AdsorptionConfig`` and
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Literal, get_args
 
 SiteGeneratorSetting = Literal[
@@ -21,8 +23,10 @@ SITE_GENERATORS: tuple[str, ...] = tuple(
 )
 
 # Material allowlist per plugin id (single source of truth for config validation).
-PLUGIN_ALLOWED_MATERIALS: dict[str, frozenset[str]] = {
-    "rolling_probe": frozenset({"slab", "nanoparticle", "porous"}),
-    "voronoi": frozenset({"porous"}),
-    "topology": frozenset({"slab", "nanoparticle"}),
-}
+PLUGIN_ALLOWED_MATERIALS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "rolling_probe": frozenset({"slab", "nanoparticle", "porous"}),
+        "voronoi": frozenset({"porous"}),
+        "topology": frozenset({"slab", "nanoparticle"}),
+    }
+)
