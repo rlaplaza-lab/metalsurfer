@@ -81,15 +81,17 @@ def _com_hi_for_vdw_landing(nominal: float, landing: float) -> float:
     With the lower bound equal to *nominal*, 0.7 then sits halfway between
     the contact and that landing.
     """
-    frac = (_WALL_VDW_Z_FRACTION - 0.5) / 0.5
+    z0 = float(_WALL_Z_FRACTIONS[0])
+    frac = (float(_WALL_VDW_Z_FRACTION) - z0) / (1.0 - z0)
     gap = max(0.0, float(landing) - float(nominal))
     return float(nominal) + gap / frac
 
 
 def _void_half_width_for_wall_step(gap: float) -> float:
     """Half-width whose first void ``z_fraction`` step matches the wall step."""
-    wall_step_frac = float(_WALL_Z_FRACTIONS[1] - _WALL_Z_FRACTIONS[0])
-    wall_full_frac = float(_WALL_VDW_Z_FRACTION - 0.5)
+    z0 = float(_WALL_Z_FRACTIONS[0])
+    wall_step_frac = float(_WALL_Z_FRACTIONS[1]) - z0
+    wall_full_frac = float(_WALL_VDW_Z_FRACTION) - z0
     wall_step = (wall_step_frac / wall_full_frac) * max(float(gap), 0.0)
     void_step_frac = float(_Z_FRACTIONS[1] - _Z_FRACTIONS[0])
     return wall_step / (2.0 * void_step_frac)
@@ -475,10 +477,8 @@ def _wall_cleared_bounds_from_frame(
                 | (fw_above_support > frame.lateral + _DISTANCE_ZERO_EPS)
             )
         )
-        overhead = np.any(overhead_pair, axis=0)
-        if np.any(overhead):
-            atom_min_start = np.min(starts, axis=0)
-            hi_bound = min(hi_bound, float(np.min(atom_min_start[overhead])))
+        if np.any(overhead_pair):
+            hi_bound = min(hi_bound, float(np.min(starts[overhead_pair])))
     if hi_bound < floor_d:
         return None
     cleared = _cleared_height_intervals_from_active(

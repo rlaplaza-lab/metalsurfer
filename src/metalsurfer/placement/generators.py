@@ -16,7 +16,6 @@ import numpy as np
 from ase import Atoms
 
 from .._numeric_defaults import (
-    CELL_C_PERP_TOL_ANG,
     DEFAULT_FLAT_AROMATIC_PARALLEL_FRACTION,
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
 )
@@ -26,6 +25,7 @@ from . import geometry as geom
 from . import policy
 from ._constants import (
     _CONTACT_CLEARANCE_PAD_ANGSTROM,
+    _DISTANCE_ZERO_EPS,
     _PARALLEL_MATERIALIZE_MIN_TASKS,
     _POLICY_PRIOR_Z_FRACTION_TARGET,
     _PORE_SITE_CAP_FLOOR,
@@ -65,15 +65,12 @@ from .site_context import (
     SiteContext,
     _resolve_site_context_for_conformers,
 )
-from .site_context import (
-    _adsorbate_auto_void_clearance_bounds as _adsorbate_auto_void_clearance_bounds,
-)
 from .site_coords import (
     batch_clearances,
     periodic_accessibility_tree,
     wrap_if_periodic,
 )
-from .site_types import Site
+from .site_types import Site, is_ligand_site
 from .spec_height_policy import _same_height_key
 
 logger = logging.getLogger(__name__)
@@ -579,8 +576,7 @@ def _spec_grid_info(
             anchor_ok = {
                 i
                 for i, keep in enumerate(anchor_mask)
-                if keep
-                or any(int(idx) >= n_sub for idx in unique_sites[i].slab_indices)
+                if keep or is_ligand_site(unique_sites[i], n_sub)
             }
             occupied_ids = frozenset(
                 i for i, keep in enumerate(anchor_mask) if not keep
@@ -750,11 +746,13 @@ def _site_is_ligand_for_grid(info: _SpecGridInfo, site_idx: int) -> bool:
     sites = info.unique_sites
     if not info.use_sites or site_idx < 0 or site_idx >= len(sites):
         return False
-    return any(int(idx) >= info.n_substrate for idx in sites[site_idx].slab_indices)
+    return is_ligand_site(sites[site_idx], info.n_substrate)
 
 
 def _site_bin_for_grid(info: _SpecGridInfo, site_idx: int) -> str:
     """Occupancy count under coverage, otherwise site type."""
+    if info.is_dissociative:
+        return "hollow"
     counts = info.occupied_neighbor_counts
     if counts is not None:
         return str(int(counts.get(int(site_idx), 0)))
@@ -799,7 +797,8 @@ def _clearest_site_per_type(info: _SpecGridInfo) -> list[int]:
     """
     counts = info.occupied_neighbor_counts or {}
     has_terrace = any(
-        int(counts.get(index, 0)) == 0 and not _site_is_ligand_for_grid(info, index)
+        int(counts.get(int(index), 0)) == 0
+        and _open_substrate_clearance(info, int(index)) is not None
         for index in info.site_indices
     )
     best: dict[str, float] = {}
@@ -843,7 +842,7 @@ def _upright_contact_spec(
     if info.flat_aromatic:
         orientation = (
             "parallel"
-            if float(parallel_fraction) >= 1.0 - CELL_C_PERP_TOL_ANG
+            if float(parallel_fraction) >= 1.0 - _DISTANCE_ZERO_EPS
             else "EN-down"
         )
     elif info.shape == "linear":
@@ -950,8 +949,7 @@ def _enumerate_covered_specs(
     count-0 site of each type, including a clearance tie. When an open site
     has a positive occupancy count and the request is longer than that
     prefix, the remaining slots come from the count round-robin. A geometry
-    already emitted is skipped. A shortfall draws again with the next seed
-    instead of repeating the same sample.
+    already emitted is skipped.
     """
     n_desired = max(0, int(n_desired))
     if n_desired <= 0:
@@ -1024,19 +1022,41 @@ def _enumerate_covered_specs(
                 n_hollow_pairs=0,
             )
         )
-        for spec in batch:
-            ident = _same_height_key(
-                spec, is_void=_site_is_void_for_grid(info, int(spec.site_index))
-            )
-            if ident in seen:
-                continue
-            seen.add(ident)
-            specs.append(spec)
-            if len(specs) >= int(n_desired):
-                break
+        specs.extend(batch[:remaining])
     for index, spec in enumerate(specs[:n_desired]):
         spec.placement_index = index
     return specs[:n_desired]
+
+
+def _resolve_active_grid_info(
+    conformers: list[Atoms],
+    slab: Atoms,
+    config: AdsorptionConfig,
+    smiles: str | None,
+    site_context: SiteContext | None,
+    *,
+    full_slab: Atoms | None,
+    grid_info: _SpecGridInfo | None,
+    material_type: str,
+) -> _SpecGridInfo | None:
+    """Resolve placement grid info or return None when no sites/pairs remain."""
+    info = grid_info or _spec_grid_info(
+        conformers,
+        slab,
+        config,
+        smiles,
+        site_context,
+        full_slab=full_slab,
+        material_type=material_type,
+    )
+    if info.is_dissociative:
+        if info.n_hollow_pairs < 1:
+            _log_empty_hollow_site_pairs()
+            return None
+    elif not info.site_indices:
+        # Occupancy pruned all sites (empty list) — do not fall back to random XY.
+        return None
+    return info
 
 
 def enumerate_placement_specs(
@@ -1099,21 +1119,17 @@ def enumerate_placement_specs(
         return []
 
     eff_seed = config.seed if seed is None else seed
-    info = grid_info or _spec_grid_info(
+    info = _resolve_active_grid_info(
         conformers,
         slab,
         config,
         smiles,
         site_context,
         full_slab=full_slab,
+        grid_info=grid_info,
         material_type=material_type,
     )
-    if info.is_dissociative:
-        if info.n_hollow_pairs < 1:
-            _log_empty_hollow_site_pairs()
-            return []
-    elif not info.site_indices:
-        # Occupancy pruned all sites (empty list) — do not fall back to random XY.
+    if info is None:
         return []
 
     if config.flat_aromatic_parallel_fraction is not None:
@@ -1190,20 +1206,17 @@ def estimate_placement_spec_capacity(
     """
     if not conformers:
         return 0
-    info = grid_info or _spec_grid_info(
+    info = _resolve_active_grid_info(
         conformers,
         slab,
         config,
         smiles,
         site_context,
         full_slab=full_slab,
+        grid_info=grid_info,
         material_type=material_type,
     )
-    if info.is_dissociative:
-        if info.n_hollow_pairs < 1:
-            _log_empty_hollow_site_pairs()
-            return 0
-    elif not info.site_indices:
+    if info is None:
         return 0
 
     return policy.max_batch_placement_specs(

@@ -302,3 +302,98 @@ def test_mic_nn_1atom_skewed_cell_and_median_nn_zero_guard():
         np.array(3.0),
     )
     assert shifts.ndim == 2 and shifts.shape[1] == 3 and len(shifts) == 9
+
+
+# ---------------------------------------------------------------------------
+# Slab vacuum-face sign & outward normal (merged from test_slab_vacuum_face)
+# ---------------------------------------------------------------------------
+
+
+def _inverted_pt_slab():
+    from ase.build import fcc111
+
+    slab = fcc111("Pt", size=(3, 3, 3), vacuum=12.0, periodic=True)
+    slab.set_pbc([True, True, False])
+    pos = np.asarray(slab.get_positions(), dtype=float)
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    c_len = float(np.linalg.norm(cell[2]))
+    z_min, z_max = float(np.min(pos[:, 2])), float(np.max(pos[:, 2]))
+    pos[:, 2] = pos[:, 2] - z_min + (c_len - (z_max - z_min) - 1.0)
+    slab.set_positions(pos)
+    return slab
+
+
+def test_slab_vacuum_face_sign_aligned_vs_inverted():
+    from ase.build import fcc111
+
+    from metalsurfer._geom_pbc import slab_outward_normal, slab_vacuum_face_sign
+    from metalsurfer.surface_prep._surfaces import ensure_slab_z_alignment
+
+    aligned = fcc111("Pt", size=(3, 3, 3), vacuum=12.0, periodic=True)
+    aligned.set_pbc([True, True, False])
+    aligned = ensure_slab_z_alignment(aligned)
+    assert (
+        slab_vacuum_face_sign(
+            np.asarray(aligned.get_positions(), dtype=float),
+            np.asarray(aligned.get_cell(), dtype=float),
+        )
+        == 1.0
+    )
+
+    inv = _inverted_pt_slab()
+    pos = np.asarray(inv.get_positions(), dtype=float)
+    cell = np.asarray(inv.get_cell(), dtype=float)
+    assert slab_vacuum_face_sign(pos, cell) == -1.0
+    assert float(slab_outward_normal(pos, cell)[2]) < 0.0
+
+
+def test_near_equal_vacuum_keeps_positive_ab_face():
+    from ase.build import fcc111
+
+    from metalsurfer._geom_pbc import slab_vacuum_face_sign
+
+    slab = fcc111("Pt", (3, 3, 4), vacuum=10.0)
+    slab.set_pbc([True, True, False])
+    pos = np.asarray(slab.get_positions(), dtype=float)
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    assert slab_vacuum_face_sign(pos, cell) == 1.0
+    top = np.nonzero(top_layer_mask_by_normal(pos, cell, 0.5))[0]
+    pos = pos.copy()
+    pos[top[1], 2] += 0.45
+    assert slab_vacuum_face_sign(pos, cell) == 1.0
+
+
+def test_top_layer_mask_follows_vacuum_richer_face():
+    from metalsurfer._geom_pbc import height_along_slab_normal
+
+    slab = _inverted_pt_slab()
+    pos = np.asarray(slab.get_positions(), dtype=float)
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    mask = top_layer_mask_by_normal(pos, cell, 0.5)
+    heights = height_along_slab_normal(pos, cell)
+    assert float(np.max(heights[mask])) <= float(np.min(heights[~mask])) + 1e-9
+
+
+def test_all_site_plugins_explore_vacuum_richer_face_on_inverted_slab():
+    from metalsurfer._geom_pbc import height_along_slab_normal, slab_outward_normal
+    from metalsurfer.placement.site_enumeration import get_unified_sites
+
+    slab = _inverted_pt_slab()
+    pos = np.asarray(slab.get_positions(), dtype=float)
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    heights = height_along_slab_normal(pos, cell)
+    h_mid = 0.5 * (float(np.min(heights)) + float(np.max(heights)))
+    outward = slab_outward_normal(pos, cell)
+    for plugin in ("auto", "rolling_probe", "topology"):
+        sites = get_unified_sites(
+            slab, site_generator=plugin, n_jobs=1, material_type="slab"
+        )
+        assert sites
+        site_h = height_along_slab_normal(
+            np.asarray([s.xyz for s in sites], dtype=float), cell
+        )
+        assert float(np.mean(site_h <= h_mid)) == 1.0
+        dots = np.asarray(
+            [float(np.dot(np.asarray(s.normal, dtype=float), outward)) for s in sites]
+        )
+        assert float(np.mean(dots >= -1e-6)) == 1.0

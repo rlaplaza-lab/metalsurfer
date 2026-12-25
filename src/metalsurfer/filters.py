@@ -7,8 +7,7 @@ this batch step, not here. Decomposition can check connectivity
 
 :func:`count_adsorbate_connected_components` counts bonded adsorbate fragments
 without allocating ``Atoms`` slices (used by saturation topology checks when
-``saturation_discard_topology_rearrangements`` is enabled);
-:func:`adsorbate_connected_components` returns the fragment ``Atoms`` objects.
+``saturation_discard_topology_rearrangements`` is enabled).
 :func:`interadsorbate_clearance` is the adsorbate–adsorbate clash /
 BO occupancy-sigma decision (placement, n-tuplet packing, clash recovery).
 :func:`check_decomposition` is used by :func:`filter_results`.
@@ -315,43 +314,6 @@ def count_adsorbate_connected_components(
     return n_components
 
 
-def adsorbate_connected_components(
-    atoms: Atoms,
-    base_slab_len: int,
-    connectivity_multiplier: float,
-    *,
-    material_type: str,
-) -> list[Atoms]:
-    """Split ``atoms[base_slab_len:]`` into connected adsorbate fragments.
-
-    Parameters
-    ----------
-    atoms
-        Combined slab+adsorbate ASE Atoms.
-    base_slab_len
-        Number of atoms belonging to the base slab.
-    connectivity_multiplier
-        Covalent-radius multiplier for bond detection.
-    material_type
-        Geometric PBC via :func:`material_aware_pbc`.
-    """
-    _validate_base_slab_len(atoms, base_slab_len)
-    if base_slab_len == len(atoms):
-        return []
-
-    ads = atoms[base_slab_len:]
-    syms = np.array(ads.get_chemical_symbols())
-    coords = ads.get_positions()
-    n_components, labels = _adsorbate_component_labels(
-        coords,
-        syms,
-        atoms,
-        connectivity_multiplier,
-        material_type=material_type,
-    )
-    return [ads[labels == label] for label in range(n_components)]
-
-
 def _min_covalent_ratio_from_arrays(
     pos_a: np.ndarray,
     rad_a: np.ndarray,
@@ -545,6 +507,7 @@ def check_decomposition(
     if adsorbate_prefix_atoms is not None:
         if (
             isinstance(adsorbate_prefix_atoms, bool)
+            or not isinstance(adsorbate_prefix_atoms, int)
             or adsorbate_prefix_atoms < 0
             or adsorbate_prefix_atoms > len(atoms)
         ):
@@ -647,6 +610,7 @@ def _adsorbate_surface_min_distance(
     if surface_prefix_atoms is not None:
         if (
             isinstance(surface_prefix_atoms, bool)
+            or not isinstance(surface_prefix_atoms, int)
             or surface_prefix_atoms < 1
             or surface_prefix_atoms > slab_size
         ):
@@ -857,15 +821,12 @@ def _deduplicate_by_energy_and_rmsd(
         else material_aware_pbc(material_type)
     )
 
-    prepared_records: list[
-        tuple[ScreeningResult, float, int, _CachedLocalPose | None]
-    ] = []
+    prepared_records: list[tuple[ScreeningResult, float, _CachedLocalPose | None]] = []
     for entry in sorted_results:
         e = float(entry.energy_adsorption)
-        n_ads = len(entry.atoms) - prefix_atoms
         pose = (
             None
-            if n_ads <= 0
+            if len(entry.atoms) <= prefix_atoms
             else _prepare_cached_local_pose(
                 entry.atoms,
                 prefix_atoms=prefix_atoms,
@@ -873,16 +834,14 @@ def _deduplicate_by_energy_and_rmsd(
                 pbc=pbc,
             )
         )
-        prepared_records.append((entry, e, n_ads, pose))
+        prepared_records.append((entry, e, pose))
 
     def _is_pose_dup(
-        cand: tuple[ScreeningResult, float, int, _CachedLocalPose | None],
-        kept: tuple[ScreeningResult, float, int, _CachedLocalPose | None],
+        cand: tuple[ScreeningResult, float, _CachedLocalPose | None],
+        kept: tuple[ScreeningResult, float, _CachedLocalPose | None],
     ) -> bool:
-        _, _, cand_n, cand_pose = cand
-        _, _, kept_n, kept_pose = kept
-        if cand_n <= 0 or cand_n != kept_n:
-            return False
+        _, _, cand_pose = cand
+        _, _, kept_pose = kept
         if cand_pose is None or kept_pose is None:
             return False
         return _cached_pose_assignment_rmsd(cand_pose, kept_pose) < rmsd_dedup_threshold

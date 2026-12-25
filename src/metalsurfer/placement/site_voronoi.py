@@ -8,6 +8,7 @@ from collections.abc import Sequence
 import numpy as np
 from scipy.spatial import KDTree, QhullError, Voronoi
 
+from .._geom_pbc import _cached_reduced_periodic_basis
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
@@ -24,6 +25,7 @@ from .site_coords import (
     _periodic_image_offsets,
     _reciprocal_plane_spacings,
     batch_clearances,
+    periodic_accessibility_tree,
     wrap_if_periodic,
 )
 
@@ -74,7 +76,15 @@ def generate_voronoi_void_sites(
             f"void_min_clearance must be finite and > 0, got {void_min_clearance!r}"
         )
 
-    pos = wrap_if_periodic(pos, cell_arr, pbc_arr)
+    basis_entry = _cached_reduced_periodic_basis(cell_arr, pbc_arr)
+    eff_cell = (
+        basis_entry[0]
+        if basis_entry is not None and basis_entry[0].shape == (3, 3)
+        else cell_arr
+    )
+    cell_changed = not bool(np.allclose(eff_cell, cell_arr))
+    pos_orig = pos
+    pos = wrap_if_periodic(pos_orig, eff_cell, pbc_arr)
     radii = (
         np.asarray(framework_radii, dtype=float)
         if framework_radii is not None
@@ -85,16 +95,17 @@ def generate_voronoi_void_sites(
             f"framework_radii length ({len(radii)}) must match positions length ({len(pos)})"
         )
     max_r = float(np.max(radii))
-    spacings = _reciprocal_plane_spacings(cell_arr)
-    # Per-axis margins avoid quadratic/cubic replica blow-up on anisotropic MOFs.
+    spacings = _reciprocal_plane_spacings(eff_cell)
+    # Per-axis margins avoid quadratic/cubic replica blow-up on anisotropic MOFs,
+    # while using the reduced basis prevents missed images on sheared 3D cells.
     min_req = min_clear + max_r
     if void_max_distance is not None:
         min_req = max(min_req, float(void_max_distance))
     per_axis_margin = np.maximum(0.5 * spacings, min_req) + float(dedup_tolerance)
     # Guaranteed isotropic coverage across all 3 axes (smallest per-axis margin).
     extension_margin = float(np.min(per_axis_margin))
-    image_offsets = _periodic_image_offsets(cell_arr, pbc_arr, per_axis_margin)
-    extended = _build_periodic_images(pos, cell_arr, pbc_arr, offsets=image_offsets)
+    image_offsets = _periodic_image_offsets(eff_cell, pbc_arr, per_axis_margin)
+    extended = _build_periodic_images(pos, eff_cell, pbc_arr, offsets=image_offsets)
     if len(extended) < 4:
         return empty
 
@@ -105,27 +116,35 @@ def generate_voronoi_void_sites(
         return empty
 
     tree = KDTree(extended)
+    ret_tree = (
+        periodic_accessibility_tree(
+            pos_orig, cell_arr, pbc_arr, max_distance=extension_margin
+        )
+        if cell_changed
+        else tree
+    )
+    ret_margin = extension_margin
     raw_vertices = np.asarray(vor.vertices, dtype=float)
     if len(raw_vertices) == 0:
-        return (*empty[:3], tree, extension_margin)
+        return (*empty[:3], ret_tree, ret_margin)
 
     finite_mask = np.all(np.isfinite(raw_vertices), axis=1)
     if not np.any(finite_mask):
-        return (*empty[:3], tree, extension_margin)
+        return (*empty[:3], ret_tree, ret_margin)
 
-    inv_cell = np.linalg.inv(cell_arr)
+    inv_eff = np.linalg.inv(eff_cell)
     finite_idx = np.nonzero(finite_mask)[0]
     finite_verts = raw_vertices[finite_mask]
-    frac = finite_verts @ inv_cell
+    frac = finite_verts @ inv_eff
     pad = _VOID_PRIMARY_CELL_FRAC_PAD
     near_primary = np.all((frac >= -pad) & (frac <= 1.0 + pad), axis=1)
     if not np.any(near_primary):
-        return (*empty[:3], tree, extension_margin)
+        return (*empty[:3], ret_tree, ret_margin)
 
     def _eval_void_gate(
         raw_pts: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        wrapped_pts = wrap_if_periodic(raw_pts, cell_arr, pbc_arr, inv_cell=inv_cell)
+        wrapped_pts = wrap_if_periodic(raw_pts, eff_cell, pbc_arr, inv_cell=inv_eff)
         cand_clears, cand_nn = batch_clearances(
             wrapped_pts, tree, radii, len(pos), return_nn=True
         )
@@ -138,7 +157,7 @@ def generate_voronoi_void_sites(
     near_frac = frac[near_primary]
     wrapped, clears, nn_cand, acc = _eval_void_gate(finite_verts[near_primary])
     if not np.any(acc):
-        return (*empty[:3], tree, extension_margin)
+        return (*empty[:3], ret_tree, ret_margin)
 
     acc_raw_idx = near_raw_idx[acc]
     acc_frac = near_frac[acc]
@@ -222,8 +241,11 @@ def generate_voronoi_void_sites(
     all_c = all_c[order]
     all_nn = all_nn[order]
     tol = float(dedup_tolerance)
-    dedup_offsets = _periodic_image_offsets(cell_arr, pbc_arr, tol)
+    dedup_offsets = _periodic_image_offsets(eff_cell, pbc_arr, tol)
     keep = _deduplicate_points(
-        all_v, tol, cell=cell_arr, pbc=pbc_arr, image_offsets=dedup_offsets
+        all_v, tol, cell=eff_cell, pbc=pbc_arr, image_offsets=dedup_offsets
     )
-    return all_v[keep], all_nn[keep], all_c[keep], tree, extension_margin
+    out_v = all_v[keep]
+    if cell_changed:
+        out_v = wrap_if_periodic(out_v, cell_arr, pbc_arr)
+    return out_v, all_nn[keep], all_c[keep], ret_tree, ret_margin

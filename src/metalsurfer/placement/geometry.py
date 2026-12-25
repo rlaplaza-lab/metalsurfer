@@ -1,6 +1,5 @@
 """Rotation, inertia, and distance helpers for adsorbate placement."""
 
-import functools
 import logging
 import types
 from collections.abc import Collection, Mapping, Sequence
@@ -316,7 +315,6 @@ def tangent_basis_from_normal(normal: np.ndarray) -> np.ndarray:
     return compute_surface_site_frame(normal)[:, :2].T
 
 
-@functools.cache
 def _get_covalent_radius(symbol: str) -> float | None:
     """Covalent radius (Å), or ``None`` when *symbol* has no atomic number."""
     try:
@@ -481,7 +479,10 @@ def _nearest_shell_graph(
             pbc_arr = np.asarray(pbc_list, dtype=bool)
             has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
             nearest = mic_nn_distances(
-                coords, cell_arr if has_pbc else None, pbc_arr if has_pbc else None
+                coords,
+                cell_arr if has_pbc else None,
+                pbc_arr if has_pbc else None,
+                min_distance=_DISTANCE_ZERO_EPS,
             )
             windows = _shell_tolerances(nearest)
             upper = (nearest + windows)[np.isfinite(nearest)]
@@ -489,6 +490,8 @@ def _nearest_shell_graph(
                 for (r, c), dist in _pbc_pair_dists_for_points(
                     coords, float(np.max(upper)), cell_arr, pbc_list
                 ).items():
+                    if dist <= _DISTANCE_ZERO_EPS:
+                        continue
                     if abs(dist - float(nearest[r])) <= float(windows[r]) or abs(
                         dist - float(nearest[c])
                     ) <= float(windows[c]):
@@ -496,9 +499,13 @@ def _nearest_shell_graph(
         else:
             dmat = _mol_slab_pairwise_distances(coords, coords, cell_arr, pbc_list)
             np.fill_diagonal(dmat, np.inf)
-            nearest = np.min(dmat, axis=1)
+            dmat_nz = np.where(dmat > _DISTANCE_ZERO_EPS, dmat, np.inf)
+            nearest = np.min(dmat_nz, axis=1)
             windows = _shell_tolerances(nearest)
-            rows, cols = np.nonzero(np.abs(dmat - nearest[:, None]) <= windows[:, None])
+            rows, cols = np.nonzero(
+                (dmat > _DISTANCE_ZERO_EPS)
+                & (np.abs(dmat - nearest[:, None]) <= windows[:, None])
+            )
             edges = [(int(r), int(c)) for r, c in zip(rows, cols, strict=False)]
         for idx_i, sid in enumerate(group):
             d_min = float(nearest[idx_i])
@@ -830,8 +837,10 @@ def _classify_molecule_shape(
 
     if I1 / I3_safe < _LINEAR_SHAPE_RATIO_MAX:
         return "linear", eigenvals, eigenvecs
-    # Flat (oblate): I1 + I2 ≈ I3 (perpendicular axis theorem) with I1 ≈ I2 << I3.
-    planarity_excess = (I1 + I2 - I3) / I3_safe
+    # Flat (oblate): I1 + I2 ≈ I3 (perpendicular axis theorem) with thinness
+    # normalized by I1 so prolate 3D rods (I1 << I2 ≈ I3) are not misclassified
+    # as flat sheets.
+    planarity_excess = (I1 + I2 - I3) / max(I1, eps)
     if (
         planarity_excess <= _FLAT_PLANARITY_MAX_EXCESS
         and I1 / I3_safe < _FLAT_SHAPE_I1_I3_MAX
@@ -1039,17 +1048,16 @@ def _vertical_orientation_from_principal_axis(
         if symbols
         else []
     )
-    selected_binder = (
-        binders[en_binder_index]
-        if binders
-        and en_binder_index is not None
-        and 0 <= en_binder_index < len(binders)
-        else (binders[0] if binders else None)
-    )
-    if (
-        selected_binder is not None
-        and float(np.linalg.norm(pos[selected_binder])) > _BINDER_VECTOR_MIN_NORM
-    ):
+    if binders and en_binder_index is not None and 0 <= en_binder_index < len(binders):
+        has_off_center_binder = (
+            float(np.linalg.norm(pos[binders[en_binder_index]]))
+            > _BINDER_VECTOR_MIN_NORM
+        )
+    else:
+        has_off_center_binder = any(
+            float(np.linalg.norm(pos[b])) > _BINDER_VECTOR_MIN_NORM for b in binders
+        )
+    if has_off_center_binder:
         pos_aligned, R_aligned = _surface_aligned_rotation(
             pos,
             normal_unit,
@@ -1212,69 +1220,6 @@ def _vdw_thresholds(
         kind="vdw",
     )
     return pair_thresholds(mol_vdw, slab_vdw, float(vdw_scale))
-
-
-def detect_vdw_overlaps(
-    molecule_atoms: Atoms,
-    slab: Atoms,
-    *,
-    material_type: str,
-    vdw_scale: float = 1.0,
-    exclude_slab_atoms: int | None = None,
-    pairwise_distances: np.ndarray | None = None,
-    slab_scratch: _SlabDistanceScratch | None = None,
-) -> tuple[list[tuple[int, int, float, float]], float]:
-    """Detect VDW overlaps between molecule and slab atoms.
-
-    Returns (overlaps, min_distance) where overlaps entries are
-    (mol_idx, slab_idx, distance, overlap_amount).
-
-    When *pairwise_distances* is provided (shape ``(n_mol, n_slab)``), skip
-    recomputing MIC distances via :func:`_mol_slab_pairwise_distances`. When
-    *slab_scratch* is provided, the slab slice and its precomputed VdW radii
-    are reused instead of re-deriving them from the ASE ``Atoms``.
-
-    Parameters
-    ----------
-    molecule_atoms
-        Adsorbate :class:`~ase.Atoms` object.
-    slab
-        Substrate :class:`~ase.Atoms` object.
-    material_type
-        Material type for PBC flags.
-    vdw_scale
-        Scale factor for VDW radii.
-    exclude_slab_atoms
-        Non-negative substrate prefix length ``slab[:exclude_slab_atoms]`` kept
-        for substrate checks (excluding trailing pre-adsorbed atoms).
-    pairwise_distances
-        Optional precomputed pairwise distance matrix.
-    slab_scratch
-        Optional invariant slab-side scratch (see :class:`_SlabDistanceScratch`).
-    """
-    _mol_pos, _slab_pos, mol_syms, slab_syms, _cell, _pbc, dists = (
-        _mol_slab_contact_arrays(
-            molecule_atoms,
-            slab,
-            material_type=material_type,
-            exclude_slab_atoms=exclude_slab_atoms,
-            pairwise_distances=pairwise_distances,
-            slab_scratch=slab_scratch,
-        )
-    )
-    if dists.size == 0:
-        return [], float("inf")
-
-    min_distance = float(np.min(dists))
-    vdw_sum = _vdw_thresholds(mol_syms, slab_syms, slab_scratch, vdw_scale)
-    overlap_amount = vdw_sum - dists
-    mask = within_cutoff(dists, vdw_sum)
-    rows, cols = np.nonzero(mask)
-    overlaps: list[tuple[int, int, float, float]] = [
-        (int(i), int(j), float(dists[i, j]), float(overlap_amount[i, j]))
-        for i, j in zip(rows, cols, strict=False)
-    ]
-    return overlaps, min_distance
 
 
 def calculate_contact_quality(

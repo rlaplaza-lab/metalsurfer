@@ -3,7 +3,6 @@
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -442,12 +441,15 @@ def _compute_dissociative_site_pairs(
             max_adjacent_sep
             < min_fragment_sep + _DISSOCIATIVE_PAIR_DIST_TIE_TOL_ANGSTROM
         ):
-            max_adjacent_sep = min(
-                max(
-                    max_adjacent_sep,
-                    min_fragment_sep + _DISSOCIATIVE_PAIR_WINDOW_SPAN_ANGSTROM,
+            max_adjacent_sep = max(
+                min_fragment_sep,
+                min(
+                    max(
+                        max_adjacent_sep,
+                        min_fragment_sep + _DISSOCIATIVE_PAIR_WINDOW_SPAN_ANGSTROM,
+                    ),
+                    _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM,
                 ),
-                _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM,
             )
     # Hollow-only NP catalogs can have mean NN just above the global cap
     # (large-metal icosahedra). Keep nearest neighbors of the pairing set
@@ -644,7 +646,6 @@ def _place_dissociative_two_sites_with_reason(
     base1 = np.asarray(site1.xyz, dtype=float)
     base2 = np.asarray(site2.xyz, dtype=float)
     site_reference_frame = "local_site"
-    pbc = material_aware_pbc(material_type)
 
     if plane_heights is not None:
         h1, h2 = float(plane_heights[0]), float(plane_heights[1])
@@ -736,13 +737,6 @@ def _place_dissociative_two_sites_with_reason(
         ),
     )
     return (result, descriptor), None
-
-
-def _place_dissociative_two_sites(
-    *args: Any, **kwargs: Any
-) -> tuple[Atoms, PlacementDescriptor] | None:
-    """Place a diatomic at two sites with a shared height offset."""
-    return _place_dissociative_two_sites_with_reason(*args, **kwargs)[0]
 
 
 def _generate_dissociative_placement_from_spec(
@@ -887,5 +881,5 @@ def _generate_dissociative_placement_from_spec(
         plane_heights=(site_plane_heights[0], site_plane_heights[1]),
     )
     if placed is None:
-        return None, fail_reason or "dissociative_validation_failed"
+        return None, fail_reason
     return placed, None

@@ -14,7 +14,11 @@ from collections.abc import Callable, Iterator, Sequence
 import numpy as np
 from scipy.spatial import ConvexHull, Delaunay, KDTree, QhullError
 
-from .._geom_pbc import _cached_reduced_periodic_basis
+from .._geom_pbc import (
+    _cached_reduced_periodic_basis,
+    project_to_slab_plane,
+    slab_plane_projectors,
+)
 from .._numeric_defaults import (
     CONTACT_COVALENT_SCALE_DEFAULT,
 )
@@ -33,9 +37,7 @@ from .geometry import (
 )
 from .site_coords import (
     _deduplicate_points,
-    _project_to_slab_plane,
     _slab_normal,
-    _slab_plane_projectors,
     batch_clearances,
     deduplicate_points_hemisphere_aware,
     project_anchor_to_support_plane,
@@ -272,7 +274,7 @@ def _expand_top_layer_ab_images(
         return np.empty((0, 2), dtype=float), [], empty_3d
     vec_a = np.asarray(cell[0], dtype=float)
     vec_b = np.asarray(cell[1], dtype=float)
-    _, ortho_basis = _slab_plane_projectors(cell)
+    _, ortho_basis = slab_plane_projectors(cell)
     pos3: np.ndarray | None = (
         np.asarray(top_positions_3d, dtype=float).reshape(-1, 3)
         if top_positions_3d is not None
@@ -718,14 +720,15 @@ def _generate_slab_topology_sites(
         [top_positions[i : i + 1] for i in range(len(top_atom_indices))],
     )
 
-    top_positions_2d = _project_to_slab_plane(top_positions, cell)
+    top_positions_2d = project_to_slab_plane(top_positions, cell)
     exp2d, expanded_origin_local_index, exp3d = _expand_top_layer_ab_images(
         top_positions_2d,
         cell=cell,
         pbc=pbc,
         top_positions_3d=top_positions,
     )
-    if exp3d is not None and len(exp2d) >= 3:
+    if len(exp2d) >= 3:
+        assert exp3d is not None
         exp_tri = try_delaunay(exp2d)
         if exp_tri is not None:
             bridge_points: list[np.ndarray] = []

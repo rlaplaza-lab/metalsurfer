@@ -1430,6 +1430,18 @@ def test_batched_optimize_preserves_info_clamps_stale_scaler_and_validates_mode(
     assert res[0][0].info["spin"] == 2
     assert "non-finite slab_cell energy" in caplog.text
 
+    # Duplicate frozen indices deduplicate cleanly; _device_key is case-insensitive;
+    # batch_static rejects ts_model=None; _filter_finite_batch drops non-finite positions.
+    assert _optimize._validate_frozen_indices([slab], [[0, 1, 0, 1]]) == [0, 1]
+    assert (
+        _model._device_key("CUDA:0") == "cuda:0" and _model._device_key("CPU") == "cpu"
+    )
+    with pytest.raises(ValueError, match="ts_model"):
+        batch_static([slab], None)
+    bad_pos = slab.copy()
+    bad_pos.positions[0, 0] = float("nan")
+    assert _optimize._filter_finite_batch([bad_pos], np.array([-1.0]), [None]) == [None]
+
 
 # ---------------------------------------------------------------------------
 # Live MLIP + TorchSim 0.7 CPU integration tests
@@ -1901,3 +1913,45 @@ def test_estimate_parallel_capacity_rejects_non_positive_probe(monkeypatch):
     assert id(tracked) in _optimize._MODEL_FINALIZERS
     _optimize.clear_autobatcher_cache()
     assert not _optimize._MODEL_FINALIZERS
+
+
+def test_capacity_probe_errors_cache_eviction_and_force_unpack_guards(monkeypatch):
+    """Cover _is_capacity_probe_error, bounded cache eviction, _pop_scaler, and force shape guard."""
+    assert _optimize._is_capacity_probe_error(MemoryError())
+    assert _optimize._is_capacity_probe_error(OSError("cannot allocate"))
+    assert _optimize._is_capacity_probe_error(RuntimeError("CUDA out of memory"))
+    assert _optimize._is_capacity_probe_error(RuntimeError("greater than max_metric"))
+    assert _optimize._is_capacity_probe_error(RuntimeError("hit oom during step"))
+    assert _optimize._is_capacity_probe_error(RuntimeError("alloc failed"))
+    assert not _optimize._is_capacity_probe_error(RuntimeError("unrelated failure"))
+    assert not _optimize._is_capacity_probe_error(ValueError("bad value"))
+
+    assert _optimize._pop_scaler(None) is None
+
+    # Eviction removes oldest entry and detaches finalizer when model has no remaining keys.
+    _optimize.clear_autobatcher_cache()
+    monkeypatch.setattr(_optimize, "_MAX_CACHE_ENTRIES", 2)
+
+    class _M:
+        pass
+
+    m1, m2, m3 = _M(), _M(), _M()
+    k1 = _optimize._scaler_key(m1, device="cpu", padding=0.5)
+    k2 = _optimize._scaler_key(m2, device="cpu", padding=0.5)
+    k3 = _optimize._scaler_key(m3, device="cpu", padding=0.5)
+    _optimize._record_scaler(k1, 100.0, ts_model=m1)
+    _optimize._record_scaler(k2, 200.0, ts_model=m2)
+    _optimize._record_scaler(k3, 300.0, ts_model=m3)
+    assert _optimize._get_cached_scaler(k1) is None
+    assert id(m1) not in _optimize._MODEL_FINALIZERS
+    assert _optimize._pop_scaler(k2) == 200.0
+
+    # _unpack_per_system_forces handles missing forces and shape mismatch gracefully.
+    assert _optimize._unpack_per_system_forces(
+        SimpleNamespace(forces=None), [2, 3]
+    ) == [
+        None,
+        None,
+    ]
+    bad_state = SimpleNamespace(forces=np.zeros((2, 3), dtype=float))
+    assert _optimize._unpack_per_system_forces(bad_state, [2, 3]) == [None, None]

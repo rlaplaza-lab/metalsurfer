@@ -6,7 +6,6 @@ is `symprec` for spglib and the Cartesian threshold for site matching.
 
 from __future__ import annotations
 
-import hashlib
 import math
 from itertools import product
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
@@ -32,7 +31,6 @@ from ._numeric_defaults import (
     DEFAULT_SYMMETRY_TOLERANCE,
     FRAME_REF_ALIGNMENT_DOT_THRESHOLD,
     SURFACE_NORMAL_FALLBACK_NORM_EPS,
-    XYZ_HASH_DECIMALS,
 )
 from ._utils import cell_has_volume, union_find_cluster
 
@@ -58,8 +56,6 @@ _CLUSTER_DIR_COLLINEAR_EPS: float = 1e-3
 _CLUSTER_DIR_ORTH_TOL: float = 1e-2
 _SYMMETRY_KDTREE_MAX_IMAGE_SHELLS: int = 4
 _SYMMETRY_OFFSET_DEDUP_DECIMALS: int = 9
-_INTRINSIC_TRANS_ATOL: float = 1e-6
-_MAX_CRYSTALLOGRAPHIC_ORDER: int = 6
 
 
 class _SymopKdtreeContext(NamedTuple):
@@ -168,7 +164,7 @@ class SymmetryAnalyzer:
         self._lattice = np.diag(2.0 * half)
         self._inv_lattice = np.linalg.inv(self._lattice)
         self._fractional = (rel @ self._inv_lattice) + 0.5
-        if len(self.positions) >= 4:
+        if len(self.positions) >= 2:
             self._maybe_align_rotated_cluster_box(rel, radii, half_scalar)
 
     def _maybe_align_rotated_cluster_box(
@@ -346,8 +342,15 @@ class SymmetryAnalyzer:
         rots = np.asarray(ds.rotations, dtype=float)
         trans = np.asarray(ds.translations, dtype=float)
         ops: list[tuple[np.ndarray, np.ndarray]] = []
+        cluster_center = np.full(3, 0.5, dtype=float)
         for i in range(len(rots)):
-            ops.append((rots[i], trans[i]))
+            r_i = rots[i]
+            t_i = trans[i]
+            if self._mode == "cluster":
+                # Unwrap spglib's box-origin translation so the point-group op
+                # fixes the cluster COM at 0.5 without modular box wrapping.
+                t_i = t_i - np.rint(cluster_center @ r_i.T + t_i - cluster_center)
+            ops.append((r_i, t_i))
         self._operations_frac = ops
         return self._operations_frac
 
@@ -381,13 +384,14 @@ class SymmetryAnalyzer:
         return arr @ self._inv_lattice
 
     def _wrap_frac(self, frac: np.ndarray) -> np.ndarray:
-        """Wrap fractional coordinates after a symmetry operation.
+        """Wrap fractional coordinates after a symmetry operation in periodic mode.
 
-        Periodic mode wraps on the true lattice. Cluster mode wraps into the
-        padded orthorhombic box so spglib rotations about the box origin land
-        back on partner sites; site–site deltas still use
-        :meth:`_symmetry_pbc` (no MIC) so unrelated antipodes are not merged.
+        Cluster operations are already unwrapped about the box center (0.5) in
+        :meth:`_frac_ops_from_dataset`, so finite clusters never fold sites that
+        extend past the padded box boundary.
         """
+        if self._mode == "cluster":
+            return np.asarray(frac, dtype=float)
         return wrap_fractional(frac, np.array([True, True, True], dtype=bool))
 
     def _apply_frac_symop(
@@ -592,27 +596,25 @@ class SymmetryAnalyzer:
         if not sites:
             return []
 
-        if planar is None:
-            n_hat = self._slab_normal()
-            heights = (
-                np.asarray([self._site_3d_cart(s) for s in sites], dtype=float) @ n_hat
-            )
-            planar = bool(float(np.ptp(heights)) < self.symmetry_tolerance)
-
         # Cap BLAS/OpenMP workers: after PyTorch/CUDA init, threaded norms on
         # orbit distance buffers can deadlock or thrash.
         with threadpool_limits(limits=1):
             sorted_sites = sorted(sites, key=self._site_sort_key)
+            cart_arr = np.asarray(
+                [self._site_3d_cart(s) for s in sorted_sites], dtype=float
+            )
+            if planar is None:
+                heights = cart_arr @ self._slab_normal()
+                planar = bool(float(np.ptp(heights)) < self.symmetry_tolerance)
             frac_ops = self._frac_ops_from_dataset()
             non_id_ops = [(R, t) for R, t in frac_ops if not self._is_identity_op(R, t)]
             n = len(sorted_sites)
             if not non_id_ops or n < 2:
                 return self._build_orbit_output(sorted_sites, [[i] for i in range(n)])
-            cart_pts = [self._site_3d_cart(s) for s in sorted_sites]
             block_keys = [self._site_orbit_block_key(s) for s in sorted_sites]
 
             frac_pts = wrap_fractional(
-                self._cart_to_frac(np.asarray(cart_pts, dtype=float)),
+                self._cart_to_frac(cart_arr),
                 self._symmetry_pbc(),
             )
             site_normals = np.array(
@@ -836,73 +838,3 @@ class SymmetryAnalyzer:
                 if i != j:
                     pairs.append((i, j))
         return pairs
-
-    def detect_symmetry_breaking(
-        self,
-        reference_atoms: Atoms,
-        *,
-        reference_analyzer: SymmetryAnalyzer | None = None,
-    ) -> bool:
-        """Check whether space group or symmetry operation set differs from reference.
-
-        Parameters
-        ----------
-        reference_atoms
-            ASE Atoms to compare against.
-        reference_analyzer
-            Optional pre-built analyzer for *reference_atoms* (avoids re-running
-            spglib on an unchanging clean reference).
-        """
-        ref = reference_analyzer or SymmetryAnalyzer(
-            reference_atoms,
-            self.symmetry_tolerance,
-            mode=self._mode,
-            angle_tolerance=self._angle_tolerance,
-        )
-        ds_cur = self._ensure_dataset()
-        ds_ref = ref._ensure_dataset()
-
-        if int(ds_ref.number) != int(ds_cur.number):
-            return True
-
-        fp_ref = self._operations_fingerprint(ref)
-        fp_cur = self._operations_fingerprint(self)
-        return fp_ref != fp_cur
-
-    @staticmethod
-    def _intrinsic_translation(
-        rotation: np.ndarray, translation: np.ndarray
-    ) -> np.ndarray:
-        """Origin- and wrap-invariant translation invariant ``(sum_{k<m} R^k) t mod 1``.
-
-        For a crystallographic rotation ``R`` of order ``m`` (``R^m = I``),
-        ``S = sum_{k=0}^{m-1} R^k`` satisfies both ``S (I - R) = I - R^m = 0``
-        (invariant to any rigid origin shift ``d``) and ``S n in Z^3`` for any
-        integer lattice vector ``n`` (invariant to spglib ``t mod 1`` wrapping).
-        For pure translations ``R = I`` (``m = 1``), this preserves ``t mod 1``
-        verbatim (capturing supercell centering/sublattice translations).
-        """
-        r_mat = np.asarray(rotation, dtype=float)
-        eye = np.eye(3, dtype=float)
-        power = eye.copy()
-        op_sum = np.zeros((3, 3), dtype=float)
-        for _ in range(_MAX_CRYSTALLOGRAPHIC_ORDER):
-            op_sum += power
-            power = power @ r_mat
-            if np.allclose(power, eye, atol=_INTRINSIC_TRANS_ATOL):
-                break
-        else:
-            return np.zeros(3, dtype=float)
-        t_intr = (op_sum @ np.asarray(translation, dtype=float)) % 1.0
-        t_intr = np.where(
-            np.isclose(t_intr, 1.0, atol=_INTRINSIC_TRANS_ATOL), 0.0, t_intr
-        )
-        return np.round(t_intr, decimals=XYZ_HASH_DECIMALS) + 0.0
-
-    def _operations_fingerprint(self, analyzer: SymmetryAnalyzer) -> str:
-        keyed = sorted(
-            (np.round(rotation, decimals=XYZ_HASH_DECIMALS) + 0.0).tobytes()
-            + self._intrinsic_translation(rotation, translation).tobytes()
-            for rotation, translation in analyzer._frac_ops_from_dataset()
-        )
-        return hashlib.sha256(b"".join(keyed)).hexdigest()

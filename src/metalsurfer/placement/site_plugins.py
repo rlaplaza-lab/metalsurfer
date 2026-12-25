@@ -138,12 +138,8 @@ def concat_candidate_batches(
             atom_indices=list(only.atom_indices),
             normals=only.normals,
             clearances=only.clearances,
-            accessibility_tree=best_tree or only.accessibility_tree,
-            accessibility_tree_margin=(
-                best_margin
-                if best_margin is not None
-                else only.accessibility_tree_margin
-            ),
+            accessibility_tree=best_tree,
+            accessibility_tree_margin=best_margin,
             support_positions=(
                 list(only.support_positions)
                 if only.support_positions is not None

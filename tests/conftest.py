@@ -41,7 +41,6 @@ if os.environ.get("METALSURFER_MP_SPAWN") == "1":
 # if upstream ever recomputes energies before storage.
 E_ADS_IDENTITY_TOL = 1e-9
 E_ADS_MLIP_TOL = 1e-6
-E_ADS_MLIP_CPU_TOL = 1e-9
 
 
 def assert_energy_identity(

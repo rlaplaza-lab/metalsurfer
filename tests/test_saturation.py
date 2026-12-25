@@ -2,7 +2,6 @@
 
 import logging
 import os
-import re
 import tempfile
 from collections.abc import Callable
 from dataclasses import replace
@@ -79,14 +78,15 @@ from .conftest import (
     place_molecule_on_slab,
 )
 from .factories import (
-    REF_A_B,
-    REF_CONSTANT,
-    REF_WATER_CO2,
     make_multi_mol_saturation_run,
     make_saturation_run,
     make_saturation_step,
 )
 from .mlip_marks import gpu_mlip_test
+
+REF_WATER_CO2 = {"water": -5.0, "CO2": -10.0}
+REF_A_B = {"A": -5.0, "B": -5.0}
+REF_CONSTANT = -1.0
 
 
 def _mock_saturation_config(**kwargs) -> AdsorptionConfig:
@@ -444,29 +444,6 @@ def test_save_saturation_results_empty_list_returns_early(workdir):
     assert not (workdir / "results_empty_test" / "saturation_summary.csv").exists()
 
 
-def test_save_saturation_results_handles_multiple_single_results(workdir, caplog):
-    """Multiple single-molecule results save without spurious truncation warnings."""
-    slab = make_slab()
-    combined = place_molecule_on_slab(slab, make_water())
-    sr = make_saturation_run(
-        atoms=combined,
-        slab_size=len(slab),
-        final_slab_atoms=combined.copy(),
-    )
-    setup_directories(["multi_single_test"])
-    with caplog.at_level(logging.WARNING, logger="metalsurfer.io_results"):
-        save_saturation_results(
-            [sr, sr],
-            surface_type="multi_single_test",
-            config=AdsorptionConfig(),
-            material_type="slab",
-        )
-    assert not any(
-        re.search(r"received 2 single-molecule", r.message) for r in caplog.records
-    )
-    assert (workdir / "results_multi_single_test" / "saturation_summary.csv").exists()
-
-
 def test_save_saturation_results_writes_csv_and_xyz(workdir):
     """save_saturation_results writes saturation_summary, details, and XYZ."""
     slab = make_slab()
@@ -624,7 +601,7 @@ def test_saturation_slab_for_sites_uses_resized_slab():
 
 def test_saturation_validate_posed_adsorbate_overlap_reason():
     """Under coverage, clash with prior adsorbate yields adsorbate_overlap."""
-    from metalsurfer.placement.pose import _validate_posed_adsorbate
+    from metalsurfer.placement.pose.checks import _validate_posed_adsorbate
 
     slab = make_slab(nx=2, ny=2, n_layers=3)
     water = Atoms(
@@ -756,16 +733,19 @@ def test_run_saturation_screening_marks_step2_plus_symmetry_broken(monkeypatch):
     slab = Substrate(make_slab(), material_type="slab")
     config = _mock_saturation_config()
 
-    monkeypatch.setattr(
-        "metalsurfer.symmetry.SymmetryAnalyzer.detect_symmetry_breaking",
-        lambda *_a, **_kw: (_ for _ in ()).throw(
-            AssertionError(
-                "spglib symmetry-breaking check should not run in saturation"
-            )
-        ),
-    )
-
     symmetry_flags: list[bool] = []
+    from metalsurfer.symmetry import SymmetryAnalyzer
+
+    real_ensure_dataset = SymmetryAnalyzer._ensure_dataset
+    covered_spglib_calls = 0
+
+    def _guarded_ensure_dataset(self):
+        nonlocal covered_spglib_calls
+        if symmetry_flags:
+            covered_spglib_calls += 1
+        return real_ensure_dataset(self)
+
+    monkeypatch.setattr(SymmetryAnalyzer, "_ensure_dataset", _guarded_ensure_dataset)
 
     def _fake_process_molecule(
         _smi,
@@ -798,6 +778,7 @@ def test_run_saturation_screening_marks_step2_plus_symmetry_broken(monkeypatch):
     assert len(out) == 1
     assert len(out[0].steps) == 2
     assert symmetry_flags == [False, True]
+    assert covered_spglib_calls == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1318,31 +1299,14 @@ def test_multi_mol_saturation_step_result_structure(monkeypatch):
 
     ref = DummyReferenceEnergies({"mol1": -5.0, "mol2": -5.0})
 
-    call_count = [0]
-
-    def _fake_process_molecule(smi, mol, current_slab, *_args, **kwargs):
-        call_count[0] += 1
-        e_ads = -0.3 if call_count[0] <= 2 else 0.2
-        return MoleculeScreenOutcome(
-            results=[
-                make_screening_result(
-                    molecule=mol,
-                    placement_id=0,
-                    energy_adsorption=e_ads,
-                    atoms=current_slab.atoms.copy(),
-                    slab_size=len(current_slab.atoms),
-                    distance=2.5,
-                    placement_descriptor=make_placement_descriptor(placement_id=0),
-                )
-            ]
-        )
-
     _patch_saturation_mocks(
         monkeypatch,
         molecules=["mol1", "mol2"],
         smiles_list=["s1", "s2"],
         ref=ref,
-        process_molecule=_fake_process_molecule,
+        process_molecule=_make_schedule_process(
+            {"mol1": [-0.3, 0.2], "mol2": [-0.3, 0.2]}
+        ),
     )
 
     out = run_saturation_screening(
@@ -1372,19 +1336,12 @@ def test_multi_mol_saturation_single_molecule_uses_standard_loop(monkeypatch, ca
 
     ref = DummyReferenceEnergies({"water": -5.0})
 
-    call_count = [0]
-
-    def _fake_process_molecule(smi, mol, current_slab, *_args, **kwargs):
-        call_count[0] += 1
-        e_ads = -0.5 if call_count[0] == 1 else 0.1
-        return _result_for_step(mol, current_slab, e_ads)
-
     _patch_saturation_mocks(
         monkeypatch,
         molecule="water",
         smiles="O",
         ref=ref,
-        process_molecule=_fake_process_molecule,
+        process_molecule=_make_schedule_process({"water": [-0.5, 0.1]}),
     )
 
     with caplog.at_level(logging.WARNING):
@@ -2846,65 +2803,17 @@ def test_joint_winning_molecule_label_pack_order():
     assert joint_winning_molecule_label(group[:1]) == "OH"
 
 
-def test_multi_mol_n_tuplet_rejects_bo_enabled(monkeypatch, workdir):
-    """Competitive n-tuplet + BO is unsupported (joint BO is single-species)."""
-    slab = make_slab()
-    _patch_saturation_mocks(
-        monkeypatch,
-        molecules=["A", "B"],
-        smiles_list=["OA", "OB"],
-        ref=DummyReferenceEnergies(constant_energy=REF_CONSTANT),
-        process_molecule=lambda *_a, **_kw: MoleculeScreenOutcome(results=[]),
-    )
-    with pytest.raises(ValueError, match="single-species only"):
-        run_saturation_screening(
-            Substrate(slab, material_type="slab"),
-            molecules=[("OA", "A"), ("OB", "B")],
-            config=_mock_saturation_config(
-                multi_molecule_saturation=True,
-                saturation_molecules_per_step=2,
-                saturation_max_steps=1,
-            ),
-            surface_type="tuplet_multi_bo_error",
-            skip_existing=False,
-            bo_enabled=True,
-        )
-
-
-def _steps_for_counting():
-    """Two bound steps + unbound final step, mirroring a real run."""
-    bound_1 = make_saturation_step(step=1, n_molecules_on_slab=0)
-    bound_2 = make_saturation_step(step=2, n_molecules_on_slab=1)
-    unbound = make_saturation_step(
-        step=3,
-        n_molecules_on_slab=2,
-        energy_adsorption=0.5,
-    )
-    # Workflow contract: committed placements set n_added; the unbound final
-    # step commits nothing.
-    return [
-        replace(bound_1, n_added=1),
-        replace(bound_2, n_added=1),
-        replace(unbound, n_added=0),
-    ]
-
-
 def test_n_at_saturation_from_steps_sums_added():
     """Total adsorbates = sum of per-step n_added (unbound final adds zero)."""
-    steps = _steps_for_counting()
+    steps = [
+        replace(make_saturation_step(step=1, n_molecules_on_slab=0), n_added=1),
+        replace(make_saturation_step(step=2, n_molecules_on_slab=1), n_added=1),
+        replace(
+            make_saturation_step(step=3, n_molecules_on_slab=2, energy_adsorption=0.5),
+            n_added=0,
+        ),
+    ]
     assert _n_at_saturation_from_steps(steps) == 2
-
-
-def test_n_at_saturation_from_steps_matches_legacy_formula():
-    """Sum-based counting equals the legacy last-step formula for legacy runs."""
-    steps = _steps_for_counting()
-    legacy = steps[-1].n_molecules_on_slab + (
-        1 if steps[-1].best_result.energy_adsorption < 0 else 0
-    )
-    assert _n_at_saturation_from_steps(steps) == legacy
-
-
-def test_n_at_saturation_from_steps_empty():
     assert _n_at_saturation_from_steps([]) == 0
 
 
@@ -3318,14 +3227,36 @@ def test_joint_topology_check_validates_per_unit_when_rearrange_disabled():
     assert "unit 1" in reason
 
 
-def test_bare_slab_unfrozen_top_layer_emits_no_permanent_covered_warning(caplog):
-    """Standard bare slab with unfrozen top layer must not warn about covered slab."""
-    from metalsurfer.surface_prep import apply_surface_constraints
-    from metalsurfer.workflow.saturation import resolve_saturation_slab_refs
+def test_step2_steric_stop_does_not_pollute_failure_summary(monkeypatch):
+    """A molecule committing on step 1 then halting sterically on step 2 is not a failure."""
+    slab = Substrate(make_slab(), material_type="slab")
+    ref = DummyReferenceEnergies({"water": -10.0})
+    calls = {"n": 0}
 
-    bare = apply_surface_constraints(
-        make_slab(nx=2, ny=2, n_layers=3), relax_top_layer=True, material_type="slab"
+    def _fake_process(_smi, mol, current_slab, *_a, **_kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _result_for_step(mol, current_slab, -1.0)
+        return MoleculeScreenOutcome(
+            results=[],
+            failure_summary=ConformerFailure(reason="sterically full"),
+        )
+
+    _patch_saturation_mocks(
+        monkeypatch,
+        molecules=["water"],
+        smiles_list=["O"],
+        ref=ref,
+        process_molecule=_fake_process,
     )
-    with caplog.at_level("WARNING", logger="metalsurfer.workflow.saturation"):
-        resolve_saturation_slab_refs(bare, None)
-    assert not any("permanent covered slab" in r.message for r in caplog.records)
+    failures: dict = {}
+    out = run_saturation_screening(
+        slab,
+        molecules="unused.csv",
+        config=_mock_saturation_config(saturation_max_steps=2),
+        surface_type="step2_steric_stop",
+        skip_existing=False,
+        failure_summary_out=failures,
+    )
+    assert len(out) == 1 and out[0].n_molecules_at_saturation == 1
+    assert "water" not in failures

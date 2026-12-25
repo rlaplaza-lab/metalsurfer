@@ -164,7 +164,15 @@ def _reference_orbits(analyzer, sites, planar):
     cluster_half = (
         0.5 * np.diag(cell) if getattr(analyzer, "_mode", None) == "cluster" else None
     )
+    same_type_idx = {
+        t: np.array([j for j in range(n) if types[j] == t], dtype=int)
+        for t in set(types)
+    }
     for i in range(n):
+        js = same_type_idx[types[i]]
+        if len(js) <= 1:
+            continue
+        cart_js = cart[js]
         for R, t in frac_ops:
             moved_frac = analyzer._wrap_frac(analyzer._apply_frac_symop(frac[i], R, t))
             moved_cart = frac_to_cart(moved_frac, cell)
@@ -174,19 +182,17 @@ def _reference_orbits(analyzer, sites, planar):
                 and cluster_half is not None
             ):
                 moved_cart = moved_cart - cluster_half + cluster_com
-            for j in range(n):
-                if i == j or types[i] != types[j]:
-                    continue
-                delta = cart[j] - moved_cart
-                mic_vec, _ = find_mic(delta.reshape(1, 3), cell, pbc=pbc)
-                sep = np.asarray(mic_vec[0], dtype=float)
-                if n_hat is not None:
-                    along = float(np.dot(sep, n_hat))
-                    sep = sep - along * n_hat
-                    if abs(along) >= tol:
-                        continue
-                if float(np.linalg.norm(sep)) < tol:
-                    union(i, j)
+            mic_vecs, _ = find_mic(cart_js - moved_cart, cell, pbc=pbc)
+            mic_arr = np.asarray(mic_vecs, dtype=float)
+            if n_hat is not None:
+                along = mic_arr @ n_hat
+                sep = mic_arr - np.outer(along, n_hat)
+                mask = (np.abs(along) < tol) & (np.linalg.norm(sep, axis=1) < tol)
+            else:
+                mask = np.linalg.norm(mic_arr, axis=1) < tol
+            for j in js[mask]:
+                if int(j) != i:
+                    union(i, int(j))
 
     roots: dict[int, list[int]] = {}
     for i in range(n):
@@ -453,3 +459,100 @@ def test_site_classify_wraps_snapped_xyz_and_side_policy_arbitrary_2d_pbc():
         )
         == -1
     )
+
+
+# ---------------------------------------------------------------------------
+# Site dataclass invariants (merged from test_site_types)
+# ---------------------------------------------------------------------------
+
+
+def test_site_dataclass_immutability_normal_symmetry_and_kind():
+    from metalsurfer.placement.site_types import (
+        site_kind_from_type_and_supports,
+        with_symmetry,
+    )
+
+    from ._helpers import _make_site
+
+    site = _make_site(
+        [1.0, 2.0, 3.0],
+        site_type="atop",
+        source="voronoi",
+        normal=[0.0, 0.0, 2.0],
+        env_fingerprint=(),
+    )
+    xy = site.xy
+    xy[0] = 99.0
+    assert site.xyz[0] == pytest.approx(1.0)
+    assert not site.xyz.flags.writeable and not site.normal.flags.writeable
+    with pytest.raises(ValueError):
+        site.xyz[0] = 5.0
+    np.testing.assert_allclose(site.normal, [0.0, 0.0, 1.0])
+
+    with_tb = Site(
+        xyz=np.array([1.0, 2.0, 3.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="atop",
+        slab_indices=(0,),
+        material_type="slab",
+        site_source="voronoi",
+        env_fingerprint=(),
+        tangent_basis=np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+    )
+    assert (
+        with_tb.tangent_basis is not None and not with_tb.tangent_basis.flags.writeable
+    )
+
+    enriched = with_symmetry(
+        site, symmetry_multiplicity=3, symmetry_equivalent_sites=((0.0, 0.0, 1.0),)
+    )
+    np.testing.assert_array_equal(enriched.xyz, site.xyz)
+    np.testing.assert_array_equal(enriched.normal, site.normal)
+    assert enriched.symmetry_multiplicity == 3
+    assert enriched.symmetry_equivalent_sites == ((0.0, 0.0, 1.0),)
+
+    assert site_kind_from_type_and_supports("hollow", (0, 1, 2)) == "wall"
+    assert site_kind_from_type_and_supports("pore", ()) == "void"
+    assert site_kind_from_type_and_supports("atop", ()) == "void"
+
+    wall = Site(
+        xyz=np.array([0.0, 0.0, 5.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="hollow",
+        slab_indices=(0, 1, 2),
+        material_type="slab",
+        site_source="test",
+        env_fingerprint=(("Ru",), (0,), 1),
+    )
+    assert wall.kind == "wall"
+    pore = Site(
+        xyz=np.array([0.0, 0.0, 5.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="pore",
+        slab_indices=(),
+        material_type="slab",
+        site_source="test",
+        env_fingerprint=((), (), 0),
+    )
+    assert pore.kind == "void"
+    empty_support = Site(
+        xyz=np.array([0.0, 0.0, 5.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="atop",
+        slab_indices=(),
+        material_type="slab",
+        site_source="test",
+        env_fingerprint=((), (), 1),
+    )
+    assert empty_support.kind == "void"
+    override = Site(
+        xyz=np.array([0.0, 0.0, 5.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="hollow",
+        slab_indices=(0, 1, 2),
+        material_type="slab",
+        site_source="test",
+        env_fingerprint=(("Ru",), (0,), 1),
+        kind="void",
+    )
+    assert override.kind == "void"

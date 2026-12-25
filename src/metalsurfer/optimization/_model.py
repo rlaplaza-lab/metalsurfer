@@ -72,8 +72,8 @@ def _device_key(device: Any) -> str:
     """
     if device is None:
         return "unknown"
-    raw = str(device)
-    if raw.lower() == "cuda":
+    raw = str(device).strip().lower()
+    if raw == "cuda":
         torch = _deps.torch
         if torch is not None:
             try:

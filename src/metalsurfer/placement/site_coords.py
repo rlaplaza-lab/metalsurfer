@@ -20,16 +20,10 @@ from .._geom_pbc import (
     cart_to_frac as _cart_to_frac,
 )
 from .._geom_pbc import (
-    frac_to_cart as _frac_to_cart,
-)
-from .._geom_pbc import (
     height_along_slab_normal as _height_along_slab_normal,
 )
 from .._geom_pbc import (
     minimum_image_cartesian_delta as _minimum_image_cartesian_delta,
-)
-from .._geom_pbc import (
-    project_to_slab_plane as _project_to_slab_plane,
 )
 from .._geom_pbc import (
     reciprocal_plane_spacings as _reciprocal_plane_spacings,
@@ -39,9 +33,6 @@ from .._geom_pbc import (
 )
 from .._geom_pbc import (
     slab_outward_normal as _slab_outward_normal,
-)
-from .._geom_pbc import (
-    slab_plane_projectors as _slab_plane_projectors,
 )
 from .._geom_pbc import (
     slab_vacuum_face_sign as _slab_vacuum_face_sign,
@@ -114,14 +105,11 @@ def _slab_side_policy_mask(
 __all__ = [
     # Re-exported cell-frame geometry (see metalsurfer._geom_pbc).
     "_cart_to_frac",
-    "_frac_to_cart",
     "_height_along_slab_normal",
     "_minimum_image_cartesian_delta",
-    "_project_to_slab_plane",
     "_reciprocal_plane_spacings",
     "_slab_normal",
     "_slab_outward_normal",
-    "_slab_plane_projectors",
     "_slab_vacuum_face_sign",
     "_wrap_cartesian",
     "_wrap_fractional",
@@ -140,7 +128,6 @@ __all__ = [
     "_pbc_merge_pair_set",
     "_pbc_pair_min_distances",
     "_periodic_image_offsets",
-    "_union_find_cluster",
     "_wrapped_slab_fractional",
     "framework_median_nn",
     "median_nn_or_fallback",
@@ -538,6 +525,7 @@ def mic_nn_distances(
     pbc: np.ndarray | None = None,
     *,
     margin: float | None = None,
+    min_distance: float = 0.0,
 ) -> np.ndarray:
     """Nearest-neighbour distance per point under the minimum image convention.
 
@@ -546,6 +534,7 @@ def mic_nn_distances(
     """
     pts = np.asarray(points, dtype=float).reshape(-1, 3)
     n = len(pts)
+    min_d = float(min_distance)
     pbc_arr = (
         np.zeros(3, dtype=bool)
         if pbc is None
@@ -559,11 +548,20 @@ def mic_nn_distances(
     if n == 0 or (n < 2 and not has_pbc):
         return np.empty(0, dtype=float)
 
-    if not has_pbc or cell is None:
+    if not has_pbc:
         tree = KDTree(pts)
-        dists_raw, _ = tree.query(np.asarray(pts, dtype=np.float64).reshape(-1, 3), k=2)
-        return np.asarray(dists_raw, dtype=float).reshape(n, 2)[:, 1]
+        pts64 = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+        if min_d <= 0.0:
+            dists_raw, _ = tree.query(pts64, k=2)
+            return np.asarray(dists_raw, dtype=float).reshape(n, 2)[:, 1]
+        k = min(n, 8)
+        dists_raw, idxs_raw = tree.query(pts64, k=k)
+        dists = np.asarray(dists_raw, dtype=float).reshape(n, -1)
+        idxs = np.asarray(idxs_raw, dtype=int).reshape(n, -1)
+        valid = (idxs != np.arange(n, dtype=int)[:, None]) & (dists > min_d)
+        return np.where(valid, dists, np.inf).min(axis=1)
 
+    assert cell is not None
     cell_arr = np.asarray(cell, dtype=float)
     pts = _wrap_cartesian(pts, cell_arr, pbc_arr)
     if n == 1:
@@ -582,13 +580,25 @@ def mic_nn_distances(
         )
         d_sq = np.einsum("ijk,ijk->ij", deltas, deltas)
         np.fill_diagonal(d_sq, np.inf)
+        if min_d > 0.0:
+            d_sq = np.where(d_sq > min_d * min_d, d_sq, np.inf)
         return np.sqrt(np.min(d_sq, axis=1))
 
     if margin is None:
         intra_d, _ = KDTree(pts).query(
-            np.asarray(pts, dtype=np.float64).reshape(-1, 3), k=2
+            np.asarray(pts, dtype=np.float64).reshape(-1, 3),
+            k=min(n, 4 if min_d > 0.0 else 2),
         )
-        resolved_margin = float(np.max(np.asarray(intra_d, dtype=float)[:, 1]))
+        intra_arr = np.asarray(intra_d, dtype=float).reshape(n, -1)[:, 1:]
+        if min_d > 0.0:
+            finite_intra = intra_arr[intra_arr > min_d]
+            resolved_margin = (
+                float(np.max(finite_intra))
+                if finite_intra.size > 0
+                else float(np.max(intra_arr))
+            )
+        else:
+            resolved_margin = float(np.max(intra_arr[:, 0]))
     else:
         resolved_margin = float(margin)
     offsets = _periodic_image_offsets(cell_arr, pbc_arr, resolved_margin)
@@ -597,13 +607,15 @@ def mic_nn_distances(
     )
     ext = np.vstack([pts + off for off in offsets])
     tree = KDTree(ext)
-    k = min(len(ext), max(2, short_self_images + 1))
+    k = min(len(ext), max(4 if min_d > 0.0 else 2, short_self_images + 1))
     dists_raw, idxs_raw = tree.query(
         np.asarray(pts, dtype=np.float64).reshape(-1, 3), k=k
     )
     dists = np.asarray(dists_raw, dtype=float).reshape(n, -1)
     idxs = np.asarray(idxs_raw, dtype=int).reshape(n, -1)
     valid = (idxs % n) != np.arange(n, dtype=int)[:, None]
+    if min_d > 0.0:
+        valid &= dists > min_d
     out = np.where(valid, dists, np.inf).min(axis=1)
     # If an explicit small margin left self-images exhausting k, widen k on those rows.
     missing = np.flatnonzero(~np.isfinite(out))

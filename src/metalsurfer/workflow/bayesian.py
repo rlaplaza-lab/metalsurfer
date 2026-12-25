@@ -735,6 +735,33 @@ def run_bo_acquisition_loop(
     return batches_run
 
 
+def _resolve_bo_empty_failure(
+    *,
+    n_candidate_specs: int,
+    n_valid_pool: int,
+    n_evaluated: int,
+    n_topo_rejected: int = 0,
+    zero_evaluated_is_placement_failure: bool = False,
+) -> FailureSummary:
+    """Build the FailureSummary when a BO screening loop yields zero survivors."""
+    if zero_evaluated_is_placement_failure and n_evaluated == 0:
+        return BOPlacementFailure(
+            n_candidate_specs=n_candidate_specs,
+            n_valid_pool=n_valid_pool,
+        )
+    if n_topo_rejected > 0:
+        return FilterFailure(
+            n_before_filter=n_topo_rejected,
+            n_after_filter=0,
+        )
+    return BOValidationFailure(
+        n_candidate_specs=n_candidate_specs,
+        n_valid_pool=n_valid_pool,
+        n_evaluated=n_evaluated,
+        n_valid_results=0,
+    )
+
+
 def process_molecule_bayesian(
     smiles: str,
     molecule_name: str,
@@ -1062,19 +1089,12 @@ def process_molecule_bayesian(
 
         if not all_results:
             _flush_bo_outputs()
-            if n_topo_rejected > 0:
-                return _bail_outcome(
-                    FilterFailure(
-                        n_before_filter=n_topo_rejected,
-                        n_after_filter=0,
-                    )
-                )
             return _bail_outcome(
-                BOValidationFailure(
+                _resolve_bo_empty_failure(
                     n_candidate_specs=len(pool.all_specs),
                     n_valid_pool=len(pool.valid_spec_indices),
                     n_evaluated=acq_state.total_evaluated,
-                    n_valid_results=0,
+                    n_topo_rejected=n_topo_rejected,
                 )
             )
 

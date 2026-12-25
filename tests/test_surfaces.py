@@ -14,7 +14,6 @@ from ase.build import fcc111
 from metalsurfer._geom_pbc import reciprocal_plane_spacings
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.exceptions import GeometryValidationError, OptimizationError
-from metalsurfer.io_results import _write_clean_xyz
 from metalsurfer.placement import get_hollow_sites_for_adatoms
 from metalsurfer.surface_prep import (
     Substrate,
@@ -1097,23 +1096,6 @@ class TestAutoResizeSlabForMolecule:
         assert list(result.atoms.get_pbc()) == [True, True, True]
 
 
-# ---------------------------------------------------------------------------
-# _write_clean_xyz
-# ---------------------------------------------------------------------------
-
-
-class TestWriteCleanXyz:
-    def test_roundtrip(self, tmp_path):
-        atoms = make_slab(nx=2, ny=2, n_layers=1)
-        with _scratch(tmp_path) as tmpdir:
-            path = os.path.join(tmpdir, "test.xyz")
-            _write_clean_xyz(atoms, path)
-            assert os.path.exists(path)
-            with open(path) as f:
-                lines = f.readlines()
-            assert int(lines[0].strip()) == len(atoms)
-
-
 def test_deposit_adatoms_height_follows_tilted_slab_normal(tmp_path):
     """Adatom offset must follow tilted slab normal, not Cartesian +z."""
     from metalsurfer.placement.site_coords import _slab_normal
@@ -1827,3 +1809,106 @@ def test_deposit_adatoms_forwards_binding_distance_threshold_as_void_max_distanc
         aligned_lh = ensure_slab_z_alignment(lh)
     assert not any("more vacuum below" in r.message for r in caplog.records)
     assert float(aligned_lh.cell[2, 2]) > 0.0
+
+
+def test_variant_batch_relaxation_and_torchsim_gate(monkeypatch):
+    """Cover torchsim gate, empty/failing variant batch fallback, and 0D validation."""
+    import metalsurfer.surface_prep._surfaces as surf_mod
+    from metalsurfer.exceptions import OptimizationError
+
+    # 1. _can_relax_with_torchsim returns False on mode="none" or non-TorchSim calc.
+    slab = make_slab()
+    assert not surf_mod._can_relax_with_torchsim(
+        [slab], StubCalculator(), mode="ionic_only"
+    )
+    assert not surf_mod._can_relax_with_torchsim(
+        [], StubCalculator(), mode="ionic_only"
+    )
+    assert not surf_mod._can_relax_with_torchsim([slab], StubCalculator(), mode="none")
+
+    # Empty candidate_variants returns [] without raising even with calculator+mode.
+    assert (
+        surf_mod._relax_variant_batch(
+            [],
+            calculator=StubCalculator(),
+            mode="ionic_only",
+            optimizer_name="lbfgs",
+            fmax=0.05,
+            steps=5,
+            config=AdsorptionConfig(),
+            context="empty_batch",
+        )
+        == []
+    )
+
+    # 2. _relax_variant_batch skips failing ASE variants and raises when all fail.
+    v1, v2 = make_slab(), make_slab()
+    calls = {"n": 0}
+
+    def _flaky_relax(variant, *_a, **_k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OptimizationError("variant 0 diverged")
+        return variant
+
+    monkeypatch.setattr(surf_mod, "_relax_slab_structure", _flaky_relax)
+    kept = surf_mod._relax_variant_batch(
+        [v1, v2],
+        calculator=StubCalculator(),
+        mode="ionic_only",
+        optimizer_name="bfgs",
+        fmax=0.05,
+        steps=5,
+        config=AdsorptionConfig(),
+        context="deposit_adatoms",
+    )
+    assert len(kept) == 1
+
+    monkeypatch.setattr(
+        surf_mod,
+        "_relax_slab_structure",
+        lambda *_a, **_k: (_ for _ in ()).throw(OptimizationError("boom")),
+    )
+    with pytest.raises(OptimizationError, match="failed for all 2 variants"):
+        surf_mod._relax_variant_batch(
+            [v1, v2],
+            calculator=StubCalculator(),
+            mode="ionic_only",
+            optimizer_name="bfgs",
+            fmax=0.05,
+            steps=5,
+            config=AdsorptionConfig(),
+            context="deposit_adatoms",
+        )
+
+    # TorchSim batch path: skips None entries and raises when every entry is None.
+    monkeypatch.setattr(surf_mod, "_can_relax_with_torchsim", lambda *_a, **_k: True)
+    monkeypatch.setattr(
+        surf_mod, "_relax_structures_with_torchsim", lambda *_a, **_k: [None, v2]
+    )
+    ts_kept = surf_mod._relax_variant_batch(
+        [v1, v2],
+        calculator=StubCalculator(),
+        mode="ionic_only",
+        optimizer_name="bfgs",
+        fmax=0.05,
+        steps=5,
+        config=AdsorptionConfig(),
+        context="deposit_adatoms",
+    )
+    assert ts_kept == [v2]
+
+    monkeypatch.setattr(
+        surf_mod, "_relax_structures_with_torchsim", lambda *_a, **_k: [None, None]
+    )
+    with pytest.raises(OptimizationError, match="failed for all 2 variants"):
+        surf_mod._relax_variant_batch(
+            [v1, v2],
+            calculator=StubCalculator(),
+            mode="ionic_only",
+            optimizer_name="bfgs",
+            fmax=0.05,
+            steps=5,
+            config=AdsorptionConfig(),
+            context="deposit_adatoms",
+        )

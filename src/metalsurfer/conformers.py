@@ -123,9 +123,9 @@ def _deduplicate_conformer_records[T](
     unique_energies = [rec[1] for rec in unique_records]
     logger.info(
         "Removed %d duplicate conformers (%d/%d remaining)",
-        len(conformers) - len(unique_conformers),
+        len(valid) - len(unique_conformers),
         len(unique_conformers),
-        len(conformers),
+        len(valid),
     )
     return unique_conformers, unique_energies
 
@@ -310,7 +310,7 @@ def create_conformers_from_smiles(
 
     # Lone atoms have no GNN edges; reference.py uses UMA atom_refs for E_mol.
     score_single_atom = is_single_atom_pack(conformers)
-    if score_model is not None and conformers and not score_single_atom:
+    if score_model is not None and not score_single_atom:
         # Lazy: importing metalsurfer.optimization pulls torch via _deps.
         from .optimization import batch_static
 
@@ -342,7 +342,7 @@ def create_conformers_from_smiles(
         logger.warning("All conformers for %s had non-finite energies", smiles)
         return None
     logger.info("Created %d conformers for %s", len(conformers), smiles)
-    if (calculator is not None or ts_model is not None) and energies:
+    if calculator is not None or ts_model is not None:
         logger.info("Energies range: %.4f to %.4f eV", min(energies), max(energies))
     return conformers, energies
 

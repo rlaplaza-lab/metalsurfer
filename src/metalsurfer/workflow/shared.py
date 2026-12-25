@@ -295,16 +295,8 @@ def joint_config_ranking_energy(
     """
     if not group:
         return 0.0
-    if len(group) == 1:
-        row = group[0]
-        return adsorption_ranking_energy(
-            row.energy_adsorption,
-            require_saturation_activity(row.molecule, activity_by_molecule),
-            temperature,
-            pressure,
-        )
     return tuplet_ranking_energy(
-        float(group[0].energy_adsorption) * len(group),
+        sum(float(row.energy_adsorption) for row in group),
         [row.molecule for row in group],
         activity_by_molecule,
         temperature,
@@ -401,16 +393,17 @@ def _propagate_charge_and_spin(
     slab: Atoms,
     *adsorbates: Atoms,
 ) -> None:
-    """Propagate ``charge`` / ``spin`` when *slab* explicitly opts into them.
+    """Propagate ``charge`` / ``spin`` only on non-PBC (nanoparticle) substrates.
 
-    FairChem UMA defaults missing ``charge``/``spin`` to ``0`` (periodic
-    OC25/OMAT/ODAC spin-unpolarized convention), whereas RDKit conformers carry
-    molecular ``charge`` and ``spin >= 1`` for isolated gas-phase references.
-    Copying ``spin=1`` from a closed-shell adsorbate onto an un-annotated metal
-    slab would evaluate ``slab + adsorbate`` in a different spin state from the
-    clean ``slab`` reference. Only combine ``charge`` or ``spin`` when *slab*
-    itself explicitly specifies that key in ``slab.info``.
+    Periodic (slab / porous) systems must always remain neutral and do not
+    track ``charge`` or ``spin`` metadata. On non-PBC substrates (nanoparticles
+    / clusters), combine ``charge`` and spin multiplicity when *slab* itself
+    explicitly specifies those keys in ``slab.info``.
     """
+    if any(bool(p) for p in slab.get_pbc()):
+        target.info.pop("charge", None)
+        target.info.pop("spin", None)
+        return
     sources = (slab, *adsorbates)
     if "charge" in slab.info and slab.info["charge"] is not None:
         charges = [
@@ -628,13 +621,9 @@ def _validate_relaxed_structure_common(
         logger.warning("frozen substrate drift: %s", reason)
         return False, "frozen_drift", reason
 
-    frozen_idx: Sequence[int] | None
-    if frozen_reference.constraints:
-        frozen_idx = frozen_indices_from_constraints(frozen_reference)
-    elif opt_atoms.constraints:
-        frozen_idx = frozen_indices_from_constraints(opt_atoms)
-    else:
-        frozen_idx = None
+    frozen_idx: Sequence[int] | None = (
+        frozen_indices_from_constraints(frozen_reference) or None
+    )
 
     ok, reason = _validate_geometry(
         opt_atoms,

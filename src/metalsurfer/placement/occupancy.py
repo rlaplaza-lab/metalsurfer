@@ -228,10 +228,7 @@ def _normalize_existing_positions(existing: np.ndarray) -> np.ndarray:
 
 
 def _site_is_void_mask(sites: Sequence[Site]) -> np.ndarray:
-    return np.asarray(
-        [s.kind == "void" or s.site_type == "pore" for s in sites],
-        dtype=bool,
-    )
+    return np.asarray([s.kind == "void" for s in sites], dtype=bool)
 
 
 def _lateral_distances(

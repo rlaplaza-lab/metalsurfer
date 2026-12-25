@@ -372,24 +372,6 @@ def test_substrate_keys_match_prepare_substrate_signature():
     assert expected == _SUBSTRATE_KEYS
 
 
-def test_import_campaign_schema_does_not_import_torch():
-    import subprocess
-    import sys
-
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys, metalsurfer.campaign_schema; "
-            "assert 'torch' not in sys.modules, 'torch eagerly imported'",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-
-
 def test_parse_campaign_rejects_path_traversal_and_cross_field_mismatches():
     with pytest.raises(ValueError, match="surface_type"):
         parse_campaign_dict({**_VALID_BASE, "surface_type": "../escape"})
@@ -493,12 +475,16 @@ def test_parse_campaign_accepts_zero_alloy_and_adatom_coverage():
             **_VALID_BASE,
             "substrate": {
                 **_VALID_BASE["substrate"],
+                "miller_indices": None,
+                "supercell": None,
                 "alloy_fraction": 0.0,
                 "adatom_coverage": 0.0,
                 "freeze_symbols": [" Pt ", " Cu "],
             },
         }
     )
+    assert "miller_indices" not in parsed.substrate
+    assert "supercell" not in parsed.substrate
     assert parsed.substrate["alloy_fraction"] == 0.0
     assert parsed.substrate["adatom_coverage"] == 0.0
     assert parsed.substrate["freeze_symbols"] == ["Pt", "Cu"]

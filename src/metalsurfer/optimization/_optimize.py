@@ -23,6 +23,7 @@ from .._numeric_defaults import (
     DEFAULT_REFERENCE_OPTIMIZATION_STEPS,
     DEFAULT_SLAB_RELAXATION_STEPS,
     OOM_BACKOFF_FACTOR,
+    OOM_BACKOFF_STEPS,
 )
 from ..config import SLAB_RELAXATION_MODE, AdsorptionConfig
 from ..exceptions import DependencyMissingError, OptimizationError
@@ -211,7 +212,7 @@ def _resolve_effective_scaler(
     raw = configured_scaler or cached
     if backoff_cap is not None:
         raw = min(raw, backoff_cap) if raw is not None else backoff_cap
-    return _clamp_scaler(raw, max_n_atoms)
+    return None if raw is None else max(raw, float(max(1, max_n_atoms)))
 
 
 def _pop_scaler(key: _ScalerKey | None) -> float | None:
@@ -261,7 +262,6 @@ def clear_autobatcher_cache(drain_cuda: bool = False) -> None:
 
 
 _VALID_TS_OPTIMIZERS: tuple[str, ...] = ("bfgs", "fire", "lbfgs")
-_OOM_BACKOFF_STEPS: int = 2
 
 
 def _validate_ts_optimizer(name: str) -> str:
@@ -305,15 +305,9 @@ def _is_autobatcher_oom_or_capacity(exc: BaseException) -> bool:
     return _is_cuda_oom_error(exc) or _is_batcher_capacity_error(exc)
 
 
-def _clamp_scaler(scaler: float | None, max_n_atoms: int) -> float | None:
-    return None if scaler is None else max(scaler, float(max(1, max_n_atoms)))
-
-
 def _is_capacity_probe_error(exc: BaseException) -> bool:
     """Return True when *exc* is a memory/capacity failure during batch-size probing."""
-    if isinstance(exc, (MemoryError, OSError)):
-        return True
-    if _is_cuda_oom_error(exc) or _is_batcher_capacity_error(exc):
+    if isinstance(exc, (MemoryError, OSError)) or _is_autobatcher_oom_or_capacity(exc):
         return True
     if isinstance(exc, RuntimeError):
         msg = str(exc).lower()
@@ -394,6 +388,7 @@ def _filter_finite_batch(
     """Filter a batched optimization result to finite entries, warning on drops."""
     bad_energy_idxs: list[int] = []
     bad_force_idxs: list[int] = []
+    bad_geom_idxs: list[int] = []
     filtered: list[tuple[Atoms, float, np.ndarray | None] | None] = []
     for i, (atoms, raw_e, forces_i) in enumerate(
         zip(atoms_list, energy_arr, forces_list, strict=True)
@@ -409,11 +404,19 @@ def _filter_finite_batch(
             bad_force_idxs.append(i)
             filtered.append(None)
             continue
+        if not (
+            bool(np.all(np.isfinite(atoms.get_positions())))
+            and bool(np.all(np.isfinite(np.asarray(atoms.get_cell(), dtype=float))))
+        ):
+            bad_geom_idxs.append(i)
+            filtered.append(None)
+            continue
         filtered.append((atoms, e_val, forces_i))
     prefix = f"{label_prefix} " if label_prefix else ""
     _warn_dropped_systems(f"non-finite {prefix}energy", bad_energy_idxs)
     force_kind = "missing/non-finite" if require_forces else "non-finite"
     _warn_dropped_systems(f"{force_kind} {prefix}forces", bad_force_idxs)
+    _warn_dropped_systems(f"non-finite {prefix}positions/cell", bad_geom_idxs)
     return filtered
 
 
@@ -435,6 +438,7 @@ def _validate_frozen_indices(
         zip(items, frozen_indices_per_system, strict=True)
     ):
         n_atoms_i = len(atoms_i)
+        seen_i: set[int] = set()
         for idx in frozen_i:
             idx_int = int(idx)
             if idx_int < 0 or idx_int >= n_atoms_i:
@@ -442,7 +446,8 @@ def _validate_frozen_indices(
                     f"Frozen index {idx_int} out of range [0, {n_atoms_i}) "
                     f"for system {sys_i}"
                 )
-            global_frozen.append(offset + idx_int)
+            seen_i.add(idx_int)
+        global_frozen.extend(offset + idx_int for idx_int in sorted(seen_i))
         offset += n_atoms_i
     return global_frozen
 
@@ -652,18 +657,21 @@ def _invoke_with_autobatcher_backoff(
         _valid_positive_scaler(getattr(initial_batcher, "max_memory_scaler", None))
         or seeded_scaler
     )
+    initial_batcher = None
     floor = float(max(1, max_n_atoms))
     retry_targets: list[float] = []
     if failed is not None and failed > floor:
         target = failed
-        for _ in range(_OOM_BACKOFF_STEPS):
+        for _ in range(OOM_BACKOFF_STEPS):
             target = max(floor, OOM_BACKOFF_FACTOR * target)
             if target <= floor:
                 break
             retry_targets.append(target)
     retry_targets.append(floor)
     _pop_scaler(key)
+    retry_ab: Any = None
     for idx, attempt_scaler in enumerate(retry_targets):
+        retry_ab = None
         _drain_cuda()
         logger.warning(
             "GPU capacity failure during %s (%s: %s); retrying with scaler=%.3g",
@@ -673,10 +681,6 @@ def _invoke_with_autobatcher_backoff(
             attempt_scaler,
         )
         retry_ab = make_retry_batcher(attempt_scaler)
-        if retry_ab is None:
-            raise OptimizationError(
-                "Could not create autobatcher after OOM"
-            ) from last_exc
         try:
             out = invoke_fn(retry_ab)
             backed_off = (
@@ -689,6 +693,7 @@ def _invoke_with_autobatcher_backoff(
                     _record_scaler(key, backed_off, ts_model=ts_model)
             return out
         except (RuntimeError, ValueError) as exc2:
+            retry_ab = None
             if not _is_autobatcher_oom_or_capacity(exc2) or idx + 1 >= len(
                 retry_targets
             ):
@@ -811,6 +816,8 @@ def batch_static(
     ts = _deps.ts
     if ts is None:
         raise _deps.missing_torch_sim("batch_static")
+    if ts_model is None:
+        raise ValueError("ts_model must not be None")
     if not atoms_list:
         return []
     if validate_pbc:
@@ -911,6 +918,14 @@ def _make_convergence_fn(
             else:
                 bad_force = atom_bad_force.any().expand_as(converged)
             out = out | bad_force
+        if include_cell_forces:
+            cell_forces = getattr(state, "cell_forces", None)
+            if cell_forces is not None and hasattr(cell_forces, "device"):
+                n_sys = int(converged.numel())
+                bad_cell = (
+                    ~torch.isfinite(cell_forces).reshape(n_sys, -1).all(dim=-1)
+                ).reshape(converged.shape)
+                out = out | bad_cell
         return out
 
     return _conv

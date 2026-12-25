@@ -533,33 +533,6 @@ def test_prepare_substrate_preserves_calc_when_relaxation_none(monkeypatch):
     assert result.atoms.calc is calc
 
 
-def test_surface_prep_import_is_lazy_without_torch():
-    """Importing metalsurfer.surface_prep.prep must not eagerly import torch."""
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    import metalsurfer.surface_prep as surface_prep
-
-    assert "prepare_substrate" in surface_prep.__dir__()
-    assert callable(surface_prep.__getattr__("prepare_substrate"))
-
-    script = (
-        "import sys\n"
-        "import metalsurfer.surface_prep.prep\n"
-        "assert 'torch' not in sys.modules, 'torch eagerly imported by prep.py'\n"
-        "assert 'metalsurfer.optimization' not in sys.modules\n"
-    )
-    res = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        cwd=str(Path(__file__).resolve().parent.parent),
-        check=False,
-    )
-    assert res.returncode == 0, res.stderr
-
-
 def test_prepare_substrate_forwards_none_relaxation_into_substitute_alloy(monkeypatch):
     captured: dict = {}
 

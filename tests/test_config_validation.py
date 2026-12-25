@@ -781,85 +781,59 @@ def test_conformer_weighting_does_not_warn():
         )
 
 
-def test_flat_aromatic_parallel_fraction_valid():
-    """flat_aromatic_parallel_fraction accepts values in [0, 1]."""
-    config = AdsorptionConfig(flat_aromatic_parallel_fraction=0.5)
-    assert config.flat_aromatic_parallel_fraction == 0.5
-    config = AdsorptionConfig(flat_aromatic_parallel_fraction=0.0)
-    assert config.flat_aromatic_parallel_fraction == 0.0
-    config = AdsorptionConfig(flat_aromatic_parallel_fraction=1.0)
-    assert config.flat_aromatic_parallel_fraction == 1.0
+@pytest.mark.parametrize(
+    ("kwargs", "expected_attr", "expected_val"),
+    [
+        (
+            {"flat_aromatic_parallel_fraction": 0.0},
+            "flat_aromatic_parallel_fraction",
+            0.0,
+        ),
+        (
+            {"flat_aromatic_parallel_fraction": 0.5},
+            "flat_aromatic_parallel_fraction",
+            0.5,
+        ),
+        (
+            {"flat_aromatic_parallel_fraction": 1.0},
+            "flat_aromatic_parallel_fraction",
+            1.0,
+        ),
+        ({"min_contact_ratio": 0.5}, "min_contact_ratio", 0.5),
+        ({"min_contact_ratio": 0.9}, "min_contact_ratio", 0.9),
+        ({"min_contact_ratio": 1.2}, "min_contact_ratio", 1.2),
+        ({"contact_covalent_scale": 0.5}, "contact_covalent_scale", 0.5),
+        ({"contact_covalent_scale": 1.35}, "contact_covalent_scale", 1.35),
+        ({"contact_covalent_scale": 2.0}, "contact_covalent_scale", 2.0),
+        ({}, "max_initial_distance", None),
+        ({"max_initial_distance": 3.5}, "max_initial_distance", 3.5),
+        ({}, "min_pbc_image_separation", 8.0),
+    ],
+)
+def test_placement_and_pbc_bounds_valid(kwargs, expected_attr, expected_val):
+    assert getattr(AdsorptionConfig(**kwargs), expected_attr) == expected_val
 
 
-@pytest.mark.parametrize("fraction", [-0.1, 1.5])
-def test_flat_aromatic_parallel_fraction_out_of_range_rejected(fraction):
-    with pytest.raises(ValueError, match="flat_aromatic_parallel_fraction"):
-        AdsorptionConfig(flat_aromatic_parallel_fraction=fraction)
-
-
-def test_site_include_voids_requires_bool():
-    with pytest.raises(ValueError, match="site_include_voids"):
-        AdsorptionConfig(site_include_voids="yes")
-
-
-def test_min_contact_ratio_valid():
-    config = AdsorptionConfig(min_contact_ratio=0.9)
-    assert config.min_contact_ratio == 0.9
-
-
-@pytest.mark.parametrize("ratio", [0.3, 0.49, 1.21, 1.5])
-def test_min_contact_ratio_out_of_range_rejected(ratio):
-    with pytest.raises(ValueError, match="min_contact_ratio"):
-        AdsorptionConfig(min_contact_ratio=ratio)
-
-
-@pytest.mark.parametrize("ratio", [0.5, 1.2])
-def test_min_contact_ratio_inclusive_edges_accepted(ratio):
-    config = AdsorptionConfig(min_contact_ratio=ratio)
-    assert config.min_contact_ratio == ratio
-
-
-@pytest.mark.parametrize("scale", [0.49, 2.01])
-def test_contact_covalent_scale_out_of_range_rejected(scale):
-    with pytest.raises(ValueError, match="contact_covalent_scale"):
-        AdsorptionConfig(contact_covalent_scale=scale)
-
-
-@pytest.mark.parametrize("scale", [0.5, 1.35, 2.0])
-def test_contact_covalent_scale_inclusive_edges_accepted(scale):
-    config = AdsorptionConfig(contact_covalent_scale=scale)
-    assert config.contact_covalent_scale == scale
-
-
-def test_max_initial_distance_optional():
-    config = AdsorptionConfig()
-    assert config.max_initial_distance is None
-
-
-def test_max_initial_distance_positive_when_set():
-    config = AdsorptionConfig(max_initial_distance=3.5)
-    assert config.max_initial_distance == 3.5
-
-
-def test_max_initial_distance_zero_rejected():
-    with pytest.raises(ValueError, match="max_initial_distance"):
-        AdsorptionConfig(max_initial_distance=0.0)
-
-
-# ---------------------------------------------------------------------------
-# min_pbc_image_separation defaults
-# ---------------------------------------------------------------------------
-
-
-def test_default_min_pbc_image_separation():
-    config = AdsorptionConfig()
-    assert config.min_pbc_image_separation == 8.0
-
-
-@pytest.mark.parametrize("separation", [0.0, -1.0])
-def test_non_positive_min_pbc_image_separation_rejected(separation):
-    with pytest.raises(ValueError, match="min_pbc_image_separation.*positive"):
-        AdsorptionConfig(min_pbc_image_separation=separation)
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"flat_aromatic_parallel_fraction": -0.1}, "flat_aromatic_parallel_fraction"),
+        ({"flat_aromatic_parallel_fraction": 1.5}, "flat_aromatic_parallel_fraction"),
+        ({"site_include_voids": "yes"}, "site_include_voids"),
+        ({"min_contact_ratio": 0.3}, "min_contact_ratio"),
+        ({"min_contact_ratio": 0.49}, "min_contact_ratio"),
+        ({"min_contact_ratio": 1.21}, "min_contact_ratio"),
+        ({"min_contact_ratio": 1.5}, "min_contact_ratio"),
+        ({"contact_covalent_scale": 0.49}, "contact_covalent_scale"),
+        ({"contact_covalent_scale": 2.01}, "contact_covalent_scale"),
+        ({"max_initial_distance": 0.0}, "max_initial_distance"),
+        ({"min_pbc_image_separation": 0.0}, "min_pbc_image_separation.*positive"),
+        ({"min_pbc_image_separation": -1.0}, "min_pbc_image_separation.*positive"),
+    ],
+)
+def test_placement_and_pbc_bounds_rejected(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        AdsorptionConfig(**kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -898,7 +872,7 @@ def test_bo_defaults():
     assert c.bo.transfer.enabled is True
     assert c.bo.transfer.mode == "weighted"
     assert c.bo.transfer.min_step_observations == 5
-    assert c.bo.transfer.weight_cap == BOTransferConfig().weight_cap
+    assert c.bo.transfer.weight_cap == numeric_defaults.BO_TRANSFER_WEIGHT_CAP_DEFAULT
     assert c.bo.transfer.similarity_lengthscale == 4.0
     assert c.bo.transfer.min_similarity == 0.05
     assert c.bo.transfer.trust_patience == 2
@@ -907,9 +881,7 @@ def test_bo_defaults():
         c.bo.transfer.exploration_fraction
         == numeric_defaults.DEFAULT_TRANSFER_EXPLORATION_FRACTION
     )
-    assert (
-        c.bo.transfer.proximity_lengthscale == BOTransferConfig().proximity_lengthscale
-    )
+    assert c.bo.transfer.proximity_lengthscale == 1.0
     assert c.bo.transfer.proximity_floor == 0.0
     assert c.bo.transfer.prior_step_window == 2
     assert c.bo.transfer.recency_lengthscale == 4.0
@@ -1121,9 +1093,7 @@ def test_bo_transfer_config_validation():
 def test_bo_transfer_wrong_type_raises_value_error():
     """Malformed transfer must raise ValueError, not AttributeError on .enabled."""
     with pytest.raises(ValueError, match="bo.transfer must be a BOTransferConfig"):
-        AdsorptionConfig(
-            bo=BOConfig(transfer="not_a_config"),
-        )
+        BOConfig(transfer="not_a_config")
 
 
 def test_bo_transfer_requires_weighted_surrogate():

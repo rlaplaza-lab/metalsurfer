@@ -13,6 +13,7 @@ from ase import Atoms
 from ase.build import fcc111
 from ase.io import read
 
+from metalsurfer.config import AdsorptionConfig
 from metalsurfer.io_results import (
     _merge_preserving_existing_molecules,
     _write_clean_xyz,
@@ -591,7 +592,6 @@ def test_public_io_and_reporting_entrypoints(tmp_path, monkeypatch):
     """Exercise setup_directories, save_single_molecule_results, save_saturation_results, write_run_settings, and reporting helpers."""
     from ase.calculators.emt import EMT
 
-    from metalsurfer.config import AdsorptionConfig
     from metalsurfer.io_results import (
         _clean_atoms_for_xyz,
         _timing_extra_fields,
@@ -715,7 +715,6 @@ def test_io_results_samefile_link_nondeepcopy_filter_and_batched_multis(
     """_link_or_copy_replace handles samefile, _build_run_metadata skips callables before deepcopy."""
     import threading
 
-    from metalsurfer.config import AdsorptionConfig
     from metalsurfer.io_results import (
         _build_run_metadata,
         _link_or_copy_replace,
@@ -842,3 +841,101 @@ def test_atomic_replace_write_respects_process_umask(tmp_path):
         assert stat.S_IMODE(target.stat().st_mode) & 0o077 == 0
     finally:
         os.umask(old_umask)
+
+
+class TestRunMetadata:
+    def _write_timed(
+        self,
+        surface_type: str,
+        config: AdsorptionConfig,
+        *,
+        smiles_file: str,
+        n_molecules: int,
+        total_configs: int,
+        t_ref_s: float,
+        t_total_s: float,
+    ) -> None:
+        from metalsurfer.io_results import _timing_extra_fields, write_run_settings
+
+        write_run_settings(
+            surface_type,
+            config,
+            **_timing_extra_fields(
+                smiles_file=smiles_file,
+                n_molecules=n_molecules,
+                total_configs=total_configs,
+                t_ref_s=t_ref_s,
+                t_total_s=t_total_s,
+            ),
+        )
+
+    def test_writes_valid_json(self, workdir):
+        config = AdsorptionConfig(seed=123, placement_filter=lambda s: True)
+        self._write_timed(
+            surface_type="test",
+            config=config,
+            smiles_file="smiles.csv",
+            n_molecules=10,
+            total_configs=50,
+            t_ref_s=2.0,
+            t_total_s=20.0,
+        )
+        path = workdir / "results_test" / "run_metadata.json"
+        assert path.exists()
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        assert meta["surface_type"] == "test"
+        assert meta["config"]["seed"] == 123
+        assert "<function" not in json.dumps(meta["config"])
+        assert meta["input"]["smiles_file"] == "smiles.csv"
+        assert meta["input"]["n_molecules"] == 10
+        assert meta["results"]["total_configurations"] == 50
+        assert meta["timing"]["total_wall_clock_s"] == pytest.approx(20.0)
+        assert meta["timing"]["molecules_per_second"] == pytest.approx(0.5)
+        assert meta["timing"]["configs_per_second"] == pytest.approx(2.5)
+        assert "timestamp" in meta
+
+    def test_write_settings_and_metadata_merge(self, workdir):
+        """Repeated write_run_settings calls merge top-level blocks and replace config atomically."""
+        from metalsurfer.config import BOConfig
+        from metalsurfer.io_results import write_run_settings
+
+        config1 = AdsorptionConfig(
+            seed=7,
+            bo=BOConfig(failure_penalty_overrides={"generation": 18.0, "filter": 11.0}),
+        )
+        write_run_settings(
+            surface_type="merge_test",
+            config=config1,
+            campaign="multi_molecule_binding",
+            mode="non_bo",
+            n_molecules=2,
+        )
+        config2 = AdsorptionConfig(
+            seed=9,
+            bo=BOConfig(failure_penalty_overrides={"generation": 15.0}),
+        )
+        self._write_timed(
+            surface_type="merge_test",
+            config=config2,
+            smiles_file="demo.csv",
+            n_molecules=2,
+            total_configs=8,
+            t_ref_s=1.0,
+            t_total_s=4.0,
+        )
+        meta = json.loads(
+            (workdir / "results_merge_test" / "run_metadata.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert meta["campaign"] == "multi_molecule_binding"
+        assert meta["mode"] == "non_bo"
+        assert meta["input"]["smiles_file"] == "demo.csv"
+        assert meta["timing"]["total_wall_clock_s"] == pytest.approx(4.0)
+        assert meta["config"]["seed"] == 9
+        assert meta["config"]["bo"]["failure_penalty_overrides"] == {"generation": 15.0}
+
+    def test_results_dir_helper(self):
+        from metalsurfer.result_paths import results_dir_for
+
+        assert results_dir_for("demo").as_posix() == "results_demo"

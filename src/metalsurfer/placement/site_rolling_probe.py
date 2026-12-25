@@ -94,7 +94,6 @@ class CandidateSite:
     clearance: float
     support_indices: tuple[int, ...]
     support_image_shifts: tuple[tuple[int, int, int], ...]
-    support_distances: tuple[float, ...]
     normal: np.ndarray
     score: float
     probe_position: np.ndarray | None = None
@@ -552,10 +551,7 @@ def _three_sphere_intersections(
     cos_t = ((a - x3) * (a - x3) + h * h + ey2 - r3 * r3) / denom
     if abs(cos_t) > 1.0 + 1e-8:
         return []
-    if cos_t > 1.0:
-        cos_t = 1.0
-    elif cos_t < -1.0:
-        cos_t = -1.0
+    cos_t = max(-1.0, min(1.0, cos_t))
     sin2 = 1.0 - cos_t * cos_t
     sin_t = math.sqrt(sin2) if sin2 > 0.0 else 0.0
     y = h * cos_t
@@ -1196,7 +1192,6 @@ def _contacts_to_candidates(
                     clearance=clearance,
                     support_indices=bases_t,
                     support_image_shifts=shifts_t,
-                    support_distances=dists_t,
                     normal=emit_normal.copy(),
                     score=float(score),
                     probe_position=vert_shifted.copy(),
@@ -1415,18 +1410,9 @@ def generate_rolling_probe_sites(
     raw_probes: list[np.ndarray] = []
     raw_supp_pos: list[np.ndarray] = []
     for c in unique_contacts:
-        supp_pos = (
-            c.support_positions
-            if c.support_positions is not None
-            else support_positions_for_candidate(
-                c.support_indices, c.support_image_shifts, setup.positions, setup.cell
-            )
-        )
-        probe_local = (
-            np.asarray(c.probe_position, dtype=float)
-            if c.probe_position is not None
-            else np.asarray(c.position, dtype=float)
-        )
+        assert c.support_positions is not None and c.probe_position is not None
+        supp_pos = c.support_positions
+        probe_local = np.asarray(c.probe_position, dtype=float)
         if len(supp_pos) == 1:
             anchor_unwrapped = supp_pos[0].copy()
         elif len(supp_pos) == 2:

@@ -21,7 +21,7 @@ from ..site_context import (
     site_context_for_sampling,
 )
 from ..site_coords import _slab_normal, _slab_outward_normal
-from ..site_types import Site
+from ..site_types import Site, is_ligand_site
 from .checks import _saturation_exclude_count
 from .context import (
     _HeightInterval,
@@ -122,8 +122,8 @@ def _resolve_placement_frame(
         site,
         reference,
         mat_type,
-        cell=pose_cache.cell if pose_cache is not None else None,
-        positions=pose_cache.positions if pose_cache is not None else None,
+        cell=pose_cache_cell(pose_cache, reference),
+        positions=pose_cache_positions(pose_cache, reference),
         normal=normal if site is not None else None,
     )
     return mat_type, float(surface_ref), normal
@@ -139,16 +139,14 @@ def _resolve_site_frame_with_suffix(
     pose_cache: _PoseBatchCache | None,
 ) -> tuple[str, float, np.ndarray]:
     """Resolve frame switching to *slab* only when *site* indexes ligand atoms."""
-    is_ligand_site = (
-        site is not None
-        and has_ligand_suffix
-        and any(int(idx) >= len(reference) for idx in site.slab_indices)
+    is_ligand = (
+        site is not None and has_ligand_suffix and is_ligand_site(site, len(reference))
     )
     return _resolve_placement_frame(
         material_type=material_type,
         site=site,
-        reference=slab if is_ligand_site else reference,
-        pose_cache=None if is_ligand_site else pose_cache,
+        reference=slab if is_ligand else reference,
+        pose_cache=None if is_ligand else pose_cache,
     )
 
 
@@ -223,6 +221,8 @@ def _pose_from_spec(
             and pose_cache.full_slab is slab
             and pose_cache.full_positions is not None
             and pose_cache.full_symbols is not None
+            and len(pose_cache.full_positions) == len(slab)
+            and len(pose_cache.full_symbols) == len(slab)
         ):
             pos_for_support = pose_cache.full_positions
             clear_symbols = pose_cache.full_symbols
@@ -255,6 +255,8 @@ def _pose_from_spec(
         if (
             pose_cache is not None
             and pose_cache.full_slab is slab
+            and pose_cache.full_positions is not None
+            and len(pose_cache.full_positions) == len(slab)
             and pose_cache.slab_suffix_tag is not None
         ):
             slab_cache_tag: int | bytes = pose_cache.slab_suffix_tag
@@ -263,6 +265,7 @@ def _pose_from_spec(
     else:
         slab_cache_tag = len(slab)
     height_cfg_key = (
+        mat_type,
         config.min_initial_distance,
         config.min_contact_ratio,
         config.reject_vdw_overlaps,
@@ -278,6 +281,10 @@ def _pose_from_spec(
     )
     site_geom_key = (
         site.kind,
+        None
+        if site.clearance is None
+        else round(float(site.clearance), _XYZ_HASH_DECIMALS),
+        tuple(int(i) for i in site.slab_indices),
         *(round(float(v), _XYZ_HASH_DECIMALS) for v in (*site.xyz, *place_normal)),
     )
     family_key = (

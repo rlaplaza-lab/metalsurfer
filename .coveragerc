@@ -10,4 +10,5 @@ fail_under = 85
 exclude_lines =
     pragma: no cover
     if __name__ == .__main__.:
+    if TYPE_CHECKING:
     raise NotImplementedError

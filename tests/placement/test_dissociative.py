@@ -953,7 +953,7 @@ def test_dissociative_rejects_opposite_face_and_ligand_sites():
     from metalsurfer.models import PlacementSpec
     from metalsurfer.placement.dissociative import (
         _filter_hollow_pore_sites,
-        _place_dissociative_two_sites,
+        _place_dissociative_two_sites_with_reason,
     )
     from metalsurfer.placement.site_context import SiteContext
 
@@ -1027,7 +1027,7 @@ def test_dissociative_rejects_opposite_face_and_ligand_sites():
         z_fraction=0.5,
         placement_index=0,
     )
-    placed = _place_dissociative_two_sites(
+    placed, fail_reason = _place_dissociative_two_sites_with_reason(
         make_h2(),
         [s_top, s_top2],
         config=AdsorptionConfig(),
@@ -1037,7 +1037,7 @@ def test_dissociative_rejects_opposite_face_and_ligand_sites():
         slab=np_atoms,
         slab_for_sites=None,
     )
-    assert placed is not None
+    assert fail_reason is None and placed is not None
     _, desc = placed
     assert desc.site_xy_frac_a is None and desc.site_xy_frac_b is None
     assert desc.conformer_index == 2

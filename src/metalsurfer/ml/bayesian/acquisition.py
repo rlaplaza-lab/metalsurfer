@@ -36,6 +36,8 @@ _EI_PDF_UNDERFLOW_Z: float = -40.0
 _LOG_TAIL_SPAN_MAX: float = 1e150
 _LOG_TAIL_RESCALE_FACTOR: float = 1e6
 _LOG_TAIL_FLOOR_REL_STEP: float = 1e-6
+_LOG_TAIL_UPPER_BOUND: float = -1.0
+_LOG_TAIL_MIN_STEP: float = 1.0
 _PENALTY_POSITIVE_FALLBACK_FRACTION: float = 0.5
 
 logger = logging.getLogger(__name__)
@@ -139,9 +141,9 @@ def _apply_log_tail_fallback(
     out = scores.copy()
     finite_logs = log_underflow[np.isfinite(log_underflow)]
     if finite_logs.size == 0:
-        out[underflow_mask] = -1.0
+        out[underflow_mask] = _LOG_TAIL_UPPER_BOUND
         if np.any(zero_sigma_zero_mask):
-            out[zero_sigma_zero_mask] = -2.0
+            out[zero_sigma_zero_mask] = _LOG_TAIL_UPPER_BOUND - _LOG_TAIL_MIN_STEP
         return out
     max_log = float(np.max(finite_logs))
     min_log = float(np.min(finite_logs))
@@ -151,19 +153,22 @@ def _apply_log_tail_fallback(
         u_max = max_log / scale
         shifted = np.where(
             np.isfinite(log_underflow),
-            -1.0 + ((log_underflow / scale) - u_max) * _LOG_TAIL_RESCALE_FACTOR,
+            _LOG_TAIL_UPPER_BOUND
+            + ((log_underflow / scale) - u_max) * _LOG_TAIL_RESCALE_FACTOR,
             -np.inf,
         )
     else:
-        shifted = log_underflow - max_log - 1.0
+        shifted = log_underflow - max_log + _LOG_TAIL_UPPER_BOUND
     finite_shifted = shifted[np.isfinite(shifted)]
     min_finite = float(np.min(finite_shifted))
-    step = max(1.0, abs(min_finite) * _LOG_TAIL_FLOOR_REL_STEP)
+    step = max(_LOG_TAIL_MIN_STEP, abs(min_finite) * _LOG_TAIL_FLOOR_REL_STEP)
     neg_inf_mask = np.isneginf(shifted)
     if np.any(neg_inf_mask):
         inf_floor = min_finite - step
         shifted = np.where(neg_inf_mask, inf_floor, shifted)
-        zero_floor = inf_floor - max(1.0, abs(inf_floor) * _LOG_TAIL_FLOOR_REL_STEP)
+        zero_floor = inf_floor - max(
+            _LOG_TAIL_MIN_STEP, abs(inf_floor) * _LOG_TAIL_FLOOR_REL_STEP
+        )
     else:
         zero_floor = min_finite - step
     out[underflow_mask] = shifted

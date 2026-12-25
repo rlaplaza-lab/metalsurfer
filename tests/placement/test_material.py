@@ -22,16 +22,13 @@ from metalsurfer.placement._material import (
     calculator_pbc_for_atoms,
     material_type_for_placement,
 )
-from metalsurfer.placement.geometry import (
-    detect_vdw_overlaps,
-)
 from metalsurfer.placement.pose import (
     _finalize_placement,
-    _PlacementContext,
-    _recover_distance_failure,
-    _resolve_surface_ref,
     generate_placement_from_pose,
 )
+from metalsurfer.placement.pose.context import _PlacementContext
+from metalsurfer.placement.pose.height import _resolve_surface_ref
+from metalsurfer.placement.pose.recovery import _recover_distance_failure
 from metalsurfer.placement.site_context import (
     SiteContext,
     site_context_for_sampling,
@@ -172,10 +169,14 @@ def test_local_site_material_enumeration_generation_and_reproducibility(
                 f"{material_type} adsorbate–surface distance out of band: "
                 f"dist={dist:.3f} z_offset={desc.z_offset:.3f}"
             )
-        overlaps, _ = detect_vdw_overlaps(
-            adsorbate_i, structure, material_type=material_type
+        ok, _, reason = check_initial_placement_distance(
+            adsorbate_i,
+            structure,
+            reject_vdw_overlaps=True,
+            vdw_overlap_scale=1.0,
+            material_type=material_type,
         )
-        assert len(overlaps) == 0, f"{material_type} placement has VDW clashes"
+        assert ok, f"{material_type} placement has VDW clashes: {reason}"
         assert desc.surface_ref_z_abs is not None and np.isfinite(
             desc.surface_ref_z_abs
         )
@@ -474,7 +475,7 @@ def test_resolve_surface_ref_uses_config_planarity_tolerance():
 
 def test_resolve_surface_ref_ignores_lifted_site_vertex_for_all_materials():
     """Supports beat site.xyz for NP surface_ref and rough-slab local ref."""
-    from metalsurfer.placement.pose import _framework_plane_height
+    from metalsurfer.placement.pose.height import _framework_plane_height
 
     # Nanoparticle-like: site vertex already clearance-snapped above metals.
     positions = np.array(

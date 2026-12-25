@@ -74,10 +74,7 @@ def _conda_exe() -> str | None:
     return None
 
 
-def _conda_python() -> list[str]:
-    conda = _conda_exe()
-    if conda is None:
-        raise RuntimeError("conda required for conda Python path but not found")
+def _conda_python(conda: str) -> list[str]:
     conda_env = os.environ.copy()
     conda_env["CONDA_PLUGINS_AUTO_ACCEPT_TOS"] = "yes"
     for tos_cmd in (
@@ -105,8 +102,9 @@ def _conda_python() -> list[str]:
 
 def _resolve_python() -> list[str]:
     """Prefer the conda env interpreter; fall back to system Python when absent."""
-    if _conda_exe() is not None:
-        return _conda_python()
+    conda = _conda_exe()
+    if conda is not None:
+        return _conda_python(conda)
     log(f"conda not found; using system interpreter {sys.executable}")
     return [sys.executable]
 
@@ -125,9 +123,7 @@ def _extract_dataset_archive(archive: Path) -> None:
 
 
 def _is_dataset_dir(cand: Path) -> bool:
-    return cand.is_dir() and (
-        (cand / "pyproject.toml").is_file() or (cand / SOURCE_ARCHIVE).is_file()
-    )
+    return cand.is_dir() and (cand / SOURCE_ARCHIVE).is_file()
 
 
 def _resolve_dataset_dir() -> Path | None:
@@ -155,18 +151,6 @@ def _find_dataset_archive(dataset_dir: Path) -> Path | None:
     return matches[0] if matches else None
 
 
-def _copy_dataset_tree(dataset_dir: Path) -> None:
-    if WORKDIR.exists():
-        shutil.rmtree(WORKDIR)
-    log(f"Copying bundled source tree from {dataset_dir}")
-    shutil.copytree(
-        dataset_dir,
-        WORKDIR,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"),
-        dirs_exist_ok=True,
-    )
-
-
 def _fetch_repo_from_dataset() -> bool:
     dataset_dir = _resolve_dataset_dir()
     if dataset_dir is None:
@@ -174,9 +158,6 @@ def _fetch_repo_from_dataset() -> bool:
     archive = _find_dataset_archive(dataset_dir)
     if archive is not None:
         _extract_dataset_archive(archive)
-        return True
-    if (dataset_dir / "pyproject.toml").is_file():
-        _copy_dataset_tree(dataset_dir)
         return True
     return False
 
@@ -235,26 +216,14 @@ def _install_metalsurfer_mlip(pip: list[str]) -> None:
     data = tomllib.loads((WORKDIR / "pyproject.toml").read_text(encoding="utf-8"))
     deps = list(data["project"]["dependencies"])
     deps.extend(data["project"]["optional-dependencies"]["mlip"])
-    deps.extend(data["project"]["optional-dependencies"]["dev"])
-    skip_prefixes = (
-        "ruff",
-        "pre-commit",
-        "mypy",
-        "types-",
-        "pandas-stubs",
-        "scipy-stubs",
-        "coverage",
-        "pytest-cov",
-        "vulture",
-    )
+    deps.append("pytest")
     install_deps = [
         dep
         for dep in deps
-        if not any(dep.startswith(prefix) for prefix in skip_prefixes)
-        and re.split(r"[<>=!~;\s\[]", dep.strip(), maxsplit=1)[0].lower() != "torch"
+        if re.split(r"[<>=!~;\s\[]", dep.strip(), maxsplit=1)[0].lower() != "torch"
     ]
 
-    run([*pip, "install", "--no-cache-dir", "-e", ".[mlip,dev]", "--no-deps"])
+    run([*pip, "install", "--no-cache-dir", "-e", ".[mlip]", "--no-deps"])
     run([*pip, "install", "--no-cache-dir", *install_deps])
     # FairChem >=2.26 declares torch~=2.13.0 and may upgrade torch during the
     # dependency pass above. Pin back with only-if-needed so pip swaps torch
@@ -448,6 +417,8 @@ def main() -> int:
         _configure_hf_auth(env)
 
         mode = (GPU_MODE or "smoke").strip().lower()
+        if mode == "__gpu_mode__":
+            mode = "smoke"
         if mode not in ("smoke", "full", "examples"):
             raise SystemExit(
                 f"Unsupported GPU_MODE={mode!r}; expected smoke, full, or examples"

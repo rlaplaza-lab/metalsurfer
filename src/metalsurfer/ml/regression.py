@@ -82,6 +82,9 @@ def _sanitize_sample_weight(
     return w
 
 
+_ROTMAT_FLAT_DIM: int = 9
+
+
 def _quat_to_half_rotmat_vec(quats: np.ndarray) -> np.ndarray:
     """Map ``(N, 4)`` quaternions ``(w, x, y, z)`` to ``0.5 * vec(R(q))`` in ``R^9``."""
     norms = np.linalg.norm(quats, axis=1, keepdims=True)
@@ -161,10 +164,11 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
         self.n_features_in_ = int(arr.shape[1])
         lead_idx: list[int]
         quat_idx: list[int] | None = None
+        n_quat = len(_QUAT_FEATURE_NAMES)
         if isinstance(X, pd.DataFrame):
             self.feature_names_in_ = np.asarray(X.columns, dtype=object)
             col_to_pos = {col: i for i, col in enumerate(X.columns)}
-            if self.n_features_in_ >= 4 and all(
+            if self.n_features_in_ >= n_quat and all(
                 q in col_to_pos for q in _QUAT_FEATURE_NAMES
             ):
                 quat_idx = [col_to_pos[q] for q in _QUAT_FEATURE_NAMES]
@@ -178,7 +182,7 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
             if hasattr(self, "feature_names_in_"):
                 delattr(self, "feature_names_in_")
             if self.n_features_in_ == len(FEATURE_NAMES):
-                q_norms = np.linalg.norm(arr[:, -4:], axis=1)
+                q_norms = np.linalg.norm(arr[:, -n_quat:], axis=1)
                 finite_q = np.isfinite(q_norms)
                 self.has_pose_quat_ = bool(
                     np.any(finite_q)
@@ -187,8 +191,10 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
             else:
                 self.has_pose_quat_ = False
             if self.has_pose_quat_:
-                lead_idx = list(range(self.n_features_in_ - 4))
-                quat_idx = list(range(self.n_features_in_ - 4, self.n_features_in_))
+                lead_idx = list(range(self.n_features_in_ - n_quat))
+                quat_idx = list(
+                    range(self.n_features_in_ - n_quat, self.n_features_in_)
+                )
             else:
                 lead_idx = list(range(self.n_features_in_))
 
@@ -276,7 +282,7 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
             )
         n_lead = len(self.mean_)
         if arr.shape[0] == 0:
-            n_out = n_lead + (9 if self.has_pose_quat_ else 0)
+            n_out = n_lead + (_ROTMAT_FLAT_DIM if self.has_pose_quat_ else 0)
             return np.empty((0, n_out), dtype=float)
         parts: list[np.ndarray] = []
         if n_lead > 0:

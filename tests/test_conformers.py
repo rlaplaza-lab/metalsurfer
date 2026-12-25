@@ -378,3 +378,54 @@ def test_create_conformers_preserves_mapped_h_and_detaches_ase_calc():
     assert conformers[0].get_chemical_symbols()[0] == "H"
     assert conformers[0].get_chemical_symbols()[1] == "O"
     assert all(c.calc is None for c in conformers)
+
+
+def test_create_conformers_embed_retry_uff_fallback_and_nonfinite_filter(monkeypatch):
+    """Cover random-coords retry, MMFF->UFF fallback, UFF error, and NaN coord filtering."""
+    from rdkit.Chem import AllChem
+
+    from metalsurfer.conformers import create_conformers_from_smiles
+
+    cfg = AdsorptionConfig(num_conformers=2, seed=11)
+    orig_embed = AllChem.EmbedMultipleConfs
+
+    # 1. Both embed attempts empty -> None.
+    monkeypatch.setattr(AllChem, "EmbedMultipleConfs", lambda *_a, **_k: [])
+    assert create_conformers_from_smiles("O", config=cfg) is None
+
+    # 2. First embed empty, useRandomCoords=True retry succeeds; MMFF unavailable -> UFF fails -> raw finite kept.
+    embed_calls: list[bool] = []
+
+    def _retry_embed(mol, **kwargs):
+        use_rand = bool(kwargs.get("useRandomCoords", False))
+        embed_calls.append(use_rand)
+        if not use_rand:
+            return []
+        return orig_embed(mol, **kwargs)
+
+    monkeypatch.setattr(AllChem, "EmbedMultipleConfs", _retry_embed)
+    monkeypatch.setattr(AllChem, "MMFFGetMoleculeProperties", lambda _m: None)
+
+    def _uff_boom(*_a, **_k):
+        raise RuntimeError("UFF unavailable")
+
+    monkeypatch.setattr(AllChem, "UFFOptimizeMoleculeConfs", _uff_boom)
+    res = create_conformers_from_smiles("CCO", config=cfg)
+    assert res is not None
+    assert embed_calls == [False, True]
+    assert len(res[0]) >= 1 and len(res[1]) == len(res[0])
+
+    # 3. All conformers non-finite -> returns None.
+    class _NanConf:
+        def GetPositions(self):
+            return np.full((3, 3), np.nan)
+
+    class _NanMol:
+        def GetConformer(self, _cid):
+            return _NanConf()
+
+    from rdkit import Chem
+
+    monkeypatch.setattr(Chem, "AddHs", lambda _m: _NanMol())
+    monkeypatch.setattr(AllChem, "EmbedMultipleConfs", lambda *_a, **_k: [0])
+    assert create_conformers_from_smiles("O", config=cfg) is None

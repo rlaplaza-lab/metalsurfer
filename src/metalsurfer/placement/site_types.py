@@ -173,6 +173,11 @@ class SiteCandidateBatch:
     support_positions: list[np.ndarray] | None = None
 
 
+def is_ligand_site(site: Site, n_substrate: int) -> bool:
+    """Return True when *site* indexes any pre-adsorbed ligand atom."""
+    return any(int(idx) >= n_substrate for idx in site.slab_indices)
+
+
 def empty_candidate_batch(
     *,
     accessibility_tree: "KDTree | None" = None,

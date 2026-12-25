@@ -115,6 +115,7 @@ class TestPlacementDeterminism:
         pos1 = self._run_placements(seed=42)
         pos2 = self._run_placements(seed=42)
         assert len(pos1) == len(pos2)
+        assert any(p is not None for p in pos1)
         for p1, p2 in zip(pos1, pos2, strict=True):
             if p1 is None:
                 assert p2 is None

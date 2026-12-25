@@ -251,7 +251,7 @@ class _LogStreamToLogger(io.TextIOBase):
         for chunk in _LINE_SPLIT_RE.split(s):
             if not chunk:
                 continue
-            if chunk == "\n":
+            if chunk in ("\n", "\r\n"):
                 if self._pending_text().strip():
                     self._emit_final_line()
                 else:
@@ -269,7 +269,7 @@ class _LogStreamToLogger(io.TextIOBase):
         return len(s)
 
 
-_LINE_SPLIT_RE = re.compile(r"([\r\n])")
+_LINE_SPLIT_RE = re.compile(r"(\r\n|[\r\n])")
 
 
 def _unwrap_capture_stream(stream: Any, fallback: Any) -> Any:
@@ -362,31 +362,19 @@ def configure_logging(
 
     # Avoid touching stream handlers under pytest unless explicitly forced.
     if not (running_pytest and not force_stdout):
-        stream_handler_found = False
-        if not root.handlers:
-            logging.basicConfig(
-                level=resolved_level,
-                format=fmt,
-                datefmt=datefmt,
-                stream=target_stream,
-            )
-            stream_handler_found = True
+        console_handlers = [
+            handler
+            for handler in list(root.handlers)
+            if _is_console_stream_handler(handler)
+        ]
+        if console_handlers:
+            primary = console_handlers[0]
+            primary.setStream(target_stream)
+            primary.setFormatter(formatter)
+            for duplicate in console_handlers[1:]:
+                root.removeHandler(duplicate)
+                duplicate.close()
         else:
-            console_handlers = [
-                handler
-                for handler in list(root.handlers)
-                if _is_console_stream_handler(handler)
-            ]
-            if console_handlers:
-                primary = console_handlers[0]
-                primary.setStream(target_stream)
-                primary.setFormatter(formatter)
-                for duplicate in console_handlers[1:]:
-                    root.removeHandler(duplicate)
-                    duplicate.close()
-                stream_handler_found = True
-
-        if not stream_handler_found:
             sh = logging.StreamHandler(target_stream)
             sh.setFormatter(formatter)
             root.addHandler(sh)

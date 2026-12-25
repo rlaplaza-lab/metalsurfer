@@ -377,6 +377,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       numeric parameters; ``campaign_schema`` strips ``freeze_symbols``; and
       hot paths in ``site_classify``, ``site_topology``, ``site_coords``,
       ``acquisition``, ``symmetry``, and ``composite`` avoid redundant work.
+    - Final pre-v1.0.0 audit fixes & complexity reduction:
+      enforced neutral/untracked ``charge`` and ``spin`` on periodic (PBC)
+      substrates while tracking them only on non-PBC nanoparticles and
+      stripping inherited slab ``charge``/``spin`` from sliced n-tuplet
+      fragments (preventing ``(n + 1)`` multiplication); unwrapped cluster-mode
+      symmetry operations about box center ``0.5`` (fixing sites past the
+      padded box radius) and lowered rotated-cluster alignment to ``>= 2``
+      atoms; fixed prolate 3D rod misclassification as ``"flat"`` in
+      ``_classify_molecule_shape``, coincident opposite-face site shell
+      collapse in ``_nearest_shell_graph``, central-COM binder orientation,
+      sheared 3D Voronoi voids via the reduced basis, auto-void
+      ``symmetry_broken`` preservation, covered-slab dissociative
+      stratification, blocked count-0 terrace lockout, dissociative pair window
+      inversion, multi-atom porous overhead ceiling reduction, ``pose_cache``
+      ``mat_type``/site-geometry/length guards, and ``slab_scratch.pbc``
+      validation in clash descent; deduplicated TorchSim ``FixAtoms`` indices,
+      released failed autobatchers before CUDA drain on OOM backoff, added
+      ``cell_forces`` and output ``positions``/``cell`` finiteness checks,
+      normalized ``_device_key`` case, validated 0D nanoparticle stress modes
+      before model reloads, and guarded empty ``_relax_variant_batch``;
+      short-circuited all-penalty BO transfer trust gating, validated finite
+      ``mae_tolerance``/``min_similarity``, preserved ``None`` fractional
+      coordinates and rejected all-null rich rows in ``PlacementRecord``,
+      stopped step > 1 steric saturation stops from polluting
+      ``failure_summary_out``, recorded ``FilterFailure`` on full topology
+      rejection, fixed non-UMA TorchSim single-atom references, atomic
+      ``run_metadata.json`` config replacement, CRLF log-line handling, YAML
+      ``miller_indices: null``/``supercell: null`` handling, non-int filter
+      prefix validation, and stale ``ERROR``/``CANCELLED`` + ``null``-username
+      Kaggle CI guards; removed dead helpers and consolidated duplicated code
+      and tests across the repository.
 
 ### Performance
 

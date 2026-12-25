@@ -71,63 +71,39 @@ def test_core_import_without_heavy_deps(monkeypatch):
         assert cfg.num_conformers == 3
 
 
-def test_typed_models_importable():
-    """Typed models can be imported directly from the package."""
+def test_public_exports_and_models_importable():
+    """Typed models, campaign entrypoints, and constants are listed in __all__."""
     import metalsurfer
-    from metalsurfer import (
-        BindingCampaignResult,
-        MoleculeCampaignSummary,
-        MoleculeSummary,
-        ReferenceEnergies,
-        ScreeningResult,
-        ScreeningRunResult,
+
+    expected_types = (
+        "ReferenceEnergies",
+        "BindingCampaignResult",
+        "MoleculeCampaignSummary",
+        "ScreeningResult",
+        "MoleculeSummary",
+        "ScreeningRunResult",
+        "CampaignDocument",
     )
-
-    exported_models = {
-        "ReferenceEnergies": ReferenceEnergies,
-        "BindingCampaignResult": BindingCampaignResult,
-        "MoleculeCampaignSummary": MoleculeCampaignSummary,
-        "ScreeningResult": ScreeningResult,
-        "MoleculeSummary": MoleculeSummary,
-        "ScreeningRunResult": ScreeningRunResult,
-    }
-    assert set(exported_models).issubset(set(metalsurfer.__all__))
-    assert all(isinstance(symbol, type) for symbol in exported_models.values())
-
-
-def test_campaign_entry_points_in_all():
-    """Primary run_* APIs are listed in __all__ for discoverability."""
-    import metalsurfer
-
-    for name in (
+    expected_callables = (
         "run_adsorption",
         "run_adsorption_bo",
         "run_saturation",
         "run_saturation_bo",
         "run_campaign",
         "load_campaign_yaml",
-        "CampaignDocument",
-    ):
-        assert name in metalsurfer.__all__
-
-
-def test_min_calculator_cell_c_ang_exported():
-    import metalsurfer
-
-    assert "MIN_CALCULATOR_CELL_C_ANG" in metalsurfer.__all__
+        "results_dir_for",
+    )
+    all_set = set(metalsurfer.__all__)
+    assert set(expected_types).issubset(all_set)
+    assert set(expected_callables).issubset(all_set)
+    assert all(isinstance(getattr(metalsurfer, n), type) for n in expected_types)
+    assert all(callable(getattr(metalsurfer, n)) for n in expected_callables)
+    assert "MIN_CALCULATOR_CELL_C_ANG" in all_set
     assert metalsurfer.MIN_CALCULATOR_CELL_C_ANG == 18.0
 
 
-def test_results_dir_for_exported():
-    """results_dir_for is a public export; path shape is covered in observability."""
-    import metalsurfer
-
-    assert "results_dir_for" in metalsurfer.__all__
-    assert callable(metalsurfer.results_dir_for)
-
-
 def test_exceptions_importable():
-    """Exception classes can be imported directly from the package."""
+    """Exception classes can be imported directly from the package with messages."""
     from metalsurfer import (
         DependencyMissingError,
         GeometryValidationError,
@@ -138,46 +114,32 @@ def test_exceptions_importable():
     assert issubclass(GeometryValidationError, ValueError)
     assert issubclass(OptimizationError, RuntimeError)
 
+    exc = DependencyMissingError("torch", "setup_calculator", "pip install torch")
+    assert "torch" in str(exc) and "setup_calculator" in str(exc)
+    assert "pip install torch" in str(exc)
+    assert exc.dependency == "torch" and exc.feature == "setup_calculator"
+
+    exc_no_hint = DependencyMissingError("fairchem", "some_function")
+    assert "fairchem" in str(exc_no_hint) and isinstance(exc_no_hint, RuntimeError)
+
+    geom_exc = GeometryValidationError("atoms too close: 0.3 A")
+    assert "0.3 A" in str(geom_exc) and geom_exc.reason == "atoms too close: 0.3 A"
+
+    opt_exc = OptimizationError("did not converge after 200 steps")
+    assert "200 steps" in str(opt_exc) and opt_exc.reason == (
+        "did not converge after 200 steps"
+    )
+
 
 def test_lazy_getattr_loads_module():
     """Lazy __getattr__ loads submodules on first access of deferred symbols."""
-    import metalsurfer
+    with _isolated_metalsurfer_modules():
+        import metalsurfer
 
-    prepare = metalsurfer.prepare_substrate
-    assert callable(prepare)
-
-
-def test_surface_prep_import_path():
-    """Surface-prep helpers are available under the unified surface_prep module."""
-    from metalsurfer.surface_prep import (
-        Substrate,
-        accept_substrate_for_api,
-        apply_material_pbc,
-        auto_resize_substrate_for_molecule,
-        create_slab_from_atoms,
-        create_slab_from_bulk,
-        deposit_adatoms,
-        finalize_substrate,
-        prepare_substrate,
-        relax_substrate,
-        resize_substrate_for_molecule,
-        substitute_alloy,
-        validate_substrate,
-    )
-
-    assert Substrate.__name__ == "Substrate"
-    assert callable(create_slab_from_bulk)
-    assert callable(create_slab_from_atoms)
-    assert callable(substitute_alloy)
-    assert callable(deposit_adatoms)
-    assert callable(prepare_substrate)
-    assert callable(finalize_substrate)
-    assert callable(relax_substrate)
-    assert callable(apply_material_pbc)
-    assert callable(validate_substrate)
-    assert callable(accept_substrate_for_api)
-    assert callable(auto_resize_substrate_for_molecule)
-    assert callable(resize_substrate_for_molecule)
+        assert "metalsurfer.surface_prep" not in sys.modules
+        prepare = metalsurfer.prepare_substrate
+        assert callable(prepare)
+        assert "metalsurfer.surface_prep" in sys.modules
 
 
 def test_removed_surface_prep_aliases_are_not_exported():
@@ -286,12 +248,13 @@ def test_lazy_getattr_raises_for_unknown():
 
 
 def test_import_does_not_load_torch_or_sklearn():
-    """Importing metalsurfer (and metalsurfer.conformers) must not eagerly pull
-    in torch or sklearn — both are heavy and must stay lazy."""
+    """Importing core/prep/schema/conformers must not eagerly pull in torch or sklearn."""
     script = (
-        "import sys, metalsurfer, metalsurfer.conformers\n"
-        "assert 'torch' not in sys.modules, 'torch imported at package import'\n"
-        "assert 'sklearn' not in sys.modules, 'sklearn imported at package import'\n"
+        "import sys, metalsurfer, metalsurfer.conformers, "
+        "metalsurfer.surface_prep.prep, metalsurfer.campaign_schema\n"
+        "assert 'torch' not in sys.modules, 'torch imported eagerly'\n"
+        "assert 'sklearn' not in sys.modules, 'sklearn imported eagerly'\n"
+        "assert 'metalsurfer.optimization' not in sys.modules\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", script],

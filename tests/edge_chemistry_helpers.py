@@ -13,7 +13,7 @@ from ase.build import fcc111
 from metalsurfer._geom_pbc import minimum_image_cartesian_delta
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.conformers import create_conformers_from_smiles
-from metalsurfer.filters import adsorbate_connected_components
+from metalsurfer.filters import count_adsorbate_connected_components
 from metalsurfer.models import ScreeningResult
 from metalsurfer.placement._material import material_aware_pbc
 from metalsurfer.surface_prep import (
@@ -72,13 +72,15 @@ def assert_intact(
 ) -> None:
     symbols = ads.get_chemical_symbols()
     assert {sym: symbols.count(sym) for sym in sorted(set(symbols))} == formula
-    parts = adsorbate_connected_components(
-        ads,
-        0,
-        config.connectivity_multiplier,
-        material_type="slab",
+    assert (
+        count_adsorbate_connected_components(
+            ads,
+            0,
+            config.connectivity_multiplier,
+            material_type="slab",
+        )
+        == 1
     )
-    assert len(parts) == 1
 
 
 def cu111_for(

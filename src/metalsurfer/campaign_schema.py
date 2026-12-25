@@ -127,8 +127,12 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
     )
     if miller_tuple is not None:
         substrate["miller_indices"] = miller_tuple
+    else:
+        substrate.pop("miller_indices", None)
     if supercell_tuple is not None:
         substrate["supercell"] = supercell_tuple
+    else:
+        substrate.pop("supercell", None)
     for frac_key in ("alloy_fraction", "adatom_coverage"):
         if frac_key in substrate:
             _check_in_range(
@@ -267,11 +271,10 @@ def parse_campaign_dict(data: dict[str, Any]) -> CampaignDocument:
             )
 
     molecules = _parse_molecules(data.get("molecules"))
-    config_raw = data.get("config", {})
-    if config_raw is None:
-        config_raw = {}
-    if not isinstance(config_raw, dict):
-        raise ValueError("config must be a mapping when provided")
+    raw_cfg = data.get("config")
+    config_raw = (
+        {} if raw_cfg is None else dict(_require_mapping(raw_cfg, context="config"))
+    )
     if "material_type" in config_raw:
         raise ValueError(
             "material_type belongs under substrate, not config; "

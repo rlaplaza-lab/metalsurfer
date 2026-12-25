@@ -92,16 +92,18 @@ def advance_kernel_wait(
     state_text = _extract_status_text(status)
     active_now = any(marker in state_text for marker in _ACTIVE_STATUS_MARKERS)
     if active_now:
-        saw_active = True
-        stale_elapsed = 0
-    if "error" in state_text and not active_now:
-        return "error", saw_active, stale_elapsed
-    if "cancel" in state_text:
-        return "cancel", saw_active, stale_elapsed
-    if "complete" in state_text:
+        return None, True, 0
+    terminal: str | None = None
+    if "error" in state_text:
+        terminal = "error"
+    elif "cancel" in state_text:
+        terminal = "cancel"
+    elif "complete" in state_text:
+        terminal = "complete"
+    if terminal is not None:
         if saw_active:
-            return "complete", True, 0
-        stale_elapsed += max(fetch_seconds, 0)
+            return terminal, True, 0
+        stale_elapsed += max(fetch_seconds, 1)
         if stale_elapsed >= stale_complete_seconds:
             return "stale", False, stale_elapsed
         return None, False, stale_elapsed
@@ -150,15 +152,16 @@ def wait_for_kernel(
         )
         if decision == "stale":
             print(
-                "Kernel never left COMPLETE after push; refusing the previous log.",
+                "Kernel never left previous terminal status after push; "
+                "refusing the previous log.",
                 file=sys.stderr,
             )
             return decision
         if decision is not None:
             return decision
-        if "complete" in _extract_status_text(status):
+        if not saw_active and stale_elapsed > 0:
             print(
-                "Kernel status is still COMPLETE from the previous run; "
+                "Kernel status is still terminal from the previous run; "
                 "waiting for the new push to start."
             )
         time.sleep(fetch_seconds)
@@ -176,7 +179,9 @@ def main() -> int:
     parser.add_argument("--code-file", default=".github/scripts/kaggle_gpu_runner.py")
     parser.add_argument("--dataset", action="append", default=None)
     parser.add_argument("--fetch-seconds", type=int, default=15)
-    parser.add_argument("--timeout-seconds", type=int, default=10800)
+    parser.add_argument(
+        "--timeout-seconds", type=int, default=_DEFAULT_WAIT_TIMEOUT_SECONDS
+    )
     parser.add_argument("--log-dir", default="/tmp/kaggle-kernel-log")
     parser.add_argument(
         "--machine-shape",

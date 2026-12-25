@@ -40,7 +40,9 @@ def _covered_slab_with_suffix(n_suffix: int = 3) -> tuple[Atoms, int]:
     return covered, len(terrace)
 
 
-def test_resolve_default_bare_slab_parity():
+def test_resolve_default_bare_slab_parity(caplog):
+    from metalsurfer.surface_prep import apply_surface_constraints
+
     slab = make_slab()
     slab.set_constraint(FixAtoms(indices=list(range(len(slab)))))
     refs = resolve_saturation_slab_refs(slab, None)
@@ -48,6 +50,16 @@ def test_resolve_default_bare_slab_parity():
     assert len(refs.freeze_ref) == len(slab)
     assert len(refs.initial_slab) == len(slab)
     assert frozen_indices_from_constraints(refs.freeze_ref) == list(range(len(slab)))
+
+    # Standard bare slab with unfrozen top layer must not warn about covered slab.
+    bare = apply_surface_constraints(
+        make_slab(nx=2, ny=2, n_layers=3), relax_top_layer=True, material_type="slab"
+    )
+    with caplog.at_level("WARNING", logger="metalsurfer.workflow.saturation"):
+        bare_refs = resolve_saturation_slab_refs(bare, None)
+    assert len(bare_refs.site_base) == len(bare)
+    assert len(bare_refs.freeze_ref) == len(bare)
+    assert not any("permanent covered slab" in r.message for r in caplog.records)
 
 
 def test_resolve_site_n_keeps_freeze_on_full_covered():

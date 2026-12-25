@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
@@ -58,20 +57,18 @@ class _RelaxationKwargs(TypedDict):
     relaxation_steps: int | None
 
 
-@dataclass(frozen=True)
-class _RelaxationOverrides:
-    mode: SLAB_RELAXATION_MODE | None = None
-    optimizer: SLAB_RELAXATION_OPTIMIZER | None = None
-    fmax: float | None = None
-    steps: int | None = None
-
-    def as_kwargs(self) -> _RelaxationKwargs:
-        return {
-            "relaxation_mode": self.mode,
-            "relaxation_optimizer": self.optimizer,
-            "relaxation_fmax": self.fmax,
-            "relaxation_steps": self.steps,
-        }
+def _relaxation_kwargs(
+    mode: SLAB_RELAXATION_MODE | None,
+    optimizer: SLAB_RELAXATION_OPTIMIZER | None,
+    fmax: float | None,
+    steps: int | None,
+) -> _RelaxationKwargs:
+    return {
+        "relaxation_mode": mode,
+        "relaxation_optimizer": optimizer,
+        "relaxation_fmax": fmax,
+        "relaxation_steps": steps,
+    }
 
 
 def _matching_attached_calculator(
@@ -240,14 +237,16 @@ def finalize_substrate(
         :attr:`~metalsurfer.AdsorptionConfig.top_layer_tolerance`.
     """
     if material_type is None:
-        if not isinstance(substrate, Substrate):
+        if isinstance(substrate, Substrate):
+            material_type = substrate.material_type
+        elif isinstance(substrate, Atoms):
             raise ValueError(
                 "material_type is required when finalizing ase.Atoms "
                 "('slab', 'nanoparticle', or 'porous')"
             )
-        material_type = substrate.material_type
-    validate_site_generator_for_material(config.site_generator, material_type)
     container = coerce_substrate(substrate, material_type=material_type, copy=True)
+    material_type = container.material_type
+    validate_site_generator_for_material(config.site_generator, material_type)
     should_align = align if align is not None else material_type == "slab"
     check_bottom_anchor = (
         should_align if require_bottom_anchor is None else require_bottom_anchor
@@ -408,24 +407,22 @@ def prepare_substrate(
     should_align = align if align is not None else material_type == "slab"
     from_loaded = slab is not None or slab_file is not None
 
-    slab_relax = _RelaxationOverrides(
-        mode=slab_relaxation_mode,
-        optimizer=slab_relaxation_optimizer,
-        fmax=slab_relaxation_fmax,
-        steps=slab_relaxation_steps,
+    slab_relax = _relaxation_kwargs(
+        slab_relaxation_mode,
+        slab_relaxation_optimizer,
+        slab_relaxation_fmax,
+        slab_relaxation_steps,
     )
-    adatom_relax = _RelaxationOverrides(
-        mode=adatom_relaxation_mode,
-        optimizer=adatom_relaxation_optimizer,
-        fmax=adatom_relaxation_fmax,
-        steps=adatom_relaxation_steps,
+    adatom_relax = _relaxation_kwargs(
+        adatom_relaxation_mode,
+        adatom_relaxation_optimizer,
+        adatom_relaxation_fmax,
+        adatom_relaxation_steps,
     )
 
-    slab_relax_mode, _, _, _ = _resolve_slab_relaxation_settings(
-        config, **slab_relax.as_kwargs()
-    )
+    slab_relax_mode, _, _, _ = _resolve_slab_relaxation_settings(config, **slab_relax)
     adatom_relax_mode, _, _, _ = _resolve_slab_relaxation_settings(
-        config, **adatom_relax.as_kwargs()
+        config, **adatom_relax
     )
     _check_in_range("alloy_fraction", alloy_fraction, 0.0, 1.0)
     _check_in_range("adatom_coverage", adatom_coverage, 0.0, 1.0)
@@ -441,6 +438,11 @@ def prepare_substrate(
     needs_stress = (slab_relax_mode in ("cell_only", "full")) or (
         has_adatoms and adatom_relax_mode in ("cell_only", "full")
     )
+    if needs_stress and material_type == "nanoparticle":
+        raise ValueError(
+            "prepare_substrate relaxation mode 'cell_only'/'full' is not supported on "
+            "non-periodic (0D nanoparticle) structures; use 'ionic_only' or 'none'"
+        )
 
     calculator = (
         _matching_attached_calculator(slab, config, require_stress=needs_stress)
@@ -499,7 +501,7 @@ def prepare_substrate(
             calculator=calculator,
             material_type=material_type,
             config=config,
-            **slab_relax.as_kwargs(),
+            **slab_relax,
         )
         # Clear any FairChem auto-attached partial FixAtoms so default
         # finalize_substrate applies the configured freeze policy instead of
@@ -513,7 +515,7 @@ def prepare_substrate(
             calculator,
             config,
             context="prepare_substrate",
-            **slab_relax.as_kwargs(),
+            **slab_relax,
         )
         geometry_modified = True
 
@@ -541,7 +543,7 @@ def prepare_substrate(
             config=config,
             results_dir=results_dir,
             top_layer_tolerance=top_layer_tolerance,
-            **slab_relax.as_kwargs(),
+            **slab_relax,
         )
         geometry_modified = True
         ref_stem = _reference_slab_stem(
@@ -558,7 +560,7 @@ def prepare_substrate(
             config=config,
             results_dir=results_dir,
             top_layer_tolerance=top_layer_tolerance,
-            **adatom_relax.as_kwargs(),
+            **adatom_relax,
         )
         geometry_modified = True
         ref_stem = _reference_slab_stem(
@@ -651,8 +653,6 @@ def resize_substrate_for_molecule(
             config=config,
             material_type=resized.material_type,
         )
-        if source_calc is not None and resized.atoms.calc is None:
-            resized.atoms.calc = source_calc
         return resized
 
     finalized = finalize_substrate(

@@ -96,9 +96,9 @@ detection, placement policy, or pose heights must refresh them:
 
    PYTHONPATH=. python tests/edge_placement_snapshots.py
 
-The ``slow`` test ``tests/test_edge_snapshots_fresh.py`` regenerates every
-snapshot and fails, naming the stale files, when the committed fixtures no
-longer match the code.
+The ``slow`` test ``test_committed_edge_snapshots_match_current_code`` in
+``tests/test_edge_chemistry_coverage.py`` regenerates every snapshot and fails,
+naming the stale files, when the committed fixtures no longer match the code.
 
 CPU MLIP tests (``cpu and mlip``) need ``pip install -e ".[mlip]"`` and a
 HuggingFace token for the gated UMA model. CI runs them in ``test-mlip-cpu``

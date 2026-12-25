@@ -85,6 +85,33 @@ __all__ = [
 ]
 
 
+def _extract_adsorbate_for_composite(
+    result: ScreeningResult,
+    slab_atoms: Atoms,
+) -> Atoms:
+    """Slice the adsorbate suffix while stripping inherited slab charge/spin."""
+    frag = result.atoms[result.slab_size :]
+    if any(bool(p) for p in slab_atoms.get_pbc()):
+        frag.info.pop("charge", None)
+        frag.info.pop("spin", None)
+        return frag
+    slab_q = slab_atoms.info.get("charge")
+    frag_q = frag.info.get("charge")
+    if slab_q is not None and frag_q is not None:
+        dq = float(frag_q) - float(slab_q)
+        frag.info["charge"] = int(round(dq)) if dq == int(dq) else dq
+    slab_s = slab_atoms.info.get("spin")
+    frag_s = frag.info.get("spin")
+    if (
+        slab_s is not None
+        and frag_s is not None
+        and int(slab_s) > 0
+        and int(frag_s) > 0
+    ):
+        frag.info["spin"] = 1 + max(0, (int(frag_s) - 1) - (int(slab_s) - 1))
+    return frag
+
+
 def build_composite_candidate(
     slab_atoms: Atoms,
     adsorbates: Sequence[Atoms],
@@ -526,14 +553,7 @@ def _neighbor_table_for_poses(
         if site_positions is not None
         else _site_positions(poses, material_type=material_type)
     )
-    typed = _typed_catalog(
-        positions,
-        site_types,
-        poses,
-        (),
-        pose_at=poses.__getitem__,
-        site_at=lambda index: _pose_site(poses[index]),
-    )
+    typed = _typed_catalog(positions, site_types, poses)
     return build_site_neighbor_table(
         positions,
         np.asarray(slab_atoms.get_cell(), dtype=float),
@@ -594,10 +614,6 @@ def _typed_catalog(
     positions: Mapping[int, np.ndarray],
     site_types: Mapping[int, str] | None,
     group: Sequence[ScreeningResult],
-    candidates: Sequence[int],
-    *,
-    pose_at: Callable[[int], ScreeningResult | None],
-    site_at: Callable[[int], int | None],
 ) -> dict[int, str] | None:
     """Site types for *positions*, or None when any waypoint is unlabeled.
 
@@ -612,17 +628,10 @@ def _typed_catalog(
     if labels and set(positions).issubset(labels):
         return labels
 
-    def _record(site: int | None, pose: ScreeningResult | None) -> None:
-        if pose is None or site is None:
-            return
+    for pose in group:
         label = pose.placement_descriptor.site_type
         if label is not None:
-            labels[int(site)] = str(label)
-
-    for pose in group:
-        _record(_pose_site(pose), pose)
-    for index in candidates:
-        _record(site_at(index), pose_at(index))
+            labels[_pose_site(pose)] = str(label)
     if labels and set(positions).issubset(labels):
         return labels
     return None
@@ -993,7 +1002,7 @@ def _grow_packed_group(
     blocked: set[int] = set()
     phase = int(count_phase)
     next_phase = phase
-    table = neighbor_table
+    table = neighbor_table or SiteNeighborTable({}, {})
     cache = frag_cache if frag_cache is not None else {}
     f_cache: _FrameCache = frame_cache if frame_cache is not None else {}
     group_motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] = []
@@ -1004,7 +1013,7 @@ def _grow_packed_group(
             live,
             pose_at=pose_at,
             site_at=site_at,
-            neighbor_table=table or SiteNeighborTable({}, {}),
+            neighbor_table=table,
             slab_atoms=slab_atoms,
             config=config,
             material_type=material_type,
@@ -1029,6 +1038,30 @@ def _grow_packed_group(
         for pair_key, motif in group_motifs:
             seen_motifs.setdefault(pair_key, []).append(motif)
     return packed, chosen, next_phase
+
+
+def _prepare_joint_assembly_state(
+    all_poses: Sequence[ScreeningResult],
+    slab_atoms: Atoms,
+    material_type: str,
+    *,
+    site_positions: Mapping[int, np.ndarray] | None,
+    site_types: Mapping[int, str] | None,
+    neighbor_table: SiteNeighborTable | None,
+    frag_cache: _FragCache | None,
+    frame_cache: _FrameCache | None,
+    seen_motifs: _MotifHistory | None,
+) -> tuple[SiteNeighborTable, _FragCache, _FrameCache, _MotifHistory]:
+    """Initialize shared neighbor table and caches for joint-config assembly."""
+    table = neighbor_table or _neighbor_table_for_poses(
+        all_poses, slab_atoms, material_type, site_positions, site_types
+    )
+    return (
+        table,
+        frag_cache if frag_cache is not None else {},
+        frame_cache if frame_cache is not None else {},
+        seen_motifs if seen_motifs is not None else {},
+    )
 
 
 def assemble_joint_config_groups(
@@ -1058,12 +1091,17 @@ def assemble_joint_config_groups(
     if n_per_config <= 0 or n_configs <= 0 or len(poses) < n_per_config:
         return []
     remaining = list(poses)
-    table = neighbor_table or _neighbor_table_for_poses(
-        remaining, slab_atoms, material_type, site_positions, site_types
+    table, f_frag_cache, f_frame_cache, motifs_hist = _prepare_joint_assembly_state(
+        remaining,
+        slab_atoms,
+        material_type,
+        site_positions=site_positions,
+        site_types=site_types,
+        neighbor_table=neighbor_table,
+        frag_cache=frag_cache,
+        frame_cache=frame_cache,
+        seen_motifs=seen_motifs,
     )
-    f_frag_cache: _FragCache = frag_cache if frag_cache is not None else {}
-    f_frame_cache: _FrameCache = frame_cache if frame_cache is not None else {}
-    motifs_hist: _MotifHistory = seen_motifs if seen_motifs is not None else {}
     site_at, peek_ads, mol_at = _make_pool_accessors(remaining, f_frag_cache)
     groups: list[list[ScreeningResult]] = []
     count_phase = 0
@@ -1143,16 +1181,17 @@ def assemble_quota_joint_configs(
         mol: list(pools.get(mol, [])) for mol in quotas
     }
     recipe = [mol for mol, q in quotas.items() for _ in range(int(q))]
-    table = neighbor_table or _neighbor_table_for_poses(
+    table, f_frag_cache, f_frame_cache, motifs_hist = _prepare_joint_assembly_state(
         [pose for poses in remaining.values() for pose in poses],
         slab_atoms,
         material_type,
-        site_positions,
-        site_types,
+        site_positions=site_positions,
+        site_types=site_types,
+        neighbor_table=neighbor_table,
+        frag_cache=frag_cache,
+        frame_cache=frame_cache,
+        seen_motifs=seen_motifs,
     )
-    f_frag_cache: _FragCache = frag_cache if frag_cache is not None else {}
-    f_frame_cache: _FrameCache = frame_cache if frame_cache is not None else {}
-    motifs_hist: _MotifHistory = seen_motifs if seen_motifs is not None else {}
     accessors = {
         mol: _make_pool_accessors(mol_pool, f_frag_cache)
         for mol, mol_pool in remaining.items()
@@ -1442,7 +1481,10 @@ def evaluate_composite_batch(
     if not config_groups:
         return CompositeBatchResult(valid=[], failures=[], failed_groups=[])
     composites = [
-        build_composite_candidate(slab_atoms, [w.atoms[w.slab_size :] for w in group])
+        build_composite_candidate(
+            slab_atoms,
+            [_extract_adsorbate_for_composite(w, slab_atoms) for w in group],
+        )
         for group in config_groups
     ]
     if config.debug_write_initial_placements:

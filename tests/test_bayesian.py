@@ -15,9 +15,9 @@ from metalsurfer.config import AdsorptionConfig, BOConfig, BOTransferConfig
 from metalsurfer.ml.bayesian import (
     EnsembleRegressor,
     SurrogateType,
+    build_cumulative_refit_surrogate,
     build_spec_features_geometry_aware,
     build_transfer_surrogate,
-    cumulative_refit_training_set,
     ei_scores,
     lcb_scores,
     matern_length_scale_for_n_features,
@@ -39,7 +39,6 @@ from metalsurfer.models import (
     BOStepMemory,
     PlacementDescriptor,
     PlacementSpec,
-    windowed_bo_step_memories,
 )
 from metalsurfer.placement import (
     enumerate_placement_specs,
@@ -57,6 +56,7 @@ from ._logging_helpers import capturing_log_records
 from .conftest import (
     E_ADS_MLIP_TOL,
     assert_energy_identity,
+    make_placement_spec,
     make_slab,
     make_water,
 )
@@ -100,17 +100,10 @@ def _feature_frame(rows: list[dict[str, float]]) -> pd.DataFrame:
 
 
 def _placement_spec(idx: int = 0) -> PlacementSpec:
-    return PlacementSpec(
-        conformer_index=0,
-        orientation_type="round",
-        face_flip=False,
-        en_atom_index=None,
+    return make_placement_spec(
         site_index=idx % 5,
-        site_type="atop",
         tilt_deg=float(idx * 15 % 90),
         azimuth_deg=float(idx * 45 % 360),
-        azimuth_in_plane_deg=0.0,
-        z_fraction=0.5,
         placement_index=idx,
     )
 
@@ -795,18 +788,6 @@ class TestTransferSmoke:
                 surrogate=cast(Any, "gaussian_process"),
             )
 
-    def test_windowed_bo_step_memories_keeps_recent_steps(self):
-        memories = [
-            BOStepMemory(observed_X_rows=[{"x": float(i)}], observed_y=[float(i)])
-            for i in range(4)
-        ]
-        windowed = windowed_bo_step_memories(memories, window=2)
-        assert windowed is not None
-        assert len(windowed.observed_X_rows) == 2
-        assert windowed.observed_X_rows[0]["x"] == 2.0
-        assert windowed.observed_X_rows[1]["x"] == 3.0
-        assert windowed.step_ages == [1, 0]
-
     def test_prior_recency_weights_decay_with_age(self):
         weights = prior_recency_weights([0, 1, 2], lengthscale=1.0)
         assert weights[0] > weights[1] > weights[2]
@@ -883,9 +864,6 @@ class TestTransferTolerance:
         X_current = pd.DataFrame({"f": x})
         X_prior = pd.DataFrame({"f": x})
         return X_current, y_current, X_prior, y_prior
-
-    def test_config_default_tolerance_is_0_05(self):
-        assert AdsorptionConfig().bo.transfer.mae_tolerance == 0.05
 
     def test_tiny_positive_delta_tolerated_by_widened_tolerance(self):
         Xc, yc, Xp, yp = self._slow_prior_data()
@@ -1053,45 +1031,46 @@ def _bo_training_data(n=24, seed=0):
     return X, np.asarray(y, dtype=float)
 
 
-def test_cumulative_refit_training_set_aligns_weights_with_rows():
-    """Regression: weights were built current-first, rows prior-first.
+def test_cumulative_refit_weights_cap_and_proximity_decay():
+    """Prior rows decay with distance and cap share at weight_cap."""
+    from metalsurfer.ml.bayesian.transfer import _cumulative_refit_weights
 
-    Both orderings have the same length so nothing raised; prior rows silently
-    received weight 1.0 and the current observations received the decayed prior
-    weights, inverting the ``weight_cap`` guarantee.
-    """
     X_prior = _x_only_frame([0.0, 1.0, 2.0, 3.0])
     y_prior = np.array([0.0, 1.0, 2.0, 3.0])
     X_current = _x_only_frame([10.0, 11.0])
-    y_current = np.array([10.0, 11.0])
 
-    X, y, w = cumulative_refit_training_set(
+    weighted = _cumulative_refit_weights(
         X_prior,
         y_prior,
         X_current,
-        y_current,
         weight_cap=0.35,
         proximity_lengthscale=1.0,
+        proximity_floor=0.0,
     )
-
-    assert X["x"].tolist() == [0.0, 1.0, 2.0, 3.0, 10.0, 11.0]
-    assert y.tolist() == [0.0, 1.0, 2.0, 3.0, 10.0, 11.0]
-    # Current observations are the anchor and must carry full weight.
-    np.testing.assert_allclose(w[-2:], 1.0)
+    assert weighted is not None
+    X_used, y_used, prior_w, share, keep_idx = weighted
+    assert keep_idx is None
+    assert X_used["x"].tolist() == [0.0, 1.0, 2.0, 3.0]
+    assert y_used.tolist() == [0.0, 1.0, 2.0, 3.0]
     # Distant prior rows are decayed and never amplified above their raw proximity.
-    assert np.all(w[:4] < 1.0)
-    assert 0.0 < float(w[:4].sum() / w.sum()) <= 0.35 + 1e-6
+    assert np.all(prior_w < 1.0)
+    assert 0.0 < share <= 0.35 + 1e-6
 
     # When total prior proximity mass exceeds the cap, share hits weight_cap exactly.
-    _, _, w_capped = cumulative_refit_training_set(
+    capped = _cumulative_refit_weights(
         X_prior,
         y_prior,
         X_current,
-        y_current,
         weight_cap=0.35,
         proximity_lengthscale=5.0,
+        proximity_floor=0.0,
     )
-    assert float(w_capped[:4].sum() / w_capped.sum()) == pytest.approx(0.35, abs=1e-6)
+    assert capped is not None
+    _, _, w_capped, share_capped, _ = capped
+    assert share_capped == pytest.approx(0.35, abs=1e-6)
+    assert float(w_capped.sum() / (w_capped.sum() + len(X_current))) == pytest.approx(
+        0.35, abs=1e-6
+    )
 
 
 def test_capped_prior_weights_honours_weight_cap():
@@ -1119,13 +1098,16 @@ def test_capped_prior_weights_honours_weight_cap():
         _capped_prior_weights(np.array([-0.1, 0.2]), n_current=4, weight_cap=0.35)
 
 
-def test_cumulative_refit_training_set_rejects_length_mismatch():
-    with pytest.raises(ValueError, match="X_prior/y_prior length mismatch"):
-        cumulative_refit_training_set(
-            _x_only_frame([0.0, 1.0]),
-            np.array([0.0]),
+def test_cumulative_refit_surrogate_rejects_length_mismatch():
+    with pytest.raises(
+        ValueError, match="observed_X_prev/observed_y_prev length mismatch"
+    ):
+        build_cumulative_refit_surrogate(
             _x_only_frame([2.0]),
             np.array([2.0]),
+            _x_only_frame([0.0, 1.0]),
+            np.array([0.0]),
+            surrogate="ridge",
             weight_cap=0.35,
             proximity_lengthscale=1.0,
         )
@@ -1371,25 +1353,6 @@ def test_bo_rng_seed_decorrelates_by_molecule_in_multi_molecule_steps():
     assert draw(bo_exploration_rng(seed, atoms)) == draw(
         bo_exploration_rng(seed, atoms)
     )
-
-
-def test_cumulative_refit_transfer_weight_share_from_weights():
-    """Prior weight fraction matches transfer_weight_share formula (L6)."""
-    X_prior = _x_only_frame([0.0, 1.0, 2.0, 3.0])
-    y_prior = np.array([0.0, 1.0, 2.0, 3.0])
-    X_current = _x_only_frame([10.0, 11.0])
-    y_current = np.array([10.0, 11.0])
-    _, _, refit_weights = cumulative_refit_training_set(
-        X_prior,
-        y_prior,
-        X_current,
-        y_current,
-        weight_cap=0.35,
-        proximity_lengthscale=5.0,
-    )
-    n_prior = len(X_prior)
-    share = float(np.sum(refit_weights[:n_prior]) / np.sum(refit_weights))
-    assert share == pytest.approx(0.35, abs=1e-6)
 
 
 def test_occupancy_sigma_scale_peaks_at_bond_cutoff():
@@ -1995,10 +1958,7 @@ def test_surrogate_baseforest_guard_ensemble_single_scale_and_nn_finite(
 ):
     from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
 
-    from metalsurfer.ml import bayesian as bayesian_pkg
     from metalsurfer.ml.bayesian import surrogate as surrogate_mod
-
-    assert not hasattr(bayesian_pkg, "_capped_prior_weights")
 
     X, y = _make_synthetic_training_data(16)
     # GradientBoostingRegressor has estimators_ but is NOT a BaseForest.
@@ -2147,19 +2107,14 @@ def test_transfer_validation_min_distances_column_alignment_and_patience():
     X_all_nan = _feature_frame([_feature_row(x=float("nan"), z=2.0)])
     assert np.all(np.isnan(_min_feature_distances(X_a, X_all_nan)))
 
-    # cumulative_refit_training_set aligns prior columns to current columns.
+    # _align_to_columns aligns prior columns to current columns without NaNs.
+    from metalsurfer.ml.bayesian.transfer import _align_to_columns
+
     X_p = pd.DataFrame({"x": [0.0, 1.0], "extra": [9.0, 9.0]})
     X_c = pd.DataFrame({"x": [2.0, 3.0], "y": [1.0, 2.0]})
-    X_comb, _, _ = cumulative_refit_training_set(
-        X_p,
-        np.array([0.0, 1.0]),
-        X_c,
-        np.array([2.0, 3.0]),
-        weight_cap=0.35,
-        proximity_lengthscale=1.0,
-    )
-    assert list(X_comb.columns) == ["x", "y"]
-    assert not X_comb.isna().any().any()
+    X_aligned = _align_to_columns(X_p, X_c)
+    assert list(X_aligned.columns) == ["x", "y"]
+    assert not X_aligned.isna().any().any()
 
     # trust_patience <= 0 disables transfer immediately without running OOF CV.
     X_full, y_full = _make_synthetic_training_data(12)
@@ -2221,9 +2176,9 @@ def test_bo_nonfinite_seeds_diverse_tail_forest_and_gp_penalties(monkeypatch):
     # Spread-xyz and greedy farthest fill skip non-finite seed rows.
     df_nf = pd.DataFrame(
         {
-            "x_abs": [np.nan, np.nan, 1.0, 4.0],
-            "y_abs": [0.0, np.inf, 2.0, 5.0],
-            "z_abs": [0.0, 0.0, 3.0, 6.0],
+            "x": [np.nan, np.nan, 1.0, 4.0],
+            "y": [0.0, np.inf, 2.0, 5.0],
+            "z": [0.0, 0.0, 3.0, 6.0],
         }
     )
     assert set(
@@ -2276,12 +2231,31 @@ def test_bo_nonfinite_seeds_diverse_tail_forest_and_gp_penalties(monkeypatch):
     X_prev, y_prev = X_all.iloc[8:14].reset_index(drop=True), y_arr[8:14]
     X_prev_nan = X_prev.copy()
     X_prev_nan.iloc[0, 0] = np.nan
-    assert (
-        build_cumulative_refit_surrogate(
-            X_cur, y_cur, X_prev_nan, y_prev, surrogate="ridge", random_state=0
-        ).surrogate
-        is not None
+    cum_res = build_cumulative_refit_surrogate(
+        X_cur, y_cur, X_prev_nan, y_prev, surrogate="ridge", random_state=0
     )
+    assert cum_res.surrogate is not None
+    assert np.all(np.isfinite(cum_res.surrogate.predict(X_cur)))
+    # All-penalty current observations must not burn transfer trust patience.
+    all_pen_res = build_cumulative_refit_surrogate(
+        X_cur,
+        np.full_like(y_cur, 20.0),
+        X_prev,
+        y_prev,
+        surrogate="ridge",
+        random_state=0,
+        current_is_penalty=np.ones(len(y_cur), dtype=bool),
+    )
+    assert not all_pen_res.transfer_disabled and all_pen_res.transfer_bad_rounds == 0
+    with pytest.raises(ValueError, match="mae_tolerance"):
+        build_cumulative_refit_surrogate(
+            X_cur,
+            y_cur,
+            X_prev,
+            y_prev,
+            surrogate="ridge",
+            mae_tolerance=float("nan"),
+        )
 
     y_prev_pen = y_prev.copy()
     y_prev_pen[0] = 5.0
@@ -2350,25 +2324,25 @@ def test_transfer_empty_current_and_acquisition_nan_hardening():
         _stratified_conformer_indices,
     )
     from metalsurfer.ml.bayesian.surrogate import _sigma_from_residual
+    from metalsurfer.ml.bayesian.transfer import _cumulative_refit_weights
 
     X_prior = pd.DataFrame({"x_abs": [0.0, 1.0], "y_abs": [0.0, 1.0]})
     X_empty = pd.DataFrame(
         {"x_abs": pd.Series(dtype=float), "y_abs": pd.Series(dtype=float)}
     )
-    X_out, y_out, w_out = cumulative_refit_training_set(
+    weighted = _cumulative_refit_weights(
         X_prior,
         np.array([-1.0, -2.0]),
         X_empty,
-        np.array([], dtype=float),
         weight_cap=0.35,
         proximity_lengthscale=1.0,
         proximity_floor=0.1,
     )
-    assert len(X_out) == len(y_out) == len(w_out) == 2
+    assert weighted is None
 
     # _stratified_conformer_indices handles NaN conformer_index without crashing.
     df_nan = pd.DataFrame(
-        {"conformer_index": [0.0, float("nan"), 1.0], "x_abs": [0.0, 1.0, 2.0]}
+        {"conformer_index": [0.0, float("nan"), 1.0], "x": [0.0, 1.0, 2.0]}
     )
     picks = _stratified_conformer_indices(df_nan, 3, np.random.RandomState(0))
     assert len(picks) == 3 and len(set(picks)) == 3
@@ -2409,7 +2383,7 @@ def test_transfer_handles_nan_zero_quat_rows_and_penalty_in_trust_gate():
         build_transfer_surrogate,
     )
 
-    cols = ["x_abs", "y_abs", "z_abs", "quat_w", "quat_x", "quat_y", "quat_z"]
+    cols = ["x", "y", "z", "quat_w", "quat_x", "quat_y", "quat_z"]
     X_cur = pd.DataFrame(
         [[float(i), 0.0, 2.0, 1.0, 0.0, 0.0, 0.0] for i in range(6)],
         columns=cols,

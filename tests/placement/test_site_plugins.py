@@ -473,7 +473,8 @@ def test_slab_plugins_emit_hollows_for_dissociative(plugin):
 
 def test_porous_rolling_probe_materializes_with_contact_solve():
     """MOF wall-near catalog contact-solves; it is not a pore fractional window."""
-    from metalsurfer.placement.pose import _height_above_supports, _pose_from_spec
+    from metalsurfer.placement.pose import _pose_from_spec
+    from metalsurfer.placement.pose.height import _height_above_supports
     from metalsurfer.placement.site_context import resolve_site_context_for_sampling
 
     atoms = make_porous_framework()

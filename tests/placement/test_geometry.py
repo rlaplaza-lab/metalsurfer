@@ -20,7 +20,6 @@ from metalsurfer.placement.geometry import (
     _classify_molecule_shape,
     calculate_contact_quality,
     check_initial_contact_quality,
-    detect_vdw_overlaps,
     min_pair_clearance_angstrom,
 )
 
@@ -274,8 +273,14 @@ def test_vdw_overlap_detection_accepts_good_contact():
         slab, make_water(), z_offset=3.5, x_shift=2.0, y_shift=2.0
     )
 
-    overlaps, min_dist = detect_vdw_overlaps(water, slab, material_type="slab")
-    assert len(overlaps) == 0, "Should not detect overlaps for well-separated water"
+    ok, min_dist, reason = check_initial_placement_distance(
+        water,
+        slab,
+        reject_vdw_overlaps=True,
+        vdw_overlap_scale=1.0,
+        material_type="slab",
+    )
+    assert ok, f"Should not detect overlaps for well-separated water: {reason}"
     assert min_dist > 3.3
 
 
@@ -748,3 +753,27 @@ def test_central_binder_vertical_exact_floor_dot_and_readonly_shell_cache():
         adj[99] = frozenset()  # type: ignore[index]
     with pytest.raises(TypeError):
         spacing[99] = 1.0  # type: ignore[index]
+
+    # Coincident opposite-face sites (d=0) must not collapse lattice shell spacing.
+    adj_2face, sp_2face = _nearest_shell_graph(
+        {
+            0: np.array([0.0, 0.0, 5.0]),
+            1: np.array([0.0, 0.0, 5.0]),
+            2: np.array([1.42, 0.0, 5.0]),
+        },
+        np.diag([10.0, 10.0, 20.0]),
+        [True, True, False],
+    )
+    assert sp_2face[0] == pytest.approx(1.42, abs=1e-4)
+    assert 2 in adj_2face[0]
+
+    # Prolate 3D cylindrical rod classifies as "round", not "flat".
+    rod_3d = np.array(
+        [
+            [x, r * np.cos(a), r * np.sin(a)]
+            for x in np.linspace(-5.0, 5.0, 11)
+            for r, a in ((0.8, 0.0), (0.8, 2.1), (0.8, 4.2))
+        ],
+        dtype=float,
+    )
+    assert _classify_molecule_shape(rod_3d)[0] == "round"

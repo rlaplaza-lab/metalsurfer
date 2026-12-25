@@ -567,12 +567,16 @@ def _resolve_site_context_for_conformers(
         < DEFAULT_SITE_VOID_MIN_CLEARANCE - _CONTACT_CLEARANCE_PAD_ANGSTROM
         and not any(s.kind == "void" for s in ctx.sites)
     ):
+        preserve_broken = (
+            site_context is not None and site_context.source != "symmetry_aware"
+        )
         ctx = site_context_for_sampling(
             slab,
             replace(config, site_void_min_clearance=auto_void_bounds[0]),
             None,
             material_type=material_type,
             full_slab=full_slab,
+            symmetry_broken=preserve_broken,
         )
     return ctx, auto_void_bounds
 
@@ -612,11 +616,7 @@ def _get_unique_sites_for_specs(
                 no_accessible_sites_message(
                     len(slab),
                     probe_radius=float(config.site_probe_radius),
-                    void_min_clearance=(
-                        opts.void_min_clearance
-                        if config.site_void_min_clearance is None
-                        else float(config.site_void_min_clearance)
-                    ),
+                    void_min_clearance=opts.void_min_clearance,
                     material_type=material_type,
                     unified=True,
                 ),

@@ -27,7 +27,7 @@ def parse_secret(raw: str) -> tuple[str, str, str]:
         token = normalize_token(
             str(data.get("token") or data.get("api_token") or data.get("key") or "")
         )
-        username = normalize_token(str(data.get("username", "")))
+        username = normalize_token(str(data.get("username") or ""))
         if token.startswith("KGAT_"):
             return token, "", ""
         if token:
@@ -95,10 +95,8 @@ def configure_from_env() -> None:
     if api_token:
         parsed_token, parsed_user, parsed_key = parse_secret(api_token)
         api_token = parsed_token
-        if not username:
-            username = parsed_user
-        if not key:
-            key = parsed_key
+        if parsed_user and parsed_key:
+            username, key = parsed_user, parsed_key
     elif not (username and key):
         raise SystemExit(
             "No Kaggle credentials: set KAGGLE_API_TOKEN or KAGGLE_USERNAME+KAGGLE_KEY"

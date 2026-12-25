@@ -609,8 +609,10 @@ def _make_camphor() -> Atoms:
 
 def test_adsorbate_aware_auto_void_clearance() -> None:
     """Auto site_void_min_clearance=None adapts pores to adsorbate size; explicit float overrides."""
-    from metalsurfer.placement.generators import _adsorbate_auto_void_clearance_bounds
-    from metalsurfer.placement.site_context import site_context_for_sampling
+    from metalsurfer.placement.site_context import (
+        _adsorbate_auto_void_clearance_bounds,
+        site_context_for_sampling,
+    )
 
     h2 = molecule("H2")
     pme3 = _make_pme3()

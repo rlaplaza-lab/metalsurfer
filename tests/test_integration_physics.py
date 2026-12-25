@@ -19,7 +19,6 @@ from metalsurfer.placement import (
     check_initial_placement_distance,
     generate_placement_from_spec_with_reason,
 )
-from metalsurfer.placement.geometry import detect_vdw_overlaps
 from metalsurfer.placement.site_context import SiteContext, _get_unique_sites_for_specs
 from metalsurfer.placement.site_types import Site
 from metalsurfer.surface_prep import Substrate
@@ -70,7 +69,7 @@ class TestPlacementPhysicsGates:
         water.set_cell(slab.get_cell())
         water.set_pbc(slab.get_pbc())
 
-        ok, _dist, reason = check_initial_placement_distance(
+        ok, min_dist, reason = check_initial_placement_distance(
             water,
             slab,
             reject_vdw_overlaps=True,
@@ -79,9 +78,6 @@ class TestPlacementPhysicsGates:
         )
         assert not ok, "Physics gate must reject an adsorbate embedded in the surface"
         assert reason in {"too_close", "vdw_overlap"}
-
-        overlaps, min_dist = detect_vdw_overlaps(water, slab, material_type="slab")
-        assert len(overlaps) > 0
         assert min_dist < 1.5
 
     def test_site_type_label_does_not_shift_contact_height(self):
@@ -407,10 +403,16 @@ class TestProcessMoleculePhysicsSurvival:
             )
             ads = r.atoms[r.slab_size :]
             slab_part = r.atoms[: r.slab_size]
-            overlaps, _ = detect_vdw_overlaps(
-                ads, slab_part, material_type="slab", vdw_scale=0.7
+            ok, _, reason = check_initial_placement_distance(
+                ads,
+                slab_part,
+                min_distance=0.0,
+                min_contact_ratio=0.1,
+                reject_vdw_overlaps=True,
+                vdw_overlap_scale=0.7,
+                material_type="slab",
             )
-            assert len(overlaps) == 0, "Survivors must not have hard VDW clashes"
+            assert ok, f"Survivors must not have hard VDW clashes: {reason}"
 
             # Topology filter still on: water connectivity preserved
             assert len(ads) == 3

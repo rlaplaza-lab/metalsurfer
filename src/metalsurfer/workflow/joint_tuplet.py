@@ -36,10 +36,7 @@ from ..placement.generators import log_site_sample
 from ..placement.geometry import SiteNeighborTable, build_site_neighbor_table
 from ..placement.site_context import SiteContext, site_context_for_sampling
 from ..reporting import (
-    BOPlacementFailure,
-    BOValidationFailure,
     FailureSummary,
-    FilterFailure,
     PlacementFailure,
 )
 from ..surface_prep import Substrate
@@ -49,6 +46,7 @@ from .bayesian import (
     _pack_bo_outputs,
     _prepare_bo_pool_stage,
     _prepare_bo_screening_context,
+    _resolve_bo_empty_failure,
     _TransferRoundState,
     run_bo_acquisition_loop,
 )
@@ -364,12 +362,6 @@ def _materialize_pose_pool(
     ]
 
 
-def _flatten_configs(
-    configs: Sequence[Sequence[ScreeningResult]],
-) -> list[ScreeningResult]:
-    return [row for group in configs for row in group]
-
-
 def _composite_failure_stage(reason: str) -> str:
     """Map a stage-prefixed composite failure string to a BO penalty stage."""
     if reason == "optimizer_none":
@@ -450,7 +442,7 @@ def _relax_groups(
         )
     return JointTupletScreenOutcome(
         valid_configs=batch.valid,
-        flat_results=_flatten_configs(batch.valid),
+        flat_results=[row for group in batch.valid for row in group],
         failure_summary=failure_summary,
         slots_by_molecule=slots_by_molecule,
         per_molecule_failures=mol_failures,
@@ -1227,25 +1219,17 @@ def process_joint_tuplet_bayesian(
         )
         failure_summary: FailureSummary | None = None
         if not valid_configs:
-            if acq_state.total_evaluated == 0:
-                failure_summary = BOPlacementFailure(
-                    n_candidate_specs=len(pool.all_specs),
-                    n_valid_pool=len(pool.valid_spec_indices),
-                )
-            elif all_batch_failures and all(
-                reason.startswith("topology:") for reason in all_batch_failures
-            ):
-                failure_summary = FilterFailure(
-                    n_before_filter=len(all_batch_failures),
-                    n_after_filter=0,
-                )
-            else:
-                failure_summary = BOValidationFailure(
-                    n_candidate_specs=len(pool.all_specs),
-                    n_valid_pool=len(pool.valid_spec_indices),
-                    n_evaluated=acq_state.total_evaluated,
-                    n_valid_results=0,
-                )
+            topo_only = bool(
+                all_batch_failures
+                and all(reason.startswith("topology:") for reason in all_batch_failures)
+            )
+            failure_summary = _resolve_bo_empty_failure(
+                n_candidate_specs=len(pool.all_specs),
+                n_valid_pool=len(pool.valid_spec_indices),
+                n_evaluated=acq_state.total_evaluated,
+                n_topo_rejected=len(all_batch_failures) if topo_only else 0,
+                zero_evaluated_is_placement_failure=True,
+            )
         bo_memory, transfer_info = _pack_bo_outputs(
             acq_state,
             transfer_state,
@@ -1255,7 +1239,7 @@ def process_joint_tuplet_bayesian(
         )
         return JointTupletScreenOutcome(
             valid_configs=valid_configs,
-            flat_results=_flatten_configs(valid_configs),
+            flat_results=[row for group in valid_configs for row in group],
             failure_summary=failure_summary,
             bo_memory=bo_memory,
             transfer_info=transfer_info,

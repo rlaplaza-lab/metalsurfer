@@ -20,10 +20,12 @@ import numpy as np
 
 from ._numeric_defaults import (
     AXIS_ALIGNMENT_SWITCH_DOT,
+    CELL_DET_EPS,
+    FRAC_WRAP_EPS,
     SLAB_VACUUM_FACE_MARGIN_ANG,
     SURFACE_NORMAL_FALLBACK_NORM_EPS,
 )
-from ._utils import CELL_DET_EPS, cell_has_volume
+from ._utils import cell_has_volume
 
 
 # Precomputed read-only {-1, 0, 1}^d shifts keyed by periodic dimension (1..3).
@@ -40,6 +42,7 @@ _MIC_DIM_CORRECTIONS: dict[int, np.ndarray] = _build_mic_dim_corrections()
 _UNIT_CUBE_CORNERS: np.ndarray = np.asarray(
     list(product((0.0, 1.0), repeat=3)), dtype=float
 )
+_UNIT_CUBE_CORNERS.flags.writeable = False
 # Bounded cache of Gauss-reduced periodic subspaces:
 # key = (cell_bytes, pbc_tuple) -> (b_red, pinv_b, corr_cart, corr_norm_sq) or None.
 _REDUCED_BASIS_MAX_ENTRIES: int = 64
@@ -49,7 +52,6 @@ _REDUCED_BASIS_CACHE: dict[
 ] = {}
 _REDUCED_BASIS_LOCK = threading.Lock()
 _GAUSS_REDUCE_MAX_ITERS: int = 32
-FRAC_WRAP_EPS: float = 1e-12
 _MINKOWSKI_REL_TOL: float = 1e-12
 
 
@@ -383,15 +385,16 @@ def reciprocal_plane_spacings(cell: np.ndarray) -> np.ndarray:
             return np.full(3, np.inf, dtype=float)
         norms = np.linalg.norm(np.linalg.inv(arr), axis=0)
         return 1.0 / norms
-    if arr.ndim == 2 and arr.shape[1] == 3 and 1 <= arr.shape[0] <= 3:
+    if arr.ndim == 2 and arr.shape[1] == 3 and arr.shape[0] in (1, 2):
         d = arr.shape[0]
         if not bool(np.all(np.isfinite(arr))):
             return np.full(d, np.inf, dtype=float)
         gram = arr @ arr.T
-        if abs(float(np.linalg.det(gram))) <= CELL_DET_EPS:
+        det_g = float(np.linalg.det(gram))
+        if not np.isfinite(det_g) or abs(det_g) <= CELL_DET_EPS:
             return np.full(d, np.inf, dtype=float)
         diag = np.diag(np.linalg.inv(gram))
-        if bool(np.any(diag <= 0.0)):
+        if bool(np.any(~np.isfinite(diag))) or bool(np.any(diag <= 0.0)):
             return np.full(d, np.inf, dtype=float)
         return 1.0 / np.sqrt(diag)
     return np.full(3, np.inf, dtype=float)

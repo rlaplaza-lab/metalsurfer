@@ -7,6 +7,7 @@ from typing import Literal
 import numpy as np
 from ase import Atoms
 
+from ..._geom_pbc import frac_to_cart
 from ..._numeric_defaults import DEFAULT_PLACEMENT_XY_RANGE
 from ..._utils import cell_has_volume
 from ...config import AdsorptionConfig
@@ -41,9 +42,9 @@ from ..cutoffs import (
     tabulated_radii,
 )
 from ..occupancy import incoming_inplane_radius
-from ..site_coords import _frac_to_cart, _slab_normal, _wrapped_slab_fractional
+from ..site_coords import _slab_normal, _wrapped_slab_fractional
 from .checks import (
-    _build_slab_distance_scratch,
+    _ensure_slab_distance_scratch,
     _saturation_exclude_count,
     _scratch_pre_ads_syms,
     _validate_posed_adsorbate,
@@ -347,7 +348,7 @@ def _apply_lateral_offset(
             and abs(float(np.dot(n_hat, _slab_normal(cell))))
             >= 1.0 - _FRAME_PROJECTION_TIE_EPS
         ):
-            return _frac_to_cart(_wrapped_slab_fractional(shifted, cell), cell)
+            return frac_to_cart(_wrapped_slab_fractional(shifted, cell), cell)
     return shifted
 
 
@@ -439,6 +440,29 @@ def _recover_distance_failure(
         _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
         return ctx, reason
 
+    def _try_candidate(
+        center: np.ndarray, z_fraction: float
+    ) -> tuple[_PlacementContext, str | None]:
+        _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, center)
+        reason = _validate_posed_adsorbate(
+            adsorbate,
+            slab,
+            config,
+            slab_for_sites=slab_for_sites,
+            material_type=ctx.mat_type,
+            slab_scratch=slab_scratch,
+        )
+        if reason is None:
+            new_pose = dataclasses.replace(
+                pose,
+                x_abs=float(center[0]),
+                y_abs=float(center[1]),
+                z_abs=float(center[2]),
+                z_fraction=float(z_fraction),
+            )
+            return dataclasses.replace(ctx, pose=new_pose), None
+        return ctx, reason
+
     if try_height:
         height_shift = _analytic_height_recovery(
             ctx,
@@ -457,24 +481,9 @@ def _recover_distance_failure(
             # degenerate void intervals) while preserving exact-floor 1e-6 nudges.
             if float(np.linalg.norm(cand_center - origin)) > _DISTANCE_ZERO_EPS:
                 work_center, work_zf = cand_center, cand_zf
-                _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, work_center)
-                last_reason = _validate_posed_adsorbate(
-                    adsorbate,
-                    slab,
-                    config,
-                    slab_for_sites=slab_for_sites,
-                    material_type=ctx.mat_type,
-                    slab_scratch=slab_scratch,
-                )
+                ctx_out, last_reason = _try_candidate(work_center, work_zf)
                 if last_reason is None:
-                    new_pose = dataclasses.replace(
-                        pose,
-                        x_abs=float(work_center[0]),
-                        y_abs=float(work_center[1]),
-                        z_abs=float(work_center[2]),
-                        z_fraction=float(work_zf),
-                    )
-                    return dataclasses.replace(ctx, pose=new_pose), None
+                    return ctx_out, None
                 if last_reason not in RECOVERABLE_DISTANCE_REASONS:
                     return _fail(last_reason)
 
@@ -516,24 +525,9 @@ def _recover_distance_failure(
             pose_cache=pose_cache,
             normal=n_hat,
         )
-        _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, center)
-        last_reason = _validate_posed_adsorbate(
-            adsorbate,
-            slab,
-            config,
-            slab_for_sites=slab_for_sites,
-            material_type=ctx.mat_type,
-            slab_scratch=slab_scratch,
-        )
+        ctx_out, last_reason = _try_candidate(center, work_zf)
         if last_reason is None:
-            new_pose = dataclasses.replace(
-                pose,
-                x_abs=float(center[0]),
-                y_abs=float(center[1]),
-                z_abs=float(center[2]),
-                z_fraction=float(work_zf),
-            )
-            return dataclasses.replace(ctx, pose=new_pose), None
+            return ctx_out, None
         if last_reason not in RECOVERABLE_DISTANCE_REASONS:
             return _fail(last_reason)
 
@@ -600,9 +594,9 @@ def _try_clash_descent_recovery(
     normal: np.ndarray | None = None,
 ) -> tuple[_PlacementContext, str | None]:
     """Attempt bounded rigid-body clash descent; return updated ctx or last reason."""
-    if slab_scratch is None:
-        exclude_n = _saturation_exclude_count(slab, slab_for_sites)
-        slab_scratch = _build_slab_distance_scratch(slab, exclude_n, ctx.mat_type)
+    _, slab_scratch = _ensure_slab_distance_scratch(
+        slab, slab_for_sites, ctx.mat_type, slab_scratch
+    )
 
     enforce_vdw = fail_reason == "vdw_overlap" or bool(config.reject_vdw_overlaps)
     z_window = _ctx_z_span(ctx)

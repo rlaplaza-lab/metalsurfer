@@ -212,30 +212,6 @@ def test_cluster_octahedron_oh_operation_count():
     assert len(an._frac_ops_from_dataset()) == 48
 
 
-def test_detect_symmetry_breaking_distorted_cu():
-    """Breaking FCC Cu cubic cell symmetry by displacing one atom is detected."""
-    ref = bulk("Cu", "fcc", a=3.6, cubic=True)
-    cur = ref.copy()
-    cur.positions[0] += np.array([0.3, 0.1, 0.0])
-    an = SymmetryAnalyzer(cur, symmetry_tolerance=0.01)
-    assert an.detect_symmetry_breaking(ref)
-
-
-def test_detect_symmetry_breaking_identical_false():
-    """Identical structures are not flagged as broken."""
-    ref = bulk("Cu", "fcc", a=3.6)
-    an = SymmetryAnalyzer(ref.copy(), symmetry_tolerance=0.01)
-    assert not an.detect_symmetry_breaking(ref)
-
-
-def test_detect_symmetry_breaking_keeps_explicit_mode_when_pbc_disagrees():
-    """Reference analysis uses this analyzer's mode, not ``atoms.get_pbc()``."""
-    ref = bulk("Cu", "fcc", a=3.6)
-    an = SymmetryAnalyzer(ref.copy(), symmetry_tolerance=0.05, mode="cluster")
-    assert an._mode == "cluster"
-    assert not an.detect_symmetry_breaking(ref)
-
-
 def test_get_symmetry_aware_sites_nanoparticle_envelope():
     """Non-periodic cluster: envelope sites with cluster symmetry analyzer."""
     atoms = make_nanoparticle()  # Au₁₃ icosahedral
@@ -862,17 +838,6 @@ def test_tilted_slab_auto_detects_planar_along_slab_normal():
     assert len(auto_grouped) == len(explicit_grouped) == 1
 
 
-def test_detect_symmetry_breaking_invariant_to_rigid_translation():
-    """Rigid translations change symop fractional origins without breaking symmetry."""
-    slab = fcc111("Pt", size=(2, 2, 3), a=3.92, vacuum=10.0)
-    shifted = slab.copy()
-    shifted.positions += np.array([0.37, -0.61, 0.19])
-
-    ref_an = SymmetryAnalyzer(slab, symmetry_tolerance=0.05, mode="periodic")
-    cur_an = SymmetryAnalyzer(shifted, symmetry_tolerance=0.05, mode="periodic")
-    assert not cur_an.detect_symmetry_breaking(slab, reference_analyzer=ref_an)
-
-
 def test_rotated_centrosymmetric_cluster_recovers_full_symmetry():
     """Arbitrarily rotated centrosymmetric NP must not stop at P-1 (2 ops)."""
     from ase.cluster import Octahedron
@@ -1086,3 +1051,48 @@ def test_orbit_verification_accepts_order_two_merge_within_symtol():
     ).analyze_site_symmetry(sites, planar=True)
     assert len(reduced) == 1
     assert reduced[0].symmetry_multiplicity == 3
+
+
+def test_cluster_symmetry_outside_padded_box_and_rotated_trimer():
+    """Cluster sites past the padded box radius do not wrap-split, and rotated Cu3 aligns."""
+    from scipy.spatial.transform import Rotation
+
+    from metalsurfer.placement.site_types import Site
+
+    # Octahedral Cu6: sites at (±7.5, 0, 0) sit outside half_width ≈ 6.5 Å.
+    cu6 = Atoms(
+        "Cu6",
+        positions=[
+            [1.5, 0, 0],
+            [-1.5, 0, 0],
+            [0, 1.5, 0],
+            [0, -1.5, 0],
+            [0, 0, 1.5],
+            [0, 0, -1.5],
+        ],
+        pbc=False,
+    )
+    far_sites = [
+        Site(
+            xyz=np.array([x, 0.0, 0.0]),
+            normal=np.array([np.sign(x), 0.0, 0.0]),
+            site_type="atop",
+            slab_indices=(0,),
+            material_type="nanoparticle",
+            site_source="rolling_probe",
+            env_fingerprint=(("Cu",), (0.0,), 0),
+        )
+        for x in (7.5, -7.5)
+    ]
+    reduced = SymmetryAnalyzer(cu6, mode="cluster").analyze_site_symmetry(
+        far_sites, planar=False
+    )
+    assert len(reduced) == 1 and reduced[0].symmetry_multiplicity == 2
+
+    # Rotated equilateral Cu3 recovers symmetry via box alignment (len >= 2).
+    tri = np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 2.1650635, 0.0]])
+    rot = Rotation.from_euler("xyz", [23.0, 41.0, 17.0], degrees=True).as_matrix()
+    cu3_an = SymmetryAnalyzer(
+        Atoms("Cu3", positions=(rot @ tri.T).T, pbc=False), mode="cluster"
+    )
+    assert len(cu3_an._frac_ops_from_dataset()) >= 4

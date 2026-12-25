@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 
 from ._messages import missing_required_column
-from ._utils import _SCALAR_NUMBER_TYPES, _try_parse_finite_float
+from ._utils import _SCALAR_NUMBER_TYPES
 
 # Canonical pandas NA strings (case-preserved for pandas ``na_values=...``).
 PANDAS_NA_VALUES: tuple[str, ...] = (
@@ -97,16 +97,18 @@ def parse_int_strict(value: Any) -> int:
 def _parse_float_nonmissing(value: Any) -> float:
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"float value must not be bool, got {value!r}")
-    fval = _try_parse_finite_float(value)
-    if fval is None:
-        if isinstance(value, _SCALAR_NUMBER_TYPES):
-            try:
-                raw = float(value)
-            except (TypeError, ValueError, OverflowError):
-                raw = None
-            if raw is not None and not isfinite(raw):
-                raise ValueError(f"float value must be finite, got {value!r}")
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            raise ValueError(f"invalid float value: {value!r}")
+    if not isinstance(value, (str, *_SCALAR_NUMBER_TYPES)):
         raise ValueError(f"invalid float value: {value!r}")
+    try:
+        fval = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid float value: {value!r}") from exc
+    if not isfinite(fval):
+        raise ValueError(f"float value must be finite, got {value!r}")
     return fval
 
 
@@ -204,13 +206,13 @@ def parse_fragment_positions(
         return None
     if isinstance(value, str):
         value = json.loads(value)
-    if not isinstance(value, (list, tuple)):
+    if not isinstance(value, (list, tuple, np.ndarray)):
         raise TypeError(
             f"fragment_positions must be a sequence or JSON list, got {type(value)!r}"
         )
     parsed: list[tuple[float, float, float]] = []
     for index, point in enumerate(value):
-        if not isinstance(point, (list, tuple)) or len(point) != 3:
+        if not isinstance(point, (list, tuple, np.ndarray)) or len(point) != 3:
             raise ValueError(
                 f"fragment_positions[{index}] must be a 3-element coordinate sequence, "
                 f"got {point!r}"

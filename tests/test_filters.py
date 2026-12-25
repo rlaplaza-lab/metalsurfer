@@ -37,7 +37,6 @@ from metalsurfer.filters import (
     _nonsurface_distance_and_threshold,
     _pbc_for_cell,
     _prepare_cached_local_pose,
-    adsorbate_connected_components,
     adsorbates_mutually_disconnected,
     check_decomposition,
     check_desorption,
@@ -1018,6 +1017,111 @@ def test_desorption_prefix_ignores_shared_symbol_pre_adsorbate():
     assert "too far" in reason
 
 
+def test_check_desorption_nanoparticle_and_porous():
+    import itertools
+
+    from metalsurfer.placement import calculate_min_distance, get_unified_sites
+
+    from .conftest import make_nanoparticle, make_porous_framework
+
+    nanoparticle = make_nanoparticle()
+    porous = make_porous_framework()
+
+    water_far = make_water()
+    water_far.set_positions(water_far.get_positions() + np.array([20.0, 20.0, 20.0]))
+    np_combined = nanoparticle + water_far
+    np_combined.set_cell(nanoparticle.get_cell())
+    np_combined.set_pbc(nanoparticle.get_pbc())
+    ok_np_far, reason_np_far = check_desorption(
+        np_combined, nanoparticle, binding_threshold=4.0, material_type="nanoparticle"
+    )
+    assert not ok_np_far and "too far" in reason_np_far
+    dist_np_far = calculate_min_distance(
+        water_far.get_positions(),
+        nanoparticle.get_positions(),
+        nanoparticle.get_cell(),
+        use_pbc=True,
+        pbc=list(nanoparticle.get_pbc()),
+    )
+    assert float(dist_np_far) > 28.0
+
+    np_sites = get_unified_sites(nanoparticle, material_type="nanoparticle")
+    assert np_sites
+    water_near_np = make_water()
+    site0 = np_sites[0]
+    n_hat = np.asarray(site0.normal, dtype=float)
+    n_hat = n_hat / float(np.linalg.norm(n_hat))
+    wpos = water_near_np.get_positions().copy()
+    wpos = (
+        wpos - np.mean(wpos, axis=0) + np.asarray(site0.xyz, dtype=float) + 1.5 * n_hat
+    )
+    water_near_np.set_positions(wpos)
+    np_near_combined = nanoparticle + water_near_np
+    np_near_combined.set_cell(nanoparticle.get_cell())
+    np_near_combined.set_pbc(nanoparticle.get_pbc())
+    ok_np_near, reason_np_near = check_desorption(
+        np_near_combined,
+        nanoparticle,
+        binding_threshold=4.0,
+        material_type="nanoparticle",
+    )
+    assert ok_np_near and "adsorbed" in reason_np_near
+    dist_np_near = calculate_min_distance(
+        water_near_np.get_positions(),
+        nanoparticle.get_positions(),
+        nanoparticle.get_cell(),
+        use_pbc=True,
+        pbc=list(nanoparticle.get_pbc()),
+    )
+    assert 0.8 <= float(dist_np_near) <= 2.0
+
+    water_near = make_water()
+    site = get_unified_sites(porous, material_type="porous")[0]
+    wpos = water_near.get_positions().copy()
+    wpos = (
+        wpos
+        - np.mean(wpos, axis=0)
+        + np.asarray(site.xyz, dtype=float)
+        + 1.0 * np.asarray(site.normal, dtype=float)
+    )
+    water_near.set_positions(wpos)
+    porous_combined = porous + water_near
+    porous_combined.set_cell(porous.get_cell())
+    porous_combined.set_pbc(porous.get_pbc())
+    ok_porous_near, reason_porous_near = check_desorption(
+        porous_combined, porous, binding_threshold=4.0, material_type="porous"
+    )
+    assert ok_porous_near and "adsorbed" in reason_porous_near
+
+    water_far_porous = make_water()
+    cell = np.asarray(porous.get_cell(), dtype=float)
+    porous_positions = porous.get_positions()
+    best_d = -1.0
+    best_com = None
+    fracs = np.linspace(0.05, 0.95, 6)
+    for fa, fb, fc in itertools.product(fracs, repeat=3):
+        com = np.array([fa, fb, fc]) @ cell
+        wpos = water_far_porous.get_positions().copy()
+        wpos = wpos - np.mean(wpos, axis=0) + com
+        d = calculate_min_distance(
+            wpos, porous_positions, cell, use_pbc=True, pbc=[True, True, True]
+        )
+        if float(d) > best_d:
+            best_d = float(d)
+            best_com = com
+    assert best_com is not None and best_d > 3.5
+    wpos = water_far_porous.get_positions().copy()
+    wpos = wpos - np.mean(wpos, axis=0) + best_com
+    water_far_porous.set_positions(wpos)
+    porous_far_combined = porous + water_far_porous
+    porous_far_combined.set_cell(porous.get_cell())
+    porous_far_combined.set_pbc(porous.get_pbc())
+    ok_porous_far, reason_porous_far = check_desorption(
+        porous_far_combined, porous, binding_threshold=3.5, material_type="porous"
+    )
+    assert not ok_porous_far and "too far" in reason_porous_far
+
+
 def test_filter_results_desorption_uses_surface_prefix():
     """filter_results desorption uses surface_prefix_atoms for coverage slabs."""
     slab_metal = _slab()
@@ -1890,25 +1994,11 @@ def test_count_adsorbate_connected_components_and_bounds():
             1.3,
             material_type="slab",
         )
-        == len(
-            adsorbate_connected_components(
-                slab_plus_two,
-                base_len,
-                1.3,
-                material_type="slab",
-            )
-        )
         == 2
     )
-    frags = adsorbate_connected_components(
-        slab_plus_two,
-        base_len,
-        1.3,
-        material_type="slab",
-    )
     assert adsorbates_mutually_disconnected(
-        frags[0],
-        frags[1],
+        slab_plus_two[base_len : base_len + 3],
+        slab_plus_two[base_len + 3 :],
         1.3,
         material_type="slab",
     )
@@ -1916,13 +2006,6 @@ def test_count_adsorbate_connected_components_and_bounds():
     for invalid in (-1, len(slab_plus_one) + 1):
         with pytest.raises(ValueError, match="base_slab_len"):
             count_adsorbate_connected_components(slab_plus_one, invalid)
-        with pytest.raises(ValueError, match="base_slab_len"):
-            adsorbate_connected_components(
-                slab_plus_one,
-                invalid,
-                1.3,
-                material_type="slab",
-            )
 
 
 def test_desorption_rejects_zero_surface_prefix_and_empty_smiles_fails_closed():

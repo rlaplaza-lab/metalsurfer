@@ -74,18 +74,17 @@ logger = logging.getLogger(__name__)
 
 _VARIANT_DEDUP_MAX_ATTEMPTS: int = 8
 _CELL_C_TILT_COLLINEAR_TOL_ANG: float = 1e-6
-
-
-def _fractional_spans(atoms: Atoms) -> np.ndarray:
-    """Return fractional coordinate span along each lattice vector."""
-    frac = atoms.get_scaled_positions(wrap=False)
-    return np.max(frac, axis=0) - np.min(frac, axis=0)
+_SLAB_2D_CELL_VOIGT_MASK: tuple[int, ...] = (1, 1, 0, 0, 0, 1)
+_MIN_SURFACE_ATOMS_FOR_ADATOMS: int = 3
 
 
 def _vacuum_margins_ang(atoms: Atoms) -> np.ndarray:
     """Vacuum margin (Å) along each lattice plane normal from fractional spans."""
     cell = np.asarray(atoms.get_cell(), dtype=float)
-    return reciprocal_plane_spacings(cell) * (1.0 - _fractional_spans(atoms))
+    frac = atoms.get_scaled_positions(wrap=False)
+    return reciprocal_plane_spacings(cell) * (
+        1.0 - (np.max(frac, axis=0) - np.min(frac, axis=0))
+    )
 
 
 def _dependency_error_for_slab_import(exc: ImportError) -> DependencyMissingError:
@@ -567,13 +566,6 @@ def validate_substrate_conformer_sizing(
         )
 
 
-def _check_api_substrate_invariants(slab: Atoms) -> None:
-    """Lightweight campaign-entry checks (constraints present / FixAtoms type)."""
-    if len(slab) == 0:
-        raise GeometryValidationError("Substrate has no atoms")
-    _warn_missing_fixatoms(slab)
-
-
 def accept_substrate_for_api(
     slab: Substrate,
     *,
@@ -602,7 +594,9 @@ def accept_substrate_for_api(
         )
     validate_site_generator_for_material(config.site_generator, slab.material_type)
     if slab.finalized:
-        _check_api_substrate_invariants(slab.atoms)
+        if len(slab.atoms) == 0:
+            raise GeometryValidationError("Substrate has no atoms")
+        _warn_missing_fixatoms(slab.atoms)
     else:
         validate_substrate(
             slab.atoms,
@@ -1024,10 +1018,11 @@ def _relax_structures_with_torchsim(
         prepare_atoms_for_calculator(at, context=context, error_cls=OptimizationError)
         for at in items
     ]
-    if mode == "cell_only":
-        frozen_per_system = [list(range(len(at))) for at in work_list]
-    else:
-        frozen_per_system = [frozen_indices_from_constraints(at) for at in items]
+    frozen_per_system = (
+        None
+        if mode == "cell_only"
+        else [frozen_indices_from_constraints(at) for at in items]
+    )
 
     effective_config = (
         config
@@ -1045,9 +1040,12 @@ def _relax_structures_with_torchsim(
         frozen_indices_per_system=frozen_per_system,
         context=context,
     )
+    frozen_iter: Sequence[list[int]] = (
+        [[] for _ in items] if frozen_per_system is None else frozen_per_system
+    )
     out: list[Atoms | None] = []
     for res, frozen_i, orig_pbc, orig_constraints in zip(
-        batch_results, frozen_per_system, caller_pbcs, caller_constraints, strict=True
+        batch_results, frozen_iter, caller_pbcs, caller_constraints, strict=True
     ):
         if res is None:
             out.append(None)
@@ -1090,7 +1088,17 @@ def _relax_structures_with_torchsim(
     return out
 
 
-def _relax_slab_structure(
+def _validate_relax_pbc(atoms_list: Sequence[Atoms], mode: str, context: str) -> None:
+    if mode in ("cell_only", "full"):
+        for at in atoms_list:
+            if not any(bool(x) for x in at.get_pbc()):
+                raise ValueError(
+                    f"{context} relaxation mode={mode!r} is not supported on non-periodic "
+                    "(0D nanoparticle) structures; use 'ionic_only' or 'none'"
+                )
+
+
+def _relax_slab_ase_single(
     atoms: Atoms,
     calculator,
     *,
@@ -1098,56 +1106,11 @@ def _relax_slab_structure(
     optimizer_name: SLAB_RELAXATION_OPTIMIZER,
     fmax: float,
     steps: int,
-    config: AdsorptionConfig | None = None,
-    context: str = "slab",
+    context: str,
 ) -> Atoms:
-    """Relax a slab using the selected mode and optimizer preset."""
-    _validate_relaxation_settings(mode=mode, require_mode_opt_steps=False)
-    if mode is None:
-        raise ValueError("mode must be a valid relaxation mode, got None")
-    if mode == "none":
-        return atoms
-    _validate_relaxation_settings(
-        mode=mode,
-        optimizer=optimizer_name,
-        fmax=fmax,
-        steps=steps,
-        require_mode_opt_steps=True,
-        require_fmax=True,
-    )
-    if calculator is None:
-        raise ValueError(
-            f"{context} relaxation mode={mode!r} requires a calculator, got None"
-        )
-    calculator = _ensure_stress_calculator(calculator, mode=mode, config=config)
+    """Relax one substrate via ASE (assumes validated settings and stress-capable calc)."""
+    opt_cls = {"lbfgs": LBFGS, "bfgs": BFGS, "fire": FIRE}[optimizer_name]
     caller_pbc = [bool(x) for x in atoms.get_pbc()]
-    if mode in ("cell_only", "full") and not any(caller_pbc):
-        raise ValueError(
-            f"{context} relaxation mode={mode!r} is not supported on non-periodic "
-            "(0D nanoparticle) structures; use 'ionic_only' or 'none'"
-        )
-    if _can_relax_with_torchsim([atoms], calculator, mode=mode):
-        [ts_relaxed] = _relax_structures_with_torchsim(
-            [atoms],
-            calculator,
-            mode=mode,
-            optimizer_name=optimizer_name,
-            fmax=fmax,
-            steps=steps,
-            config=config,
-            context=context,
-        )
-        if ts_relaxed is None:
-            raise OptimizationError(
-                f"{context} relaxation produced non-finite energy or forces "
-                f"in mode={mode!r}"
-            )
-        return ts_relaxed
-
-    optimizer_map = {"lbfgs": LBFGS, "bfgs": BFGS, "fire": FIRE}
-    opt_cls = optimizer_map[optimizer_name]
-    # Snapshot caller constraints so ASE relaxations (esp. ``cell_only``) cannot
-    # strip them and break downstream frozen-substrate drift checks.
     caller_constraints = copy.deepcopy(atoms.constraints)
     relaxed = prepare_atoms_for_calculator(
         atoms,
@@ -1157,7 +1120,7 @@ def _relax_slab_structure(
     relaxed.calc = calculator
 
     cell_mask = (
-        np.array([1, 1, 0, 0, 0, 1], dtype=int)
+        np.array(_SLAB_2D_CELL_VOIGT_MASK, dtype=int)
         if caller_pbc == [True, True, False]
         else None
     )
@@ -1184,10 +1147,7 @@ def _relax_slab_structure(
             f"{context} relaxation failed in mode={mode!r}: {exc}"
         ) from exc
     finally:
-        # Restore the caller's constraints as a list (without splatting, so
-        # len(caller_constraints) != 1 never raises TypeError).
         relaxed.set_constraint(copy.deepcopy(caller_constraints))
-        # Keep stored substrate PBC as the material-aware flags (slab xy-only).
         relaxed.set_pbc(caller_pbc)
 
     if not (
@@ -1208,8 +1168,66 @@ def _relax_slab_structure(
                 f"{context} relaxation produced non-finite energy {cached_results['energy']!r} "
                 f"in mode={mode!r}"
             )
-
     return relaxed
+
+
+def _relax_slab_structure(
+    atoms: Atoms,
+    calculator,
+    *,
+    mode: SLAB_RELAXATION_MODE,
+    optimizer_name: SLAB_RELAXATION_OPTIMIZER,
+    fmax: float,
+    steps: int,
+    config: AdsorptionConfig | None = None,
+    context: str = "slab",
+) -> Atoms:
+    """Relax a slab using the selected mode and optimizer preset."""
+    if mode is None:
+        raise ValueError("mode must be a valid relaxation mode, got None")
+    if mode == "none":
+        return atoms
+    _validate_relaxation_settings(
+        mode=mode,
+        optimizer=optimizer_name,
+        fmax=fmax,
+        steps=steps,
+        require_mode_opt_steps=True,
+        require_fmax=True,
+    )
+    if calculator is None:
+        raise ValueError(
+            f"{context} relaxation mode={mode!r} requires a calculator, got None"
+        )
+    _validate_relax_pbc([atoms], mode, context)
+    calculator = _ensure_stress_calculator(calculator, mode=mode, config=config)
+    if _can_relax_with_torchsim([atoms], calculator, mode=mode):
+        [ts_relaxed] = _relax_structures_with_torchsim(
+            [atoms],
+            calculator,
+            mode=mode,
+            optimizer_name=optimizer_name,
+            fmax=fmax,
+            steps=steps,
+            config=config,
+            context=context,
+        )
+        if ts_relaxed is None:
+            raise OptimizationError(
+                f"{context} relaxation produced non-finite energy or forces "
+                f"in mode={mode!r}"
+            )
+        return ts_relaxed
+
+    return _relax_slab_ase_single(
+        atoms,
+        calculator,
+        mode=mode,
+        optimizer_name=optimizer_name,
+        fmax=fmax,
+        steps=steps,
+        context=context,
+    )
 
 
 def _raise_ranking_failure(
@@ -1248,13 +1266,11 @@ def _rank_alloy_variants(
     if (
         calculator is not None
         and variants
-        and all(_has_valid_cached_energy(v) for v in variants)
+        and all(_has_valid_cached_energy(v, allow_slab_pbc_flip=True) for v in variants)
     ):
         for variant in variants:
             assert variant.calc is not None
             energy = float(variant.calc.results["energy"])
-            if not math.isfinite(energy):
-                continue
             if energy < best_energy:
                 best_energy = energy
                 best_atoms = variant.copy()
@@ -1540,6 +1556,89 @@ def substitute_alloy(
 # ---------------------------------------------------------------------------
 
 
+def _relax_variant_batch(
+    candidate_variants: list[Atoms],
+    *,
+    calculator: Any,
+    mode: SLAB_RELAXATION_MODE,
+    optimizer_name: SLAB_RELAXATION_OPTIMIZER,
+    fmax: float,
+    steps: int,
+    config: AdsorptionConfig,
+    context: str,
+) -> list[Atoms]:
+    """Relax candidate slab variants via TorchSim batch or ASE fallback."""
+    if not candidate_variants or calculator is None or mode == "none":
+        return list(candidate_variants)
+    _validate_relaxation_settings(
+        mode=mode,
+        optimizer=optimizer_name,
+        fmax=fmax,
+        steps=steps,
+        require_mode_opt_steps=True,
+        require_fmax=True,
+    )
+    _validate_relax_pbc(candidate_variants, mode, context)
+    calculator = _ensure_stress_calculator(calculator, mode=mode, config=config)
+    relaxed_variants: list[Atoms] = []
+    if _can_relax_with_torchsim(candidate_variants, calculator, mode=mode):
+        batched = _relax_structures_with_torchsim(
+            candidate_variants,
+            calculator,
+            mode=mode,
+            optimizer_name=optimizer_name,
+            fmax=fmax,
+            steps=steps,
+            config=config,
+            context=context,
+        )
+        for v, item in enumerate(batched):
+            if item is None:
+                logger.warning(
+                    "%s variant %d produced non-finite energy/forces; skipping",
+                    context,
+                    v,
+                )
+                continue
+            relaxed_variants.append(item)
+        if not relaxed_variants:
+            raise OptimizationError(
+                f"{context} relaxation failed for all {len(batched)} variants "
+                f"in mode={mode!r}"
+            )
+        return relaxed_variants
+
+    last_opt_err: OptimizationError | None = None
+    for v, variant in enumerate(candidate_variants):
+        try:
+            relaxed_variants.append(
+                _relax_slab_structure(
+                    variant,
+                    calculator,
+                    mode=mode,
+                    optimizer_name=optimizer_name,
+                    fmax=fmax,
+                    steps=steps,
+                    config=config,
+                    context=f"{context} variant {v}",
+                )
+            )
+        except OptimizationError as exc:
+            logger.warning(
+                "%s variant %d relaxation failed; skipping: %s",
+                context,
+                v,
+                exc,
+            )
+            last_opt_err = exc
+    if not relaxed_variants:
+        raise OptimizationError(
+            f"{context} relaxation failed for all "
+            f"{len(candidate_variants)} variants in mode={mode!r}"
+        ) from last_opt_err
+    return relaxed_variants
+
+
 def deposit_adatoms(
     slab: Substrate | Atoms,
     adatom_symbol: str,
@@ -1653,7 +1752,7 @@ def deposit_adatoms(
             ),
             dtype=int,
         )
-        if len(top_indices) < 3:
+        if len(top_indices) < _MIN_SURFACE_ATOMS_FOR_ADATOMS:
             raise GeometryValidationError(
                 "Cannot identify top surface layer for adatom placement "
                 f"(found {len(top_indices)} surface atoms with tolerance {top_tol} A "
@@ -1736,12 +1835,6 @@ def deposit_adatoms(
             if len(chosen) >= n_place and is_new:
                 break
         n_accepted = len(best_indices)
-        if n_accepted == 0:
-            raise GeometryValidationError(
-                "deposit_adatoms: could not place any adatoms at min separation "
-                f"{min_adatom_separation:.2f} A "
-                f"(requested {n_place} of {n_cand} candidate sites)"
-            )
         best_key = frozenset(best_indices)
         if best_key in seen_adatom_subsets and candidate_variants:
             continue
@@ -1774,63 +1867,16 @@ def deposit_adatoms(
             if cnt == max_accepted
         ]
 
-    relaxed_variants: list[Atoms] = []
-    if calculator is not None and mode != "none":
-        calculator = _ensure_stress_calculator(calculator, mode=mode, config=config)
-        if _can_relax_with_torchsim(candidate_variants, calculator, mode=mode):
-            batched = _relax_structures_with_torchsim(
-                candidate_variants,
-                calculator,
-                mode=mode,
-                optimizer_name=opt_name,
-                fmax=fmax,
-                steps=steps,
-                config=config,
-                context="deposit_adatoms",
-            )
-            for v, item in enumerate(batched):
-                if item is None:
-                    logger.warning(
-                        "deposit_adatoms variant %d produced non-finite energy/forces; skipping",
-                        v,
-                    )
-                    continue
-                relaxed_variants.append(item)
-            if not relaxed_variants:
-                raise OptimizationError(
-                    f"deposit_adatoms relaxation failed for all {len(batched)} variants "
-                    f"in mode={mode!r}"
-                )
-        else:
-            last_opt_err: OptimizationError | None = None
-            for v, variant in enumerate(candidate_variants):
-                try:
-                    relaxed_variants.append(
-                        _relax_slab_structure(
-                            variant,
-                            calculator,
-                            mode=mode,
-                            optimizer_name=opt_name,
-                            fmax=fmax,
-                            steps=steps,
-                            config=config,
-                            context=f"deposit_adatoms variant {v}",
-                        )
-                    )
-                except OptimizationError as exc:
-                    logger.warning(
-                        "deposit_adatoms variant %d relaxation failed; skipping: %s",
-                        v,
-                        exc,
-                    )
-                    last_opt_err = exc
-            if not relaxed_variants:
-                raise OptimizationError(
-                    f"deposit_adatoms relaxation failed for all "
-                    f"{len(candidate_variants)} variants in mode={mode!r}"
-                ) from last_opt_err
-    else:
-        relaxed_variants = candidate_variants
+    relaxed_variants = _relax_variant_batch(
+        candidate_variants,
+        calculator=calculator,
+        mode=mode,
+        optimizer_name=opt_name,
+        fmax=fmax,
+        steps=steps,
+        config=config,
+        context="deposit_adatoms",
+    )
 
     best_energy, best_atoms, ranking_failure = _rank_alloy_variants(
         relaxed_variants,

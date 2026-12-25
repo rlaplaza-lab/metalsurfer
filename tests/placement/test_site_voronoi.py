@@ -6,11 +6,9 @@ from ase.build import fcc100, fcc111
 from scipy.spatial import KDTree, Voronoi
 
 import metalsurfer.placement.site_voronoi as site_voronoi_module
+from metalsurfer._geom_pbc import project_to_slab_plane
 from metalsurfer.placement.geometry import framework_radii_from_symbols
-from metalsurfer.placement.site_coords import (
-    _project_to_slab_plane,
-    top_layer_mask_by_normal,
-)
+from metalsurfer.placement.site_coords import top_layer_mask_by_normal
 from metalsurfer.placement.site_enumeration import get_unified_sites
 from metalsurfer.placement.site_voronoi import generate_voronoi_void_sites
 
@@ -179,7 +177,7 @@ def test_expand_top_layer_ab_images_matches_projection():
     for ia in (-1, 0, 1):
         for ib in (-1, 0, 1):
             offset = ia * vec_a + ib * vec_b
-            off_2d = _project_to_slab_plane(offset.reshape(1, 3), cell)[0]
+            off_2d = project_to_slab_plane(offset.reshape(1, 3), cell)[0]
             for li in range(len(top_xy)):
                 ref_xy.append(top_xy[li] + off_2d)
     assert np.allclose(exp_xy, np.asarray(ref_xy), atol=1e-12, rtol=0)
@@ -298,3 +296,24 @@ def test_voronoi_ridge_subdivision_skips_edges_to_rejected_endpoints():
     )
     assert len(verts) > 0
     assert float(np.min(clears)) >= 3.0 - 1e-6
+
+    # Unimodularly sheared 3D cell must not emit phantom voids when void_max_distance=None.
+    ortho_pos = np.array([[0.0, 0.0, 0.0]], dtype=float)
+    v_ortho, _, _, _, _ = generate_voronoi_void_sites(
+        ortho_pos,
+        np.diag([10.0, 10.0, 10.0]),
+        np.array([True, True, True]),
+        symbols=["C"],
+        void_min_clearance=1.0,
+        void_max_distance=None,
+    )
+    sheared_cell = np.array([[10.0, 0.0, 0.0], [30.0, 10.0, 0.0], [20.0, 0.0, 10.0]])
+    v_shear, _, _, _, _ = generate_voronoi_void_sites(
+        ortho_pos,
+        sheared_cell,
+        np.array([True, True, True]),
+        symbols=["C"],
+        void_min_clearance=1.0,
+        void_max_distance=None,
+    )
+    assert len(v_shear) == len(v_ortho)

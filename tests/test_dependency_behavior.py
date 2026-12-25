@@ -209,6 +209,14 @@ class TestMissingTorchSim:
 # ---------------------------------------------------------------------------
 
 
+def _chained_pkg_resources_error() -> ImportError:
+    outer = ImportError("cannot import")
+    outer.__cause__ = ModuleNotFoundError(
+        "No module named 'pkg_resources'", name="pkg_resources"
+    )
+    return outer
+
+
 class TestCreateSlabFromBulkImportErrors:
     """``create_slab_from_bulk`` must report setuptools vs fairchem-data-oc accurately."""
 
@@ -216,6 +224,7 @@ class TestCreateSlabFromBulkImportErrors:
         ("exc", "match"),
         [
             (ModuleNotFoundError("pkg_resources"), "setuptools"),
+            (_chained_pkg_resources_error(), "setuptools"),
             (
                 ModuleNotFoundError("No module named 'fairchem.data.oc'"),
                 "fairchem-data-oc",
@@ -225,7 +234,12 @@ class TestCreateSlabFromBulkImportErrors:
                 "Underlying error:.*foo",
             ),
         ],
-        ids=["pkg_resources", "fairchem_data_oc", "underlying_import_error"],
+        ids=[
+            "pkg_resources",
+            "pkg_resources_cause",
+            "fairchem_data_oc",
+            "underlying_import_error",
+        ],
     )
     def test_create_slab_from_bulk_import_errors(self, tmp_path, exc, match):
         def fake_import(name, globals=None, locals=None, fromlist=(), level=0):

@@ -576,7 +576,6 @@ def _weighted_or_round_robin_flats(
     leading_size: int,
     n_pairs: int,
     n_conformers: int,
-    conformer_fastest: bool,
     cap: int,
     rng: random.Random,
     pair_bins: Sequence[str],
@@ -588,14 +587,10 @@ def _weighted_or_round_robin_flats(
     conformer_weights: Sequence[float] | None = None,
 ) -> list[int]:
     """Build working-set flats for conformer-weighted or unweighted branches."""
-    if conformer_fastest:
+    if conformer_weights is not None:
         n_total = int(leading_size) * int(n_pairs)
-        flats = (
-            _weighted_conformer_working_set_flats(
-                n_total, n_conformers, cap, rng, conformer_weights
-            )
-            if conformer_weights is not None
-            else _working_set_flat_indices(n_total, cap, rng)
+        flats = _weighted_conformer_working_set_flats(
+            n_total, n_conformers, cap, rng, conformer_weights
         )
         return _ensure_bin_pair_flats(
             flats,
@@ -712,44 +707,24 @@ def _unravel_parallel_flat(
     per_tilt = [n_az * n_pairs * na for na in n_aips]
     block_tilt_sum = sum(per_tilt)
     rem = int(flat)
+    c_mult = n_conformers if conformer_fastest else 1
+    if not conformer_fastest:
+        ci, rem = divmod(rem, n_ff * block_tilt_sum)
+    ff_i, rem = divmod(rem, block_tilt_sum * c_mult)
+    tl_i = 0
+    for i, chunk_base in enumerate(per_tilt):
+        chunk = chunk_base * c_mult
+        if rem < chunk:
+            tl_i = i
+            break
+        rem -= chunk
+    na = n_aips[tl_i]
+    az_i, rem = divmod(rem, n_pairs * c_mult * na)
+    pair_i, rem = divmod(rem, c_mult * na)
     if conformer_fastest:
-        block_ff = block_tilt_sum * n_conformers
-        ff_i = rem // block_ff
-        rem %= block_ff
-        tl_i = 0
-        for i, chunk_base in enumerate(per_tilt):
-            chunk = chunk_base * n_conformers
-            if rem < chunk:
-                tl_i = i
-                break
-            rem -= chunk
-        na = n_aips[tl_i]
-        block_az = n_pairs * n_conformers * na
-        az_i = rem // block_az
-        rem %= block_az
-        block_pair = n_conformers * na
-        pair_i = rem // block_pair
-        rem %= block_pair
-        ci = rem // na
-        aip_i = rem % na
+        ci, aip_i = divmod(rem, na)
     else:
-        block_ci = n_ff * block_tilt_sum
-        ci = rem // block_ci
-        rem %= block_ci
-        ff_i = rem // block_tilt_sum
-        rem %= block_tilt_sum
-        tl_i = 0
-        for i, chunk in enumerate(per_tilt):
-            if rem < chunk:
-                tl_i = i
-                break
-            rem -= chunk
-        na = n_aips[tl_i]
-        block_az = n_pairs * na
-        az_i = rem // block_az
-        rem %= block_az
-        pair_i = rem // na
-        aip_i = rem % na
+        aip_i = rem
     tl = float(_TILT_PARALLEL[tl_i])
     aips = _parallel_aip_values(tl)
     site, zf = site_z_pairs[pair_i]
@@ -1092,6 +1067,7 @@ def _phased_axis_order(
     *,
     type_phase: int = 0,
     ligand_sites: frozenset[int] = frozenset(),
+    depth: int = 0,
 ) -> list[PlacementSpec]:
     """Round-robin *rows* by key fields, opening each field on index *phase*.
 
@@ -1108,11 +1084,13 @@ def _phased_axis_order(
     groups: dict[_AxisKey, list[_KeyedSpec]] = defaultdict(list)
     for spec, rank, key in rows:
         groups[key[0]].append((spec, rank, key[1:]))
+    next_ligand = ligand_sites if depth == 0 else frozenset()
     if len(groups) < 2:
         return _phased_axis_order(
             next(iter(groups.values())),
             phase,
-            ligand_sites=ligand_sites,
+            ligand_sites=next_ligand,
+            depth=depth + 1,
         )
 
     keys = sorted(groups)
@@ -1136,11 +1114,12 @@ def _phased_axis_order(
         order = _rotate(sub_keys) + _rotate(lig_keys)
     else:
         order = _rotate(keys)
-    # Once past the site level (first two key elements: site_type, site_rank),
-    # every group shares a single site so ligand_sites partitioning is a no-op.
-    next_ligand = ligand_sites if len(rows[0][2]) > 5 else frozenset()
     queues = [
-        deque(_phased_axis_order(groups[key], phase, ligand_sites=next_ligand))
+        deque(
+            _phased_axis_order(
+                groups[key], phase, ligand_sites=next_ligand, depth=depth + 1
+            )
+        )
         for key in order
     ]
     return _drain_round_robin(queues)
@@ -1394,6 +1373,44 @@ def _parallel_quota(n: int, parallel_fraction: float) -> int:
     return max(0, min(int(round(n * parallel_fraction)), n))
 
 
+def _stream_flats(
+    initial: Sequence[int],
+    n_total: int,
+    rng_extra: random.Random,
+    cap: int,
+    *,
+    has_filter: bool,
+) -> Iterator[int]:
+    """Yield unique flat indices from *initial*, backfilling when filtered."""
+    seen_flats: set[int] = set()
+    for flat in initial:
+        val = int(flat)
+        if val not in seen_flats:
+            seen_flats.add(val)
+            yield val
+    if not has_filter or len(seen_flats) >= n_total:
+        return
+    dense_limit = max(int(cap) * _STREAM_DENSE_CAP_MULT, _STREAM_DENSE_MIN)
+    if n_total <= dense_limit:
+        remaining = [idx for idx in range(n_total) if idx not in seen_flats]
+        rng_extra.shuffle(remaining)
+        yield from remaining
+        return
+    budget = min(
+        n_total - len(seen_flats),
+        max(int(cap) * _STREAM_RANDOM_CAP_MULT, _STREAM_RANDOM_MIN),
+    )
+    draws = 0
+    max_draws = budget * _STREAM_RANDOM_MAX_DRAW_FACTOR
+    while len(seen_flats) < n_total and budget > 0 and draws < max_draws:
+        draws += 1
+        cand = rng_extra.randrange(n_total)
+        if cand not in seen_flats:
+            seen_flats.add(cand)
+            budget -= 1
+            yield cand
+
+
 def build_batch_placement_specs(
     *,
     n_conformers: int,
@@ -1572,37 +1589,7 @@ def build_batch_placement_specs(
         }
         conformer_fastest = conformer_weights is not None
         best_ci = _best_conformer_index(conformer_weights)
-
-        def _stream_flats(
-            initial: Sequence[int], n_total: int, rng_extra: random.Random, cap: int
-        ) -> Iterator[int]:
-            seen_flats: set[int] = set()
-            for flat in initial:
-                val = int(flat)
-                if val not in seen_flats:
-                    seen_flats.add(val)
-                    yield val
-            if filter_spec is None or len(seen_flats) >= n_total:
-                return
-            dense_limit = max(int(cap) * _STREAM_DENSE_CAP_MULT, _STREAM_DENSE_MIN)
-            if n_total <= dense_limit:
-                remaining = [idx for idx in range(n_total) if idx not in seen_flats]
-                rng_extra.shuffle(remaining)
-                yield from remaining
-                return
-            budget = min(
-                n_total - len(seen_flats),
-                max(int(cap) * _STREAM_RANDOM_CAP_MULT, _STREAM_RANDOM_MIN),
-            )
-            draws = 0
-            max_draws = budget * _STREAM_RANDOM_MAX_DRAW_FACTOR
-            while len(seen_flats) < n_total and budget > 0 and draws < max_draws:
-                draws += 1
-                cand = rng_extra.randrange(n_total)
-                if cand not in seen_flats:
-                    seen_flats.add(cand)
-                    budget -= 1
-                    yield cand
+        has_filter = filter_spec is not None
 
         if site_clearance_for_index is not None or site_is_ligand_for_index is not None:
 
@@ -1647,7 +1634,6 @@ def build_batch_placement_specs(
                 leading_size=n_leading,
                 n_pairs=n_pairs,
                 n_conformers=n_conformers,
-                conformer_fastest=conformer_fastest,
                 cap=cap,
                 rng=pool_rng,
                 best_conformer_index=best_ci,
@@ -1663,7 +1649,9 @@ def build_batch_placement_specs(
             )
 
             def _items():
-                for flat in _stream_flats(flat_indices, n_total, pool_rng, cap):
+                for flat in _stream_flats(
+                    flat_indices, n_total, pool_rng, cap, has_filter=has_filter
+                ):
                     coords = _unravel_product_index(flat, shape_axes)
                     if conformer_fastest:
                         ei, ff_i, tl_i, az_i, pair_i, ci = coords
@@ -1697,7 +1685,7 @@ def build_batch_placement_specs(
             def _build_par_pool() -> list[PlacementSpec]:
                 par_rng = random.Random(seed)
                 n_aips = _parallel_tilt_aip_counts()
-                if conformer_fastest and conformer_weights is not None:
+                if conformer_weights is not None:
                     n_az_p = len(_AZIMUTH)
                     per_tilt_single = [n_az_p * n_pairs * na for na in n_aips]
                     block_tilt_sum_single = sum(per_tilt_single)
@@ -1744,7 +1732,11 @@ def build_batch_placement_specs(
 
                 def _par_items():
                     for flat in _stream_flats(
-                        par_flats, n_par_total, par_rng, shared_cap
+                        par_flats,
+                        n_par_total,
+                        par_rng,
+                        shared_cap,
+                        has_filter=has_filter,
                     ):
                         ci, ff, tl, azv, zfv, aip, si = _unravel_parallel_flat(
                             flat,

@@ -11,13 +11,11 @@ from ...config import AdsorptionConfig
 from ...models import PlacementDescriptor, PlacementPose
 from .. import geometry as geom
 from .._constants import RECOVERABLE_DISTANCE_REASONS
-from .._material import material_aware_pbc
 from ..site_context import SiteContext
 from ..site_coords import _wrapped_slab_fractional
 from .build import _context_from_pose
 from .checks import (
-    _build_slab_distance_scratch,
-    _saturation_exclude_count,
+    _ensure_slab_distance_scratch,
     _validate_posed_adsorbate,
 )
 from .context import (
@@ -126,9 +124,9 @@ def _finalize_placement(
     )
 
     # Share slab scratch across first validation and any recovery attempts.
-    if slab_scratch is None or slab_scratch.pbc != material_aware_pbc(ctx.mat_type):
-        exclude_n = _saturation_exclude_count(slab, slab_for_sites)
-        slab_scratch = _build_slab_distance_scratch(slab, exclude_n, ctx.mat_type)
+    _, slab_scratch = _ensure_slab_distance_scratch(
+        slab, slab_for_sites, ctx.mat_type, slab_scratch
+    )
 
     fail_reason = _validate_posed_adsorbate(
         adsorbate,

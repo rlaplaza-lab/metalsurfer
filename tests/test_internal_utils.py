@@ -318,3 +318,47 @@ def test_reciprocal_plane_spacings_2d_result_paths_and_fifo_cache():
     cache.store("c", 3)
     assert cache.get("a") is None
     assert cache.get("b") == 2 and cache.get("c") == 3
+
+
+def test_messages_and_parallel_fallbacks(monkeypatch):
+    import os
+
+    from metalsurfer._messages import no_accessible_sites_message
+    from metalsurfer.placement import _parallel as par
+
+    msg_auto = no_accessible_sites_message(
+        16, probe_radius=None, void_min_clearance=None, material_type="slab"
+    )
+    assert "No accessible sites for 16-atom structure" in msg_auto
+    assert "probe_radius=auto" in msg_auto and "void_min_clearance=auto" in msg_auto
+
+    msg_uni = no_accessible_sites_message(
+        8,
+        probe_radius=1.25,
+        void_min_clearance=2.5,
+        material_type="porous",
+        unified=True,
+    )
+    assert "Unified site detection found no sites for 8-atom structure" in msg_uni
+    assert "probe_radius=1.25" in msg_uni and "void_min_clearance=2.50" in msg_uni
+
+    # _available_cpu_count falls back from process_cpu_count -> sched_getaffinity -> cpu_count.
+    monkeypatch.setattr(os, "process_cpu_count", None, raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1, 2}, raising=False)
+    assert par._available_cpu_count() == 3
+
+    def _raise_oserror(_pid):
+        raise OSError("affinity unsupported")
+
+    monkeypatch.setattr(os, "sched_getaffinity", _raise_oserror, raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 6)
+    assert par._available_cpu_count() == 6
+
+    # parallel_map cancels cleanly when a worker raises in batched mode.
+    def _boom(x: int) -> int:
+        if x == 3:
+            raise ValueError("worker boom")
+        return x * 2
+
+    with pytest.raises(ValueError, match="worker boom"):
+        par.parallel_map(_boom, list(range(20)), n_jobs=2, min_tasks=2)

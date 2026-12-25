@@ -453,7 +453,7 @@ Enumeration / materialization
   known contact points (policy round-robins those tagged binders on the
   EN-down axis). RDKit heavy-atom order addresses conformer indices
   directly. Dissociative two-site
-  placement uses ``_place_dissociative_two_sites``
+  placement uses ``_place_dissociative_two_sites_with_reason``
   / ``_generate_dissociative_placement_from_spec`` in ``dissociative.py``.
   Molecular / adatom placement goes through
   ``_pose_from_spec`` + validation/descriptor build in ``placement/pose/``.
@@ -491,7 +491,7 @@ Enumeration / materialization
   skips height. Void sites (``kind == "void"``)
   invert the height nudge toward the free-volume centre — not
   ``material_type``.
-- **Dissociative** (``dissociative.py`` / ``_place_dissociative_two_sites``):
+- **Dissociative** (``dissociative.py`` / ``_place_dissociative_two_sites_with_reason``):
   homonuclear diatomics when ``enable_dissociative_placement=True``. Keep
   ``skip_topology_check=True`` to disable post-relax connectivity checks for
   fragments. Pairs wall hollows and bridges on any material using the

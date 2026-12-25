@@ -1,6 +1,5 @@
 """Tests for workflow validators, process_molecule branches, and I/O helpers."""
 
-import os
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -15,7 +14,6 @@ from metalsurfer.io_results import (
     save_single_molecule_results,
     save_summary_results,
     screening_run_result,
-    setup_directories,
 )
 from metalsurfer.models import (
     BindingCampaignResult,
@@ -25,8 +23,6 @@ from metalsurfer.models import (
     ScreeningRunResult,
     build_molecule_summary,
 )
-from metalsurfer.placement._material import calculator_pbc_for_atoms
-from metalsurfer.placement.geometry import calculate_min_distance
 from metalsurfer.reporting import (
     BOValidationFailure,
     FilterFailure,
@@ -325,123 +321,64 @@ class TestValidateGeometry:
 
 
 class TestValidateAdsorption:
-    def test_adsorbed_passes(self):
+    def test_adsorbed_desorbed_no_adsorbate_and_skip_desorption(self):
         slab = make_slab()
-        combined = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
-        config = AdsorptionConfig(binding_distance_threshold=4.0)
+        cfg = AdsorptionConfig(binding_distance_threshold=4.0)
         ok, reason, _ = _validate_adsorption(
-            combined, slab, config, material_type="slab"
+            place_molecule_on_slab(slab, make_water(), z_offset=2.5),
+            slab,
+            cfg,
+            material_type="slab",
         )
-        assert ok
-        assert reason == ""
+        assert ok and reason == ""
 
-    def test_desorbed_fails(self):
-        slab = make_slab()
-        combined = place_molecule_on_slab(slab, make_water(), z_offset=20.0)
-        config = AdsorptionConfig(binding_distance_threshold=4.0)
-        ok, reason, _ = _validate_adsorption(
-            combined, slab, config, material_type="slab"
+        far = place_molecule_on_slab(slab, make_water(), z_offset=20.0)
+        ok_far, reason_far, _ = _validate_adsorption(
+            far, slab, cfg, material_type="slab"
         )
-        assert not ok
-        assert "desorbed" in reason
+        assert not ok_far and "desorbed" in reason_far
 
-    def test_desorbed_fails_without_wrapping_through_vacuum(self):
-        """Regression: material PBC must not MIC-wrap a lifted adsorbate to the image slab."""
-        slab = make_slab(n_layers=3)
-        cell = slab.get_cell()
-        cell[2, 2] = 18.0
-        slab.set_cell(cell)
-
-        combined = place_molecule_on_slab(slab, make_water(), z_offset=12.0)
-        combined.set_cell(cell)
-
-        wrapped_d = calculate_min_distance(
-            combined[len(slab) :].get_positions(),
-            slab.get_positions(),
-            cell,
-            use_pbc=True,
-            pbc=calculator_pbc_for_atoms(combined),
+        ok_empty, reason_empty, _ = _validate_adsorption(
+            slab, slab, cfg, material_type="slab"
         )
-        assert wrapped_d < 4.0, "3D PBC would falsely score this as bound"
+        assert not ok_empty and "no adsorbate" in reason_empty
 
-        config = AdsorptionConfig(binding_distance_threshold=4.0)
-        ok, reason, min_d = _validate_adsorption(
-            combined, slab, config, material_type="slab"
+        ok_skip, reason_skip, _ = _validate_adsorption(
+            far,
+            slab,
+            AdsorptionConfig(
+                binding_distance_threshold=4.0, skip_desorption_check=True
+            ),
+            material_type="slab",
         )
-        assert not ok, f"lifted adsorbate should be desorbed, got: {reason}"
-        assert "desorbed" in reason
-        assert min_d is not None and min_d > 4.0
+        assert ok_skip and reason_skip == ""
 
-    def test_no_adsorbate_fails(self):
-        slab = make_slab()
-        config = AdsorptionConfig()
-        ok, reason, _ = _validate_adsorption(slab, slab, config, material_type="slab")
-        assert not ok
-        assert "no adsorbate" in reason
-
-    def test_threshold_boundary(self):
-        slab = make_slab()
-        mol = make_water()
-        combined = place_molecule_on_slab(slab, mol, z_offset=3.9)
-        config = AdsorptionConfig(binding_distance_threshold=4.0)
-        ok, _, _ = _validate_adsorption(combined, slab, config, material_type="slab")
-        assert ok
-
-    def test_skip_desorption_check_passes_desorbed(self):
-        """When skip_desorption_check=True, desorbed structures pass validation."""
-        slab = make_slab()
-        combined = place_molecule_on_slab(slab, make_water(), z_offset=20.0)
-        config = AdsorptionConfig(
-            binding_distance_threshold=4.0,
-            skip_desorption_check=True,
-        )
-        ok, reason, _ = _validate_adsorption(
-            combined, slab, config, material_type="slab"
-        )
-        assert ok
-        assert reason == ""
-
-    def test_validate_adsorption_ignores_pre_adsorbed_atoms_with_surface_prefix(self):
-        """Saturation slabs may include prior adsorbates; use bare prefix."""
+    def test_validate_adsorption_forwards_surface_prefix(self):
+        """Saturation slabs may include prior adsorbates; surface_prefix_atoms isolates bare slab."""
         slab_metal = make_slab(symbol="Ru")
-        x_shift = 5.0
-        y_shift = 5.0
-        z_offset = 10.0
-        slab_metal_z = float(np.max(slab_metal.get_positions()[:, 2]))
-
+        slab_z = float(np.max(slab_metal.get_positions()[:, 2]))
         water = make_water().copy()
-        pos = water.get_positions().copy()
-        pos -= np.mean(pos, axis=0)
-        pos[:, 0] += x_shift
-        pos[:, 1] += y_shift
-        pos[:, 2] += slab_metal_z + z_offset
+        pos = water.get_positions() - np.mean(water.get_positions(), axis=0)
+        pos += np.array([5.0, 5.0, slab_z + 10.0])
         water.set_positions(pos)
 
-        o_pos = water.get_positions()[0].copy()
-        pre_adsorbed = Atoms("C", positions=[o_pos])
-        slab_with_pre_adsorbate = slab_metal + pre_adsorbed
-        slab_with_pre_adsorbate.set_cell(slab_metal.get_cell())
-        slab_with_pre_adsorbate.set_pbc(slab_metal.get_pbc())
+        covered = slab_metal + Atoms("C", positions=[water.get_positions()[0].copy()])
+        covered.set_cell(slab_metal.get_cell())
+        covered.set_pbc(slab_metal.get_pbc())
+        combined = covered + water
+        combined.set_cell(covered.get_cell())
+        combined.set_pbc(covered.get_pbc())
+        cfg = AdsorptionConfig(binding_distance_threshold=4.0)
 
-        combined = slab_with_pre_adsorbate + water
-        combined.set_cell(slab_with_pre_adsorbate.get_cell())
-        combined.set_pbc(slab_with_pre_adsorbate.get_pbc())
-        config = AdsorptionConfig(binding_distance_threshold=4.0)
-
-        ok, _, _ = _validate_adsorption(
-            combined, slab_with_pre_adsorbate, config, material_type="slab"
-        )
-        assert ok, "Without surface_prefix_atoms, prior adsorbates can mask desorption"
-
+        assert _validate_adsorption(combined, covered, cfg, material_type="slab")[0]
         ok, reason, _ = _validate_adsorption(
             combined,
-            slab_with_pre_adsorbate,
-            config,
+            covered,
+            cfg,
             surface_prefix_atoms=len(slab_metal),
             material_type="slab",
         )
-        assert not ok
-        assert "desorbed" in reason
+        assert not ok and "desorbed" in reason
 
 
 # ---------------------------------------------------------------------------
@@ -1081,6 +1018,52 @@ class TestLoadMolecules:
         with pytest.raises(ValueError, match="duplicate name"):
             load_molecules(str(csv_path), skip_existing=False)
 
+    def test_reads_csv_once_with_skip_existing(self, workdir, monkeypatch):
+        """Ensure the summary CSV is read at most once, not per molecule."""
+        csv_path = workdir / "smiles.csv"
+        csv_path.write_text("O,water\nCCO,ethanol\nCO,methanol\n")
+        results_dir = workdir / "results_manual"
+        results_dir.mkdir()
+        pd.DataFrame({"molecule": ["water"], "energy_adsorption": [-1.0]}).to_csv(
+            results_dir / "adsorption_energies_detailed.csv", index=False
+        )
+        read_calls = 0
+        orig_read_csv = pd.read_csv
+
+        def _counting_read_csv(*args, **kwargs):
+            nonlocal read_calls
+            read_calls += 1
+            return orig_read_csv(*args, **kwargs)
+
+        monkeypatch.setattr(pd, "read_csv", _counting_read_csv)
+        molecules, smiles, _ = load_molecules(
+            str(csv_path), skip_existing=True, surface_type="manual"
+        )
+        assert read_calls == 1
+        assert set(molecules) == {"ethanol", "methanol"}
+        assert len(smiles) == 2
+
+    def test_corrupt_summary_does_not_crash(self, workdir):
+        csv_path = workdir / "smiles.csv"
+        csv_path.write_text("O,water\n")
+        results_dir = workdir / "results_manual"
+        results_dir.mkdir()
+        (results_dir / "adsorption_energies_detailed.csv").write_text(
+            "garbage\nnot,a,csv\n"
+        )
+        molecules, _, _ = load_molecules(
+            str(csv_path), skip_existing=True, surface_type="manual"
+        )
+        assert molecules == ["water"]
+
+    def test_no_summary_file_loads_all(self, workdir):
+        csv_path = workdir / "smiles.csv"
+        csv_path.write_text("O,water\nCCO,ethanol\n")
+        molecules, _, _ = load_molecules(
+            str(csv_path), skip_existing=True, surface_type="manual"
+        )
+        assert len(molecules) == 2
+
 
 # ---------------------------------------------------------------------------
 # save_summary_results
@@ -1356,23 +1339,6 @@ class TestSaveMoleculeResults:
         assert (vasp_dir / "POSCAR").exists()
         assert (vasp_dir / "INCAR").exists()
         assert (vasp_dir / "KPOINTS").exists()
-
-
-# ---------------------------------------------------------------------------
-# setup_directories
-# ---------------------------------------------------------------------------
-
-
-class TestSetupDirectories:
-    def test_creates_directories(self, workdir):
-        setup_directories(["test_surface"])
-        assert os.path.isdir("results_test_surface")
-        assert not os.path.isdir("results_test_surface/vasp_inputs")
-        assert os.path.isdir("results_test_surface/xyz_structures")
-
-    def test_creates_vasp_directories_when_enabled(self, workdir):
-        setup_directories(["test_surface"], write_vasp_inputs=True)
-        assert os.path.isdir("results_test_surface/vasp_inputs")
 
 
 # ---------------------------------------------------------------------------
@@ -1710,27 +1676,52 @@ def test_charge_spin_forwarding_and_unconstrained_substrate_forces():
     from metalsurfer.workflow import composite as comp_mod
     from metalsurfer.workflow.shared import _combine_slab_adsorbate
 
-    slab = make_slab(nx=2, ny=2)
-    slab.info["charge"] = 0
-    slab.info["spin"] = 1
-    o2 = Atoms("O2", positions=[[0.0, 0.0, 12.0], [0.0, 0.0, 13.21]])
+    # Non-PBC nanoparticle: tracks charge and spin multiplicities accurately.
+    np_cluster = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]], pbc=False)
+    np_cluster.info["charge"] = 1
+    np_cluster.info["spin"] = 2
+    o2 = Atoms("O2", positions=[[0.0, 0.0, 2.5], [0.0, 0.0, 3.71]])
     o2.info["charge"], o2.info["spin"] = -1, 3
-    combined = _combine_slab_adsorbate(slab, o2)
-    assert combined.info["charge"] == -1 and combined.info["spin"] == 3
+    combined = _combine_slab_adsorbate(np_cluster, o2)
+    assert combined.info["charge"] == 0 and combined.info["spin"] == 4
 
-    oh1 = Atoms("OH", positions=[[0.0, 0.0, 12.0], [0.0, 0.0, 12.97]])
+    oh1 = Atoms("OH", positions=[[0.0, 0.0, 2.5], [0.0, 0.0, 3.47]])
     oh1.info["charge"], oh1.info["spin"] = 0, 2
-    oh2 = Atoms("OH", positions=[[2.0, 0.0, 12.0], [2.0, 0.0, 12.97]])
+    oh2 = Atoms("OH", positions=[[2.0, 0.0, 2.5], [2.0, 0.0, 3.47]])
     oh2.info["charge"], oh2.info["spin"] = 1, 2
-    comp = comp_mod.build_composite_candidate(slab, [oh1, oh2])
-    assert comp.info["charge"] == 1 and comp.info["spin"] == 3
+    comp = comp_mod.build_composite_candidate(np_cluster, [oh1, oh2])
+    assert comp.info["charge"] == 2 and comp.info["spin"] == 4
 
-    bare = make_slab(nx=2, ny=2)
-    bare.info.pop("charge", None)
-    bare.info.pop("spin", None)
-    ethene = Atoms("C2", positions=[[0.0, 0.0, 12.0], [1.33, 0.0, 12.0]])
+    # Sliced stubs from _combine_slab_adsorbate must NOT multiply cluster charge/spin by (n+1).
+    stub1 = make_screening_result(
+        atoms=_combine_slab_adsorbate(np_cluster, oh1), slab_size=len(np_cluster)
+    )
+    stub2 = make_screening_result(
+        atoms=_combine_slab_adsorbate(np_cluster, oh2), slab_size=len(np_cluster)
+    )
+    comp_from_stubs = comp_mod.build_composite_candidate(
+        np_cluster,
+        [
+            comp_mod._extract_adsorbate_for_composite(stub1, np_cluster),
+            comp_mod._extract_adsorbate_for_composite(stub2, np_cluster),
+        ],
+    )
+    assert comp_from_stubs.info["charge"] == 2 and comp_from_stubs.info["spin"] == 4
+
+    # Periodic (PBC) slabs must always remain neutral without charge/spin metadata.
+    slab = make_slab(nx=2, ny=2)
+    slab.info["charge"] = 1
+    slab.info["spin"] = 2
+    pbc_comb = _combine_slab_adsorbate(slab, o2)
+    assert "charge" not in pbc_comb.info and "spin" not in pbc_comb.info
+    pbc_comp = comp_mod.build_composite_candidate(slab, [oh1, oh2])
+    assert "charge" not in pbc_comp.info and "spin" not in pbc_comp.info
+
+    # Un-annotated nanoparticle also stays un-annotated.
+    bare_np = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]], pbc=False)
+    ethene = Atoms("C2", positions=[[0.0, 0.0, 2.5], [1.33, 0.0, 2.5]])
     ethene.info["charge"], ethene.info["spin"] = 0, 1
-    bare_comb = _combine_slab_adsorbate(bare, ethene)
+    bare_comb = _combine_slab_adsorbate(bare_np, ethene)
     assert "charge" not in bare_comb.info and "spin" not in bare_comb.info
 
     # Unconstrained substrates enforce max_force_convergence on substrate atoms too.

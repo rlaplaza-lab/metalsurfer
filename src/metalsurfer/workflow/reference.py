@@ -2,7 +2,8 @@
 
 import logging
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -60,13 +61,12 @@ def _lookup_atom_ref(
             "UMA oc25 isolated-atom refs are not tabulated; using oc20 atom_refs",
         )
     z = int(atomic_number)
-    try:
-        energy = table.get(z, {}).get(int(charge))
-    except (AttributeError, TypeError):
-        try:
-            energy = table[z]
-        except (IndexError, KeyError, TypeError):
-            return None
+    energy: Any = None
+    if isinstance(table, Mapping):
+        entry = table.get(z)
+        energy = entry.get(int(charge)) if isinstance(entry, Mapping) else entry
+    elif isinstance(table, Sequence) and not isinstance(table, (str, bytes)):
+        energy = table[z] if 0 <= z < len(table) else None
     if energy is None:
         return None
     try:
@@ -177,7 +177,7 @@ def calculate_reference_energies(
             if (
                 energy is None
                 and atom_refs is None
-                and resolved_ts_model is None
+                and fairchem_backbone(resolved_ts_model) is None
                 and calculator is not None
             ):
                 try:

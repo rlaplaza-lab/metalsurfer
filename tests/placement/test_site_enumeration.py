@@ -11,9 +11,6 @@ from metalsurfer.placement import (
     check_initial_placement_distance,
     get_unified_sites,
 )
-from metalsurfer.placement.geometry import (
-    detect_vdw_overlaps,
-)
 from metalsurfer.placement.site_coords import (
     _slab_normal,
     _slab_outward_normal,
@@ -220,8 +217,6 @@ def test_slab_enumeration_and_generation_have_high_success_and_site_coverage():
         assert dist <= float(_descriptor.z_offset) + 0.5, (
             f"Adsorbate–surface distance should be physical, got {dist:.3f}"
         )
-        overlaps, _ = detect_vdw_overlaps(adsorbate, slab, material_type="slab")
-        assert len(overlaps) == 0, "Successful placement must not have VDW clashes"
 
 
 def test_get_unified_sites_rejects_slab_with_ttt_pbc():
@@ -703,8 +698,7 @@ def test_cluster_equivalent_sites_orders_by_slab_normal_height():
     representatives must be keyed on height along the slab normal (as computed by
     the fixed ``_slab_coord``), reproduced here independently.
     """
-    from metalsurfer._geom_pbc import height_along_slab_normal
-    from metalsurfer.placement.site_coords import _slab_plane_projectors
+    from metalsurfer._geom_pbc import height_along_slab_normal, slab_plane_projectors
     from metalsurfer.placement.site_enumeration import _cluster_equivalent_sites
 
     slab = _tilted_make_slab()
@@ -713,7 +707,7 @@ def test_cluster_equivalent_sites_orders_by_slab_normal_height():
     clustered = _cluster_equivalent_sites(sites, cell, tolerance=0.5)
     assert len(clustered) > 0
 
-    pinv_ab_T, _ = _slab_plane_projectors(cell)
+    pinv_ab_T, _ = slab_plane_projectors(cell)
 
     def slab_key(s):
         xyz = np.asarray(s.xyz, dtype=float)
@@ -975,3 +969,87 @@ def test_topology_rejects_occupied_111_hexagons_and_handles_sheared_cell():
             sheared, material_type="slab", site_generator="topology", n_jobs=1
         )
         assert len(sheared_sites) == len(base_sites) == expected_n
+
+
+# ---------------------------------------------------------------------------
+# Nanoparticle & small-top-layer topology helpers (merged from test_site_np)
+# ---------------------------------------------------------------------------
+
+
+def test_try_delaunay_accepts_three_and_rejects_degenerate():
+    from metalsurfer.placement.site_topology import try_delaunay
+
+    tri = try_delaunay(np.array([[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]]))
+    assert tri is not None and tri.simplices.shape == (1, 3)
+    for pts in (
+        np.empty((0, 2), dtype=float),
+        np.array([[0.0, 0.0], [1.0, 1.0]]),
+        np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]),
+    ):
+        assert try_delaunay(pts) is None
+
+
+def test_get_unified_sites_three_atom_top_layer_has_bridge_and_hollow():
+    slab = fcc111("Pt", size=(2, 2, 2), vacuum=10.0, periodic=True)
+    slab.set_pbc([True, True, False])
+    z = slab.get_positions()[:, 2]
+    top = np.nonzero(np.isclose(z, np.max(z)))[0]
+    assert len(top) == 4
+    del slab[int(top[-1])]
+    assert len(np.nonzero(np.isclose(slab.get_positions()[:, 2], np.max(z)))[0]) == 3
+
+    sites = get_unified_sites(slab, material_type="slab", site_generator="topology")
+    sources = {s.site_source for s in sites}
+    assert {"topology_bridge", "topology_hollow"} <= sources
+    auto_sites = get_unified_sites(slab, material_type="slab")
+    assert {"atop", "bridge", "hollow"} <= {s.site_type for s in auto_sites}
+
+
+def test_nanoparticle_faceted_nanorod_preserves_hull_facet_normals() -> None:
+    """Elongated nanorod side-wall sites use facet normals, not radial site - com."""
+    a = 2.7
+    coords = [
+        [ix * a, iy * a, iz * a]
+        for ix in range(2)
+        for iy in range(2)
+        for iz in range(6)
+    ]
+    rod = Atoms(
+        ["Pt"] * len(coords),
+        positions=coords,
+        cell=[30.0, 30.0, 40.0],
+        pbc=False,
+    )
+    rod.center()
+    sites = get_unified_sites(
+        rod, material_type="nanoparticle", site_generator="topology"
+    )
+    assert sites
+    com = np.mean(rod.get_positions(), axis=0)
+    side_hollows = [
+        s
+        for s in sites
+        if s.site_type == "hollow"
+        and abs(float(s.xyz[2] - com[2])) > 3.5
+        and max(abs(float(s.xyz[0] - com[0])), abs(float(s.xyz[1] - com[1]))) > 1.0
+    ]
+    assert side_hollows
+    for s in side_hollows:
+        assert abs(float(s.normal[2])) < 1e-6
+
+
+def test_dimer_bridge_normal_perpendicular_and_yz_plane_canonical():
+    """Dimer bridge normal is perpendicular to bond; YZ-plane cluster has canonical +x normal."""
+    from metalsurfer.placement.site_topology import _fallback_cluster_normals
+
+    dimer = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]])
+    sites = get_unified_sites(dimer, material_type="nanoparticle")
+    bridges = [s for s in sites if s.site_type == "bridge"]
+    assert bridges
+    bond_dir = np.array([1.0, 0.0, 0.0])
+    for b in bridges:
+        assert abs(float(np.dot(b.normal, bond_dir))) < 1e-6
+
+    yz_tri = np.array([[0.0, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 2.5]])
+    nrms = _fallback_cluster_normals(yz_tri)
+    assert np.allclose(nrms, np.array([[1.0, 0.0, 0.0]] * 3))

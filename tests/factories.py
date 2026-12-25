@@ -140,12 +140,8 @@ def make_random_placement_records(
 
 
 # ---------------------------------------------------------------------------
-# Saturation scaffolding (shared by tests/test_saturation.py)
+# Saturation scaffolding
 # ---------------------------------------------------------------------------
-
-REF_WATER_CO2 = {"water": -5.0, "CO2": -10.0}
-REF_A_B = {"A": -5.0, "B": -5.0}
-REF_CONSTANT = -1.0
 
 
 def make_saturation_step(

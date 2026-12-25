@@ -72,6 +72,19 @@ def _build_slab_distance_scratch(
     )
 
 
+def _ensure_slab_distance_scratch(
+    slab: Atoms,
+    slab_for_sites: Atoms | None,
+    mat_type: str,
+    slab_scratch: geom._SlabDistanceScratch | None,
+) -> tuple[int | None, geom._SlabDistanceScratch]:
+    """Return ``(exclude_n, slab_scratch)``, rebuilding when missing or PBC differs."""
+    exclude_n = _saturation_exclude_count(slab, slab_for_sites)
+    if slab_scratch is None or slab_scratch.pbc != material_aware_pbc(mat_type):
+        slab_scratch = _build_slab_distance_scratch(slab, exclude_n, mat_type)
+    return exclude_n, slab_scratch
+
+
 def _validate_posed_adsorbate(
     adsorbate: Atoms,
     slab: Atoms,
@@ -101,9 +114,9 @@ def _validate_posed_adsorbate(
     the slab side is reused from it instead of re-slicing the ASE ``Atoms``.
     """
     mat_type = material_type
-    exclude_n = _saturation_exclude_count(slab, slab_for_sites)
-    if slab_scratch is None or slab_scratch.pbc != material_aware_pbc(mat_type):
-        slab_scratch = _build_slab_distance_scratch(slab, exclude_n, mat_type)
+    exclude_n, slab_scratch = _ensure_slab_distance_scratch(
+        slab, slab_for_sites, mat_type, slab_scratch
+    )
 
     _mol_pos, _slab_pos, _mol_syms, _slab_syms, _cell, _pbc, dists = (
         geom._mol_slab_contact_arrays(

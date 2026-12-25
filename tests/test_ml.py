@@ -38,6 +38,7 @@ from metalsurfer.ml.schema import (
     config_to_context_row,
 )
 from metalsurfer.models import PlacementDescriptor, PlacementSpec, ScreeningResult
+from tests.conftest import make_placement_descriptor
 from tests.factories import make_placement_record, make_random_placement_records
 
 
@@ -1170,3 +1171,92 @@ def test_computation_context_coerces_int_float_fields_and_roundtrips():
 
     with pytest.raises(ValueError, match="non-zero norm"):
         _quat_to_half_rotmat_vec(np.array([[0.0, 0.0, 0.0, 0.0]], dtype=float))
+
+
+def test_extract_features_and_pose_scaler_strict_error_guards():
+    from metalsurfer.ml.features import extract_features_from_dataset
+    from metalsurfer.ml.regression import _PoseMetricScaler
+
+    base = pd.DataFrame(
+        {
+            "x_abs": [1.0, 2.0],
+            "y_abs": [0.5, 1.5],
+            "z_abs": [7.0, 8.0],
+            "conformer_index": [0, 1],
+            "quat_w": [1.0, 0.0],
+            "quat_x": [0.0, 1.0],
+            "quat_y": [0.0, 0.0],
+            "quat_z": [0.0, 0.0],
+            "energy_adsorption": [-1.2, -0.8],
+        }
+    )
+
+    with pytest.raises(ValueError, match="strict geometric feature columns"):
+        extract_features_from_dataset(base.drop(columns=["z_abs"]))
+    with pytest.raises(ValueError, match="quaternion feature columns"):
+        extract_features_from_dataset(base.drop(columns=["quat_z"]))
+    with pytest.raises(ValueError, match="must not contain boolean"):
+        extract_features_from_dataset(base.assign(conformer_index=[True, False]))
+    with pytest.raises(ValueError, match="must not contain boolean"):
+        extract_features_from_dataset(
+            base.assign(x_abs=pd.Series([1.0, True], dtype=object))
+        )
+    with pytest.raises(ValueError, match="Target column"):
+        extract_features_from_dataset(base.assign(energy_adsorption=[True, False]))
+    with pytest.raises(ValueError, match="non-negative integer"):
+        extract_features_from_dataset(base.assign(conformer_index=[-1, 0]))
+    with pytest.raises(ValueError, match="non-negative integer"):
+        extract_features_from_dataset(base.assign(conformer_index=[0.5, 1.0]))
+    with pytest.raises(ValueError, match="zero-norm quaternions"):
+        extract_features_from_dataset(base.assign(quat_w=[0.0, 0.0], quat_x=[0.0, 0.0]))
+    with pytest.raises(ValueError, match="target column"):
+        extract_features_from_dataset(
+            base.assign(energy_adsorption=[float("nan"), -1.0])
+        )
+
+    # _PoseMetricScaler error and degenerate-input branches.
+    unfitted = _PoseMetricScaler()
+    with pytest.raises(RuntimeError, match="not fitted"):
+        unfitted.transform(np.zeros((1, 2)))
+    with pytest.raises(ValueError, match="non-empty 2-D"):
+        _PoseMetricScaler().fit(np.empty((0, 2)))
+
+    X_df = pd.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]})
+    fitted_df = _PoseMetricScaler().fit(X_df)
+    with pytest.raises(ValueError, match="Missing required feature columns"):
+        fitted_df.transform(pd.DataFrame({"a": [1.0]}))
+    with pytest.raises(ValueError, match="Expected 2 feature columns"):
+        fitted_df.transform(pd.DataFrame({"a": [1.0], "b": [2.0], "c": [3.0]}))
+    with pytest.raises(ValueError, match="Expected 2-D array with 2 features"):
+        fitted_df.transform(np.ones((2, 3)))
+    assert fitted_df.transform(pd.DataFrame({"a": [], "b": []})).shape == (0, 2)
+
+    # All-NaN / zero-weight lead features fall back to mean=0, scale=1.
+    nan_arr = np.full((2, 2), np.nan)
+    s_nan = _PoseMetricScaler().fit(nan_arr)
+    np.testing.assert_array_equal(s_nan.mean_, [0.0, 0.0])
+    np.testing.assert_array_equal(s_nan.scale_, [1.0, 1.0])
+    s_zero_w = _PoseMetricScaler().fit(
+        np.array([[1.0, 2.0], [np.nan, np.nan]]), sample_weight=np.array([0.0, 1.0])
+    )
+    np.testing.assert_array_equal(s_zero_w.mean_, [0.0, 0.0])
+    np.testing.assert_array_equal(s_zero_w.scale_, [1.0, 1.0])
+
+    # 8-column ndarray without unit-norm trailing columns stays non-quaternion.
+    non_quat = np.ones((3, len(FEATURE_NAMES)), dtype=float) * 5.0
+    s_non_q = _PoseMetricScaler().fit(non_quat)
+    assert not s_non_q.has_pose_quat_
+    assert s_non_q.transform(non_quat).shape == (3, len(FEATURE_NAMES))
+
+    # PlacementRecord preserves None site_xy_frac_a/b and rejects all-null rich rows.
+    desc_none = make_placement_descriptor(site_xy_frac_a=None, site_xy_frac_b=None)
+    rec = PlacementRecord.from_descriptor(desc_none, material_type="nanoparticle")
+    assert (
+        rec.descriptor.site_xy_frac_a is None and rec.descriptor.site_xy_frac_b is None
+    )
+    rich_row = rec.to_flat_dict(include_provenance=True)
+    for key in list(rich_row):
+        if key.startswith("initial_"):
+            rich_row[key] = None
+    with pytest.raises(ValueError, match="initial_\\*"):
+        PlacementRecord.from_flat_dict(rich_row)

@@ -91,7 +91,7 @@ def identify_relaxable_surface_indices(
       the maximum height), via
       :func:`top_layer_indices_by_height` with terrace expansion disabled.
     - **nanoparticle:** outermost shell (within *tolerance* of the maximum
-      distance from the centre of mass).
+      distance from the geometric centroid).
     - **porous:** framework atoms on pore walls — closest neighbour of each
       pore-classified Voronoi void site (minimum-image query from the site
       position when the catalog keeps empty pore supports).
@@ -159,7 +159,7 @@ def identify_relaxable_surface_indices(
         )
         return []
 
-    tol = max(0.0, float(tolerance))
+    tol = float(tolerance)
     pbc = np.asarray(material_aware_pbc("porous"), dtype=bool)
     cell = np.asarray(slab.get_cell(), dtype=float)
     raw_site_pts = np.asarray([site.xyz for site in pore_sites], dtype=float).reshape(
@@ -194,20 +194,17 @@ def identify_relaxable_surface_indices(
             if 0 <= idx < n_atoms:
                 boundary.add(idx)
 
-    site_pts_arr = np.asarray(site_pts, dtype=np.float64).reshape(-1, 3)
-    d_raw_all, _ = neighbor_tree.query(site_pts_arr, k=1)
+    d_raw_all, _ = neighbor_tree.query(site_pts, k=1)
     d_min_all = np.asarray(d_raw_all, dtype=float).reshape(-1)
     finite_mask = np.isfinite(d_min_all)
     if np.any(finite_mask):
         hit_lists = neighbor_tree.query_ball_point(
-            site_pts_arr[finite_mask],
+            site_pts[finite_mask],
             r=d_min_all[finite_mask] + tol + _BALL_QUERY_TIE_EPS_ANG,
         )
         for hits in hit_lists:
             for hit in hits:
-                idx = int(hit) % n_atoms
-                if 0 <= idx < n_atoms:
-                    boundary.add(idx)
+                boundary.add(int(hit) % n_atoms)
 
     if not boundary:
         logger.warning(

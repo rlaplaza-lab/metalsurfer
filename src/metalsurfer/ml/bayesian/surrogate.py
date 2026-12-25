@@ -9,7 +9,6 @@ import joblib
 import numpy as np
 import pandas as pd
 from scipy.spatial import KDTree
-from scipy.spatial.distance import cdist
 from sklearn.base import BaseEstimator, RegressorMixin, clone
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.ensemble._forest import BaseForest
@@ -143,7 +142,6 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
         sample_weight: np.ndarray | None = None,
         *,
         attach_uncertainty: bool = True,
-        precomputed_oof_residuals: np.ndarray | None = None,
         is_penalty: Sequence[bool] | np.ndarray | None = None,
     ) -> "EnsembleRegressor":
         """Fit each ensemble member.
@@ -159,8 +157,6 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
             provided.
         attach_uncertainty
             Whether to attach residual uncertainty on deterministic members.
-        precomputed_oof_residuals
-            Ignored; each deterministic member estimates its own residual std.
         is_penalty
             Optional boolean mask marking synthetic failure-penalty rows.
 
@@ -169,7 +165,6 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
         EnsembleRegressor
             Fitted self.
         """
-        del precomputed_oof_residuals
         self.members_: list[Pipeline] = []
         for spec in self.member_surrogates:
             if spec == "ensemble":
@@ -539,10 +534,9 @@ def _sigma_from_residual(
             X_e = np.asarray(X_eval, dtype=np.float64)
     X_train_arr = np.asarray(X_train, dtype=np.float64)
     kdtree = getattr(regressor, "bo_X_train_kdtree_", None)
-    if kdtree is not None and X_train_arr.shape[1] == X_e.shape[1]:
-        d = _kdtree_nn_distances_finite(kdtree, X_e)
-    else:
-        d = cdist(X_e, X_train_arr).min(axis=1)
+    if kdtree is None or X_train_arr.shape[1] != X_e.shape[1]:
+        kdtree = KDTree(X_train_arr)
+    d = _kdtree_nn_distances_finite(kdtree, X_e)
     lengthscale = getattr(regressor, "bo_lengthscale_", None)
     if lengthscale is None or not np.isfinite(lengthscale) or lengthscale <= 0:
         lengthscale = _median_nn_lengthscale(X_train_arr)
@@ -612,7 +606,6 @@ def train_surrogate(
         pipeline = Pipeline([("regressor", ens_reg)])
         fit_kwargs = _pipeline_fit_kwargs(pipeline, sample_weight)
         fit_kwargs["regressor__attach_uncertainty"] = attach_uncertainty
-        fit_kwargs["regressor__precomputed_oof_residuals"] = precomputed_oof_residuals
         fit_kwargs["regressor__is_penalty"] = is_penalty
         pipeline.fit(X, y, **fit_kwargs)
         logger.info(

@@ -9,7 +9,7 @@ from typing import cast
 import numpy as np
 from ase import Atoms
 
-from .._geom_pbc import FRAC_WRAP_EPS, project_out_normal
+from .._geom_pbc import FRAC_WRAP_EPS, project_out_normal, slab_plane_projectors
 from .._messages import no_accessible_sites_message
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
@@ -39,7 +39,6 @@ from .site_coords import (
     _minimum_image_cartesian_delta,
     _require_side_policy,
     _slab_normal,
-    _slab_plane_projectors,
     _wrap_cartesian,
     _wrap_fractional,
     deduplicate_points_hemisphere_aware,
@@ -441,7 +440,7 @@ def _cluster_equivalent_sites(
 
         return sorted(result, key=_void_priority)
 
-    pinv_ab_T, _ = _slab_plane_projectors(cell)
+    pinv_ab_T, _ = slab_plane_projectors(cell)
     rep_xyz = np.asarray([s.xyz for s in result], dtype=float).reshape(-1, 3)
     rep_heights = _height_along_slab_normal(rep_xyz, cell)
 

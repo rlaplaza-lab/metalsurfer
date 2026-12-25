@@ -264,12 +264,12 @@ def _normalized_descriptor(
     site_xy_frac_a = (
         _require_finite_float(descriptor.site_xy_frac_a, "site_xy_frac_a")
         if descriptor.site_xy_frac_a is not None
-        else 0.0
+        else None
     )
     site_xy_frac_b = (
         _require_finite_float(descriptor.site_xy_frac_b, "site_xy_frac_b")
         if descriptor.site_xy_frac_b is not None
-        else 0.0
+        else None
     )
     fragment_positions = (
         tuple(
@@ -852,6 +852,13 @@ class PlacementRecord:
                 if missing_initial:
                     parts.append("initial_*: " + ", ".join(sorted(missing_initial)))
                 raise ValueError("Rich CSV row incomplete; missing " + "; ".join(parts))
+            if not any(
+                not _is_missing(row[col])
+                for col in INITIAL_PROVENANCE_COLUMN_MAP.values()
+            ):
+                raise ValueError(
+                    "Rich CSV row incomplete; all initial_* provenance columns are missing"
+                )
             ctx = ComputationContext(
                 **{
                     spec.name: _parse_context_field(spec, _context_cell(row, spec))

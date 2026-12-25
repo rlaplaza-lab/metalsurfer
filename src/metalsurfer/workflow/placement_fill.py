@@ -551,7 +551,11 @@ def fill_materialized_placements(
     _run_chunks(pool)
 
     remaining = effective_target - len(combined)
-    if remaining > 0 and config.placement_retry_enabled and bans.failed_keys:
+    if (
+        remaining > 0
+        and config.placement_retry_enabled
+        and (bans.failed_keys or (pool and len(pool) < effective_target))
+    ):
         retry_capacity = (
             max(0, capacity_int - len(combined) - len(bans.failed_keys))
             if config.placement_fill_clamp_to_capacity

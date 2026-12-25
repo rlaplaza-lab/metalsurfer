@@ -23,7 +23,7 @@ from ase import Atoms
 from ._csv_coerce import PANDAS_NA_VALUES as _PANDAS_DEFAULT_NA_VALUES
 from ._utils import cell_has_volume
 from .config import AdsorptionConfig
-from .ml.schema import SCHEMA_VERSION, config_to_context_row
+from .ml.schema import config_to_context_row
 from .models import (
     MultiMolSaturationRunResult,
     MultiMolSaturationStepResult,
@@ -101,11 +101,10 @@ def _atomic_replace_write(path: Path, write_fn: Callable[[Path], Any]) -> None:
         tmp = Path(tf.name)
     try:
         write_fn(tmp)
-        mode = (
-            stat.S_IMODE(path.stat().st_mode)
-            if path.exists()
-            else _default_new_file_mode()
-        )
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            mode = _default_new_file_mode()
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
@@ -238,12 +237,17 @@ def _merge_run_metadata(
     existing: dict[str, Any] | None,
     updates: dict[str, Any],
 ) -> dict[str, Any]:
-    """Deep-merge *updates* into *existing* run metadata."""
+    """Merge *updates* into *existing* run metadata (replacing ``config`` atomically)."""
     if existing is None:
         return dict(updates)
     merged = dict(existing)
     for key, value in updates.items():
-        if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
+        if (
+            key != "config"
+            and key in merged
+            and isinstance(merged[key], dict)
+            and isinstance(value, dict)
+        ):
             merged[key] = _merge_run_metadata(
                 cast(dict[str, Any], merged[key]),
                 cast(dict[str, Any], value),
@@ -304,7 +308,7 @@ def write_run_settings(
         extra_fields=run_info,
     )
     path = _write_run_metadata_file(results_dir, metadata)
-    logger.info("%s written to %s", "Run settings", path)
+    logger.info("Run settings written to %s", path)
 
 
 def setup_directories(
@@ -656,14 +660,14 @@ def save_summary_results(
     write_vasp = config.write_vasp_inputs
     all_rows: list[dict[str, Any]] = []
     for rr in run_results:
-        for row in rr.to_rows(
-            results_dir=results_dir if include_structure_paths else None,
-            context_row=context_row,
-            write_vasp_inputs=write_vasp,
-            include_provenance=include_provenance,
-        ):
-            row["schema_version"] = SCHEMA_VERSION
-            all_rows.append(row)
+        all_rows.extend(
+            rr.to_rows(
+                results_dir=results_dir if include_structure_paths else None,
+                context_row=context_row,
+                write_vasp_inputs=write_vasp,
+                include_provenance=include_provenance,
+            )
+        )
     if not all_rows:
         logger.warning("No results to save")
         return
@@ -931,7 +935,6 @@ def _collect_saturation_csv_rows(
         )
         committed_units = step_result.committed()
         if not committed_units:
-            base_detail_row["schema_version"] = SCHEMA_VERSION
             detail_rows.append(base_detail_row)
         else:
             # Populate every detail row (including index 0) from its committed
@@ -953,19 +956,18 @@ def _collect_saturation_csv_rows(
                     winner_row["molecule"] = winner.molecule
                 if is_tuplet:
                     winner_row["committed_molecule"] = winner.molecule
-                winner_row["schema_version"] = SCHEMA_VERSION
                 detail_rows.append(winner_row)
         if not save_all:
             continue
-        for prow in step_result.to_rows(
-            results_dir=results_dir,
-            context_row=context_row,
-            write_vasp_inputs=write_vasp,
-            include_provenance=include_provenance,
-            **step_kwargs,
-        ):
-            prow["schema_version"] = SCHEMA_VERSION
-            placement_rows.append(prow)
+        placement_rows.extend(
+            step_result.to_rows(
+                results_dir=results_dir,
+                context_row=context_row,
+                write_vasp_inputs=write_vasp,
+                include_provenance=include_provenance,
+                **step_kwargs,
+            )
+        )
     return detail_rows, placement_rows
 
 

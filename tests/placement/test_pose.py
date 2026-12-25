@@ -33,22 +33,23 @@ from metalsurfer.placement.geometry import (
     check_initial_contact_quality,
 )
 from metalsurfer.placement.pose import (
+    _pose_from_spec,
+    _PoseBatchCache,
+    generate_placement_from_pose,
+)
+from metalsurfer.placement.pose.checks import _validate_posed_adsorbate
+from metalsurfer.placement.pose.context import _HeightInterval, _PlacementContext
+from metalsurfer.placement.pose.height import (
     _allowed_clearances,
-    _apply_lateral_offset,
     _com_height_from_z_fraction,
     _contact_frame,
     _contact_shell_indices,
     _feasible_height_interval,
     _height_interval_family_key,
-    _HeightInterval,
-    _PlacementContext,
-    _pose_from_spec,
-    _PoseBatchCache,
-    _validate_posed_adsorbate,
+    _wall_cleared_bounds_from_frame,
     _z_fraction_from_com_height,
-    generate_placement_from_pose,
 )
-from metalsurfer.placement.pose.height import _wall_cleared_bounds_from_frame
+from metalsurfer.placement.pose.recovery import _apply_lateral_offset
 from metalsurfer.placement.site_context import (
     _get_unique_sites_for_specs,
 )
@@ -311,6 +312,19 @@ def test_strict_initial_placement_e2e_reason():
     assert "initial_distance_or_site_constraints" not in reasons
 
 
+@pytest.mark.parametrize("mode", ["spec", "pose"])
+def test_slab_replay_reproduces_positions(mode):
+    slab = make_slab()
+    config = adsorption_config_factory(num_placements=10)
+    conformers = water_conformers()
+    spec, result = _first_successful_placement(
+        conformers, slab, config, "O", n_desired=10
+    )
+    assert spec is not None and result is not None
+    adsorbate, descriptor = result
+    _assert_replay_matches(mode, adsorbate, descriptor, spec, conformers, slab, config)
+
+
 def test_rotated_slab_pose_round_trip():
     slab = make_slab()
     cell = np.array(slab.get_cell(), dtype=float)
@@ -548,7 +562,7 @@ def test_validate_posed_adsorbate_single_mic_with_strict(monkeypatch):
 
 
 def test_validate_posed_adsorbate_scratch_equivalence():
-    from metalsurfer.placement.pose import _build_slab_distance_scratch
+    from metalsurfer.placement.pose.checks import _build_slab_distance_scratch
 
     slab = make_slab()
     water = place_adsorbate_above_slab(
@@ -570,7 +584,7 @@ def test_check_initial_placement_distance_reuses_slab_scratch():
     """4.4: passing a slab scratch (with precomputed covalent radii) must agree
     with the no-scratch path and avoid re-slicing the ASE object."""
     from metalsurfer.placement import geometry as geom
-    from metalsurfer.placement.pose import _build_slab_distance_scratch
+    from metalsurfer.placement.pose.checks import _build_slab_distance_scratch
 
     slab = make_slab()
     water = place_adsorbate_above_slab(
@@ -607,7 +621,7 @@ def test_resolve_surface_ref_no_site_nanoparticle_uses_radial_com(caplog):
     """
     import logging
 
-    from metalsurfer.placement.pose import _resolve_surface_ref
+    from metalsurfer.placement.pose.height import _resolve_surface_ref
 
     # Anisotropic cluster offset from the origin so Cartesian z-max differs from
     # the radial distance from the centre of mass.
@@ -729,10 +743,8 @@ def test_water_en_down_contact_atom_is_oxygen():
         _binding_atom_candidates,
         min_pair_clearance_angstrom,
     )
-    from metalsurfer.placement.pose import (
-        _height_above_supports,
-        _pose_from_spec,
-    )
+    from metalsurfer.placement.pose import _pose_from_spec
+    from metalsurfer.placement.pose.height import _height_above_supports
 
     slab = make_slab()
     water = make_water()
@@ -994,8 +1006,8 @@ def test_z_fraction_from_com_height_point_interval():
 
 def test_analytic_height_recovery_z_fraction_replays_nudged_com(monkeypatch):
     """Recovered z_fraction maps back to the clamped COM height."""
-    from metalsurfer.placement.pose import _analytic_height_recovery
     from metalsurfer.placement.pose import recovery as recovery_mod
+    from metalsurfer.placement.pose.recovery import _analytic_height_recovery
 
     n_hat = np.array([0.0, 0.0, 1.0], dtype=float)
     origin = np.array([1.0, 2.0, 5.0], dtype=float)
@@ -1124,10 +1136,10 @@ def test_z_fraction_offsets_com_around_pairwise_contact():
 def test_contact_height_uses_support_atoms_not_lifted_site_vertex(source):
     """Catalog xyz is the support-plane anchor; contact ignores bogus lift."""
     from metalsurfer.placement.geometry import min_pair_clearance_angstrom
-    from metalsurfer.placement.pose import (
+    from metalsurfer.placement.pose import _pose_from_spec
+    from metalsurfer.placement.pose.height import (
         _framework_plane_height,
         _height_above_supports,
-        _pose_from_spec,
         _resolve_surface_ref,
     )
     from metalsurfer.placement.site_types import Site
@@ -1239,7 +1251,7 @@ def test_contact_height_uses_support_atoms_not_lifted_site_vertex(source):
 
 def test_framework_plane_height_uses_mic_supports_on_porous_wall():
     """Primary-cell support height must not pick the far periodic image."""
-    from metalsurfer.placement.pose import _framework_plane_height
+    from metalsurfer.placement.pose.height import _framework_plane_height
     from metalsurfer.placement.site_types import Site
 
     cell = np.diag([10.0, 10.0, 10.0])
@@ -1757,7 +1769,6 @@ def test_vdw_overlap_recovery_and_thresholds():
 def test_wall_height_stops_before_opposite_pore_wall_and_porous_occupancy_keeps_guests():
     """Wall heights stop in the open pore interval instead of jumping through Wall B."""
     from metalsurfer.placement.occupancy import bound_adsorbate_cloud
-    from metalsurfer.placement.pose.height import _feasible_height_interval
 
     # Two parallel walls at z=0 and z=8 in a 3D periodic cell.
     slab_pos = np.array([[5.0, 5.0, 0.0], [5.0, 5.0, 8.0]], dtype=float)
@@ -1873,8 +1884,6 @@ def test_recovery_thresholds_rejects_missing_vdw_and_singleton_occupancy_counts(
 
 def test_3d_pbc_occluded_wall_site_returns_none():
     """An occluded 3D-PBC wall site returns None instead of wrapping past L/2."""
-    from metalsurfer.placement.pose.height import _feasible_height_interval
-
     # Dense column of framework atoms every 1.5 A along z inside a 12 A periodic cell.
     slab_pos = np.array([[6.0, 6.0, 1.5 * k] for k in range(8)], dtype=float)
     site = Site(
@@ -1903,8 +1912,6 @@ def test_3d_pbc_occluded_wall_site_returns_none():
 
 def test_3d_pbc_wall_does_not_tunnel_through_thin_blocking_wall():
     """An overhead wall blocking a tight gap returns None rather than jumping behind it."""
-    from metalsurfer.placement.pose.height import _feasible_height_interval
-
     # Support atom at z=0 and thin blocking atom at z=3.0; z in [5, 18] is wide open.
     slab_pos = np.array([[6.0, 6.0, 0.0], [6.0, 6.0, 3.0]], dtype=float)
     site = Site(
@@ -1994,8 +2001,6 @@ def test_valid_wall_includes_floor_d_above_protruding_support():
 
 def test_3d_pbc_anisotropic_channel_large_upright_adsorbate():
     """Large upright adsorbate in a narrow anisotropic 3D channel solves via multi-image MIC."""
-    from metalsurfer.placement.pose.height import _feasible_height_interval
-
     # Narrow 8x8 A cross-section (0.5*min_spacing = 4.0 A), long 24 A pore along z.
     slab_pos = np.array([[4.0, 4.0, 0.0], [4.0, 4.0, 16.0]], dtype=float)
     site = Site(
@@ -2028,8 +2033,6 @@ def test_3d_pbc_anisotropic_channel_large_upright_adsorbate():
 
 def test_3d_pbc_curved_wall_grazing_neighbor_not_treated_as_ceiling():
     """A curved-wall neighbor within one contact radius of support_plane_h is not a ceiling."""
-    from metalsurfer.placement.pose.height import _feasible_height_interval
-
     # Support atom at z=0, grazing curved-wall neighbor at z=0.72 A and lateral=1.45 A
     # (within the 1.50 A clearance radius), and open pore up to opposite wall at z=10 A.
     slab_pos = np.array(
@@ -2130,7 +2133,6 @@ def test_wall_height_blocks_close_roof_and_pose_cache_helpers():
         pose_cache_cell,
         pose_cache_positions,
     )
-    from metalsurfer.placement.pose.height import _feasible_height_interval
 
     site = Site(
         xyz=np.array([5.0, 5.0, 0.0]),
@@ -2188,3 +2190,64 @@ def test_wall_height_blocks_close_roof_and_pose_cache_helpers():
         ),
     )
     assert iv is not None and iv.contact_fail_reason is None
+
+
+def test_generate_placement_from_pose_rejects_invalid_inputs_and_missing_z():
+    import dataclasses
+
+    from metalsurfer.placement.pose import _finalize_placement
+
+    slab = make_slab()
+    water = make_water()
+    config = AdsorptionConfig(seed=0)
+    base_pose = PlacementPose(
+        conformer_index=0,
+        site_index=0,
+        site_type="atop",
+        placement_index=0,
+        quat_w=1.0,
+        quat_x=0.0,
+        quat_y=0.0,
+        quat_z=0.0,
+        x_abs=2.0,
+        y_abs=2.0,
+        z_fraction=0.5,
+        z_abs=8.0,
+        orientation_type="round",
+    )
+
+    assert (
+        generate_placement_from_pose(base_pose, [], slab, config, material_type="slab")
+        is None
+    )
+    for bad_pose in (
+        dataclasses.replace(base_pose, conformer_index=-1),
+        dataclasses.replace(base_pose, conformer_index=3),
+        dataclasses.replace(base_pose, x_abs=float("nan")),
+        dataclasses.replace(base_pose, y_abs=float("inf")),
+        dataclasses.replace(base_pose, z_abs=None),
+        dataclasses.replace(base_pose, z_abs=float("nan")),
+        # Embedded inside slab -> validation rejects and returns None.
+        dataclasses.replace(base_pose, z_abs=0.0),
+    ):
+        assert (
+            generate_placement_from_pose(
+                bad_pose, [water], slab, config, material_type="slab"
+            )
+            is None
+        )
+
+    # _finalize_placement returns ("missing_z_abs") when z_abs is None.
+    ctx = _PlacementContext(
+        pose=dataclasses.replace(base_pose, z_abs=None),
+        rotated_pos=water.get_positions(),
+        surface_ref=5.4,
+        site=None,
+        source="no_sites",
+        use_sites=False,
+        mat_type="slab",
+        shape="round",
+        normal=np.array([0.0, 0.0, 1.0]),
+    )
+    res, reason = _finalize_placement(ctx, water.copy(), slab, config)
+    assert res is None and reason == "missing_z_abs"

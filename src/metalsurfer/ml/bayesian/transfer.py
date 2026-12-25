@@ -260,94 +260,6 @@ def prior_proximity_weights(
     return np.maximum(floor_val, proximity)
 
 
-def _cumulative_prior_weights(
-    X_prior: pd.DataFrame,
-    X_current: pd.DataFrame,
-    *,
-    weight_cap: float,
-    proximity_lengthscale: float,
-    proximity_floor: float = 0.0,
-) -> np.ndarray:
-    """Compute capped proximity weights for prior rows relative to *X_current*."""
-    if len(X_prior) == 0:
-        return np.zeros(0, dtype=float)
-    prox = prior_proximity_weights(
-        X_prior,
-        X_current,
-        lengthscale=proximity_lengthscale,
-        floor=proximity_floor,
-    )
-    return _capped_prior_weights(prox, n_current=len(X_current), weight_cap=weight_cap)
-
-
-def cumulative_refit_training_set(
-    X_prior: pd.DataFrame,
-    y_prior: np.ndarray,
-    X_current: pd.DataFrame,
-    y_current: np.ndarray,
-    *,
-    weight_cap: float,
-    proximity_lengthscale: float,
-    proximity_floor: float = 0.0,
-) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
-    """Assemble the cumulative-refit training set as ``(X, y, sample_weight)``.
-
-    Rows are ordered prior-first, then current. Current observations get weight
-    1.0; prior observations use proximity-to-current weights, capped so their
-    total mass never exceeds ``weight_cap`` of the combined mass (small prior
-    pools are not amplified).
-
-    Parameters
-    ----------
-    X_prior
-        Prior-step feature matrix.
-    y_prior
-        Prior-step target values.
-    X_current
-        Current-step feature matrix.
-    y_current
-        Current-step target values.
-    weight_cap
-        Fraction of total weight allocated to prior observations.
-    proximity_lengthscale
-        Length scale for proximity-based weighting toward current observations.
-    proximity_floor
-        Minimum proximity weight value.
-    """
-    if len(X_prior) != len(y_prior):
-        raise ValueError(
-            f"X_prior/y_prior length mismatch: {len(X_prior)} vs {len(y_prior)}"
-        )
-    if len(X_current) != len(y_current):
-        raise ValueError(
-            f"X_current/y_current length mismatch: {len(X_current)} vs {len(y_current)}"
-        )
-
-    n_current = len(X_current)
-    current_weights = np.ones(n_current, dtype=float)
-    if len(X_prior) == 0:
-        return X_current.reset_index(drop=True), np.asarray(y_current), current_weights
-
-    X_prior_aligned = _align_to_columns(X_prior, X_current)
-    prior_weights = _cumulative_prior_weights(
-        X_prior_aligned,
-        X_current,
-        weight_cap=weight_cap,
-        proximity_lengthscale=proximity_lengthscale,
-        proximity_floor=proximity_floor,
-    )
-    if n_current == 0:
-        return (
-            X_prior_aligned.reset_index(drop=True),
-            np.asarray(y_prior),
-            prior_weights,
-        )
-    X_combined = pd.concat([X_prior_aligned, X_current], ignore_index=True)
-    y_combined = np.concatenate([np.asarray(y_prior), np.asarray(y_current)])
-    weights = np.concatenate([prior_weights, current_weights])
-    return X_combined, y_combined, weights
-
-
 def _transfer_trust_gate(
     X_current: pd.DataFrame,
     y_current: np.ndarray,
@@ -404,10 +316,10 @@ def _transfer_trust_gate(
             is_penalty=combined_pen,
         )
 
+    if current_is_penalty is not None and not np.any(~current_is_penalty):
+        return float("nan"), float("nan"), None, None, False
     eval_mask: np.ndarray | slice = (
-        ~current_is_penalty
-        if current_is_penalty is not None and np.any(~current_is_penalty)
-        else slice(None)
+        ~current_is_penalty if current_is_penalty is not None else slice(None)
     )
 
     cv = _residual_oof_kfold(n_current, random_state)
@@ -567,6 +479,8 @@ def _similarity_transfer_weights(
     weight_cap: float,
 ) -> _TransferWeightResult | None:
     """Similarity-gate prior rows, then build capped recency-modulated weights."""
+    if not is_finite_number(min_similarity):
+        raise ValueError(f"min_similarity must be finite, got {min_similarity!r}")
     recency_all = (
         prior_recency
         if prior_recency is not None and len(prior_recency) == len(X_prior)
@@ -652,6 +566,10 @@ def _run_transfer_round(
     baseline is returned unchanged.
     """
     require_transfer_capable_surrogate(surrogate)
+    if not is_finite_number(mae_tolerance) or float(mae_tolerance) < 0.0:
+        raise ValueError(
+            f"mae_tolerance must be finite and >= 0, got {mae_tolerance!r}"
+        )
     y_current_arr = np.asarray(y_current, dtype=float).ravel()
     if len(X_current) != len(y_current_arr):
         raise ValueError(

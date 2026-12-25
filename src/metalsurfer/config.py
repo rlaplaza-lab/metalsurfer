@@ -450,9 +450,7 @@ def _check_device(value: str) -> None:
     raise ValueError(f"device must be 'cpu', 'cuda', or 'cuda:<int>', got {value!r}")
 
 
-def _check_range_tuple(
-    name: str, value: tuple[float, float], *, allow_equal: bool = False
-) -> tuple[float, float]:
+def _check_range_tuple(name: str, value: tuple[float, float]) -> tuple[float, float]:
     if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
         raise ValueError(f"{name} must be a 2-tuple (low, high), got {value!r}")
     if len(value) != 2:
@@ -464,15 +462,10 @@ def _check_range_tuple(
     low, high = float(value[0]), float(value[1])
     if not isfinite(low) or not isfinite(high):
         raise ValueError(f"{name} bounds must be finite numbers, got {value!r}")
-    if allow_equal:
-        if low > high:
-            raise ValueError(
-                f"{name} lower bound ({low}) must be less than or equal to "
-                f"upper bound ({high})"
-            )
-    elif low >= high:
+    if low > high:
         raise ValueError(
-            f"{name} lower bound ({low}) must be less than upper bound ({high})"
+            f"{name} lower bound ({low}) must be less than or equal to "
+            f"upper bound ({high})"
         )
     return (low, high)
 
@@ -760,11 +753,11 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
 
     if root.placement_x_range is not None:
         root.placement_x_range = _check_range_tuple(
-            "placement_x_range", root.placement_x_range, allow_equal=True
+            "placement_x_range", root.placement_x_range
         )
     if root.placement_y_range is not None:
         root.placement_y_range = _check_range_tuple(
-            "placement_y_range", root.placement_y_range, allow_equal=True
+            "placement_y_range", root.placement_y_range
         )
 
     _check_in_range(
@@ -961,19 +954,19 @@ def _validate_io(root: "AdsorptionConfig") -> None:
         raise ValueError(
             f"vasp_ediffg must be finite and nonzero, got {root.vasp_ediffg!r}"
         )
-    if isinstance(root.vasp_kpoints, (str, bytes)) or not isinstance(
-        root.vasp_kpoints, (list, tuple)
+    if (
+        isinstance(root.vasp_kpoints, (str, bytes))
+        or not isinstance(root.vasp_kpoints, (list, tuple))
+        or len(root.vasp_kpoints) != 3
     ):
         raise ValueError(f"vasp_kpoints must be a 3-tuple, got {root.vasp_kpoints!r}")
-    if len(root.vasp_kpoints) != 3:
-        raise ValueError(
-            f"vasp_kpoints must be a 3-tuple, got length {len(root.vasp_kpoints)}"
-        )
-    kpts: list[int] = []
     for i, k in enumerate(root.vasp_kpoints):
         _check_positive_int(f"vasp_kpoints[{i}]", k)
-        kpts.append(int(k))
-    root.vasp_kpoints = (kpts[0], kpts[1], kpts[2])
+    root.vasp_kpoints = (
+        int(root.vasp_kpoints[0]),
+        int(root.vasp_kpoints[1]),
+        int(root.vasp_kpoints[2]),
+    )
 
 
 def require_resolved_bo_batch_fields(

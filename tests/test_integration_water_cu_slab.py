@@ -6,7 +6,7 @@ from ase.build import fcc111
 
 from metalsurfer.campaigns import run_adsorption
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.placement.geometry import detect_vdw_overlaps
+from metalsurfer.placement import check_initial_placement_distance
 from metalsurfer.surface_prep import apply_surface_constraints, prepare_substrate
 from metalsurfer.workflow import calculate_reference_energies, process_molecule
 from tests.conftest import (
@@ -96,10 +96,16 @@ def test_run_adsorption_water_on_cu111(workdir):
         slab_part = r.atoms[: r.slab_size]
         assert len(ads) == 3
         assert sorted(ads.get_chemical_symbols()) == ["H", "H", "O"]
-        overlaps, _ = detect_vdw_overlaps(
-            ads, slab_part, material_type="slab", vdw_scale=0.5
+        ok, _, reason = check_initial_placement_distance(
+            ads,
+            slab_part,
+            min_distance=0.0,
+            min_contact_ratio=0.1,
+            reject_vdw_overlaps=True,
+            vdw_overlap_scale=0.5,
+            material_type="slab",
         )
-        assert len(overlaps) == 0, f"hard VDW clash after relaxation: {overlaps[:3]}"
+        assert ok, f"hard VDW clash after relaxation: {reason}"
         desc = r.placement_descriptor
         assert desc is not None
         assert desc.orientation_type == "round"

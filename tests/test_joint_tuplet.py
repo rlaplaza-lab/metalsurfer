@@ -1386,3 +1386,131 @@ def test_bo_joint_groups_tries_fallback_cands_when_non_anchor_cands_empty():
         n_substrate=len(slab),
     )
     assert len(packed) == 1 and len(packed[0]) == 2
+
+
+def test_joint_tuplet_missing_ref_untried_fallback_and_exact_guard(monkeypatch):
+    """Cover missing molecule ref, untried-species fallback, unspent reallocation, and exact guard."""
+    from metalsurfer.placement.site_context import SiteContext
+    from metalsurfer.reporting import PlacementFailure, ReferenceFailure
+    from metalsurfer.workflow import joint_tuplet as jt_mod
+
+    from .conftest import DummyReferenceEnergies
+
+    slab = Substrate(make_slab(), material_type="slab")
+    water = make_water()
+    config = AdsorptionConfig(
+        saturation_molecules_per_step=2,
+        num_placements=1,
+        saturation_discard_topology_rearrangements=False,
+    )
+    ctx = SiteContext(sites=[], use_sites=False, source="test")
+
+    # 1. assemble="exact" rejects multiple active molecules.
+    monkeypatch.setattr(
+        jt_mod,
+        "_materialize_pose_pool",
+        lambda *_a, **kw: [
+            make_screening_result(
+                molecule=kw.get("molecule_name", "A"),
+                placement_id=i,
+                atoms=place_molecule_on_slab(slab.atoms, water, x_shift=1.0 + 4.0 * i),
+                slab_size=len(slab.atoms),
+                placement_descriptor=make_placement_descriptor(
+                    placement_id=i, site_index=i
+                ),
+            )
+            for i in range(2)
+        ],
+    )
+    with pytest.raises(ValueError, match='assemble="exact" requires exactly one'):
+        jt_mod.screen_joint_tuplet_multi(
+            active_molecules=["A", "B"],
+            active_smiles={"A": "O", "B": "O"},
+            conformer_cache={"A": ([water], [0.0]), "B": ([water], [0.0])},
+            current_slab=slab,
+            calculator=None,
+            ref_step=DummyReferenceEnergies({"A": -5.0, "B": -5.0}),
+            ts_model=None,
+            config=AdsorptionConfig(
+                saturation_molecules_per_step=2,
+                num_placements=2,
+                saturation_discard_topology_rearrangements=False,
+            ),
+            base_slab=slab.atoms,
+            E_slab=-100.0,
+            site_context=ctx,
+            assemble="exact",
+            empty_pool_failure=True,
+        )
+
+    # 2. Missing molecule reference returns ReferenceFailure when all pools empty.
+    class _MissingRef:
+        def get_molecule_energy(self, _mol):
+            return None
+
+    outcome_ref = jt_mod.screen_joint_tuplet_multi(
+        active_molecules=["A"],
+        active_smiles={"A": "O"},
+        conformer_cache={"A": ([water], [0.0])},
+        current_slab=slab,
+        calculator=None,
+        ref_step=_MissingRef(),
+        ts_model=None,
+        config=config,
+        base_slab=slab.atoms,
+        E_slab=-100.0,
+        site_context=ctx,
+        assemble="quota",
+        empty_pool_failure=True,
+    )
+    assert isinstance(outcome_ref.failure_summary, ReferenceFailure)
+    assert "A" in outcome_ref.per_molecule_failures
+
+    # 3. Funded species A yields empty pool -> untried species B is materialized and budget reallocated.
+    pool_requests: list[tuple[str, int]] = []
+
+    def _selective_pool(*args, **kwargs):
+        mol = kwargs["molecule_name"]
+        pool_size = kwargs["pool_size"]
+        pool_requests.append((mol, pool_size))
+        if mol == "A":
+            return []
+        return [
+            make_screening_result(
+                molecule=mol,
+                placement_id=i,
+                atoms=place_molecule_on_slab(slab.atoms, water, x_shift=1.0 + 4.0 * i),
+                slab_size=len(slab.atoms),
+                placement_descriptor=make_placement_descriptor(
+                    placement_id=i, site_index=i
+                ),
+            )
+            for i in range(max(2, pool_size))
+        ]
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(jt_mod, "_materialize_pose_pool", _selective_pool)
+    monkeypatch.setattr(
+        jt_mod,
+        "evaluate_composite_batch",
+        lambda groups, **_k: SimpleNamespace(valid=groups, failures=[]),
+    )
+    outcome_fb = jt_mod.screen_joint_tuplet_multi(
+        active_molecules=["A", "B"],
+        active_smiles={"A": "O", "B": "O"},
+        conformer_cache={"A": ([water], [0.0]), "B": ([water], [0.0])},
+        current_slab=slab,
+        calculator=None,
+        ref_step=DummyReferenceEnergies({"A": -5.0, "B": -5.0}),
+        ts_model=None,
+        config=config,
+        base_slab=slab.atoms,
+        E_slab=-100.0,
+        site_context=ctx,
+        assemble="quota",
+        empty_pool_failure=True,
+    )
+    assert any(m == "B" for m, _ in pool_requests)
+    assert isinstance(outcome_fb.per_molecule_failures.get("A"), PlacementFailure)
+    assert len(outcome_fb.valid_configs) == 1

@@ -298,10 +298,6 @@ _RICH_FIELD_COERCERS: dict[str, Callable[[Mapping[str, Any]], Any]] = {
 }
 
 
-def _lean_placeholder_values() -> dict[str, Any]:
-    return dict(_RESOLVED_LEAN_PLACEHOLDERS)
-
-
 @dataclass
 class PlacementDescriptor:
     """Initial (pre-relax) placement: spec fields + resolved absolute pose.
@@ -427,7 +423,7 @@ class PlacementDescriptor:
             )
 
         if not _row_has_initial_columns(row):
-            values = _lean_placeholder_values()
+            values = dict(_RESOLVED_LEAN_PLACEHOLDERS)
             values.update(pose)
             values["placement_index"] = pid
             return cls(**values)

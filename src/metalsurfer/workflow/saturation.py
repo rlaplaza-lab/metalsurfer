@@ -41,7 +41,7 @@ from ..placement.generators import (
     estimate_conformer_count,
 )
 from ..placement.site_context import SiteContext, site_context_for_sampling
-from ..reporting import FailureSummary
+from ..reporting import FailureSummary, FilterFailure
 from ..result_paths import SATURATION_SUMMARY_CSV, results_dir_or_manual
 from ..surface_prep import Substrate, apply_material_pbc
 from ..surface_prep.freeze import frozen_indices_from_constraints
@@ -807,6 +807,7 @@ def _screen_saturation_molecule(
     conformer_energies: list[float] | None = None,
     site_context: object | None = None,
     debug_sites_step: int | None = None,
+    record_failure: bool = True,
 ) -> tuple[list[ScreeningResult], BOTransferInfo | None, BOStepMemory | None]:
     """Run one molecule's place/opt/filter for a saturation step."""
     kwargs: dict[str, Any] = {
@@ -865,12 +866,24 @@ def _screen_saturation_molecule(
             material_type=current_slab.material_type,
         )
     )
-    _record_saturation_failure(
-        ctx.failure_summary_out,
-        molecule_name,
-        outcome.failure_summary,
-        clear_on_none=bool(filtered),
-    )
+    eff_failure = outcome.failure_summary
+    if (
+        not already_topology_filtered
+        and outcome.results
+        and not filtered
+        and eff_failure is None
+    ):
+        eff_failure = FilterFailure(
+            n_before_filter=len(outcome.results), n_after_filter=0
+        )
+    if filtered:
+        _record_saturation_failure(
+            ctx.failure_summary_out, molecule_name, None, clear_on_none=True
+        )
+    elif record_failure:
+        _record_saturation_failure(
+            ctx.failure_summary_out, molecule_name, eff_failure, clear_on_none=False
+        )
     return filtered, transfer_info, new_memory
 
 
@@ -922,6 +935,7 @@ def _resolve_joint_tuplet_step(
     reference_unit_smiles: list[str],
     bo_state: _BoMemoryState | None = None,
     multi: bool = False,
+    succeeded_molecules: set[str] | None = None,
 ) -> (
     tuple[
         JointTupletScreenOutcome,
@@ -1018,22 +1032,29 @@ def _resolve_joint_tuplet_step(
     succeeded_mols = {
         row.molecule for group in joint_out.valid_configs for row in group
     }
+    if succeeded_molecules is not None:
+        succeeded_molecules.update(succeeded_mols)
     for mol in active_molecules:
-        if mol in joint_out.per_molecule_failures:
-            _record_saturation_failure(
-                ctx.failure_summary_out,
-                mol,
-                joint_out.per_molecule_failures[mol],
-                clear_on_none=False,
-            )
-        elif mol in succeeded_mols:
+        can_record_failure = (
+            (mol not in succeeded_molecules)
+            if succeeded_molecules is not None
+            else step == 1
+        )
+        if mol in succeeded_mols:
             _record_saturation_failure(
                 ctx.failure_summary_out,
                 mol,
                 None,
                 clear_on_none=True,
             )
-        elif joint_out.failure_summary is not None:
+        elif can_record_failure and mol in joint_out.per_molecule_failures:
+            _record_saturation_failure(
+                ctx.failure_summary_out,
+                mol,
+                joint_out.per_molecule_failures[mol],
+                clear_on_none=False,
+            )
+        elif can_record_failure and joint_out.failure_summary is not None:
             _record_saturation_failure(
                 ctx.failure_summary_out,
                 mol,
@@ -1268,6 +1289,7 @@ def _run_single_molecule_saturation(
                 conformer_energies=cached_conformer_energies,
                 site_context=step_site_context,
                 debug_sites_step=step,
+                record_failure=step == 1,
             )
             if ctx.bo_enabled:
                 _commit_bo_memory_state(bo_state, new_memory, config=config)
@@ -1396,6 +1418,7 @@ def _run_multi_molecule_saturation(
     largest_mol = max(active_molecules, key=lambda m: len(conformer_cache[m][0][0]))
     steps: list[MultiMolSaturationStepResult] = []
     molecule_counts: dict[str, int] = {mol: 0 for mol in molecules}
+    succeeded_molecules: set[str] = set()
     bo_states: dict[str, _BoMemoryState] = {
         mol: _BoMemoryState() for mol in active_molecules
     }
@@ -1446,6 +1469,7 @@ def _run_multi_molecule_saturation(
                 conformer_cache=conformer_cache,
                 reference_unit_smiles=ref_units,
                 multi=True,
+                succeeded_molecules=succeeded_molecules,
             )
             if resolved_joint is None:
                 return None
@@ -1478,7 +1502,12 @@ def _run_multi_molecule_saturation(
             mol: estimate_conformer_count(conformer_cache[mol][0])
             for mol in active_molecules
         }
-        budgets = distribute_placement_budget(step_complexities, num_placements)
+        funding_budget = (
+            max(num_placements, int(step_config.bo.initial_random or 0))
+            if ctx.bo_enabled
+            else num_placements
+        )
+        budgets = distribute_placement_budget(step_complexities, funding_budget)
         funded = {mol: count for mol, count in budgets.items() if count > 0}
         bo_init_budgets: dict[str, int] = {}
         bo_batch_budgets: dict[str, int] = {}
@@ -1546,11 +1575,13 @@ def _run_multi_molecule_saturation(
                 conformers=conformer_cache[mol][0],
                 conformer_energies=conformer_cache[mol][1],
                 site_context=shared_site_context,
+                record_failure=mol not in succeeded_molecules,
             )
             per_molecule_bo_transfer[mol] = transfer_info
             new_bo_memory_raw[mol] = new_memory
             per_molecule_results[mol] = resolved
             if resolved:
+                succeeded_molecules.add(mol)
                 best_mol = min(
                     resolved,
                     key=_omega_sort_key(

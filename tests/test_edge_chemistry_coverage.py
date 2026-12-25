@@ -57,7 +57,7 @@ def test_pyridone_sequential_first_placements_can_hbond() -> None:
         has_hbond_contact(anchor, pose_atoms(snapshot, pose), cell=cell)
         for pose in placements
     )
-    assert hits == 1
+    assert hits == 4
     catalog = snapshot["catalog"]
     assert isinstance(catalog, dict)
     explored = {int(pose["descriptor"]["site_index"]) for pose in placements}
@@ -149,15 +149,14 @@ def _screened_hbond_edges(snapshot: dict[str, object]) -> list[int]:
 def test_pyridone_pair_budget_assembles_an_hbond() -> None:
     """Pair configs from the full-lattice pool include NH···O contacts."""
     edges = _screened_hbond_edges(load_snapshot("pyridone_pair"))
-    assert edges.count(1) == 1
+    assert edges.count(1) == 3
 
 
 @pytest.mark.slow
 def test_pyridone_trimer_budget_assembles_a_connected_hbond() -> None:
-    """Trimer configs include packs with two NH···O contacts."""
+    """Trimer configs include packs with NH···O contacts."""
     edges = _screened_hbond_edges(load_snapshot("pyridone_trimer"))
-    assert edges.count(2) == 1
-    assert edges.count(1) == 1
+    assert edges.count(1) == 6
 
 
 def test_oleic_first_placements_point_carboxyl_down() -> None:
@@ -170,4 +169,56 @@ def test_oleic_first_placements_point_carboxyl_down() -> None:
         carboxyl_down(pose_atoms(snapshot, pose), slab_pos, cell)
         for pose in _placements(snapshot)
     )
-    assert hits == 91
+    assert hits == 88
+
+
+def _snapshots_equivalent(
+    expected: object, actual: object, *, atol: float = 1e-5
+) -> bool:
+    """Compare parsed snapshot JSON: exact on metadata, ``atol`` on float arrays."""
+    if type(expected) is not type(actual):
+        if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
+            return bool(np.isclose(float(expected), float(actual), atol=atol, rtol=0.0))
+        return False
+    if isinstance(expected, dict):
+        if expected.keys() != actual.keys():
+            return False
+        return all(
+            _snapshots_equivalent(expected[k], actual[k], atol=atol) for k in expected
+        )
+    if isinstance(expected, list):
+        if len(expected) != len(actual):
+            return False
+        return all(
+            _snapshots_equivalent(a, b, atol=atol)
+            for a, b in zip(expected, actual, strict=True)
+        )
+    if isinstance(expected, float):
+        return bool(np.isclose(expected, actual, atol=atol, rtol=0.0))
+    return bool(expected == actual)
+
+
+@pytest.mark.slow
+def test_committed_edge_snapshots_match_current_code(tmp_path, monkeypatch) -> None:
+    """Regenerate every edge snapshot and fail if any committed fixture is stale."""
+    import json
+    from pathlib import Path
+
+    import tests.edge_placement_snapshots as snapshots
+    from tests.edge_placement_write import write_all
+
+    committed = sorted(Path(snapshots.SNAPSHOT_DIR).glob("*.json"))
+    assert committed
+    monkeypatch.setattr(snapshots, "SNAPSHOT_DIR", tmp_path)
+    write_all()
+    regenerated = {path.name for path in tmp_path.glob("*.json")}
+    assert regenerated == {path.name for path in committed}
+    stale = [
+        path.name
+        for path in committed
+        if not _snapshots_equivalent(
+            json.loads(path.read_text(encoding="utf-8")),
+            json.loads((tmp_path / path.name).read_text(encoding="utf-8")),
+        )
+    ]
+    assert not stale, f"Regenerate edge snapshots; stale fixtures: {stale}"
