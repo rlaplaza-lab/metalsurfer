@@ -98,7 +98,6 @@ def _require_site_base_prefix_match(
     site_atoms: Atoms,
     *,
     label: str = "base_slab_for_sites",
-    atol: float = SITE_BASE_PREFIX_ATOL_ANG,
 ) -> None:
     """Raise if *site_atoms* is not a chemical+positional prefix of *initial_slab*."""
     n = len(site_atoms)
@@ -108,9 +107,12 @@ def _require_site_base_prefix_match(
         raise ValueError(f"{label} atomic numbers must match substrate.atoms[:{n}]")
     prefix = np.array(initial_slab.get_positions()[:n], dtype=float, copy=True)
     got = np.array(site_atoms.get_positions(), dtype=float, copy=True)
-    if prefix.shape != got.shape or not np.allclose(prefix, got, atol=atol, rtol=0.0):
+    if prefix.shape != got.shape or not np.allclose(
+        prefix, got, atol=SITE_BASE_PREFIX_ATOL_ANG, rtol=0.0
+    ):
         raise ValueError(
-            f"{label} positions must match substrate.atoms[:{n}] within {atol} Å"
+            f"{label} positions must match substrate.atoms[:{n}] "
+            f"within {SITE_BASE_PREFIX_ATOL_ANG} Å"
         )
 
 

@@ -541,7 +541,6 @@ def mic_nn_distances(
     cell: np.ndarray | None = None,
     pbc: np.ndarray | None = None,
     *,
-    margin: float | None = None,
     min_distance: float = 0.0,
 ) -> np.ndarray:
     """Nearest-neighbour distance per point under the minimum image convention.
@@ -600,7 +599,7 @@ def mic_nn_distances(
             return np.array([np.inf], dtype=float)
         return np.array([float(np.sqrt(np.min(positive)))], dtype=float)
 
-    if margin is None and n <= _MIC_NN_DIRECT_MAX_POINTS:
+    if n <= _MIC_NN_DIRECT_MAX_POINTS:
         deltas = _minimum_image_cartesian_delta(
             pts[:, None, :] - pts[None, :, :], cell_arr, pbc_arr
         )
@@ -610,23 +609,20 @@ def mic_nn_distances(
             d_sq = np.where(d_sq > min_d * min_d, d_sq, np.inf)
         return np.sqrt(np.min(d_sq, axis=1))
 
-    if margin is None:
-        intra_d, _ = KDTree(pts).query(
-            np.asarray(pts, dtype=np.float64).reshape(-1, 3),
-            k=min(n, 4 if min_d > 0.0 else 2),
+    intra_d, _ = KDTree(pts).query(
+        np.asarray(pts, dtype=np.float64).reshape(-1, 3),
+        k=min(n, 4 if min_d > 0.0 else 2),
+    )
+    intra_arr = np.asarray(intra_d, dtype=float).reshape(n, -1)[:, 1:]
+    if min_d > 0.0:
+        finite_intra = intra_arr[intra_arr > min_d]
+        resolved_margin = (
+            float(np.max(finite_intra))
+            if finite_intra.size > 0
+            else float(np.max(intra_arr))
         )
-        intra_arr = np.asarray(intra_d, dtype=float).reshape(n, -1)[:, 1:]
-        if min_d > 0.0:
-            finite_intra = intra_arr[intra_arr > min_d]
-            resolved_margin = (
-                float(np.max(finite_intra))
-                if finite_intra.size > 0
-                else float(np.max(intra_arr))
-            )
-        else:
-            resolved_margin = float(np.max(intra_arr[:, 0]))
     else:
-        resolved_margin = float(margin)
+        resolved_margin = float(np.max(intra_arr[:, 0]))
     offsets = _periodic_image_offsets(cell_arr, pbc_arr, resolved_margin)
     short_self_images = sum(
         1
@@ -954,13 +950,12 @@ def project_supported_anchor_with_supports(
     *,
     cell: np.ndarray | None = None,
     pbc: Sequence[bool] | np.ndarray | None = None,
-    max_iters: int = 5,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Project *xyz* onto its MIC support plane and return ``(anchor, supp)``."""
     vert = np.asarray(xyz, dtype=float).reshape(3).copy()
     pos = np.asarray(positions, dtype=float)
     supp = np.empty((0, 3), dtype=float)
-    for _ in range(int(max_iters)):
+    for _ in range(5):
         supp = mic_support_positions(vert, pos, support, cell=cell, pbc=pbc)
         if len(supp) == 0:
             return vert, supp

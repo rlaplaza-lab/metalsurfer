@@ -73,15 +73,10 @@ def parallel_map[T, R](
     *,
     n_jobs: int = DEFAULT_N_JOBS,
     min_tasks: int = 2,
-    n_tasks: int | None = None,
 ) -> list[R]:
-    """Map *fn* in order. Serial when workers are 1 or *n_tasks* < *min_tasks*.
-
-    *n_tasks* defaults to ``len(items)`` so chunked work can keep the original
-    task count for the cutoff.
-    """
+    """Map *fn* in order. Serial when workers are 1 or ``len(items) < min_tasks``."""
     sequenced = list(items)
-    count = len(sequenced) if n_tasks is None else int(n_tasks)
+    count = len(sequenced)
     workers = resolve_materialize_workers(n_jobs, n_tasks=count)
     if len(sequenced) <= 1 or workers <= 1 or count < min_tasks:
         return [fn(item) for item in sequenced]

@@ -39,7 +39,6 @@ def site_env_fingerprint(
     support_distances: Sequence[float] | None = None,
     *,
     side_label: int = 0,
-    dist_bin: float = _SITE_ENV_FP_DIST_BIN,
 ) -> tuple[tuple[str, ...], tuple[int, ...], int]:
     """Shared environment fingerprint: support chemistry, distance bins, side."""
     numbers = tuple(
@@ -51,7 +50,7 @@ def site_env_fingerprint(
         ()
         if support_distances is None
         else tuple(
-            int(round(float(d) / float(dist_bin)))
+            int(round(float(d) / _SITE_ENV_FP_DIST_BIN))
             for d in sorted(float(x) for x in support_distances)
         )
     )

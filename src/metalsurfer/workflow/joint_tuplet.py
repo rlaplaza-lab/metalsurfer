@@ -120,7 +120,6 @@ class _JointBOPackingState:
     frag_cache: _FragCache = field(default_factory=dict)
     frame_cache: _FrameCache = field(default_factory=dict)
     fallback_resolved: bool = False
-    fallback_positions: dict[int, np.ndarray] | None = None
     fallback_table: SiteNeighborTable | None = None
 
 
@@ -970,7 +969,6 @@ def _assemble_bo_joint_groups_from_specs(
             fallback_positions = {
                 sid: np.mean(np.stack(rows), axis=0) for sid, rows in acc.items()
             }
-            p_state.fallback_positions = fallback_positions
             if fallback_positions:
                 labels: dict[int, str] = (
                     {int(s): str(lbl) for s, lbl in catalog_types.items()}

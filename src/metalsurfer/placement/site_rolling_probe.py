@@ -1316,7 +1316,6 @@ def generate_rolling_probe_sites(
     framework_radii: np.ndarray | None = None,
     symbols: Sequence[str] | None = None,
     side_policy: SidePolicy = "positive",
-    source_hint: str = _SOURCE_HINT,
 ) -> SiteCandidateBatch:
     """Enumerate exact rolling-probe wall-near adsorption sites."""
     setup = build_wall_framework_setup(
@@ -1510,7 +1509,7 @@ def generate_rolling_probe_sites(
         return setup.empty
     return SiteCandidateBatch(
         vertices=np.asarray([c.position for c in projected], dtype=float),
-        source_hints=[source_hint] * len(projected),
+        source_hints=[_SOURCE_HINT] * len(projected),
         atom_indices=[c.support_indices for c in projected],
         normals=np.asarray([c.normal for c in projected], dtype=float),
         clearances=np.asarray([c.clearance for c in projected], dtype=float),

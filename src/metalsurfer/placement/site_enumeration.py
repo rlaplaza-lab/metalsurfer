@@ -76,7 +76,6 @@ def enumeration_options_from_config(
     config: AdsorptionConfig,
     *,
     material_type: str,
-    top_layer_tolerance: float | None = None,
 ) -> _EnumerationOptions:
     """Build :class:`_EnumerationOptions` from an :class:`AdsorptionConfig`."""
     return _EnumerationOptions(
@@ -91,11 +90,7 @@ def enumeration_options_from_config(
             else float(config.site_void_min_clearance)
         ),
         void_max_distance=float(config.binding_distance_threshold),
-        top_layer_tolerance=(
-            float(top_layer_tolerance)
-            if top_layer_tolerance is not None
-            else float(config.top_layer_tolerance)
-        ),
+        top_layer_tolerance=float(config.top_layer_tolerance),
         equivalence_tolerance=float(config.site_equivalence_tolerance),
         n_jobs=int(config.n_jobs),
         side_policy=config.side_policy,

@@ -325,12 +325,11 @@ def drop_sites_near_catalog(
     *,
     cell: np.ndarray,
     pbc: np.ndarray,
-    tolerance: float = _VORONOI_DEDUP_TOLERANCE,
 ) -> list[Site]:
-    """Drop *extra* sites within *tolerance* of an existing catalog anchor (normal-aware)."""
+    """Drop *extra* sites within ``_VORONOI_DEDUP_TOLERANCE`` of an existing anchor."""
     if not extra:
         return []
-    tol = float(tolerance)
+    tol = float(_VORONOI_DEDUP_TOLERANCE)
     cell_arr = np.asarray(cell, dtype=float)
     pbc_arr = np.asarray(pbc, dtype=bool)
     extra_xyz = wrap_if_periodic(

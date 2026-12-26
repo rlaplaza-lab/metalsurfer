@@ -46,7 +46,6 @@ def generate_voronoi_void_sites(
     framework_radii: np.ndarray | None = None,
     void_min_clearance: float = DEFAULT_SITE_VOID_MIN_CLEARANCE,
     void_max_distance: float | None = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
-    dedup_tolerance: float = _VORONOI_DEDUP_TOLERANCE,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, KDTree | None, float]:
     """Enumerate 3D periodic Voronoi free-volume pore centres.
 
@@ -103,7 +102,9 @@ def generate_voronoi_void_sites(
     min_req = min_clear + max_r
     if void_max_distance is not None:
         min_req = max(min_req, float(void_max_distance))
-    per_axis_margin = np.maximum(0.5 * spacings, min_req) + float(dedup_tolerance)
+    per_axis_margin = np.maximum(0.5 * spacings, min_req) + float(
+        _VORONOI_DEDUP_TOLERANCE
+    )
     # Guaranteed isotropic coverage across all 3 axes (smallest per-axis margin).
     extension_margin = float(np.min(per_axis_margin))
     image_offsets = _periodic_image_offsets(eff_cell, pbc_arr, per_axis_margin)
@@ -246,7 +247,7 @@ def generate_voronoi_void_sites(
     all_v = all_v[order]
     all_c = all_c[order]
     all_nn = all_nn[order]
-    tol = float(dedup_tolerance)
+    tol = float(_VORONOI_DEDUP_TOLERANCE)
     dedup_offsets = _periodic_image_offsets(eff_cell, pbc_arr, tol)
     keep = _deduplicate_points(
         all_v, tol, cell=eff_cell, pbc=pbc_arr, image_offsets=dedup_offsets

@@ -46,12 +46,10 @@ logger = logging.getLogger(__name__)
 _WEIGHT_CAP_DENOM_FLOOR = 1e-8
 
 
-def _require_positive_lengthscale(
-    lengthscale: float, name: str = "lengthscale"
-) -> float:
+def _require_positive_lengthscale(lengthscale: float) -> float:
     """Validate that a kernel lengthscale is finite and strictly positive."""
     if not is_finite_number(lengthscale) or float(lengthscale) <= 0.0:
-        raise ValueError(f"{name} must be finite and > 0, got {lengthscale!r}")
+        raise ValueError(f"lengthscale must be finite and > 0, got {lengthscale!r}")
     return float(lengthscale)
 
 

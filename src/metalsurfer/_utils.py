@@ -24,24 +24,14 @@ def _try_parse_finite_float(value: Any) -> float | None:
     return parsed if isfinite(parsed) else None
 
 
-def require_unique_molecule_names(
-    names: Sequence[str], *, context: str = "molecules"
-) -> None:
-    """Raise ``ValueError`` if *names* contains a duplicate after stripping.
-
-    Parameters
-    ----------
-    names
-        Molecule labels to check.
-    context
-        Prefix for the error message (for example ``molecules``).
-    """
+def require_unique_molecule_names(names: Sequence[str]) -> None:
+    """Raise ``ValueError`` if *names* contains a duplicate after stripping."""
     seen: dict[str, int] = {}
     for index, name in enumerate(names):
         key = name.strip()
         if key in seen:
             raise ValueError(
-                f"{context} contains duplicate name {name.strip()!r} "
+                f"molecules contains duplicate name {key!r} "
                 f"(first at index {seen[key]}, again at index {index})"
             )
         seen[key] = index

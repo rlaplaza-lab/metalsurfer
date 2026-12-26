@@ -215,7 +215,7 @@ def test_predictor_atom_refs_follow_sum_model_child():
         predictor = None
         models = [_StubModel(refs)]
 
-    assert reference._predictor_atom_refs(_Sum(), object()) is refs
+    assert reference._resolve_fairchem_atom_refs(_Sum(), object())[0] is refs
 
 
 class TestSingleAtomUmaRefs:

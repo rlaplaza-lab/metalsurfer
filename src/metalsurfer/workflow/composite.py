@@ -350,7 +350,6 @@ def _try_rescue_suffix(
     config: AdsorptionConfig,
     material_type: str = "slab",
     site_context: SiteContext | None = None,
-    site_normal: np.ndarray | None = None,
     fixed_sub_vdw_radii: np.ndarray | None = None,
 ) -> ScreeningResult | None:
     """Clash-descend a candidate suffix against *fixed_pos*; None if unsalvageable."""
@@ -358,9 +357,7 @@ def _try_rescue_suffix(
     _, origin = _unwrapped_positions_and_com(
         np.asarray(ads.get_positions(), dtype=float), cell=cell, pbc=pbc
     )
-    n_hat = _resolve_site_normal(
-        candidate, slab_atoms, site_context=site_context, site_normal=site_normal
-    )
+    n_hat = _resolve_site_normal(candidate, slab_atoms, site_context=site_context)
     frame = compute_surface_site_frame(n_hat)
     footprint = incoming_inplane_radius(
         ads,

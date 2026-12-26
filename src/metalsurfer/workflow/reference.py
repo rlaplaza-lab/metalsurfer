@@ -100,11 +100,6 @@ def _resolve_fairchem_atom_refs(
     return None, has_backbone
 
 
-def _predictor_atom_refs(ts_model: object, calculator: object) -> object:
-    refs, _ = _resolve_fairchem_atom_refs(ts_model, calculator)
-    return refs
-
-
 def calculate_reference_energies(
     slab: Substrate,
     calculator,

@@ -403,27 +403,6 @@ def _occupancy_sigma_scales(
     return sigma_scale
 
 
-def _train_surrogate_for_bo(
-    X: pd.DataFrame | np.ndarray,
-    y: np.ndarray,
-    *,
-    config: AdsorptionConfig,
-    sample_weight: np.ndarray | None = None,
-    is_penalty: Sequence[bool] | np.ndarray | None = None,
-):
-    """Fit BO surrogate. Per-sample weights for transfer-capable surrogates."""
-    return train_surrogate(
-        X,
-        y,
-        surrogate=config.bo.surrogate,
-        n_estimators=config.bo.n_estimators,
-        random_state=config.seed,
-        sample_weight=sample_weight,
-        n_jobs=config.n_jobs,
-        is_penalty=is_penalty,
-    )
-
-
 def bo_exploration_rng(
     config_seed: int,
     n_slab_atoms: int,
@@ -552,10 +531,13 @@ def _build_round_surrogate(
         surrogate = _apply_transfer_result(state, transfer_result)
         return surrogate, not state.disabled
 
-    surrogate = _train_surrogate_for_bo(
+    surrogate = train_surrogate(
         X_current,
         y_current,
-        config=config,
+        surrogate=config.bo.surrogate,
+        n_estimators=config.bo.n_estimators,
+        random_state=config.seed,
+        n_jobs=config.n_jobs,
         is_penalty=current_is_penalty,
     )
     return surrogate, False

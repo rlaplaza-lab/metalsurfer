@@ -464,9 +464,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       ``assemble_quota_joint_configs``, unified saturation step callbacks and
       ``omega_sort_key`` / ``freeze_ref`` / ``_normalize_molecules_input`` /
       ``_pack_f64_bytes`` / ``_build_periodic_images``, removed dead code
-      (``_validate_distinct_bo_memories``, unreachable ``not unique_sites``
-      branch, unused private kwargs, redundant ``deepcopy``), and centralized
-      placement epsilon constants.
+      (``_validate_distinct_bo_memories``, ``_train_surrogate_for_bo``,
+      ``_predictor_atom_refs``, write-only
+      ``_JointBOPackingState.fallback_positions``, unreachable
+      ``not unique_sites`` branch, unused internal kwargs, redundant
+      ``deepcopy``), and centralized placement epsilon constants.
 
 ### Performance
 
