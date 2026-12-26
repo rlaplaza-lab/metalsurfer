@@ -8,12 +8,13 @@ import numpy as np
 from ase import Atoms
 from scipy.spatial import KDTree
 
-from .._geom_pbc import minimum_image_cartesian_delta, project_out_normal
+from .._geom_pbc import minimum_image_cartesian_delta
 from ..config import AdsorptionConfig
 from ..models import PlacementDescriptor, PlacementPose, PlacementSpec
 from . import geometry as geom
 from ._cache_key import (
     BoundedFifoCache,
+    _pack_f64_bytes,
     pack_atoms_geometry_bytes,
     pack_site_config_bytes,
 )
@@ -136,8 +137,9 @@ def _xyz_array_hash(positions: np.ndarray | None) -> str:
         return "none"
     if arr.ndim == 1:
         arr = arr.reshape(1, 3)
-    rounded = np.ascontiguousarray(np.round(arr, _XYZ_HASH_DECIMALS) + 0.0, dtype="<f8")
-    return hashlib.sha256(rounded.tobytes()).hexdigest()[:32]
+    return hashlib.sha256(
+        _pack_f64_bytes(arr, decimals=_XYZ_HASH_DECIMALS)
+    ).hexdigest()[:32]
 
 
 def _sites_signature_hash(sites: Sequence[Site]) -> str:
@@ -145,11 +147,12 @@ def _sites_signature_hash(sites: Sequence[Site]) -> str:
     hasher = hashlib.sha256()
     for site in sites:
         for vec in (site.xyz, site.normal):
-            arr = (
-                np.round(np.asarray(vec, dtype=float).reshape(3), _XYZ_HASH_DECIMALS)
-                + 0.0
+            hasher.update(
+                _pack_f64_bytes(
+                    np.asarray(vec, dtype=float).reshape(3),
+                    decimals=_XYZ_HASH_DECIMALS,
+                )
             )
-            hasher.update(np.ascontiguousarray(arr, dtype="<f8").tobytes())
         hasher.update(str(site.site_type).encode("utf-8") + b"\x00")
         hasher.update(np.asarray(site.slab_indices, dtype="<i4").tobytes() + b"\x01")
     return hasher.hexdigest()[:32]
@@ -163,11 +166,7 @@ def _dissociative_pair_cache_key(
     cell: np.ndarray | None = None,
 ) -> str:
     geometry_bytes = pack_atoms_geometry_bytes(slab_for_sites, include_pbc=False)
-    cell_bytes = (
-        np.ascontiguousarray(np.asarray(cell, dtype=float) + 0.0, dtype="<f8").tobytes()
-        if cell is not None
-        else b""
-    )
+    cell_bytes = _pack_f64_bytes(cell) if cell is not None else b""
     cfg_bytes = pack_site_config_bytes(
         config,
         material_type,
@@ -461,12 +460,9 @@ def _compute_dissociative_site_pairs(
             _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM,
         )
 
-    slab_like = bool(pbc[0] or pbc[1]) and not bool(pbc[2])
-    n_hat = slab_normal
     if np.any(pbc):
-        pre_pts = project_out_normal(site_3d, n_hat) if slab_like else site_3d
         pair_distances = _periodic_site_pair_candidates(
-            pre_pts, cell_arr, pbc, max_adjacent_sep
+            site_3d, cell_arr, pbc, max_adjacent_sep
         )
     else:
         tree = KDTree(site_3d)
@@ -508,13 +504,9 @@ def _compute_dissociative_site_pairs(
         for idx in range(len(site_entries))
     ]
     for k, ((i, j), d) in enumerate(sorted_pairs):
-        # Slab: gate on in-plane MIC (shared height later). Else: full MIC length.
         if mic_deltas is not None:
             delta = mic_deltas[k]
-            if slab_like:
-                d_gate = float(np.linalg.norm(project_out_normal(delta, n_hat)))
-            else:
-                d_gate = float(np.linalg.norm(delta))
+            d_gate = float(np.linalg.norm(delta))
             xyz2 = site_3d[i] + delta
         else:
             d_gate = float(d)

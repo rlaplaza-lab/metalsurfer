@@ -606,29 +606,14 @@ def test_run_saturation_substrate_matrix(workdir, monkeypatch, material_type):
         save_results=True,
         write_settings=True,
     )
-    assert isinstance(campaign, SaturationCampaignResult)
-    assert len(campaign.runs) == 1
-    run = campaign.runs[0]
-    assert len(run.steps) >= 1
-    d_lo, d_hi = _distance_window(material_type)
-    for step in run.steps:
-        r = step.best_result
-        assert np.isfinite(r.energy_adsorption)
-        assert_energy_identity(r, expected_n=1)
-        assert d_lo <= r.distance <= d_hi
-        ads = r.atoms[r.slab_size :]
-        assert sorted(ads.get_chemical_symbols()) == ["H", "H", "O"]
-    # First step binds (stub schedule), a later step goes non-binding on a crowded
-    # slab; the slab must actually advance (more adsorbed mass in a later step).
-    assert run.steps[0].best_result.energy_adsorption == pytest.approx(
-        E_ADS_BINDING, abs=1e-6
+    _assert_saturation_api_campaign(
+        campaign,
+        workdir,
+        surface_type,
+        mode="non_bo",
+        material_type=material_type,
+        require_nonbinding_later_step=True,
     )
-    assert run.steps[-1].best_result.energy_adsorption >= 0.0
-    if len(run.steps) > 1:
-        assert run.steps[-1].best_result.slab_size > run.steps[0].best_result.slab_size
-    else:
-        assert run.steps[-1].best_result.slab_size == run.steps[0].best_result.slab_size
-    _assert_saturation_artifacts(workdir / f"results_{surface_type}")
 
 
 @pytest.mark.parametrize("slab_relaxation_mode", ["ionic_only", "full"])
@@ -783,26 +768,29 @@ def _assert_saturation_api_campaign(
     surface_type: str,
     *,
     mode: str,
+    material_type: str = "slab",
     require_nonbinding_later_step: bool = False,
 ) -> None:
     assert isinstance(campaign, SaturationCampaignResult)
     assert campaign.mode == mode
     assert len(campaign.runs) == 1
     run = campaign.runs[0]
-    assert len(run.steps) >= 1
+    assert len(run.steps) == 2 if require_nonbinding_later_step else len(run.steps) >= 1
     base_slab_size = int(run.steps[0].best_result.slab_size)
     for step in run.steps:
         _assert_survivor_physics(
             step.best_result,
             expected_n=1,
+            material_type=material_type,
             expected_symbols=["H", "H", "O"],
             base_slab_size=base_slab_size,
         )
     assert run.steps[0].best_result.energy_adsorption == pytest.approx(
         E_ADS_BINDING, abs=1e-6
     )
-    if require_nonbinding_later_step and len(run.steps) >= 2:
+    if require_nonbinding_later_step:
         assert run.steps[-1].best_result.energy_adsorption >= 0.0
+        assert run.steps[-1].best_result.slab_size > run.steps[0].best_result.slab_size
     _assert_saturation_artifacts(workdir / f"results_{surface_type}")
 
 
@@ -827,24 +815,6 @@ class TestRunModeApiE2E:
             # evaluations remain.
             min_success_rate=0.375,
             min_absolute=2,
-        )
-
-    def test_run_saturation(self, workdir, monkeypatch):
-        surface_type = "e2e_saturation"
-        config = _tiny_config(saturation_max_steps=2)
-        campaign = _stubbed_campaign(
-            monkeypatch,
-            api_fn=run_saturation,
-            config=config,
-            surface_type=surface_type,
-            saturation_schedule=True,
-        )
-        _assert_saturation_api_campaign(
-            campaign,
-            workdir,
-            surface_type,
-            mode="non_bo",
-            require_nonbinding_later_step=True,
         )
 
     def test_run_saturation_bo(self, workdir, monkeypatch):

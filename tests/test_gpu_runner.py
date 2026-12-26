@@ -43,8 +43,9 @@ def test_gpu_runner_collects_marker_and_does_not_hardcode_nodes():
     subprocess.run(["bash", "-n", str(_SCRIPT)], check=True)
 
 
-def test_kaggle_gpu_runner_template_parses_and_hardens_mlip_install():
+def test_kaggle_gpu_runner_template_parses_and_hardens_mlip_install(tmp_path):
     import ast
+    import json
 
     template_path = _ROOT / ".github" / "scripts" / "kaggle_gpu_runner.template.py"
     source = template_path.read_text(encoding="utf-8")
@@ -52,6 +53,47 @@ def test_kaggle_gpu_runner_template_parses_and_hardens_mlip_install():
     assert '"pytest"' in source
     assert '"only-if-needed"' in source
     assert "_assert_mlip_stack(py)" in source
+
+    rendered = source
+    replacements = {
+        '"__GPU_MODE__"': json.dumps("smoke"),
+        '"__EXAMPLE_SHARD__"': json.dumps("all"),
+        '"__PYTEST_MARKER__"': json.dumps("gpu_smoke"),
+        '"__HF_TOKEN__"': json.dumps("hf_test"),
+    }
+    for placeholder, value in replacements.items():
+        assert rendered.count(placeholder) == 1
+        rendered = rendered.replace(placeholder, value, 1)
+    ast.parse(rendered, filename="kaggle_gpu_runner.py")
+
+    ns: dict[str, object] = {}
+    exec(compile(rendered, "kaggle_gpu_runner.py", "exec"), ns)
+    assert ns["PYTEST_MARKER"] == "gpu_smoke"
+
+    streamed: list[list[str]] = []
+    ns["WORKDIR"] = tmp_path
+    for fn_name in (
+        "_log_kaggle_inputs",
+        "_fetch_repo",
+        "run",
+        "_install_numpy",
+        "_install_torch_stack",
+        "_install_metalsurfer_mlip",
+        "_shadow_broken_system_pkg_resources",
+        "_assert_numpy_version",
+        "_assert_cuda_usable",
+        "_assert_mlip_stack",
+    ):
+        ns[fn_name] = lambda *_a, **_k: None
+    ns["_resolve_python"] = lambda: ["python"]
+    ns["_run_streaming"] = lambda cmd, _env: (streamed.append(list(cmd)), (0, []))[1]
+    assert ns["main"]() == 0
+    assert len(streamed) == 1
+    cmd = streamed[0]
+    m_idx = cmd.index("-m")
+    # First "-m" is "pytest"; second "-m" is the marker override.
+    marker_idx = cmd.index("-m", m_idx + 1)
+    assert cmd[marker_idx + 1] == "gpu_smoke"
 
 
 # ---------------------------------------------------------------------------
@@ -249,23 +291,53 @@ def test_kaggle_status_timeout_redaction_and_auth_guards(monkeypatch) -> None:
         "torch.OutOfMemoryError: CUDA out of memory."
     )
 
+    # Truncated JSON array / JSONL logs preserve the parsed prefix.
+    assert (
+        common.parse_kaggle_log('[{"data": "line1\\n"}, {"data": "trunc') == "line1\n"
+    )
+    assert common.parse_kaggle_log('{"data": "line1\\n"}\n{"data": "trunc') == "line1\n"
+
+
+def test_wait_for_kernel_whitespace_stdout_falls_back_to_stderr(monkeypatch) -> None:
+    polls = iter(
+        [
+            subprocess.CompletedProcess(["kaggle"], 0, stdout="\n", stderr=_RUNNING),
+            subprocess.CompletedProcess(["kaggle"], 0, stdout="\n", stderr=_COMPLETE),
+        ]
+    )
+    monkeypatch.setattr(_KAGGLE_RUN, "run_cmd", lambda *_a, **_k: next(polls))
+    monkeypatch.setattr(_KAGGLE_RUN.time, "sleep", lambda _s: None)
+    assert (
+        _KAGGLE_RUN.wait_for_kernel("metalsurfergpuci-smoke", fetch_seconds=1)
+        == "complete"
+    )
+
+
+def test_kaggle_main_skips_log_download_when_never_active(monkeypatch) -> None:
     import sys
 
-    dump_calls: list[str] = []
     fake_code = _SCRIPTS / "kaggle_gpu_runner.template.py"
     monkeypatch.setattr(
         _KAGGLE_RUN,
         "write_kernel_metadata",
         lambda **_k: ("owner/slug", "Kernel version 1 pushed."),
     )
-    monkeypatch.setattr(_KAGGLE_RUN, "wait_for_kernel", lambda *_a, **_k: "stale")
-    monkeypatch.setattr(
-        _KAGGLE_RUN,
-        "download_and_dump_kernel_logs",
-        lambda *_a, **_k: dump_calls.append("called") or ("", []),
-    )
     monkeypatch.setattr(
         sys, "argv", ["kaggle_run_kernel.py", "--code-file", str(fake_code)]
     )
-    assert _KAGGLE_RUN.main() == 1
-    assert dump_calls == []
+    for outcome in ("stale", "timeout", "error"):
+        dump_calls: list[str] = []
+
+        def _fake_wait(*_a, active_state=None, _outcome=outcome, **_k):
+            if active_state is not None:
+                active_state.append(False)
+            return _outcome
+
+        monkeypatch.setattr(_KAGGLE_RUN, "wait_for_kernel", _fake_wait)
+        monkeypatch.setattr(
+            _KAGGLE_RUN,
+            "download_and_dump_kernel_logs",
+            lambda *_a, _calls=dump_calls, **_k: _calls.append("called") or ("", []),
+        )
+        assert _KAGGLE_RUN.main() == 1
+        assert dump_calls == []

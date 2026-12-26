@@ -1,6 +1,5 @@
 """Sequential and multi-molecule saturation workflow entry points."""
 
-import copy
 import logging
 import math
 import numbers
@@ -8,7 +7,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 from ase import Atoms
@@ -42,7 +41,7 @@ from ..placement.generators import (
 )
 from ..placement.site_context import SiteContext, site_context_for_sampling
 from ..reporting import FailureSummary, FilterFailure
-from ..result_paths import SATURATION_SUMMARY_CSV, results_dir_or_manual
+from ..result_paths import SATURATION_SUMMARY_CSV
 from ..surface_prep import Substrate, apply_material_pbc
 from ..surface_prep.freeze import frozen_indices_from_constraints
 from . import bayesian as _bayesian_mod
@@ -67,15 +66,14 @@ from .shared import (
     _dump_debug_sites_if_enabled,
     _missing_molecule_reference,
     _normalize_molecules_input,
-    _select_molecules_for_processing,
-    adsorption_ranking_energy,
     empty_worklist_early_exit,
     joint_config_ranking_energy,
     needs_workload_autotune,
+    omega_sort_key,
     require_num_placements,
-    require_saturation_activity,
     resolve_saturation_activities,
     resolve_saturation_step_workload_config,
+    result_ranking_energy,
 )
 
 logger = logging.getLogger(__name__)
@@ -238,7 +236,7 @@ def _record_saturation_failure(
     if failure_summary_out is None:
         return
     if failure:
-        failure_summary_out[key] = copy.deepcopy(failure)
+        failure_summary_out[key] = failure
     elif clear_on_none:
         failure_summary_out.pop(key, None)
 
@@ -252,36 +250,6 @@ def _require_bo_transfer_info(
             f"Bayesian screening for {molecule_name!r} returned no transfer_info"
         )
     return transfer_info
-
-
-def _omega(
-    result: ScreeningResult,
-    activity_by_molecule: Mapping[str, float],
-    temperature: float,
-    pressure: float,
-) -> float:
-    activity = require_saturation_activity(result.molecule, activity_by_molecule)
-    return adsorption_ranking_energy(
-        result.energy_adsorption,
-        activity,
-        temperature,
-        pressure,
-    )
-
-
-def _omega_sort_key(
-    activity_by_molecule: Mapping[str, float],
-    temperature: float,
-    pressure: float,
-) -> Callable[[ScreeningResult], tuple[float, int, str]]:
-    def key(result: ScreeningResult) -> tuple[float, int, str]:
-        return (
-            _omega(result, activity_by_molecule, temperature, pressure),
-            result.placement_id,
-            result.molecule,
-        )
-
-    return key
 
 
 def _step_ranking_snapshot(
@@ -312,7 +280,7 @@ def _step_ranking_snapshot(
             "Ω_tuplet" if len(group) > 1 else "Ω",
         )
     return (
-        _omega(pool_best, activity_by_molecule, temperature, pressure),
+        result_ranking_energy(pool_best, activity_by_molecule, temperature, pressure),
         float(pool_best.energy_adsorption),
         "Ω",
     )
@@ -369,26 +337,6 @@ def _commit_bo_memory_state(
         del state.prior_step_memories[
             : max(0, len(state.prior_step_memories) - max(window, 0))
         ]
-
-
-def _validate_distinct_bo_memories(
-    bo_memories: dict[str, BOStepMemory | None],
-    *,
-    stage: str,
-) -> None:
-    """Fail fast if competing saturation tries to share BO state across adsorbates."""
-    seen_by_id: dict[int, str] = {}
-    for molecule, memory in bo_memories.items():
-        if memory is None:
-            continue
-        other_molecule = seen_by_id.get(id(memory))
-        if other_molecule is not None:
-            raise RuntimeError(
-                "Competing saturation BO state must remain independent per adsorbate "
-                f"during {stage}; molecules {other_molecule!r} and {molecule!r} "
-                "received the same BOStepMemory object"
-            )
-        seen_by_id[id(memory)] = molecule
 
 
 def _n_at_saturation_from_steps(
@@ -579,10 +527,12 @@ def _commit_sequential_step(
     """Pick the Ω-best sequential row and commit it when it binds."""
     best = min(
         results,
-        key=_omega_sort_key(activity_by_molecule, temperature, pressure),
+        key=omega_sort_key(activity_by_molecule, temperature, pressure),
     )
     committed = (
-        [best] if _omega(best, activity_by_molecule, temperature, pressure) < 0 else []
+        [best]
+        if result_ranking_energy(best, activity_by_molecule, temperature, pressure) < 0
+        else []
     )
     return best, committed, [best]
 
@@ -595,7 +545,6 @@ def _log_step_ranking(
     activity_by_molecule: Mapping[str, float],
     temperature: float,
     pressure: float,
-    style: Literal["single", "multi"],
     winning_molecule: str | None = None,
     ranked_group: Sequence[ScreeningResult] | None = None,
 ) -> None:
@@ -609,25 +558,20 @@ def _log_step_ranking(
         ranked_group=ranked_group,
     )
     score = f"{label} = {omega:.4f} eV (E_ads = {e_ads:.4f} eV"
-    if style == "single":
+    if winning_molecule is None:
         if len(committed) > 1:
             detail = f"{score}, {len(committed)} units)"
         elif committed:
             detail = f"{score}, placement {committed[0].placement_id})"
         else:
             detail = f"no commit ({score}, placement {pool_best.placement_id})"
-    elif style == "multi":
-        if winning_molecule is None:
-            raise ValueError("winning_molecule is required for multi ranking logs")
-        if len(committed) > 1:
-            winners = ",".join(p.molecule for p in committed)
-            detail = f"winners = {winners}, {score}, {len(committed)} units)"
-        elif committed:
-            detail = f"winner = {winning_molecule}, {score})"
-        else:
-            detail = f"no commit (best = {winning_molecule}, {score})"
+    elif len(committed) > 1:
+        winners = ",".join(p.molecule for p in committed)
+        detail = f"winners = {winners}, {score}, {len(committed)} units)"
+    elif committed:
+        detail = f"winner = {winning_molecule}, {score})"
     else:
-        raise ValueError(f"unknown ranking log style: {style!r}")
+        detail = f"no commit (best = {winning_molecule}, {score})"
     logger.info("Step %d: %s", step, detail)
 
 
@@ -1087,34 +1031,6 @@ def _resolve_joint_tuplet_step(
     return joint_out, best, committed, ranked_group, transfer_info
 
 
-@dataclass(frozen=True)
-class _SingleStepPayload:
-    """Per-step bookkeeping for single-molecule saturation."""
-
-    mol_results: list[ScreeningResult]
-    transfer_info: BOTransferInfo | None
-
-
-@dataclass(frozen=True)
-class _MultiStepPayload:
-    """Per-step bookkeeping for competitive multi-molecule saturation."""
-
-    winning_molecule: str
-    per_molecule_results: dict[str, list[ScreeningResult]]
-    budgets: dict[str, int]
-    transfer_by_molecule: dict[str, BOTransferInfo | None]
-
-
-@dataclass(frozen=True)
-class _StepScreenOutcome:
-    """Result of one saturation step's screening phase."""
-
-    best: ScreeningResult
-    committed: list[ScreeningResult]
-    ranked_group: list[ScreeningResult]
-    payload: _SingleStepPayload | _MultiStepPayload
-
-
 def _finalize_saturation_run_steps(
     ctx: _SaturationRunContext,
     *,
@@ -1123,11 +1039,10 @@ def _finalize_saturation_run_steps(
     log_prefix: str,
     log_step_start: Callable[[int, int], None],
     make_log_label: Callable[[int], str],
-    screen_step: Callable[
-        [int, _SaturationStepPreamble, Substrate],
-        _StepScreenOutcome | None,
+    run_step: Callable[
+        [int, int, _SaturationStepPreamble, Substrate],
+        list[ScreeningResult] | None,
     ],
-    record_step: Callable[[int, int, _StepScreenOutcome], None],
 ) -> tuple[Atoms, int] | None:
     """Shared coverage loop; returns ``(final_atoms, n_sat)`` or ``None`` if empty."""
     current_slab = Substrate(ctx.initial_slab.copy(), material_type=ctx.material_type)
@@ -1145,20 +1060,18 @@ def _finalize_saturation_run_steps(
             log_label=make_log_label(step),
         )
 
-        outcome = screen_step(step, preamble, current_slab)
-        if outcome is None:
+        committed = run_step(step, n_on_slab, preamble, current_slab)
+        if committed is None:
             break
 
-        record_step(step, n_on_slab, outcome)
-
-        if outcome.committed:
+        if committed:
             current_slab = _slab_after_saturation_step(
-                outcome.committed[-1].atoms, current_slab.material_type
+                committed[-1].atoms, current_slab.material_type
             )
-        n_on_slab += len(outcome.committed)
+        n_on_slab += len(committed)
 
         with log_prefix_context(log_prefix):
-            if not outcome.committed:
+            if not committed:
                 logger.info(
                     "slab saturated at step %d (no placements committed)",
                     step,
@@ -1248,11 +1161,12 @@ def _run_single_molecule_saturation(
     bo_state = _BoMemoryState()
     units_on_slab: list[str] = []
 
-    def screen_step(
+    def run_step(
         step: int,
+        n_on_slab: int,
         preamble: _SaturationStepPreamble,
         slab: Substrate,
-    ) -> _StepScreenOutcome | None:
+    ) -> list[ScreeningResult] | None:
         nonlocal config
         step_site_context, config = _prepare_saturation_step_context(
             ctx,
@@ -1317,43 +1231,30 @@ def _run_single_molecule_saturation(
                 temperature=temperature,
                 pressure=pressure,
             )
-        return _StepScreenOutcome(
-            best=best,
-            committed=committed,
-            ranked_group=ranked_group,
-            payload=_SingleStepPayload(
-                mol_results=mol_results,
-                transfer_info=transfer_info,
-            ),
-        )
-
-    def record_step(step: int, n_on_slab: int, outcome: _StepScreenOutcome) -> None:
-        payload = outcome.payload
-        assert isinstance(payload, _SingleStepPayload)
         steps.append(
             SaturationStepResult(
                 step=step,
                 molecule=molecule,
                 n_molecules_on_slab=n_on_slab,
-                best_result=outcome.best,
-                all_results=payload.mol_results,
+                best_result=best,
+                all_results=mol_results,
                 bo_transfer_enabled=bool(ctx.bo_enabled and config.bo.transfer.enabled),
-                transfer=payload.transfer_info,
-                n_added=len(outcome.committed),
-                committed_results=outcome.committed,
+                transfer=transfer_info,
+                n_added=len(committed),
+                committed_results=committed,
             )
         )
-        units_on_slab.extend([smiles] * len(outcome.committed))
+        units_on_slab.extend([smiles] * len(committed))
         _log_step_ranking(
             step=step,
-            committed=outcome.committed,
-            pool_best=outcome.best,
+            committed=committed,
+            pool_best=best,
             activity_by_molecule=ctx.activity_by_molecule,
             temperature=temperature,
             pressure=pressure,
-            style="single",
-            ranked_group=outcome.ranked_group,
+            ranked_group=ranked_group,
         )
+        return committed
 
     finalized = _finalize_saturation_run_steps(
         ctx,
@@ -1367,8 +1268,7 @@ def _run_single_molecule_saturation(
             n_on_slab,
         ),
         make_log_label=lambda step: f"Saturation step {step} for {molecule}",
-        screen_step=screen_step,
-        record_step=record_step,
+        run_step=run_step,
     )
     if finalized is None:
         return None
@@ -1431,11 +1331,12 @@ def _run_multi_molecule_saturation(
         mol: _BoMemoryState() for mol in active_molecules
     }
 
-    def screen_step(
+    def run_step(
         step: int,
+        n_on_slab: int,
         preamble: _SaturationStepPreamble,
         slab: Substrate,
-    ) -> _StepScreenOutcome | None:
+    ) -> list[ScreeningResult] | None:
         nonlocal config
         largest_conformers, largest_conformer_energies = conformer_cache[largest_mol]
         shared_site_context, step_config = _prepare_saturation_step_context(
@@ -1485,175 +1386,149 @@ def _run_multi_molecule_saturation(
             for row in joint_out.flat_results:
                 per_molecule_results[row.molecule].append(row)
             slots = joint_out.slots_by_molecule or {}
-            slot_budgets = {mol: int(slots.get(mol, 0)) for mol in active_molecules}
+            step_budgets = {mol: int(slots.get(mol, 0)) for mol in active_molecules}
             logger.info(
                 "Step %d joint slot budgets: %s (num_placements=%d joint configs)",
                 step,
-                slot_budgets,
+                step_budgets,
                 num_placements,
             )
-            return _StepScreenOutcome(
-                best=best_overall,
-                committed=committed,
-                ranked_group=ranked_group,
-                payload=_MultiStepPayload(
-                    winning_molecule=joint_winning_molecule_label(
-                        committed or ranked_group
-                    ),
-                    per_molecule_results=per_molecule_results,
-                    budgets=slot_budgets,
-                    transfer_by_molecule=per_molecule_bo_transfer,
-                ),
-            )
-
-        step_complexities: dict[str, float] = {
-            mol: estimate_conformer_count(conformer_cache[mol][0])
-            for mol in active_molecules
-        }
-        budgets = distribute_placement_budget(step_complexities, num_placements)
-        funded = {mol: count for mol, count in budgets.items() if count > 0}
-        bo_init_budgets: dict[str, int] = {}
-        bo_batch_budgets: dict[str, int] = {}
-        if ctx.bo_enabled and funded:
-            funded_complexities = {mol: step_complexities[mol] for mol in funded}
-            if step_config.bo.initial_random is not None:
-                bo_init_budgets = distribute_placement_budget(
-                    funded_complexities,
-                    step_config.bo.initial_random,
-                )
-            if step_config.bo.batch_size is not None:
-                bo_batch_budgets = distribute_placement_budget(
-                    funded_complexities,
-                    step_config.bo.batch_size,
-                )
-        logger.info(
-            "Step %d placement budgets: %s (complexities: %s)",
-            step,
-            funded,
-            {m: round(c) for m, c in step_complexities.items()},
-        )
-
-        for mol in active_molecules:
-            if mol not in funded:
-                logger.warning(
-                    "Step %d | %s: omitted from placement budget "
-                    "(budget smaller than molecule count); skipping",
-                    step,
-                    mol,
-                )
-                continue
-            mol_bo = (
-                replace(
-                    step_config.bo,
-                    initial_random=(
-                        max(1, bo_init_budgets.get(mol, 1))
-                        if step_config.bo.initial_random is not None
-                        else None
-                    ),
-                    batch_size=(
-                        max(1, bo_batch_budgets.get(mol, 1))
-                        if step_config.bo.batch_size is not None
-                        else None
-                    ),
-                )
-                if ctx.bo_enabled
-                else step_config.bo
-            )
-            mol_config = replace(step_config, num_placements=funded[mol], bo=mol_bo)
-
-            resolved, transfer_info, new_memory = _screen_saturation_molecule(
-                ctx,
-                smiles=active_smiles[mol],
-                molecule_name=mol,
-                current_slab=slab,
-                preamble=preamble,
-                config=mol_config,
-                bo_state=bo_states[mol] if ctx.bo_enabled else None,
-                reference_unit_smiles=_reference_smiles_units_multi_molecule(
-                    active_molecules,
-                    active_smiles,
-                    molecule_counts,
-                    mol,
-                ),
-                conformers=conformer_cache[mol][0],
-                conformer_energies=conformer_cache[mol][1],
-                site_context=shared_site_context,
-                record_failure=mol not in succeeded_molecules,
-            )
-            per_molecule_bo_transfer[mol] = transfer_info
-            new_bo_memory_raw[mol] = new_memory
-            per_molecule_results[mol] = resolved
-            if resolved:
-                succeeded_molecules.add(mol)
-                best_mol = min(
-                    resolved,
-                    key=_omega_sort_key(
-                        ctx.activity_by_molecule, temperature, pressure
-                    ),
-                )
-                logger.info(
-                    "Step %d | %s: best Ω = %.4f eV (E_ads = %.4f eV, %d results)",
-                    step,
-                    mol,
-                    _omega(best_mol, ctx.activity_by_molecule, temperature, pressure),
-                    best_mol.energy_adsorption,
-                    len(resolved),
-                )
-            else:
-                logger.warning("Step %d | %s: no valid placements", step, mol)
-
-        if ctx.bo_enabled:
-            _validate_distinct_bo_memories(
-                new_bo_memory_raw, stage=f"step {step} output"
-            )
-            for mol in active_molecules:
-                _commit_bo_memory_state(
-                    bo_states[mol], new_bo_memory_raw.get(mol), config=config
-                )
-
-        if not any(per_molecule_results.values()):
-            logger.warning(
-                "Multi-mol saturation step %d: no valid placements for any molecule "
-                "(including after topology rearrangement guard); stopping",
+            winning_molecule = joint_winning_molecule_label(committed or ranked_group)
+        else:
+            step_complexities: dict[str, float] = {
+                mol: estimate_conformer_count(conformer_cache[mol][0])
+                for mol in active_molecules
+            }
+            budgets = distribute_placement_budget(step_complexities, num_placements)
+            funded = {mol: count for mol, count in budgets.items() if count > 0}
+            bo_init_budgets: dict[str, int] = {}
+            bo_batch_budgets: dict[str, int] = {}
+            if ctx.bo_enabled and funded:
+                funded_complexities = {mol: step_complexities[mol] for mol in funded}
+                if step_config.bo.initial_random is not None:
+                    bo_init_budgets = distribute_placement_budget(
+                        funded_complexities,
+                        step_config.bo.initial_random,
+                    )
+                if step_config.bo.batch_size is not None:
+                    bo_batch_budgets = distribute_placement_budget(
+                        funded_complexities,
+                        step_config.bo.batch_size,
+                    )
+            logger.info(
+                "Step %d placement budgets: %s (complexities: %s)",
                 step,
+                funded,
+                {m: round(c) for m, c in step_complexities.items()},
             )
-            return None
 
-        all_results_flat = [
-            r for results in per_molecule_results.values() for r in results
-        ]
-        best_overall, committed, ranked_group = _commit_sequential_step(
-            all_results_flat,
-            activity_by_molecule=ctx.activity_by_molecule,
-            temperature=temperature,
-            pressure=pressure,
-        )
-        return _StepScreenOutcome(
-            best=best_overall,
-            committed=committed,
-            ranked_group=ranked_group,
-            payload=_MultiStepPayload(
-                winning_molecule=best_overall.molecule,
-                per_molecule_results=per_molecule_results,
-                budgets=dict(funded),
-                transfer_by_molecule=per_molecule_bo_transfer,
-            ),
-        )
+            for mol in active_molecules:
+                if mol not in funded:
+                    logger.warning(
+                        "Step %d | %s: omitted from placement budget "
+                        "(budget smaller than molecule count); skipping",
+                        step,
+                        mol,
+                    )
+                    continue
+                mol_bo = (
+                    replace(
+                        step_config.bo,
+                        initial_random=(
+                            max(1, bo_init_budgets.get(mol, 1))
+                            if step_config.bo.initial_random is not None
+                            else None
+                        ),
+                        batch_size=(
+                            max(1, bo_batch_budgets.get(mol, 1))
+                            if step_config.bo.batch_size is not None
+                            else None
+                        ),
+                    )
+                    if ctx.bo_enabled
+                    else step_config.bo
+                )
+                mol_config = replace(step_config, num_placements=funded[mol], bo=mol_bo)
 
-    def record_step(step: int, n_on_slab: int, outcome: _StepScreenOutcome) -> None:
-        payload = outcome.payload
-        assert isinstance(payload, _MultiStepPayload)
-        committed = outcome.committed
+                resolved, transfer_info, new_memory = _screen_saturation_molecule(
+                    ctx,
+                    smiles=active_smiles[mol],
+                    molecule_name=mol,
+                    current_slab=slab,
+                    preamble=preamble,
+                    config=mol_config,
+                    bo_state=bo_states[mol] if ctx.bo_enabled else None,
+                    reference_unit_smiles=_reference_smiles_units_multi_molecule(
+                        active_molecules,
+                        active_smiles,
+                        molecule_counts,
+                        mol,
+                    ),
+                    conformers=conformer_cache[mol][0],
+                    conformer_energies=conformer_cache[mol][1],
+                    site_context=shared_site_context,
+                    record_failure=mol not in succeeded_molecules,
+                )
+                per_molecule_bo_transfer[mol] = transfer_info
+                new_bo_memory_raw[mol] = new_memory
+                per_molecule_results[mol] = resolved
+                if resolved:
+                    succeeded_molecules.add(mol)
+                    best_mol = min(
+                        resolved,
+                        key=omega_sort_key(
+                            ctx.activity_by_molecule, temperature, pressure
+                        ),
+                    )
+                    logger.info(
+                        "Step %d | %s: best Ω = %.4f eV (E_ads = %.4f eV, %d results)",
+                        step,
+                        mol,
+                        result_ranking_energy(
+                            best_mol, ctx.activity_by_molecule, temperature, pressure
+                        ),
+                        best_mol.energy_adsorption,
+                        len(resolved),
+                    )
+                else:
+                    logger.warning("Step %d | %s: no valid placements", step, mol)
+
+            if ctx.bo_enabled:
+                for mol in active_molecules:
+                    _commit_bo_memory_state(
+                        bo_states[mol], new_bo_memory_raw.get(mol), config=config
+                    )
+
+            if not any(per_molecule_results.values()):
+                logger.warning(
+                    "Multi-mol saturation step %d: no valid placements for any molecule "
+                    "(including after topology rearrangement guard); stopping",
+                    step,
+                )
+                return None
+
+            all_results_flat = [
+                r for results in per_molecule_results.values() for r in results
+            ]
+            best_overall, committed, ranked_group = _commit_sequential_step(
+                all_results_flat,
+                activity_by_molecule=ctx.activity_by_molecule,
+                temperature=temperature,
+                pressure=pressure,
+            )
+            step_budgets = dict(funded)
+            winning_molecule = best_overall.molecule
+
         steps.append(
             MultiMolSaturationStepResult(
                 step=step,
-                winning_molecule=payload.winning_molecule,
+                winning_molecule=winning_molecule,
                 n_molecules_on_slab=n_on_slab,
-                best_result=outcome.best,
-                per_molecule_results=payload.per_molecule_results,
-                per_molecule_budgets=payload.budgets,
+                best_result=best_overall,
+                per_molecule_results=per_molecule_results,
+                per_molecule_budgets=step_budgets,
                 bo_transfer_enabled=bool(ctx.bo_enabled and config.bo.transfer.enabled),
-                transfer_by_molecule=dict(payload.transfer_by_molecule),
+                transfer_by_molecule=dict(per_molecule_bo_transfer),
                 n_added=len(committed),
                 committed_results=committed,
             )
@@ -1663,14 +1538,14 @@ def _run_multi_molecule_saturation(
         _log_step_ranking(
             step=step,
             committed=committed,
-            pool_best=outcome.best,
+            pool_best=best_overall,
             activity_by_molecule=ctx.activity_by_molecule,
             temperature=temperature,
             pressure=pressure,
-            style="multi",
-            winning_molecule=payload.winning_molecule,
-            ranked_group=outcome.ranked_group,
+            winning_molecule=winning_molecule,
+            ranked_group=ranked_group,
         )
+        return committed
 
     finalized = _finalize_saturation_run_steps(
         ctx,
@@ -1683,8 +1558,7 @@ def _run_multi_molecule_saturation(
             n_on_slab,
         ),
         make_log_label=lambda step: f"Multi-mol saturation step {step}",
-        screen_step=screen_step,
-        record_step=record_step,
+        run_step=run_step,
     )
     if finalized is None:
         return None
@@ -1754,26 +1628,17 @@ def run_saturation_screening(
     t_run_start = time.perf_counter()
 
     with log_context(surface_type=surface_type, seed=config.seed):
-        all_pairs, load_status, _molecules_source = _normalize_molecules_input(
+        all_molecule_names: list[str] = []
+        molecule_pairs, load_status, _molecules_source = _normalize_molecules_input(
             molecules,
-            skip_existing=False,
+            skip_existing=skip_existing,
             surface_type=surface_type,
-            skip_saturation_file=False,
+            skip_saturation_file=skip_existing,
             multi_molecule_saturation=config.multi_molecule_saturation,
+            all_names_out=all_molecule_names,
         )
-        all_molecule_names = [name for _, name in all_pairs]
-        if skip_existing and all_pairs:
-            rem_names, rem_smiles, load_status = _select_molecules_for_processing(
-                all_molecules=all_molecule_names,
-                all_smiles=[smi for smi, _ in all_pairs],
-                skip_existing=True,
-                skip_saturation_file=True,
-                results_dir=results_dir_or_manual(surface_type),
-                multi_molecule_saturation=config.multi_molecule_saturation,
-            )
-            molecule_pairs = list(zip(rem_smiles, rem_names, strict=True))
-        else:
-            molecule_pairs = all_pairs
+        if not all_molecule_names:
+            all_molecule_names = [name for _, name in molecule_pairs]
         if empty_worklist_early_exit(
             molecule_pairs,
             load_status,

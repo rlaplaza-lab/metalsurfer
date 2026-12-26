@@ -287,10 +287,14 @@ def count_adsorbate_connected_components(
     """
     _validate_base_slab_len(atoms, base_slab_len)
     n_ads = len(atoms) - base_slab_len
-    if n_ads <= 1:
-        return n_ads
-
+    if n_ads == 0:
+        return 0
     coords = np.asarray(atoms.get_positions()[base_slab_len:], dtype=float)
+    if not np.all(np.isfinite(coords)):
+        raise GeometryValidationError("non-finite adsorbate positions")
+    if n_ads == 1:
+        return 1
+
     syms = np.asarray(atoms.get_chemical_symbols()[base_slab_len:])
     dist_matrix = _mic_pairwise_distances(coords, atoms, material_type=material_type)
     threshold = _covalent_threshold_matrix(syms, connectivity_multiplier)
@@ -796,12 +800,9 @@ def _deduplicate_by_energy_and_rmsd(
     ):
         return list(sorted_results), []
 
-    has_adsorbates = any(len(entry.atoms) > prefix_atoms for entry in sorted_results)
-    pbc = (
-        base_pbc
-        if not has_adsorbates or cell_has_volume(ref_cell)
-        else [False, False, False]
-    )
+    if not any(len(entry.atoms) > prefix_atoms for entry in sorted_results):
+        return list(sorted_results), []
+    pbc = base_pbc if cell_has_volume(ref_cell) else [False, False, False]
 
     prepared_records: list[tuple[ScreeningResult, float, _CachedLocalPose | None]] = []
     for entry in sorted_results:

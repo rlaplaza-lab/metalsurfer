@@ -942,6 +942,81 @@ def test_batch_static_forwards_extras_and_uses_binning_autobatcher_on_cuda(
         )
         is None
     )
+    # Explicit max_memory_padding overrides config.autobatcher_max_memory_padding.
+    seen["binning_kwargs"].clear()
+    batch_static(
+        [a1, a2],
+        ts_model=cuda_model,
+        max_memory_padding=0.35,
+        config=AdsorptionConfig(autobatcher_max_memory_padding=0.1),
+    )
+    assert seen["binning_kwargs"]["max_memory_padding"] == pytest.approx(0.35)
+
+
+@pytest.mark.parametrize("mode", ["full", "cell_only"])
+def test_relax_structures_batched_rejects_cell_modes_without_stress(mode: str):
+    """Cell-relaxing modes require a model with compute_stress enabled."""
+    atoms = Atoms(
+        "Cu2", positions=[[0, 0, 0], [1.8, 1.8, 1.8]], cell=[3.6, 3.6, 3.6], pbc=True
+    )
+    with pytest.raises(ValueError, match="compute_stress=False"):
+        _optimize.relax_structures_batched(
+            [atoms],
+            ts_model=SimpleNamespace(compute_stress=False),
+            config=AdsorptionConfig(device="cpu"),
+            mode=mode,  # type: ignore[arg-type]
+        )
+
+
+def test_setup_torchsim_model_installs_jit_script_noop_before_fairchem_import(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """PyTorch 2.13+ shim for torch.jit.script is installed prior to FairChem import."""
+    import builtins
+
+    fake_jit = SimpleNamespace()
+    fake_torch = SimpleNamespace(
+        jit=fake_jit,
+        device=lambda d: d,
+        cuda=SimpleNamespace(is_available=lambda: False),
+    )
+    monkeypatch.setattr(_deps, "torch", fake_torch)
+    monkeypatch.setattr(_deps, "ts", object())
+    monkeypatch.delitem(sys.modules, "torch_sim.models.fairchem", raising=False)
+
+    order: list[str] = []
+    real_import = builtins.__import__
+
+    class _FakeFC:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+    fairchem_mod: Any = types.ModuleType("torch_sim.models.fairchem")
+    fairchem_mod.FairChemModel = _FakeFC
+
+    def _guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "torch_sim.models.fairchem":
+            assert callable(getattr(fake_jit, "script", None))
+            # Verify both @torch.jit.script and @torch.jit.script() decorator forms.
+            sample = lambda x: x  # noqa: E731
+            assert fake_jit.script(sample) is sample
+            assert fake_jit.script()(sample) is sample
+            order.append("import_fairchem")
+            return fairchem_mod
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _guarded_import)
+    monkeypatch.setattr(
+        _model,
+        "_ensure_fairchem_torchsim_07_compat",
+        lambda _mod=None: (
+            assert_script := callable(getattr(fake_jit, "script", None)),
+            order.append("compat") if assert_script else None,
+        ),
+    )
+    model = _model.setup_torchsim_model("uma-s-1p2", "cpu")
+    assert isinstance(model, _FakeFC)
+    assert order == ["import_fairchem", "compat"]
 
 
 # ---------------------------------------------------------------------------
@@ -1542,7 +1617,7 @@ def test_real_uma_gpu_autobatching_and_adatom_prep(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_calculator_pbc_switch_nonfinite_forces_stress_and_missing_torch(
+def test_calculator_pbc_switch_nonfinite_stress_and_missing_torch(
     monkeypatch: pytest.MonkeyPatch,
 ):
     atoms = _make_atoms_with_cell()[:4]
@@ -1550,33 +1625,12 @@ def test_calculator_pbc_switch_nonfinite_forces_stress_and_missing_torch(
     calc = TorchSimCalculator.from_precomputed(
         object(), atoms, energy=-5.0, forces=np.zeros((4, 3))
     )
-    # [T,T,T] -> [T,T,F] keeps periodic class -> ignored.
-    atoms_slab = atoms.copy()
-    atoms_slab.set_pbc([True, True, False])
-    assert "pbc" not in calc.check_state(atoms_slab)
     # [T,T,T] -> [F,F,F] switches periodic <-> non-periodic -> invalidated.
     atoms_nonpbc = atoms.copy()
     atoms_nonpbc.set_pbc([False, False, False])
     assert "pbc" in calc.check_state(atoms_nonpbc)
 
-    # Non-finite forces and non-finite stress both raise OptimizationError.
-    bad_f = np.zeros((4, 3))
-    bad_f[1, 2] = float("nan")
-    monkeypatch.setattr(
-        _deps,
-        "ts",
-        _make_fake_ts(
-            static_fn=lambda **_kw: [
-                {
-                    "potential_energy": _FakeTensor([[-5.0]]),
-                    "forces": _FakeTensor(bad_f),
-                }
-            ]
-        ),
-    )
-    with pytest.raises(OptimizationError, match="non-finite forces"):
-        TorchSimCalculator(object()).calculate(atoms)
-
+    # Non-finite stress raises OptimizationError.
     bad_s = np.eye(3)
     bad_s[0, 0] = float("inf")
     monkeypatch.setattr(

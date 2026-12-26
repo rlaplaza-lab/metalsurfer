@@ -6,7 +6,7 @@ import math
 import numpy as np
 import pandas as pd
 from ase import Atoms
-from scipy import special, stats
+from scipy import special
 from scipy.spatial.distance import cdist
 from sklearn.pipeline import Pipeline
 
@@ -32,7 +32,8 @@ from .types import AcquisitionType, InitialSamplingType
 # Below this z, EI uses the asymptotic Mills-ratio expansion instead of
 # imp*Phi(z) + sigma*phi(z), which cancels catastrophically in float64.
 _EI_MILLS_TAIL_Z: float = -20.0
-_EI_PDF_UNDERFLOW_Z: float = -40.0
+_NORM_PDF_ZERO_Z: float = 40.0
+_INV_SQRT_2PI: float = 1.0 / math.sqrt(2.0 * math.pi)
 _LOG_TAIL_SPAN_MAX: float = 1e150
 _LOG_TAIL_RESCALE_FACTOR: float = 1e6
 _LOG_TAIL_FLOOR_REL_STEP: float = 1e-6
@@ -68,6 +69,13 @@ def _resolve_scaled_features(
         )
         return np.empty((0, n_cols), dtype=float)
     return _PoseMetricScaler().fit_transform(features)
+
+
+def _norm_pdf(z: np.ndarray) -> np.ndarray:
+    """Evaluate standard normal PDF, zeroing ``|z| >= 40`` to avoid overflow in ``z * z``."""
+    active = np.abs(z) < _NORM_PDF_ZERO_Z
+    safe = np.where(active, z, 0.0)
+    return np.where(active, _INV_SQRT_2PI * np.exp(-0.5 * safe * safe), 0.0)
 
 
 def _finite_sigma_z(
@@ -215,7 +223,7 @@ def _improvement_scores(
         if np.any(regular):
             zr = z[regular]
             linear[regular] = np.maximum(
-                imp[regular] * special.ndtr(zr) + sigma[regular] * stats.norm.pdf(zr),
+                imp[regular] * special.ndtr(zr) + sigma[regular] * _norm_pdf(zr),
                 0.0,
             )
         if np.any(deep_tail):
@@ -223,12 +231,9 @@ def _improvement_scores(
             inv_z = 1.0 / zd
             inv_z2 = inv_z * inv_z
             mills = inv_z2 * (1.0 - 3.0 * inv_z2 + 15.0 * inv_z2 * inv_z2)
-            pdf_zd = np.where(
-                zd > _EI_PDF_UNDERFLOW_Z,
-                stats.norm.pdf(np.maximum(zd, _EI_PDF_UNDERFLOW_Z)),
-                0.0,
+            linear[deep_tail] = np.maximum(
+                sigma[deep_tail] * _norm_pdf(zd) * mills, 0.0
             )
-            linear[deep_tail] = np.maximum(sigma[deep_tail] * pdf_zd * mills, 0.0)
         deg = np.maximum(imp, 0.0)
     else:
         linear = special.ndtr(z)
@@ -653,7 +658,7 @@ def select_candidates_batch_diverse(
     rem = np.asarray(available, dtype=np.intp)
     is_nan = np.isnan(s)
     nan_sentinel = -np.inf if higher_is_better else np.inf
-    working = np.where(is_nan, nan_sentinel, s).copy()
+    working = np.where(is_nan, nan_sentinel, s)
     inv_ls_sq = 0.5 / (lengthscale * lengthscale)
     for _ in range(min(batch_size, len(available))):
         rem_valid = np.flatnonzero(~is_nan[rem])
@@ -833,6 +838,11 @@ def score_and_select(
     xi
         Exploration jitter forwarded to :func:`ei_scores` and :func:`pi_scores`.
     """
+    if acquisition not in ("lcb", "ei", "pi"):
+        raise ValueError(f"Unknown acquisition: {acquisition!r}")
+    if acquisition in ("ei", "pi") and f_best is None:
+        raise ValueError("f_best is required for EI and PI acquisition")
+
     n_pool = len(candidate_features)
     sigma_scale_arr: np.ndarray | None = None
     if sigma_scale is not None:
@@ -867,15 +877,12 @@ def score_and_select(
     if acquisition == "lcb":
         scores = lcb_scores(mu, sigma, kappa=kappa)
         higher_is_better = False
-    elif acquisition in ("ei", "pi"):
-        if f_best is None:
-            raise ValueError("f_best is required for EI and PI acquisition")
+    else:
+        assert f_best is not None
         scores, used_log_tail = _improvement_scores(
             acquisition, mu, sigma, f_best=f_best, xi=xi
         )
         higher_is_better = True
-    else:
-        raise ValueError(f"Unknown acquisition: {acquisition!r}")
     mixed_log_tail = used_log_tail and bool(
         np.any(np.isfinite(scores) & (scores > 0.0))
     )

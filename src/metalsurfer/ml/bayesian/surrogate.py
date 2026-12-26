@@ -224,6 +224,8 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
         if not getattr(self, "members_", None):
             raise RuntimeError("EnsembleRegressor is not fitted")
         X_scaled = self.scaler_.transform(X)
+        if len(X_scaled) == 0:
+            return np.empty(0, dtype=float)
         preds = [
             np.asarray(member.predict(X_scaled), dtype=float).ravel()
             for member in self.members_
@@ -258,6 +260,8 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
         if not getattr(self, "members_", None):
             raise RuntimeError("EnsembleRegressor is not fitted")
         X_scaled = self.scaler_.transform(X)
+        if len(X_scaled) == 0:
+            return np.empty(0, dtype=float), np.empty(0, dtype=float)
         effective_jobs = self.n_jobs if n_jobs is None else int(n_jobs)
         mus: list[np.ndarray] = []
         sigmas: list[np.ndarray] = []
@@ -431,7 +435,14 @@ def _attach_residual_uncertainty(
     """
     regressor = pipeline.named_steps["regressor"]
     y_arr = np.asarray(y, dtype=float).ravel()
-    resid = y_arr - np.asarray(pipeline.predict(X), dtype=float).ravel()
+    pipe_scaler = None if pre_scaled else pipeline.named_steps.get("scaler")
+    X_scaled: np.ndarray | None = None
+    if isinstance(pipe_scaler, _PoseMetricScaler):
+        X_scaled = np.asarray(pipe_scaler.transform(X), dtype=np.float64)
+        pred = regressor.predict(X_scaled)
+    else:
+        pred = pipeline.predict(X)
+    resid = y_arr - np.asarray(pred, dtype=float).ravel()
     n = int(resid.size)
 
     w_arr = _sanitize_sample_weight(sample_weight, n)
@@ -488,25 +499,23 @@ def _attach_residual_uncertainty(
 
     regressor.bo_residual_std_ = max(residual_std, floor)
 
+    anchor_idx: np.ndarray | None = None
     if w_arr is not None:
         w_max = float(np.max(w_arr))
         anchor_mask = w_arr >= _RESIDUAL_ANCHOR_WEIGHT_FRACTION * w_max
         anchor_idx = np.flatnonzero(anchor_mask)
-        X_anchor = _slice_rows(X, anchor_idx)
-    else:
-        X_anchor = X
 
     if pre_scaled:
         regressor.bo_sigma_scaler_ = None
+        X_anchor = _slice_rows(X, anchor_idx) if anchor_idx is not None else X
         X_anchor_scaled = np.asarray(X_anchor, dtype=np.float64)
+    elif X_scaled is not None:
+        regressor.bo_sigma_scaler_ = pipe_scaler
+        X_anchor_scaled = X_scaled[anchor_idx] if anchor_idx is not None else X_scaled
     else:
-        pipe_scaler = pipeline.named_steps.get("scaler")
-        sigma_scaler = (
-            pipe_scaler
-            if isinstance(pipe_scaler, _PoseMetricScaler)
-            else _PoseMetricScaler().fit(X, sample_weight=w_arr)
-        )
+        sigma_scaler = _PoseMetricScaler().fit(X, sample_weight=w_arr)
         regressor.bo_sigma_scaler_ = sigma_scaler
+        X_anchor = _slice_rows(X, anchor_idx) if anchor_idx is not None else X
         X_anchor_scaled = np.asarray(sigma_scaler.transform(X_anchor), dtype=np.float64)
 
     finite_anchors = X_anchor_scaled[np.all(np.isfinite(X_anchor_scaled), axis=1)]
@@ -760,6 +769,8 @@ def predict_with_uncertainty(
 
     if isinstance(regressor, EnsembleRegressor):
         return regressor.predict_with_uncertainty(X_eval, n_jobs=n_jobs)
+    if len(X_eval) == 0:
+        return np.empty(0, dtype=float), np.empty(0, dtype=float)
     if isinstance(regressor, GaussianProcessRegressor):
         mu, sigma = regressor.predict(X_eval, return_std=True)
         return (

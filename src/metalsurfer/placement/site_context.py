@@ -19,6 +19,7 @@ from ..config import AdsorptionConfig
 from ..symmetry import SymmetryAnalysisError
 from ._cache_key import (
     BoundedFifoCache,
+    _pack_f64_bytes,
     pack_atoms_geometry_bytes,
     pack_site_config_bytes,
 )
@@ -60,6 +61,7 @@ class SiteContext:
     clustered_sites: list[Site] | None = None
     plugin_vertices: np.ndarray | None = None
     ligand_geometry_key: bytes | None = None
+    symmetry_broken: bool = False
 
     def __post_init__(self) -> None:
         """Freeze ``plugin_vertices`` so callers cannot mutate cached arrays."""
@@ -99,16 +101,12 @@ _LIGAND_CONTEXT_CACHE: BoundedFifoCache[SiteContext] = BoundedFifoCache(
 
 def _no_sites_context(
     *,
-    raw_unclustered: list[Site] | None = None,
-    clustered_sites: list[Site] | None = None,
     plugin_vertices: np.ndarray | None = None,
 ) -> SiteContext:
     return SiteContext(
         sites=[],
         use_sites=False,
         source="no_sites",
-        raw_unclustered=raw_unclustered,
-        clustered_sites=clustered_sites,
         plugin_vertices=plugin_vertices,
     )
 
@@ -200,7 +198,7 @@ def resolve_site_context_for_sampling(
             logger.debug("Site context: symmetry broken, using clustered site set")
         # Already cached under the geometry key in _get_unique_sites_for_specs;
         # avoid occupying a second slot in the bounded cache.
-        return core_ctx
+        return replace(core_ctx, symmetry_broken=True)
 
     cache_key = _site_context_cache_key(
         slab_atoms,
@@ -269,7 +267,7 @@ def skip_symmetry_for_sampling(
 
 def _base_context_digest(ctx: SiteContext) -> bytes:
     hasher = hashlib.sha256()
-    hasher.update(struct.pack("<?", bool(ctx.use_sites)))
+    hasher.update(struct.pack("<??", bool(ctx.use_sites), bool(ctx.symmetry_broken)))
     hasher.update(ctx.source.encode("utf-8") + b"\x00")
     for site_list in (ctx.sites, ctx.clustered_sites):
         if site_list is None:
@@ -278,18 +276,9 @@ def _base_context_digest(ctx: SiteContext) -> bytes:
         hasher.update(b"\x01" + struct.pack("<i", len(site_list)))
         for s in site_list:
             for vec in (s.xyz, s.normal):
-                hasher.update(
-                    np.ascontiguousarray(
-                        np.asarray(vec, dtype=np.float64) + 0.0, dtype="<f8"
-                    ).tobytes()
-                )
+                hasher.update(_pack_f64_bytes(vec))
             if s.tangent_basis is not None:
-                hasher.update(
-                    b"\x01"
-                    + np.ascontiguousarray(
-                        np.asarray(s.tangent_basis, dtype=np.float64) + 0.0, dtype="<f8"
-                    ).tobytes()
-                )
+                hasher.update(b"\x01" + _pack_f64_bytes(s.tangent_basis))
             else:
                 hasher.update(b"\x00")
             hasher.update(
@@ -342,6 +331,7 @@ def _strip_ligand_sites(ctx: SiteContext, n_substrate: int) -> SiteContext:
         clustered_sites=base_clustered,
         plugin_vertices=ctx.plugin_vertices,
         ligand_geometry_key=None,
+        symmetry_broken=ctx.symmetry_broken,
     )
 
 
@@ -379,8 +369,6 @@ def attach_ligand_sites(
     base_ctx = _strip_ligand_sites(ctx, n_sub) if has_existing_ligand else ctx
     cache_key = (
         _base_context_digest(base_ctx),
-        int(n_sub),
-        str(material_type),
         lig_key,
     )
     cached_lig = _LIGAND_CONTEXT_CACHE.get(cache_key)
@@ -523,6 +511,7 @@ def _resolve_site_context_for_conformers(
     site_context: SiteContext | None,
     *,
     material_type: str,
+    symmetry_broken: bool = False,
     full_slab: Atoms | None = None,
 ) -> tuple[SiteContext, tuple[float, float] | None]:
     """Resolve *site_context* including the narrow-pore auto-void fallback."""
@@ -545,6 +534,7 @@ def _resolve_site_context_for_conformers(
         config,
         site_context,
         material_type=material_type,
+        symmetry_broken=symmetry_broken,
         full_slab=full_slab,
     )
     allow_auto_void_relax = site_context is None or site_context.source in (
@@ -563,9 +553,12 @@ def _resolve_site_context_for_conformers(
         < DEFAULT_SITE_VOID_MIN_CLEARANCE - _CONTACT_CLEARANCE_PAD_ANGSTROM
         and not any(s.kind == "void" for s in ctx.sites)
     ):
-        preserve_broken = site_context is not None and site_context.source not in (
-            "symmetry_aware",
-            "no_sites",
+        preserve_broken = bool(symmetry_broken) or (
+            site_context is not None
+            and (
+                bool(site_context.symmetry_broken)
+                or site_context.source not in ("symmetry_aware", "no_sites")
+            )
         )
         ctx = site_context_for_sampling(
             slab,
@@ -629,22 +622,6 @@ def _get_unique_sites_for_specs(
         cell,
         tolerance=config.site_equivalence_tolerance,
     )
-    if not unique_sites:
-        logger.warning(
-            "Site clustering eliminated all %d raw sites for %d-atom structure "
-            "(tolerance=%.3f, material_type=%r)",
-            len(raw_sites),
-            len(slab),
-            config.site_equivalence_tolerance,
-            material_type,
-        )
-        return _store_site_context_cache(
-            cache_key,
-            _no_sites_context(
-                raw_unclustered=raw_sites,
-                plugin_vertices=plugin_vertices,
-            ),
-        )
 
     plugin_source = resolved_site_generator_name(
         config.site_generator,

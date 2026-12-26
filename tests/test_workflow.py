@@ -147,45 +147,19 @@ def _run_stubbed_bo(
 # ---------------------------------------------------------------------------
 
 
-def test_placement_spec_key_distinguishes_azimuth_in_plane():
-    base = dict(
-        conformer_index=0,
-        orientation_type="round",
-        face_flip=False,
-        en_atom_index=None,
-        site_index=0,
-        site_type="atop",
-        tilt_deg=0.0,
-        azimuth_deg=0.0,
-        z_fraction=0.5,
-        placement_index=0,
-    )
-    a = PlacementSpec(**base, azimuth_in_plane_deg=0.0)
-    b = PlacementSpec(**base, azimuth_in_plane_deg=90.0)
+@pytest.mark.parametrize(
+    ("field", "val_a", "val_b"),
+    [
+        ("azimuth_in_plane_deg", 0.0, 90.0),
+        ("site_type", "atop", "bridge"),
+    ],
+)
+def test_placement_spec_key_distinguishes_fields(field, val_a, val_b):
+    a = make_placement_spec(**{field: val_a})
+    b = make_placement_spec(**{field: val_b})
     assert placement_spec_key(a) != placement_spec_key(b)
     assert placement_spec_key(a) == placement_spec_key(
-        PlacementSpec(**base, azimuth_in_plane_deg=0.0)
-    )
-
-
-def test_placement_spec_key_distinguishes_site_type():
-    base = dict(
-        conformer_index=0,
-        orientation_type="round",
-        face_flip=False,
-        en_atom_index=None,
-        site_index=0,
-        tilt_deg=0.0,
-        azimuth_deg=0.0,
-        azimuth_in_plane_deg=0.0,
-        z_fraction=0.5,
-        placement_index=0,
-    )
-    atop = PlacementSpec(**base, site_type="atop")
-    bridge = PlacementSpec(**base, site_type="bridge")
-    assert placement_spec_key(atop) != placement_spec_key(bridge)
-    assert placement_spec_key(atop) == placement_spec_key(
-        PlacementSpec(**base, site_type="atop")
+        make_placement_spec(**{field: val_a})
     )
 
 
@@ -243,67 +217,39 @@ class TestValidateGeometry:
         clash = float(np.min(pdist(combined.get_positions())))
         assert clash < config.min_interatomic_distance
 
-    def test_atoms_too_close_across_periodic_boundary_fails(self):
-        """MIC clash across opposite a-faces must fail (Cartesian NN misses it)."""
-        slab = make_slab()
-        cell = np.asarray(slab.get_cell(), dtype=float)
-        a_len = float(np.linalg.norm(cell[0]))
-        # Two atoms near opposite a-faces: Cartesian distance ≈ a_len, MIC ≈ 0.2 Å.
-        atoms = Atoms(
-            "HH",
-            positions=[[0.1, 2.0, 8.0], [a_len - 0.1, 2.0, 8.0]],
-            cell=cell,
-            pbc=[True, True, False],
-        )
-        atoms.calc = mock_calculator(energy=-100.0, n_atoms=2)
-        config = AdsorptionConfig(
-            min_interatomic_distance=0.5,
-        )
-        ok, reason = _validate_geometry(atoms, config, material_type="slab")
-        assert not ok
-        assert "too close" in reason
-        # Cartesian NN would see ~a_len and pass; MIC must sit under the cutoff.
-        delta = atoms.get_positions()[1] - atoms.get_positions()[0]
-        mic = mic_delta(delta, cell, pbc=atoms.get_pbc())
-        assert float(np.linalg.norm(mic)) < config.min_interatomic_distance
-
-    def test_atoms_too_close_across_xy_wrap_fails(self):
-        """Two atoms closer than cutoff across an xy wrap on a slab cell fail."""
+    @pytest.mark.parametrize(
+        ("case", "expect_ok"),
+        [
+            ("pbc_a_wrap", False),
+            ("pbc_xy_wrap", False),
+            ("above_cutoff", True),
+        ],
+    )
+    def test_atoms_distance_cutoff_with_pbc(self, case, expect_ok):
+        """MIC clash across periodic faces fails; separation above cutoff passes."""
         slab = make_slab()
         cell = np.asarray(slab.get_cell(), dtype=float)
         a_len = float(np.linalg.norm(cell[0]))
         b_len = float(np.linalg.norm(cell[1]))
-        atoms = Atoms(
-            "HH",
-            positions=[[0.1, 0.1, 8.0], [a_len - 0.1, b_len - 0.1, 8.0]],
-            cell=cell,
-            pbc=[True, True, False],
-        )
-        atoms.calc = mock_calculator(energy=-100.0, n_atoms=2)
-        config = AdsorptionConfig(min_interatomic_distance=0.5)
-        ok, reason = _validate_geometry(atoms, config, material_type="slab")
-        assert not ok
-        assert "too close" in reason
-        delta = atoms.get_positions()[1] - atoms.get_positions()[0]
-        mic = mic_delta(delta, cell, pbc=atoms.get_pbc())
-        assert float(np.linalg.norm(mic)) < config.min_interatomic_distance
-
-    def test_atoms_just_above_cutoff_passes(self):
-        """A pair just above the cutoff (no MIC wrap-clash) is accepted."""
-        slab = make_slab()
-        cell = np.asarray(slab.get_cell(), dtype=float)
         cutoff = 0.5
-        atoms = Atoms(
-            "HH",
-            positions=[[0.1, 0.1, 8.0], [0.1 + cutoff + 0.1, 0.1, 8.0]],
-            cell=cell,
-            pbc=[True, True, False],
-        )
+        if case == "pbc_a_wrap":
+            positions = [[0.1, 2.0, 8.0], [a_len - 0.1, 2.0, 8.0]]
+        elif case == "pbc_xy_wrap":
+            positions = [[0.1, 0.1, 8.0], [a_len - 0.1, b_len - 0.1, 8.0]]
+        else:
+            positions = [[0.1, 0.1, 8.0], [0.1 + cutoff + 0.1, 0.1, 8.0]]
+        atoms = Atoms("HH", positions=positions, cell=cell, pbc=[True, True, False])
         atoms.calc = mock_calculator(energy=-100.0, n_atoms=2)
         config = AdsorptionConfig(min_interatomic_distance=cutoff)
         ok, reason = _validate_geometry(atoms, config, material_type="slab")
-        assert ok
-        assert reason == ""
+        assert ok is expect_ok
+        if expect_ok:
+            assert reason == ""
+        else:
+            assert "too close" in reason
+            delta = atoms.get_positions()[1] - atoms.get_positions()[0]
+            mic = mic_delta(delta, cell, pbc=atoms.get_pbc())
+            assert float(np.linalg.norm(mic)) < cutoff
 
     def test_high_forces_fails(self):
         injected = 10.0
@@ -566,10 +512,16 @@ class TestProcessMolecule:
         assert len(outcome.results) == 1
         assert outcome.results[0].placement_id == 0
 
-    def test_bo_topology_reject_records_single_filter_penalty_label(self):
-        """Per-batch topology rejects record one filter penalty without the raw E_ads."""
+    @pytest.mark.parametrize("include_failure_negatives", [True, False])
+    def test_bo_topology_reject_memory_handling(self, include_failure_negatives):
+        """Topology rejects record one filter penalty when enabled, or are omitted when disabled."""
         config = AdsorptionConfig(
-            bo=BOConfig(initial_random=2, batch_size=2, total_batches=1),
+            bo=BOConfig(
+                initial_random=2,
+                batch_size=2,
+                total_batches=1,
+                include_failure_negatives=include_failure_negatives,
+            ),
             num_placements=2,
             num_conformers=1,
             seed=7,
@@ -582,6 +534,7 @@ class TestProcessMolecule:
         ]
         bare = make_slab()
         kept = make_screening_result(
+            energy_adsorption=-0.5,
             atoms=place_molecule_on_slab(bare, make_water(), x_shift=2.0),
             slab_size=len(bare),
             distance=2.0,
@@ -592,7 +545,7 @@ class TestProcessMolecule:
         broken_mol.set_positions(pos)
         rejected = make_screening_result(
             placement_id=1,
-            energy_adsorption=-0.8,
+            energy_adsorption=-3.0,
             atoms=place_molecule_on_slab(bare, broken_mol, x_shift=7.0),
             slab_size=len(bare),
             distance=2.0,
@@ -612,10 +565,17 @@ class TestProcessMolecule:
         assert outcome.results is not None
         assert len(outcome.results) == 1
         assert outcome.bo_memory is not None
-        assert len(outcome.bo_memory.observed_y) == 2
-        assert outcome.bo_memory.observed_y.count(-0.8) == 0
-        assert filter_penalty in outcome.bo_memory.observed_y
-        assert -1.0 in outcome.bo_memory.observed_y
+        if include_failure_negatives:
+            assert len(outcome.bo_memory.observed_y) == 2
+            assert outcome.bo_memory.observed_y.count(-3.0) == 0
+            assert filter_penalty in outcome.bo_memory.observed_y
+            assert -0.5 in outcome.bo_memory.observed_y
+        else:
+            assert outcome.bo_memory.observed_y == [-0.5]
+            assert outcome.bo_memory.best_energy == pytest.approx(-0.5)
+            assert len(outcome.bo_memory.observed_X_rows) == 1
+            assert outcome.bo_memory.molecule == "water"
+            assert outcome.bo_memory.smiles == "O"
 
 
 @pytest.mark.parametrize("clamp_enabled", [True, False])
@@ -1072,14 +1032,10 @@ class TestLoadMolecules:
 
 class TestSaveSummaryResults:
     def _make_result(self, mol_name, e_ads, pid=0):
-        atoms = place_molecule_on_slab(make_slab(), make_water())
         return make_screening_result(
             molecule=mol_name,
             placement_id=pid,
             energy_adsorption=e_ads,
-            atoms=atoms,
-            slab_size=len(make_slab()),
-            distance=2.5,
         )
 
     def test_writes_detailed_and_summary_csv(self, workdir):
@@ -1131,24 +1087,15 @@ class TestSaveSummaryResults:
 
     def test_detailed_csv_includes_placement_descriptor_columns(self, workdir):
         """Lean detailed CSV keeps pose features; provenance needs the knob."""
-        atoms = place_molecule_on_slab(make_slab(), make_water())
         descriptor = make_placement_descriptor(
-            placement_id=0,
             orientation_type="vertical",
-            site_type="atop",
             x=1.0,
             y=2.0,
-            z_offset=2.5,
             shape="linear",
         )
         results = [
             make_screening_result(
-                molecule="water",
-                placement_id=0,
                 energy_adsorption=-1.5,
-                atoms=atoms,
-                slab_size=len(make_slab()),
-                distance=2.5,
                 placement_descriptor=descriptor,
             ),
         ]
@@ -1225,30 +1172,11 @@ class TestSaveSingleMoleculeResults:
         assert (base / "adsorption_energy_summary.csv").exists() is expect_csv
 
     def test_campaign_two_molecules_combined_csv(self, workdir):
-        slab = make_slab()
-        water_atoms = place_molecule_on_slab(slab, make_water())
-        other_atoms = place_molecule_on_slab(slab, make_water())
-        water_results = [
-            make_screening_result(
-                molecule="water",
-                placement_id=0,
-                energy_adsorption=-1.5,
-                atoms=water_atoms,
-                slab_size=len(slab),
-                distance=2.5,
-                placement_descriptor=make_placement_descriptor(placement_id=0),
-            ),
-        ]
+        water_results = [make_screening_result(energy_adsorption=-1.5)]
         other_results = [
             make_screening_result(
-                molecule="other",
-                placement_id=0,
-                energy_adsorption=-1.0,
-                atoms=other_atoms,
-                slab_size=len(slab),
-                distance=2.6,
-                placement_descriptor=make_placement_descriptor(placement_id=0),
-            ),
+                molecule="other", energy_adsorption=-1.0, distance=2.6
+            )
         ]
         st = "campaign_test"
         config = AdsorptionConfig()
@@ -1300,45 +1228,27 @@ class TestSaveSingleMoleculeResults:
 
 
 class TestSaveMoleculeResults:
-    def test_writes_xyz_by_default(self, workdir):
-        atoms = place_molecule_on_slab(make_slab(), make_water())
-        entry = make_screening_result(
-            molecule="water",
-            placement_id=0,
-            energy_adsorption=-1.5,
-            atoms=atoms,
-            slab_size=len(make_slab()),
-            distance=2.5,
-            placement_descriptor=make_placement_descriptor(placement_id=0),
-        )
+    @pytest.mark.parametrize(
+        ("surface_type", "write_vasp"),
+        [("test", False), ("vasp_test", True)],
+    )
+    def test_writes_xyz_and_optional_vasp(self, workdir, surface_type, write_vasp):
+        entry = make_screening_result(energy_adsorption=-1.5)
         save_molecule_results(
             "water",
             [entry],
-            surface_type="test",
-            config=AdsorptionConfig(),
+            surface_type=surface_type,
+            config=AdsorptionConfig(write_vasp_inputs=write_vasp),
         )
-        xyz_path = workdir / "results_test/xyz_structures/water_all/conformer_000.xyz"
-        vasp_path = workdir / "results_test/vasp_inputs/water_all/conformer_000"
-        assert xyz_path.exists()
-        assert not vasp_path.exists()
-
-    def test_writes_vasp_when_enabled(self, workdir):
-        atoms = place_molecule_on_slab(make_slab(), make_water())
-        entry = make_screening_result(
-            molecule="water",
-            placement_id=0,
-            energy_adsorption=-1.5,
-            atoms=atoms,
-            slab_size=len(make_slab()),
-            distance=2.5,
-            placement_descriptor=make_placement_descriptor(placement_id=0),
-        )
-        config = AdsorptionConfig(write_vasp_inputs=True)
-        save_molecule_results("water", [entry], surface_type="vasp_test", config=config)
-        vasp_dir = workdir / "results_vasp_test/vasp_inputs/water_all/conformer_000"
-        assert (vasp_dir / "POSCAR").exists()
-        assert (vasp_dir / "INCAR").exists()
-        assert (vasp_dir / "KPOINTS").exists()
+        base = workdir / f"results_{surface_type}"
+        assert (base / "xyz_structures/water_all/conformer_000.xyz").exists()
+        vasp_dir = base / "vasp_inputs/water_all/conformer_000"
+        if write_vasp:
+            assert (vasp_dir / "POSCAR").exists()
+            assert (vasp_dir / "INCAR").exists()
+            assert (vasp_dir / "KPOINTS").exists()
+        else:
+            assert not vasp_dir.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1444,59 +1354,6 @@ def test_select_molecules_skips_nan_avoids_zero_warning_and_checks_multi_mol_com
         multi_molecule_saturation=True,
     )
     assert pairs == [] and status == "all_skipped"
-
-
-def test_bo_include_failure_negatives_false_omits_topology_rejects():
-    """Topology rejects must be omitted from bo_memory when include_failure_negatives=False."""
-    config = AdsorptionConfig(
-        bo=BOConfig(
-            initial_random=2,
-            batch_size=2,
-            total_batches=1,
-            include_failure_negatives=False,
-        ),
-        num_placements=2,
-        num_conformers=1,
-        seed=7,
-    )
-    specs = [
-        make_placement_spec(i, site_index=-1, site_type=None, tilt_deg=float(i * 15.0))
-        for i in range(2)
-    ]
-    bare = make_slab()
-    kept = make_screening_result(
-        placement_id=0,
-        energy_adsorption=-0.5,
-        atoms=place_molecule_on_slab(bare, make_water(), x_shift=2.0),
-        slab_size=len(bare),
-        distance=2.0,
-    )
-    broken_mol = make_water()
-    pos = broken_mol.get_positions()
-    pos[2] += np.array([4.0, 0.0, 0.0])
-    broken_mol.set_positions(pos)
-    rejected = make_screening_result(
-        placement_id=1,
-        energy_adsorption=-3.0,
-        atoms=place_molecule_on_slab(bare, broken_mol, x_shift=7.0),
-        slab_size=len(bare),
-        distance=2.0,
-        placement_descriptor=make_placement_descriptor(placement_id=1, tilt_deg=15.0),
-    )
-
-    outcome = _run_stubbed_bo(
-        specs=specs,
-        config=config,
-        eval_return=([kept, rejected], []),
-        filter_fn=lambda results, **_: list(results),
-    )
-
-    assert outcome.bo_memory is not None
-    assert outcome.bo_memory.observed_y == [-0.5]
-    assert outcome.bo_memory.best_energy == pytest.approx(-0.5)
-    assert len(outcome.bo_memory.observed_X_rows) == 1
-    assert outcome.bo_memory.molecule == "water"
-    assert outcome.bo_memory.smiles == "O"
 
 
 def test_load_molecules_rejects_path_traversal_name(workdir):

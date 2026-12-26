@@ -8,7 +8,6 @@ import pytest
 from ase.build import molecule
 
 from metalsurfer.config import SITE_GENERATOR_OPTIONS, AdsorptionConfig
-from metalsurfer.models import PlacementSpec
 from metalsurfer.placement.generators import (
     enumerate_placement_specs,
     generate_placements_from_specs,
@@ -28,8 +27,12 @@ from metalsurfer.placement.site_plugins import (
 )
 from metalsurfer.placement.site_types import Site
 
-from ..conftest import make_nanoparticle, make_porous_framework, make_slab
-from ._helpers import PLUGIN_MATERIAL_CASES, SLAB_HOLLOW_PLUGINS
+from ..conftest import make_placement_spec, make_porous_framework, make_slab
+from ._helpers import (
+    PLUGIN_MATERIAL_CASES,
+    SLAB_HOLLOW_PLUGINS,
+    assert_placements_clash_free,
+)
 
 
 def test_registry_matches_config_options():
@@ -90,23 +93,6 @@ def test_unknown_and_incompatible_raise():
         resolve_site_generators("voronoi", "slab")
     with pytest.raises(ValueError, match="incompatible"):
         resolve_site_generators("voronoi", "nanoparticle")
-
-
-@pytest.mark.parametrize(
-    ("material_type", "explicit", "factory"),
-    [
-        ("slab", "rolling_probe", make_slab),
-        ("nanoparticle", "rolling_probe", make_nanoparticle),
-    ],
-)
-def test_auto_matches_explicit_plugin_open_materials(material_type, explicit, factory):
-    atoms = factory()
-    auto = get_unified_sites(atoms, material_type=material_type, site_generator="auto")
-    named = get_unified_sites(
-        atoms, material_type=material_type, site_generator=explicit
-    )
-    assert len(auto) == len(named) > 0
-    assert [s.site_type for s in auto] == [s.site_type for s in named]
 
 
 def test_porous_auto_equals_rolling_probe_plus_voronoi():
@@ -186,30 +172,22 @@ def test_all_plugins_share_batch_and_site_contract(material_type, name, factory)
         assert s.tangent_basis is not None
         assert np.asarray(s.tangent_basis).shape == (2, 3)
         assert s.clearance is not None
-
-
-def test_slab_topology_emits_nonempty_supports():
-    slab = make_slab(nx=3, ny=3, n_layers=2)
-    ctx = SiteGenerationContext(
-        positions=slab.get_positions(),
-        cell=np.asarray(slab.get_cell(), dtype=float),
-        pbc=np.array([True, True, False]),
-        symbols=list(slab.get_chemical_symbols()),
-        material_type="slab",
-        top_layer_tolerance=1.0,
-        n_jobs=1,
-    )
-    batch = resolve_site_generators("topology", "slab", include_voids=False)[
-        0
-    ].generate(ctx)
-    assert any(h.startswith("topology_") for h in batch.source_hints)
-    for hint, atoms in zip(batch.source_hints, batch.atom_indices, strict=True):
-        if hint.startswith("topology_"):
-            assert atoms
-    sites = get_unified_sites(
-        slab, material_type="slab", site_generator="topology", n_jobs=1
-    )
-    assert all(s.slab_indices for s in sites)
+    if name == "topology" and material_type == "slab":
+        assert any(h.startswith("topology_") for h in batch.source_hints)
+        assert all(
+            support
+            for hint, support in zip(
+                batch.source_hints, batch.atom_indices, strict=True
+            )
+            if hint.startswith("topology_")
+        )
+        assert all(s.slab_indices for s in sites)
+    if name == "voronoi":
+        assert all(len(support) == 0 for support in batch.atom_indices)
+        assert all(
+            s.site_type == "pore" and s.kind == "void" and len(s.slab_indices) == 0
+            for s in sites
+        )
 
 
 def _support_plane_lifts(
@@ -268,30 +246,6 @@ def test_wall_plugins_emit_unlifted_anchors(plugin, material_type, factory):
     assert max(lifts) <= 1e-5
 
 
-def test_voronoi_porous_emits_only_free_volume_voids():
-    atoms = make_porous_framework()
-    ctx = SiteGenerationContext(
-        positions=atoms.get_positions(),
-        cell=np.asarray(atoms.get_cell(), dtype=float),
-        pbc=np.array([True, True, True]),
-        symbols=list(atoms.get_chemical_symbols()),
-        material_type="porous",
-        void_min_clearance=1.5,
-        n_jobs=1,
-    )
-    batch = resolve_site_generators("voronoi", "porous", include_voids=False)[
-        0
-    ].generate(ctx)
-    assert len(batch.vertices) > 0
-    assert all(len(support) == 0 for support in batch.atom_indices)
-    sites = get_unified_sites(
-        atoms, material_type="porous", site_generator="voronoi", n_jobs=1
-    )
-    assert sites
-    assert all(s.site_type == "pore" and s.kind == "void" for s in sites)
-    assert all(len(s.slab_indices) == 0 for s in sites)
-
-
 @pytest.mark.parametrize(("material_type", "plugin", "factory"), PLUGIN_MATERIAL_CASES)
 def test_plugins_materialize_clash_free(material_type, plugin, factory):
     atoms = factory()
@@ -311,32 +265,29 @@ def test_plugins_materialize_clash_free(material_type, plugin, factory):
     results = generate_placements_from_specs(
         specs, [ads], atoms, cfg, smiles="H2", material_type=material_type
     )
-    from metalsurfer.placement.geometry import check_initial_placement_distance
-
     placed_ok = [pair for pair, _reason in results if pair is not None]
     assert len(placed_ok) >= max(4, len(specs) // 2), (
         f"{material_type}/{plugin}: only {len(placed_ok)}/{len(specs)} materialized"
     )
-    for placed_atoms, _desc in placed_ok:
-        ok, min_d, reason = check_initial_placement_distance(
-            placed_atoms,
-            atoms,
-            min_distance=cfg.min_initial_distance,
-            min_contact_ratio=cfg.min_contact_ratio,
-            material_type=material_type,
-        )
-        assert ok, (
-            f"{material_type}/{plugin}: clash check failed ({reason}, min_d={min_d})"
-        )
+    assert_placements_clash_free(
+        placed_ok, atoms, material_type=material_type, label=f"{material_type}/{plugin}"
+    )
+    if material_type == "slab":
+        z_top = float(np.max(atoms.get_positions()[:, 2]))
+        for placed_atoms, _desc in placed_ok:
+            pos = np.asarray(placed_atoms.get_positions(), dtype=float)
+            assert np.all(np.isfinite(pos))
+            assert float(np.min(pos[:, 2])) > z_top
 
 
-def test_voronoi_voids_n_jobs_deterministic():
+@pytest.mark.parametrize("site_generator", ["voronoi", "rolling_probe"])
+def test_voronoi_voids_n_jobs_deterministic(site_generator):
     atoms = make_porous_framework()
     serial = get_unified_sites(
-        atoms, material_type="porous", site_generator="voronoi", n_jobs=1
+        atoms, material_type="porous", site_generator=site_generator, n_jobs=1
     )
     parallel = get_unified_sites(
-        atoms, material_type="porous", site_generator="voronoi", n_jobs=2
+        atoms, material_type="porous", site_generator=site_generator, n_jobs=2
     )
     assert len(serial) == len(parallel) > 0
     assert sorted(tuple(np.round(s.xyz, 6)) for s in serial) == sorted(
@@ -382,6 +333,8 @@ def test_plugins_n_tuplet_expands_and_materializes(material_type, plugin, factor
     assert sampling.clustered_sites is not None
     assert len(sampling.sites) == len(sampling.clustered_sites)
     assert len(sampling.sites) >= 2
+    type_counts = Counter(str(s.site_type) for s in sampling.sites)
+    assert max(type_counts.values()) > 1
 
     ads = molecule("H2")
     specs = enumerate_placement_specs(
@@ -453,7 +406,16 @@ def test_plugins_multimol_share_catalog_materialize(material_type, plugin, facto
             site_context=shared,
             material_type=material_type,
         )
-        assert any(pair is not None for pair, _reason in results)
+        placed = [pair for pair, _reason in results if pair is not None]
+        assert len(placed) >= max(2, len(specs) // 2), (
+            f"{material_type}/{plugin}/{smiles}: only {len(placed)}/{len(specs)} materialized"
+        )
+        assert_placements_clash_free(
+            placed,
+            atoms,
+            material_type=material_type,
+            label=f"{material_type}/{plugin}/{smiles}",
+        )
 
 
 @pytest.mark.parametrize("plugin", SLAB_HOLLOW_PLUGINS)
@@ -503,18 +465,12 @@ def test_porous_rolling_probe_materializes_with_contact_solve():
     for wall_idx in sample_indices:
         site = ctx.sites[wall_idx]
         assert site.site_type != "pore"
-        spec = PlacementSpec(
-            conformer_index=0,
+        spec = make_placement_spec(
+            0,
             orientation_type="EN-down",
-            face_flip=False,
             en_atom_index=o_idx,
             site_index=wall_idx,
             site_type=str(site.site_type),
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=0,
         )
         pose_ctx, fail = _pose_from_spec(
             ads, spec, atoms, cfg, "O", site_context=ctx, material_type="porous"

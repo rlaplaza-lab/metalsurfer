@@ -49,14 +49,14 @@ def parse_kaggle_log(text: str) -> str:
         decoder = json.JSONDecoder()
         idx = 0
         while idx < len(text):
-            while idx < len(text) and text[idx] in ", \n\r\t":
+            while idx < len(text) and text[idx] in "[, \n\r\t]":
                 idx += 1
             if idx >= len(text):
                 break
             try:
                 obj, end = decoder.raw_decode(text, idx)
             except json.JSONDecodeError:
-                return text
+                break
             if isinstance(obj, dict):
                 entries.append(obj)
             idx = end

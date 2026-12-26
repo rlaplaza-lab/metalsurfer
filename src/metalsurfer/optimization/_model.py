@@ -368,6 +368,21 @@ def setup_torchsim_model(  # pragma: no cover - requires MLIP stack / GPU
     validate_uma_setup(model_name, task_name, dispersion)
     if _deps.ts is None:
         raise _deps.missing_torch_sim("setup_torchsim_model")
+    # PyTorch 2.13+ removed torch.jit.script while fairchem-core still decorates
+    # RadialMLP with @torch.jit.script; install an eager no-op fallback before
+    # importing torch_sim.models.fairchem.
+    if (
+        _deps.torch is not None
+        and hasattr(_deps.torch, "jit")
+        and not hasattr(_deps.torch.jit, "script")
+    ):
+
+        def _jit_script_noop(fn: Any = None, *_args: Any, **_kwargs: Any) -> Any:
+            if fn is not None:
+                return fn
+            return lambda inner: inner
+
+        _deps.torch.jit.script = _jit_script_noop
     try:
         from torch_sim.models.fairchem import FairChemModel
     except ImportError as exc:
@@ -401,16 +416,6 @@ def setup_torchsim_model(  # pragma: no cover - requires MLIP stack / GPU
         want_stress,
         device,
     )
-    # PyTorch 2.13+ removed torch.jit.script while fairchem-core still decorates
-    # RadialMLP with @torch.jit.script; provide an eager no-op fallback.
-    if hasattr(torch, "jit") and not hasattr(torch.jit, "script"):
-
-        def _jit_script_noop(fn: Any = None, *_args: Any, **_kwargs: Any) -> Any:
-            if fn is not None:
-                return fn
-            return lambda inner: inner
-
-        torch.jit.script = _jit_script_noop
     dev = torch.device(device)
     try:
         with (

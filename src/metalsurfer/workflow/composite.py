@@ -75,6 +75,7 @@ from .shared import (
 
 logger = logging.getLogger(__name__)
 _BOUNDING_SPHERE_PAD_ANG: float = 1e-6
+_SHELL_HALF_RATIO_FLOOR: float = 1e-6
 
 __all__ = [
     "assemble_joint_config_groups",
@@ -206,14 +207,49 @@ def _resolve_site_normal(
     return fallback
 
 
+@dataclass(frozen=True)
+class _SlabRescueCloud:
+    """Precomputed slab positions and radii invariant across a tuplet assembly."""
+
+    positions: np.ndarray
+    covalent_radii: np.ndarray
+    substrate_vdw_radii: np.ndarray | None = None
+
+
+def _build_slab_rescue_cloud(
+    slab_atoms: Atoms,
+    *,
+    n_substrate: int | None,
+    enforce_vdw: bool,
+) -> _SlabRescueCloud:
+    symbols = list(slab_atoms.get_chemical_symbols())
+    n_sub = len(slab_atoms) if n_substrate is None else int(n_substrate)
+    sub_vdw = (
+        atom_radii_for_symbols(symbols[:n_sub], use_vdw=True)
+        if enforce_vdw and 0 < n_sub <= len(slab_atoms)
+        else None
+    )
+    return _SlabRescueCloud(
+        positions=np.asarray(slab_atoms.get_positions(), dtype=float),
+        covalent_radii=atom_radii_for_symbols(symbols),
+        substrate_vdw_radii=sub_vdw,
+    )
+
+
 def _fixed_cloud_from_coverage_and_results(
     slab_atoms: Atoms,
     results: Sequence[ScreeningResult],
     suffixes: Sequence[np.ndarray],
+    *,
+    slab_cloud: _SlabRescueCloud | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return coverage-slab positions and covalent radii, plus packed suffixes."""
-    pos_chunks = [np.asarray(slab_atoms.get_positions(), dtype=float)]
-    rad_chunks = [atom_radii_for_symbols(list(slab_atoms.get_chemical_symbols()))]
+    if slab_cloud is not None:
+        pos_chunks = [slab_cloud.positions]
+        rad_chunks = [slab_cloud.covalent_radii]
+    else:
+        pos_chunks = [np.asarray(slab_atoms.get_positions(), dtype=float)]
+        rad_chunks = [atom_radii_for_symbols(list(slab_atoms.get_chemical_symbols()))]
     for other, prev in zip(suffixes, results, strict=True):
         pos_chunks.append(other)
         rad_chunks.append(
@@ -315,6 +351,7 @@ def _try_rescue_suffix(
     material_type: str = "slab",
     site_context: SiteContext | None = None,
     site_normal: np.ndarray | None = None,
+    fixed_sub_vdw_radii: np.ndarray | None = None,
 ) -> ScreeningResult | None:
     """Clash-descend a candidate suffix against *fixed_pos*; None if unsalvageable."""
     ads = candidate.atoms[candidate.slab_size :].copy()
@@ -350,8 +387,12 @@ def _try_rescue_suffix(
             atom_radii_for_symbols(ads_syms, use_vdw=True) if enforce_vdw else None
         ),
         fixed_sub_vdw_radii=(
-            atom_radii_for_symbols(
-                list(slab_atoms.get_chemical_symbols()[:n_sub]), use_vdw=True
+            (
+                fixed_sub_vdw_radii
+                if fixed_sub_vdw_radii is not None
+                else atom_radii_for_symbols(
+                    list(slab_atoms.get_chemical_symbols()[:n_sub]), use_vdw=True
+                )
             )
             if enforce_vdw
             else None
@@ -406,6 +447,7 @@ def _append_to_packed_tuplet(
     site_context: SiteContext | None = None,
     frag_cache: _FragCache | None = None,
     group_cleared: bool = False,
+    slab_cloud: _SlabRescueCloud | None = None,
 ) -> ScreeningResult | None:
     """Validate (and optionally clash-rescue) *winner* against already-packed units."""
     substrate_n = len(slab_atoms) if n_substrate is None else int(n_substrate)
@@ -459,7 +501,7 @@ def _append_to_packed_tuplet(
         return None
 
     fixed_pos, fixed_radii = _fixed_cloud_from_coverage_and_results(
-        slab_atoms, packed, suffixes
+        slab_atoms, packed, suffixes, slab_cloud=slab_cloud
     )
     rescued = _try_rescue_suffix(
         winner,
@@ -472,6 +514,9 @@ def _append_to_packed_tuplet(
         config=config,
         material_type=material_type,
         site_context=site_context,
+        fixed_sub_vdw_radii=(
+            slab_cloud.substrate_vdw_radii if slab_cloud is not None else None
+        ),
     )
     if rescued is None:
         return None
@@ -493,6 +538,15 @@ def pack_exact_tuplet(
     if len(winners) == 1:
         return [winners[0]]
     frag_cache: _FragCache = {}
+    slab_cloud = (
+        _build_slab_rescue_cloud(
+            slab_atoms,
+            n_substrate=n_substrate,
+            enforce_vdw=bool(config.reject_vdw_overlaps),
+        )
+        if config.placement_clash_descent
+        else None
+    )
     packed: list[ScreeningResult] = [winners[0]]
     for winner in winners[1:]:
         accepted = _append_to_packed_tuplet(
@@ -504,6 +558,7 @@ def pack_exact_tuplet(
             n_substrate=n_substrate,
             site_context=site_context,
             frag_cache=frag_cache,
+            slab_cloud=slab_cloud,
         )
         if accepted is None:
             return None
@@ -576,6 +631,7 @@ def _accept_packed_pose(
     site_context: SiteContext | None = None,
     frag_cache: _FragCache | None = None,
     group_cleared: bool = False,
+    slab_cloud: _SlabRescueCloud | None = None,
 ) -> tuple[list[ScreeningResult], int] | None:
     """Materialize *index* and keep it when the exact pack is clash-free."""
     site = site_at(index)
@@ -598,6 +654,7 @@ def _accept_packed_pose(
             site_context=site_context,
             frag_cache=frag_cache,
             group_cleared=group_cleared,
+            slab_cloud=slab_cloud,
         )
         return ([*group, accepted], index) if accepted is not None else None
     packed = pack_exact_tuplet(
@@ -821,6 +878,7 @@ def _select_packing_partner(
     mol_at: Callable[[int], str] | None = None,
     frame_cache: _FrameCache | None = None,
     seen_motifs: Mapping[_SpeciesPairKey, Sequence[_ContactMotif]] | None = None,
+    slab_cloud: _SlabRescueCloud | None = None,
 ) -> (
     tuple[
         list[ScreeningResult],
@@ -843,7 +901,7 @@ def _select_packing_partner(
     ratio_pbc = _pbc_for_cell(material_type, cell)
     inner, outer = lateral_contact_shell(config.connectivity_multiplier)
     shell_mid = 0.5 * (inner + outer)
-    shell_half = max(0.5 * (outer - inner), _BOUNDING_SPHERE_PAD_ANG)
+    shell_half = max(0.5 * (outer - inner), _SHELL_HALF_RATIO_FLOOR)
     f_cache: _FrameCache = frame_cache if frame_cache is not None else {}
     motifs_history = seen_motifs if seen_motifs is not None else {}
     group_frags = [_fragment_of(pose, frag_cache) for pose in group]
@@ -942,6 +1000,7 @@ def _select_packing_partner(
                 site_context=site_context,
                 frag_cache=frag_cache,
                 group_cleared=(index in cleared_indices),
+                slab_cloud=slab_cloud,
             )
             if picked is None:
                 continue
@@ -995,6 +1054,7 @@ def _grow_packed_group(
     seen_motifs: _MotifHistory | None = None,
     commit_motifs: bool = True,
     out_motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] | None = None,
+    slab_cloud: _SlabRescueCloud | None = None,
 ) -> tuple[list[ScreeningResult], list[int], int]:
     """Extend *group* up to *n_target* within a consistent packing regime."""
     packed = list(group)
@@ -1005,6 +1065,19 @@ def _grow_packed_group(
     table = neighbor_table or SiteNeighborTable({}, {})
     cache = frag_cache if frag_cache is not None else {}
     f_cache: _FrameCache = frame_cache if frame_cache is not None else {}
+    resolved_cloud = (
+        slab_cloud
+        if slab_cloud is not None
+        else (
+            _build_slab_rescue_cloud(
+                slab_atoms,
+                n_substrate=n_substrate,
+                enforce_vdw=bool(config.reject_vdw_overlaps),
+            )
+            if config.placement_clash_descent
+            else None
+        )
+    )
     group_motifs: list[tuple[_SpeciesPairKey, _ContactMotif]] = []
     while len(packed) < n_target:
         live = [index for index in candidates if index not in blocked]
@@ -1025,6 +1098,7 @@ def _grow_packed_group(
             mol_at=mol_at,
             frame_cache=f_cache,
             seen_motifs=seen_motifs,
+            slab_cloud=resolved_cloud,
         )
         if picked is None:
             break
@@ -1098,49 +1172,22 @@ def assemble_joint_config_groups(
     """
     if n_per_config <= 0 or n_configs <= 0 or len(poses) < n_per_config:
         return []
-    remaining = list(poses)
-    table, f_frag_cache, f_frame_cache, motifs_hist = _prepare_joint_assembly_state(
-        remaining,
-        slab_atoms,
-        material_type,
+    return assemble_quota_joint_configs(
+        {"_single": poses},
+        quotas={"_single": n_per_config},
+        n_configs=n_configs,
+        slab_atoms=slab_atoms,
+        config=config,
+        material_type=material_type,
+        n_substrate=n_substrate,
         site_positions=site_positions,
         site_types=site_types,
         neighbor_table=neighbor_table,
+        site_context=site_context,
         frag_cache=frag_cache,
         frame_cache=frame_cache,
         seen_motifs=seen_motifs,
     )
-    site_at, peek_ads, mol_at = _make_pool_accessors(remaining, f_frag_cache)
-    groups: list[list[ScreeningResult]] = []
-    count_phase = 0
-    while len(groups) < n_configs and len(remaining) >= n_per_config:
-        group, chosen, next_phase = _grow_packed_group(
-            [],
-            range(len(remaining)),
-            pose_at=remaining.__getitem__,
-            site_at=site_at,
-            slab_atoms=slab_atoms,
-            config=config,
-            material_type=material_type,
-            n_substrate=n_substrate,
-            count_phase=count_phase,
-            n_target=n_per_config,
-            neighbor_table=table,
-            site_context=site_context,
-            frag_cache=f_frag_cache,
-            peek_adsorbate=peek_ads,
-            mol_at=mol_at,
-            frame_cache=f_frame_cache,
-            seen_motifs=motifs_hist,
-        )
-        if len(group) != n_per_config:
-            remaining.pop(0)
-            continue
-        count_phase = next_phase
-        for index in sorted(chosen, reverse=True):
-            remaining.pop(index)
-        groups.append(group)
-    return groups
 
 
 def assemble_quota_joint_configs(
@@ -1167,24 +1214,6 @@ def assemble_quota_joint_configs(
     n_total = sum(int(q) for q in quotas.values())
     if n_total <= 0 or n_configs <= 0:
         return []
-    if len(quotas) == 1:
-        mol = next(iter(quotas))
-        return assemble_joint_config_groups(
-            pools.get(mol, []),
-            n_per_config=n_total,
-            n_configs=n_configs,
-            slab_atoms=slab_atoms,
-            config=config,
-            material_type=material_type,
-            n_substrate=n_substrate,
-            site_positions=site_positions,
-            site_types=site_types,
-            neighbor_table=neighbor_table,
-            site_context=site_context,
-            frag_cache=frag_cache,
-            frame_cache=frame_cache,
-            seen_motifs=seen_motifs,
-        )
     remaining: dict[str, list[ScreeningResult]] = {
         mol: list(pools.get(mol, [])) for mol in quotas
     }
@@ -1199,6 +1228,15 @@ def assemble_quota_joint_configs(
         frag_cache=frag_cache,
         frame_cache=frame_cache,
         seen_motifs=seen_motifs,
+    )
+    slab_cloud = (
+        _build_slab_rescue_cloud(
+            slab_atoms,
+            n_substrate=n_substrate,
+            enforce_vdw=bool(config.reject_vdw_overlaps),
+        )
+        if config.placement_clash_descent
+        else None
     )
     accessors = {
         mol: _make_pool_accessors(mol_pool, f_frag_cache)
@@ -1238,6 +1276,7 @@ def assemble_quota_joint_configs(
                 seen_motifs=motifs_hist,
                 commit_motifs=False,
                 out_motifs=pending_motifs,
+                slab_cloud=slab_cloud,
             )
             if len(chosen) != 1:
                 failed = True
@@ -1487,6 +1526,8 @@ def evaluate_composite_batch(
     """
     if not config_groups:
         return CompositeBatchResult(valid=[], failures=[], failed_groups=[])
+    if any(len(g) == 0 for g in config_groups):
+        raise ValueError("config_groups must not contain empty groups")
     composites = [
         build_composite_candidate(
             slab_atoms,

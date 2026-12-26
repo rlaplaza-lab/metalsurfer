@@ -177,14 +177,13 @@ def _install_numpy(pip: list[str]) -> None:
 
 
 def _install_torch_stack(pip: list[str]) -> None:
-    """Install pinned CUDA torch and torchvision from the cu124 index."""
+    """Install pinned CUDA torch from the cu124 index."""
     run(
         [
             *pip,
             "install",
             "--no-cache-dir",
             TORCH_PIN,
-            "torchvision",
             "--index-url",
             PYTORCH_CUDA_INDEX,
             "--extra-index-url",
@@ -407,7 +406,7 @@ def main() -> int:
         _configure_hf_auth(env)
 
         mode = (GPU_MODE or "smoke").strip().lower()
-        if mode == "__gpu_mode__":
+        if mode.startswith("__gpu_"):
             mode = "smoke"
         if mode not in ("smoke", "full", "examples"):
             raise SystemExit(
@@ -415,7 +414,7 @@ def main() -> int:
             )
 
         marker_override = (PYTEST_MARKER or "").strip()
-        if marker_override == "__PYTEST_MARKER__":
+        if marker_override.startswith("__PYTEST_"):
             marker_override = ""
         if marker_override:
             env["METALSURFER_MP_SPAWN"] = "1"
@@ -440,7 +439,7 @@ def main() -> int:
             if not script.is_file():
                 raise FileNotFoundError(f"Missing examples runner: {script}")
             shard = (EXAMPLE_SHARD or "all").strip().lower()
-            if shard == "__example_shard__":
+            if shard.startswith("__example_"):
                 shard = "all"
             env["METALSURFER_EXAMPLE_SHARD"] = shard
             python_bin = _resolve_python_bin(py)

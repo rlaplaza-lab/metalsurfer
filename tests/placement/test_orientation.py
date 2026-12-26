@@ -12,6 +12,7 @@ from metalsurfer.placement import (
 from metalsurfer.placement.orientation import (
     _adsorbate_binder_indices,
     _estimate_parallel_fraction,
+    _is_flat_aromatic,
     _is_flat_aromatic_with_en,
     _marked_binders,
     _parse_smiles_metadata,
@@ -19,8 +20,10 @@ from metalsurfer.placement.orientation import (
 )
 
 from ..conftest import (
+    make_placement_spec,
     make_slab,
 )
+from ._helpers import make_hex_ring
 
 
 def test_flat_aromatic_detection_requires_ring_and_en_atoms():
@@ -66,11 +69,32 @@ def test_flat_aromatic_specs_include_parallel_and_en_down_when_applicable():
         (["C"] * 5 + ["N"] + ["H"] * 5, None, 0.3),
         (["C"] * 4 + ["N", "O"] + ["H"] * 4, None, 0.3),
         (["C"] * 8 + ["N", "O"] + ["H"] * 8, None, 0.5),
+        (["O", "O", "H", "H"], "OO", 0.5),
+        (["O", "O", "H", "H"], None, 0.5),
     ],
 )
 def test_estimate_parallel_fraction(symbols, smiles, expected):
     frac = _estimate_parallel_fraction(symbols, smiles=smiles)
     assert frac == expected
+
+
+@pytest.mark.parametrize(
+    ("shape", "symbols", "expected"),
+    [
+        ("flat", ["C"] * 5 + ["N"] + ["H"] * 5, True),
+        ("flat", ["C"] * 6 + ["H"] * 6, False),
+        ("round", ["C", "O", "H", "H"], False),
+        ("linear", ["C", "O"], False),
+    ],
+    ids=[
+        "flat_with_binder",
+        "flat_no_binder",
+        "round_with_binder",
+        "linear_with_binder",
+    ],
+)
+def test_is_flat_aromatic_without_smiles(shape, symbols, expected):
+    assert _is_flat_aromatic(shape, None, symbols) is expected
 
 
 def test_marked_binder_indices_from_smiles():
@@ -327,13 +351,7 @@ def _run_merged_binder_end_to_end(
 def test_principal_axis_rotation_flat_hexagon_stays_near_flat():
     from metalsurfer.placement.geometry import _principal_axis_rotation
 
-    hex_pos = np.array(
-        [
-            [1.4 * np.cos(i * np.pi / 3), 1.4 * np.sin(i * np.pi / 3), 0.0]
-            for i in range(6)
-        ],
-        dtype=float,
-    )
+    hex_pos = make_hex_ring(radius=1.4, symbol="C").get_positions()
     hex_pos -= hex_pos.mean(axis=0)
     rotated, _score, _R = _principal_axis_rotation(hex_pos, np.array([0.0, 0.0, 1.0]))
     assert float(np.ptp(rotated[:, 2])) == pytest.approx(0.0, abs=1e-12)
@@ -351,24 +369,28 @@ def test_principal_axis_rotation_upright_rod_prealigns_flat() -> None:
     assert float(np.ptp(rotated[:, 2])) == pytest.approx(0.0, abs=1e-9)
 
 
-def test_classify_molecule_shape_distinguishes_flat_and_prolate_3d() -> None:
+@pytest.mark.parametrize(
+    ("smiles", "expected_shape"),
+    [
+        ("c1ccccc1", "flat"),
+        ("C=C", "flat"),
+        ("CC", "round"),
+        ("CCO", "round"),
+        ("CCC", "round"),
+        ("CC1(C)C2CCC1(C)C(=O)C2", "round"),
+    ],
+)
+def test_classify_molecule_shape_distinguishes_flat_and_prolate_3d(
+    smiles, expected_shape
+) -> None:
     from metalsurfer.placement.geometry import _classify_molecule_shape
 
-    for flat_smi in ("c1ccccc1", "C=C"):
-        res = create_conformers_from_smiles(
-            flat_smi, config=AdsorptionConfig(num_conformers=1, seed=0)
-        )
-        assert res is not None
-        shape, _, _ = _classify_molecule_shape(res[0][0].get_positions())
-        assert shape == "flat", flat_smi
-
-    for round_smi in ("CC", "CCO", "CCC", "CC1(C)C2CCC1(C)C(=O)C2"):
-        res = create_conformers_from_smiles(
-            round_smi, config=AdsorptionConfig(num_conformers=1, seed=0)
-        )
-        assert res is not None
-        shape, _, _ = _classify_molecule_shape(res[0][0].get_positions())
-        assert shape == "round", round_smi
+    res = create_conformers_from_smiles(
+        smiles, config=AdsorptionConfig(num_conformers=1, seed=0)
+    )
+    assert res is not None
+    shape, _, _ = _classify_molecule_shape(res[0][0].get_positions())
+    assert shape == expected_shape, smiles
 
 
 def test_physical_parallel_vs_vertical_orientations_benzene_and_acetylene() -> None:
@@ -381,32 +403,8 @@ def test_physical_parallel_vs_vertical_orientations_benzene_and_acetylene() -> N
     assert bz_res is not None
     bz_pos = bz_res[0][0].get_positions()
     bz_syms = list(bz_res[0][0].get_chemical_symbols())
-    par_spec = PlacementSpec(
-        conformer_index=0,
-        orientation_type="parallel",
-        face_flip=False,
-        en_atom_index=None,
-        site_index=0,
-        site_type="atop",
-        tilt_deg=0.0,
-        azimuth_deg=0.0,
-        azimuth_in_plane_deg=0.0,
-        z_fraction=0.5,
-        placement_index=0,
-    )
-    vert_spec = PlacementSpec(
-        conformer_index=0,
-        orientation_type="vertical",
-        face_flip=False,
-        en_atom_index=None,
-        site_index=0,
-        site_type="atop",
-        tilt_deg=0.0,
-        azimuth_deg=0.0,
-        azimuth_in_plane_deg=0.0,
-        z_fraction=0.5,
-        placement_index=0,
-    )
+    par_spec = make_placement_spec(orientation_type="parallel")
+    vert_spec = make_placement_spec(orientation_type="vertical")
     bz_par = orient_from_spec(bz_pos, normal=normal, symbols=bz_syms, spec=par_spec)
     bz_vert = orient_from_spec(bz_pos, normal=normal, symbols=bz_syms, spec=vert_spec)
     assert float(np.ptp(bz_par.rotated_pos[:, 2])) < 0.05
@@ -489,3 +487,46 @@ def test_composed_rotation_reproduces_sequential():
     R_total = R_tilt @ R_base
     composed = (R_total @ np.asarray(pos, dtype=float).T).T
     assert np.allclose(composed, rotated, atol=1e-10)
+
+
+def test_orient_from_spec_rotated_tangent_basis_sets_azimuth_zero():
+    """Explicit rotated tangent_basis defines azimuth=0 so tilt stays orthogonal to t1."""
+    normal = np.array([0.0, 0.0, 1.0], dtype=float)
+    co_pos = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.13]], dtype=float)
+    co_syms = ["C", "O"]
+
+    phi_deg = 60.0
+    phi = np.deg2rad(phi_deg)
+    t1 = np.array([np.cos(phi), np.sin(phi), 0.0], dtype=float)
+    t2 = np.array([-np.sin(phi), np.cos(phi), 0.0], dtype=float)
+    rotated_basis = np.vstack([t1, t2])
+
+    spec_az0 = make_placement_spec(
+        orientation_type="vertical", tilt_deg=45.0, azimuth_deg=0.0
+    )
+    spec_az_phi = make_placement_spec(
+        orientation_type="vertical", tilt_deg=45.0, azimuth_deg=phi_deg
+    )
+
+    out_rot_basis = orient_from_spec(
+        co_pos,
+        normal=normal,
+        symbols=co_syms,
+        spec=spec_az0,
+        tangent_basis=rotated_basis,
+    )
+    out_default_basis = orient_from_spec(
+        co_pos,
+        normal=normal,
+        symbols=co_syms,
+        spec=spec_az_phi,
+        tangent_basis=None,
+    )
+    # Tilt is about t1 (= tangent_basis[0]), so the tilted bond axis stays
+    # orthogonal to t1 and matches an explicit +phi azimuth in the default frame.
+    bond = out_rot_basis.rotated_pos[1] - out_rot_basis.rotated_pos[0]
+    assert float(np.dot(bond, t1)) == pytest.approx(0.0, abs=1e-12)
+    assert abs(float(np.dot(bond, t2))) > 0.5
+    np.testing.assert_allclose(
+        out_rot_basis.rotated_pos, out_default_basis.rotated_pos, atol=1e-12
+    )

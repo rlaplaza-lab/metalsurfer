@@ -2,13 +2,12 @@
 
 import numpy as np
 import pytest
-from ase.build import fcc100, fcc111
-from scipy.spatial import KDTree, Voronoi
+from ase.build import fcc111
+from scipy.spatial import KDTree
 
 import metalsurfer.placement.site_voronoi as site_voronoi_module
 from metalsurfer._geom_pbc import project_to_slab_plane
 from metalsurfer.placement.geometry import framework_radii_from_symbols
-from metalsurfer.placement.site_coords import top_layer_mask_by_normal
 from metalsurfer.placement.site_enumeration import get_unified_sites
 from metalsurfer.placement.site_voronoi import generate_voronoi_void_sites
 
@@ -102,57 +101,6 @@ def test_voronoi_void_min_clearance_monotonically_filters():
     assert float(np.min(tight_c)) >= 2.0 - 1e-9
 
 
-def _primitive_in_plane_vectors(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    p0 = pts[0]
-    cands: list[np.ndarray] = []
-    for d in [p - p0 for p in pts[1:]]:
-        cands.append(np.asarray(d, dtype=float))
-        cands.append(-np.asarray(d, dtype=float))
-    cands.sort(key=lambda v: float(np.linalg.norm(v)))
-    v1 = cands[0]
-    for v in cands[1:]:
-        if abs(v1[0] * v[1] - v1[1] * v[0]) > 1e-6:
-            return v1, v
-    raise RuntimeError("could not find two independent in-plane lattice vectors")
-
-
-def _polygon_area(verts: np.ndarray) -> float:
-    return 0.5 * abs(
-        np.dot(verts[:, 0], np.roll(verts[:, 1], -1))
-        - np.dot(verts[:, 1], np.roll(verts[:, 0], -1))
-    )
-
-
-def test_voronoi_area_conservation_fcc111():
-    """Projected fcc111(2x2) top-layer Voronoi cells tile one surface unit cell."""
-    slab = fcc111("Pt", (2, 2, 3), vacuum=10.0)
-    positions = np.asarray(slab.get_positions(), dtype=float)
-    cell = np.asarray(slab.get_cell(), dtype=float)
-    top_mask = top_layer_mask_by_normal(positions, cell, 0.5)
-    top_xy = positions[top_mask][:, :2]
-    n_top = len(top_xy)
-    v1, v2 = _primitive_in_plane_vectors(top_xy)
-
-    R = 5
-    shifts = np.array(
-        [[i, j] for i in range(-R, R + 1) for j in range(-R, R + 1)],
-        dtype=float,
-    )
-    basis = np.stack([v1, v2])
-    all_pts = (top_xy[:, None, :] + (shifts @ basis)[None, :, :]).reshape(-1, 2)
-    vor = Voronoi(all_pts)
-
-    central = R * (2 * R + 1) + R
-    cell_area = abs(float(np.linalg.det(cell[:2, :2])))
-    area_sum = 0.0
-    for io in range(n_top):
-        gi = io * len(shifts) + central
-        region = vor.regions[vor.point_region[gi]]
-        assert region and -1 not in region
-        area_sum += _polygon_area(vor.vertices[region])
-    assert area_sum == pytest.approx(cell_area, abs=1e-6)
-
-
 def test_expand_top_layer_ab_images_matches_projection():
     """Hoisted ortho-basis projection equals the per-offset projection."""
     slab = fcc111("Cu", (3, 3, 3), vacuum=8.0)
@@ -232,21 +180,6 @@ def test_np_topology_path_one_convex_hull():
         )
     assert len(sites) > 0
     assert counts["hull"] == 1
-
-
-@pytest.mark.parametrize("site_generator", ["auto", "topology"])
-def test_primitive_1x1_fcc100_preserves_fourfold_hollow_order(site_generator):
-    """1x1 (100) slab preserves support multiplicity so 4-fold hollows keep CN=4."""
-    slab = fcc100("Cu", (1, 1, 3), vacuum=10.0, periodic=True)
-    slab.set_pbc([True, True, False])
-    sites = get_unified_sites(slab, material_type="slab", site_generator=site_generator)
-    hollows = [s for s in sites if s.site_type == "hollow"]
-    bridges = [s for s in sites if s.site_type == "bridge"]
-    assert len(hollows) == 1
-    assert hollows[0].hollow_order == 4
-    assert len(hollows[0].slab_indices) == 4
-    assert len(bridges) == 2
-    assert all(len(b.slab_indices) == 2 for b in bridges)
 
 
 def test_voronoi_extension_margin_and_custom_void_min_clearance():

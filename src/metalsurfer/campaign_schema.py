@@ -281,10 +281,9 @@ def parse_campaign_dict(data: dict[str, Any]) -> CampaignDocument:
             "pass substrate.material_type as 'slab', 'nanoparticle', or 'porous'"
         )
     _validate_config_keys(config_raw)
-    config_payload = dict(config_raw)
     # Nested ``bo:`` / ``bo.transfer:`` only (flat ``bo_*`` keys are rejected).
-    config_payload["bo"] = fold_bo_config(config_payload)
-    config = AdsorptionConfig(**config_payload)
+    config_raw["bo"] = fold_bo_config(config_raw)
+    config = AdsorptionConfig(**config_raw)
 
     validate_site_generator_for_material(
         config.site_generator, substrate["material_type"]

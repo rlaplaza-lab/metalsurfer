@@ -6,7 +6,7 @@ import math
 import numbers
 import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -278,6 +278,39 @@ def tuplet_ranking_energy(
         for name in molecule_names
     )
     return float(e_ads_tuplet) - K_B_EV_PER_K * float(temperature) * shift
+
+
+def result_ranking_energy(
+    result: ScreeningResult,
+    activity_by_molecule: Mapping[str, float],
+    temperature: float,
+    pressure: float,
+) -> float:
+    """Ω for a single :class:`ScreeningResult`."""
+    activity = require_saturation_activity(result.molecule, activity_by_molecule)
+    return adsorption_ranking_energy(
+        result.energy_adsorption,
+        activity,
+        temperature,
+        pressure,
+    )
+
+
+def omega_sort_key(
+    activity_by_molecule: Mapping[str, float],
+    temperature: float,
+    pressure: float,
+) -> Callable[[ScreeningResult], tuple[float, int, str]]:
+    """Deterministic sort key ``(Ω, placement_id, molecule)`` for screening results."""
+
+    def key(result: ScreeningResult) -> tuple[float, int, str]:
+        return (
+            result_ranking_energy(result, activity_by_molecule, temperature, pressure),
+            result.placement_id,
+            result.molecule,
+        )
+
+    return key
 
 
 def joint_config_ranking_energy(
@@ -577,18 +610,15 @@ def _validate_geometry(
         atoms.get_forces(apply_constraint=(frozen_indices is None)), dtype=float
     )
     n_atoms = len(forces)
-    if frozen_indices is not None:
-        frozen_set = {int(i) for i in frozen_indices if 0 <= int(i) < n_atoms}
-        check_indices = [i for i in range(n_atoms) if i not in frozen_set]
-    elif atoms.constraints:
-        frozen_set = {
-            int(i)
-            for i in frozen_indices_from_constraints(atoms)
-            if 0 <= int(i) < n_atoms
-        }
+    raw_frozen = (
+        frozen_indices
+        if frozen_indices is not None
+        else (frozen_indices_from_constraints(atoms) if atoms.constraints else ())
+    )
+    if raw_frozen:
+        frozen_set = {int(i) for i in raw_frozen if 0 <= int(i) < n_atoms}
         check_indices = [i for i in range(n_atoms) if i not in frozen_set]
     else:
-        # No FixAtoms constraints: every atom is free and must satisfy max_force_convergence.
         check_indices = list(range(n_atoms))
 
     if check_indices:
@@ -1148,12 +1178,23 @@ def resolve_workload_from_geometry(
     smiles: str,
     material_type: str,
     site_context: SiteContext | None,
-    freeze_ref: Atoms,
+    freeze_ref: Atoms | None,
     bo_enabled: bool,
+    symmetry_broken: bool = False,
     conformer_energies: list[float] | None = None,
 ) -> AdsorptionConfig:
-    """Resolve workload from an already chosen site context and freeze reference."""
-    frozen_indices = frozen_indices_from_constraints(freeze_ref)
+    """Resolve workload from substrate geometry, resolving site context if unset."""
+    if site_context is None:
+        site_context = site_context_for_sampling(
+            slab_for_sites,
+            config,
+            site_context,
+            material_type=material_type,
+            symmetry_broken=symmetry_broken,
+            full_slab=slab_atoms,
+        )
+    resolved_freeze_ref = freeze_ref if freeze_ref is not None else slab_atoms
+    frozen_indices = frozen_indices_from_constraints(resolved_freeze_ref)
     representative_atoms = build_representative_relaxation_atoms(
         conformers,
         slab_atoms,
@@ -1188,43 +1229,7 @@ def resolve_saturation_step_workload_config(
     site_context: SiteContext | None = None,
     conformer_energies: list[float] | None = None,
 ) -> AdsorptionConfig:
-    """Resolve placement budget before multi-molecule budget splitting.
-
-    Parameters
-    ----------
-    config
-        Adsorption configuration.
-    ts_model
-        TorchSim model.
-    conformers
-        List of conformer geometries.
-    slab_atoms
-        Full slab atoms.
-    slab_for_sites
-        Substrate reference for site enumeration.
-    smiles
-        SMILES string of the molecule.
-    base_slab_for_frozen
-        Base slab for freeze constraints.
-    symmetry_broken
-        Whether symmetry is broken.
-    bo_enabled
-        Whether Bayesian optimisation is enabled.
-    material_type
-        ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
-    """
-    if site_context is None:
-        site_context = site_context_for_sampling(
-            slab_for_sites,
-            config,
-            site_context,
-            material_type=material_type,
-            symmetry_broken=symmetry_broken,
-            full_slab=slab_atoms,
-        )
-    freeze_ref = (
-        base_slab_for_frozen if base_slab_for_frozen is not None else slab_atoms
-    )
+    """Resolve placement budget before multi-molecule budget splitting."""
     return resolve_workload_from_geometry(
         config,
         ts_model=ts_model,
@@ -1234,8 +1239,9 @@ def resolve_saturation_step_workload_config(
         smiles=smiles,
         material_type=material_type,
         site_context=site_context,
-        freeze_ref=freeze_ref,
+        freeze_ref=base_slab_for_frozen,
         bo_enabled=bo_enabled,
+        symmetry_broken=symmetry_broken,
         conformer_energies=conformer_energies,
     )
 
@@ -1342,6 +1348,15 @@ class MoleculeScreeningContext:
     # MMFF/MLIP conformer energies aligned with ``conformers``; ``None`` when the
     # caller supplied conformers without them (placement then stays uniform).
     conformer_energies: list[float] | None = None
+
+    @property
+    def freeze_ref(self) -> Atoms:
+        """Freeze / substrate-drift reference (falls back to full slab)."""
+        return (
+            self.effective_base_slab_for_frozen
+            if self.effective_base_slab_for_frozen is not None
+            else self.slab.atoms
+        )
 
 
 @dataclass(frozen=True)
@@ -1495,11 +1510,6 @@ def _prepare_molecule_screening(
     ):
         resolved = request.config
     else:
-        freeze_ref = (
-            effective_base_slab_for_frozen
-            if effective_base_slab_for_frozen is not None
-            else request.slab.atoms
-        )
         resolved = resolve_workload_from_geometry(
             request.config,
             ts_model=request.ts_model,
@@ -1509,7 +1519,7 @@ def _prepare_molecule_screening(
             smiles=request.smiles,
             material_type=request.slab.material_type,
             site_context=site_context,
-            freeze_ref=freeze_ref,
+            freeze_ref=effective_base_slab_for_frozen,
             bo_enabled=request.bo_enabled,
             conformer_energies=conformer_energies,
         )
@@ -1573,42 +1583,40 @@ def _normalize_molecules_input(
     skip_saturation_file: bool = False,
     multi_molecule_saturation: bool = False,
     warn_skipped: bool = True,
+    all_names_out: list[str] | None = None,
 ) -> tuple[list[tuple[str, str]], str, str]:
     """Normalize campaign *molecules* input to ``(smiles, name)`` pairs.
 
     Returns ``(pairs, load_status, molecules_source)`` where *molecules_source*
-    is the CSV path or ``"<inline-molecules>"`` for run metadata.
+    is the CSV path or ``"<inline-molecules>"`` for run metadata. When
+    *all_names_out* is given, appends all input molecule names prior to
+    ``skip_existing`` filtering.
     """
     if isinstance(molecules, str):
-        molecule_names, smiles_list, load_status = load_molecules(
-            molecules,
-            skip_existing=skip_existing,
-            surface_type=surface_type,
-            skip_saturation_file=skip_saturation_file,
-            multi_molecule_saturation=multi_molecule_saturation,
-            warn_skipped=warn_skipped,
-        )
-        pairs = list(zip(smiles_list, molecule_names, strict=True))
-        return pairs, load_status, molecules
-
-    if not molecules:
-        raise ValueError("molecules must be a non-empty list")
-
-    pairs = _normalize_molecule_pairs(molecules)
-    if skip_existing or skip_saturation_file:
-        molecule_names, smiles_list, load_status = _select_molecules_for_processing(
-            all_molecules=[name for _, name in pairs],
-            all_smiles=[smiles for smiles, _ in pairs],
-            skip_existing=skip_existing,
-            skip_saturation_file=skip_saturation_file,
-            results_dir=results_dir_or_manual(surface_type),
-            multi_molecule_saturation=multi_molecule_saturation,
-            warn_skipped=warn_skipped,
-        )
-        pairs = list(zip(smiles_list, molecule_names, strict=True))
+        all_smiles, all_molecules = _read_molecules_csv(molecules)
+        source = molecules
     else:
-        load_status = "ok"
-    return pairs, load_status, "<inline-molecules>"
+        if not molecules:
+            raise ValueError("molecules must be a non-empty list")
+        raw_pairs = _normalize_molecule_pairs(molecules)
+        all_smiles = [smiles for smiles, _ in raw_pairs]
+        all_molecules = [name for _, name in raw_pairs]
+        source = "<inline-molecules>"
+
+    if all_names_out is not None:
+        all_names_out.extend(all_molecules)
+
+    molecule_names, smiles_list, load_status = _select_molecules_for_processing(
+        all_molecules=all_molecules,
+        all_smiles=all_smiles,
+        skip_existing=skip_existing,
+        skip_saturation_file=skip_saturation_file,
+        results_dir=results_dir_or_manual(surface_type),
+        multi_molecule_saturation=multi_molecule_saturation,
+        warn_skipped=warn_skipped,
+    )
+    pairs = list(zip(smiles_list, molecule_names, strict=True))
+    return pairs, load_status, source
 
 
 def _read_molecules_csv(csv_file: str) -> tuple[list[str], list[str]]:

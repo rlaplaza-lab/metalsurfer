@@ -197,6 +197,7 @@ def _prepare_bo_pool_stage(
     smiles: str,
     site_context: SiteContext | None,
     conformer_energies: list[float] | None,
+    poses_per_eval: int = 1,
 ) -> BOPoolStage:
     """Resolve BO grid, capacity, pool size, features, scaler, and occupancy σ."""
     grid_info, max_enumerated_specs, resolved_site_context = (
@@ -218,7 +219,9 @@ def _prepare_bo_pool_stage(
         if config.bo.initial_random is not None and config.bo.batch_size is not None:
             auto_cap = max(
                 auto_cap,
-                DEFAULT_BO_POOL_EVAL_OVERSAMPLE * resolved_bo_eval_budget(config),
+                DEFAULT_BO_POOL_EVAL_OVERSAMPLE
+                * resolved_bo_eval_budget(config)
+                * max(1, int(poses_per_eval)),
             )
         pool_size = min(max_enumerated_specs, auto_cap)
 
@@ -314,6 +317,7 @@ def _prepare_bo_screening_context(
     request: ScreeningPrepareRequest,
     *,
     bo_context_label: str,
+    poses_per_eval: int = 1,
     prepare_fn: Callable[
         [ScreeningPrepareRequest],
         tuple[MoleculeScreeningContext | None, FailureSummary | None, str],
@@ -330,15 +334,18 @@ def _prepare_bo_screening_context(
     if ctx is None:
         return None, None, resolved_reference, early_failure
     require_resolved_bo_batch_fields(ctx.config, context=bo_context_label)
-    stage = pool_stage_fn(
-        conformers=ctx.conformers,
-        slab=ctx.slab,
-        slab_for_sites=ctx.slab_for_sites,
-        config=ctx.config,
-        smiles=request.smiles,
-        site_context=ctx.site_context,
-        conformer_energies=ctx.conformer_energies,
-    )
+    stage_kwargs: dict[str, Any] = {
+        "conformers": ctx.conformers,
+        "slab": ctx.slab,
+        "slab_for_sites": ctx.slab_for_sites,
+        "config": ctx.config,
+        "smiles": request.smiles,
+        "site_context": ctx.site_context,
+        "conformer_energies": ctx.conformer_energies,
+    }
+    if poses_per_eval > 1:
+        stage_kwargs["poses_per_eval"] = poses_per_eval
+    stage = pool_stage_fn(**stage_kwargs)
     if stage.site_context is not None and stage.site_context is not ctx.site_context:
         ctx.site_context = stage.site_context
     if stage.pool is None:
@@ -860,23 +867,6 @@ def process_molecule_bayesian(
         surface_type=surface_type,
         seed=config.seed,
     ):
-        failure_summary: FailureSummary | None = None
-        transfer_info = BOTransferInfo()
-        bo_memory: BOStepMemory | None = None
-
-        def _outcome(results: list[ScreeningResult]) -> MoleculeScreenOutcome:
-            return MoleculeScreenOutcome(
-                results=results,
-                failure_summary=failure_summary,
-                bo_memory=bo_memory,
-                transfer_info=transfer_info,
-            )
-
-        def _bail_outcome(summary: FailureSummary) -> MoleculeScreenOutcome:
-            nonlocal failure_summary
-            failure_summary = summary
-            return _outcome([])
-
         ctx, stage, reference_smiles, early_failure = _prepare_bo_screening_context(
             ScreeningPrepareRequest(
                 smiles=smiles,
@@ -903,7 +893,11 @@ def process_molecule_bayesian(
         )
         if ctx is None or stage is None or stage.pool is None:
             assert early_failure is not None
-            return _bail_outcome(early_failure)
+            return MoleculeScreenOutcome(
+                results=[],
+                failure_summary=early_failure,
+                transfer_info=BOTransferInfo(),
+            )
 
         pool = stage.pool
         config = ctx.config
@@ -929,15 +923,6 @@ def process_molecule_bayesian(
         n_topo_rejected = 0
         transfer_state = _TransferRoundState()
         acq_state = _BOAcquisitionState()
-
-        def _flush_bo_outputs() -> None:
-            nonlocal bo_memory, transfer_info
-            bo_memory, transfer_info = _pack_bo_outputs(
-                acq_state,
-                transfer_state,
-                molecule=molecule_name,
-                smiles=smiles,
-            )
 
         def _pool_feature_dict(pool_pos: int) -> dict[str, float]:
             return {
@@ -1097,15 +1082,23 @@ def process_molecule_bayesian(
             bo_failure_events, label=f"{molecule_name} BO evaluation"
         )
 
+        bo_memory, transfer_info = _pack_bo_outputs(
+            acq_state,
+            transfer_state,
+            molecule=molecule_name,
+            smiles=smiles,
+        )
         if not all_results:
-            _flush_bo_outputs()
-            return _bail_outcome(
-                _resolve_bo_empty_failure(
+            return MoleculeScreenOutcome(
+                results=[],
+                failure_summary=_resolve_bo_empty_failure(
                     n_candidate_specs=len(pool.all_specs),
                     n_valid_pool=len(pool.valid_spec_indices),
                     n_evaluated=acq_state.total_evaluated,
                     n_topo_rejected=n_topo_rejected,
-                )
+                ),
+                bo_memory=bo_memory,
+                transfer_info=transfer_info,
             )
 
         # Decomposition and desorption were already checked per batch, so
@@ -1129,14 +1122,21 @@ def process_molecule_bayesian(
         )
         if not filtered:
             logger.warning("%s", uniqueness)
-            _flush_bo_outputs()
             assert filter_failure is not None
-            return _bail_outcome(filter_failure)
+            return MoleculeScreenOutcome(
+                results=[],
+                failure_summary=filter_failure,
+                bo_memory=bo_memory,
+                transfer_info=transfer_info,
+            )
         logger.info(
             "%s, E_ads range [%.4f, %.4f]",
             uniqueness,
             min(r.energy_adsorption for r in filtered),
             max(r.energy_adsorption for r in filtered),
         )
-        _flush_bo_outputs()
-        return _outcome(filtered)
+        return MoleculeScreenOutcome(
+            results=filtered,
+            bo_memory=bo_memory,
+            transfer_info=transfer_info,
+        )

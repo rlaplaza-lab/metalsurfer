@@ -11,7 +11,7 @@ from ase import Atoms
 
 from .._geom_pbc import minimum_image_cartesian_delta
 from .._utils import cell_has_volume
-from ._cache_key import BoundedFifoCache
+from ._cache_key import BoundedFifoCache, _pack_f64_bytes
 from ._constants import (
     _BINDER_VECTOR_MIN_NORM,
     _CONTACT_ATOM_VARIANCE_MAX,
@@ -23,8 +23,10 @@ from ._constants import (
     _FLAT_SHAPE_I2_I3_MIN,
     _FRAME_PROJECTION_TIE_EPS,
     _FRAME_REF_ALIGNMENT_DOT_THRESHOLD,
+    _GEOM_TOL_TINY,
     _INERTIA_EPS,
     _LINEAR_SHAPE_RATIO_MAX,
+    _LINEAR_SYMMETRY_TOL_ANGSTROM,
     _MIC_NN_DIRECT_MAX_POINTS,
     _MIN_CONTACT_RATIO_DEFAULT,
     _MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
@@ -215,8 +217,6 @@ def compute_canonical_molecular_frame(
     pos -= np.mean(pos, axis=0)
     _, eigenvecs = _compute_inertia_tensor(pos)
     frame = eigenvecs.copy()
-    if np.linalg.det(frame) < 0:
-        frame[:, 2] *= -1.0
 
     syms = (
         [str(s) for s in symbols]
@@ -227,7 +227,7 @@ def compute_canonical_molecular_frame(
         projections = pos @ frame[:, axis]
         abs_proj = np.abs(projections)
         max_abs = float(np.max(abs_proj))
-        if max_abs <= 1e-9:
+        if max_abs <= _GEOM_TOL_TINY:
             continue
         tied = np.flatnonzero(abs_proj >= max_abs - _FRAME_PROJECTION_TIE_EPS)
         chosen = int(min(tied, key=lambda i: (syms[int(i)], int(i))))
@@ -258,9 +258,8 @@ def _normalize_rows(
     vecs: np.ndarray,
     *,
     eps: float = _VECTOR_NORM_EPS,
-    fallback: Sequence[float] | np.ndarray | None = None,
 ) -> np.ndarray:
-    """Row-wise unit vectors; near-zero rows become *fallback* (zeros when ``None``)."""
+    """Row-wise unit vectors; near-zero rows become zeros."""
     arr = np.asarray(vecs, dtype=float)
     if arr.size == 0:
         return arr.reshape(-1, 3).copy()
@@ -268,10 +267,7 @@ def _normalize_rows(
     norms = np.linalg.norm(out, axis=1)
     ok = norms > float(eps)
     out[ok] /= norms[ok, None]
-    if fallback is None:
-        out[~ok] = 0.0
-    else:
-        out[~ok] = np.asarray(fallback, dtype=float).reshape(3)
+    out[~ok] = 0.0
     return out
 
 
@@ -329,9 +325,7 @@ def framework_radii_from_symbols(symbols: Sequence[str]) -> np.ndarray:
     for sym in symbols:
         r = _get_covalent_radius(str(sym))
         radii.append(
-            float(r)
-            if r is not None and r > 0.0
-            else float(_SURFACE_COVALENT_RADIUS_FALLBACK)
+            float(r) if r is not None else float(_SURFACE_COVALENT_RADIUS_FALLBACK)
         )
     return np.asarray(radii, dtype=float)
 
@@ -434,18 +428,16 @@ def _nearest_shell_graph(
     hollow, atop, or bridge lattice shell rather than the next mesh point.
     """
     ids = [int(sid) for sid in positions]
-    cell_arr = np.ascontiguousarray(np.asarray(cell, dtype=float) + 0.0, dtype="<f8")
+    cell_arr = np.asarray(cell, dtype=float)
     pbc_list = [bool(flag) for flag in pbc]
-    coords_all = (
-        np.ascontiguousarray(
+    coords_bytes = (
+        _pack_f64_bytes(
             np.asarray([positions[sid] for sid in ids], dtype=float).reshape(
                 len(ids), 3
             )
-            + 0.0,
-            dtype="<f8",
         )
         if ids
-        else np.empty((0, 3), dtype="<f8")
+        else b""
     )
     types_key = (
         None
@@ -454,8 +446,8 @@ def _nearest_shell_graph(
     )
     cache_key = (
         tuple(ids),
-        coords_all.tobytes(),
-        cell_arr.tobytes(),
+        coords_bytes,
+        _pack_f64_bytes(cell_arr),
         tuple(pbc_list),
         types_key,
     )
@@ -853,8 +845,6 @@ def _classify_molecule_shape(
 def _is_asymmetric_linear(
     positions: np.ndarray,
     symbols: Sequence[str],
-    *,
-    tol: float = 0.05,
 ) -> bool:
     """Return True for non-centrosymmetric linear molecules (CO, NO, HCN, HCl).
 
@@ -875,7 +865,8 @@ def _is_asymmetric_linear(
     rel = coords - mid
     for ci, si in zip(rel, symbols, strict=True):
         matched = any(
-            str(symbols[j]) == str(si) and abs(float(rel[j]) + float(ci)) <= tol
+            str(symbols[j]) == str(si)
+            and abs(float(rel[j]) + float(ci)) <= _LINEAR_SYMMETRY_TOL_ANGSTROM
             for j in range(len(pos))
         )
         if not matched:
@@ -886,17 +877,15 @@ def _is_asymmetric_linear(
 def _orient_axis_with_normal(
     axis: np.ndarray,
     normal: np.ndarray,
-    *,
-    tol: float = 1e-12,
 ) -> np.ndarray:
     """Orient *axis* along *normal*, with deterministic tie-breaking near zero dot."""
     vec = np.asarray(axis, dtype=float).copy()
     dot = float(np.dot(vec, normal))
-    if dot < -tol:
+    if dot < -_VECTOR_NORM_EPS:
         return -vec
-    if abs(dot) <= tol:
+    if abs(dot) <= _VECTOR_NORM_EPS:
         for comp in vec:
-            if abs(float(comp)) > tol:
+            if abs(float(comp)) > _VECTOR_NORM_EPS:
                 return -vec if comp < 0.0 else vec
     return vec
 

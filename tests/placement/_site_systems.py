@@ -127,13 +127,19 @@ def make_disordered_nanoparticle() -> Atoms:
     return atoms
 
 
-def make_sio_channel() -> Atoms:
+def make_sio_channel(
+    *,
+    a: float = _CHANNEL_A,
+    c: float = _CHANNEL_C,
+    r_si: float = _CHANNEL_R_SI,
+    r_o: float = _CHANNEL_R_O,
+) -> Atoms:
     """Periodic square Si–O channel with tetrahedral Si–O bond length."""
-    a = float(_CHANNEL_A)
-    c = float(_CHANNEL_C)
+    a = float(a)
+    c = float(c)
     cx, cy = a / 2.0, a / 2.0
-    r_si = float(_CHANNEL_R_SI)
-    r_o = float(_CHANNEL_R_O)
+    r_si = float(r_si)
+    r_o = float(r_o)
     symbols: list[str] = []
     positions: list[list[float]] = []
     directions = (

@@ -58,10 +58,9 @@ from .composite import (
     _grow_packed_group,
     _MotifHistory,
     _neighbor_table_for_poses,
-    _pose_site,
     _record_motifs,
-    _site_positions,
     _SpeciesPairKey,
+    _unwrapped_positions_and_com,
     assemble_joint_config_groups,
     assemble_quota_joint_configs,
     evaluate_composite_batch,
@@ -78,6 +77,7 @@ from .shared import (
     _summarize_failure_events,
     adsorption_ranking_energy,
     joint_config_ranking_energy,
+    omega_sort_key,
     require_num_placements,
     require_saturation_activity,
 )
@@ -205,8 +205,6 @@ def _equal_split_budget(total: int, n_parts: int) -> list[int]:
         raise ValueError(f"n_parts must be positive, got {n_parts}")
     if total < 0:
         raise ValueError(f"total must be non-negative, got {total}")
-    if total < n_parts:
-        return [1 if i < total else 0 for i in range(n_parts)]
     base = total // n_parts
     rem = total % n_parts
     return [base + (1 if i < rem else 0) for i in range(n_parts)]
@@ -266,16 +264,7 @@ def commit_best_joint_config(
     best_group = list(raw_best)
     pool_best = min(
         best_group,
-        key=lambda r: (
-            adsorption_ranking_energy(
-                r.energy_adsorption,
-                require_saturation_activity(r.molecule, activity_by_molecule),
-                temperature,
-                pressure,
-            ),
-            r.placement_id,
-            r.molecule,
-        ),
+        key=omega_sort_key(activity_by_molecule, temperature, pressure),
     )
     if best_key[0] >= 0:
         return pool_best, [], best_group
@@ -374,6 +363,27 @@ def _composite_failure_stage(reason: str) -> str:
     return "validation"
 
 
+def _composite_failure_stats(failures: Sequence[str]) -> tuple[int, bool]:
+    """Return ``(n_optimizer_none, all_topology_failures)`` for *failures*."""
+    n_opt_failed = sum(1 for f in failures if f == "optimizer_none")
+    all_topology = bool(failures and all(f.startswith("topology:") for f in failures))
+    return n_opt_failed, all_topology
+
+
+def _classify_composite_failure(
+    failures: Sequence[str], *, n_configs: int
+) -> FailureSummary:
+    n_opt_failed, all_topology = _composite_failure_stats(failures)
+    return _classify_relaxation_failure(
+        n_attempted=n_configs,
+        n_initial=n_configs,
+        n_opt_failed=n_opt_failed,
+        validation_failures=dict(Counter(failures)),
+        all_topology=all_topology,
+        n_topology_failures=len(failures),
+    )
+
+
 def _summarize_composite_failures(failures: Sequence[str], *, label: str) -> None:
     _summarize_failure_events(
         [PlacementFailureEvent(0, _composite_failure_stage(f), f) for f in failures],
@@ -427,19 +437,23 @@ def _relax_groups(
     _summarize_composite_failures(
         batch.failures, label=f"{molecule_name or 'joint'} composite relaxation"
     )
+    succeeded_mols = {row.molecule for group in batch.valid for row in group}
+    failed_reasons_by_mol: dict[str, list[str]] = {}
+    for failed_group, reason in getattr(batch, "failed_groups", ()):
+        for mol in {row.molecule for row in failed_group}:
+            failed_reasons_by_mol.setdefault(mol, []).append(reason)
+    for mol, mol_reasons in failed_reasons_by_mol.items():
+        if mol in succeeded_mols or mol in mol_failures:
+            continue
+        if slots_by_molecule is not None and slots_by_molecule.get(mol, 0) <= 0:
+            continue
+        mol_failures[mol] = _classify_composite_failure(
+            mol_reasons, n_configs=len(mol_reasons)
+        )
     failure_summary: FailureSummary | None = None
     if not batch.valid:
-        n_opt_failed = sum(1 for f in batch.failures if f == "optimizer_none")
-        failure_summary = _classify_relaxation_failure(
-            n_attempted=len(groups),
-            n_initial=len(groups),
-            n_opt_failed=n_opt_failed,
-            validation_failures=dict(Counter(batch.failures)),
-            all_topology=bool(
-                batch.failures
-                and all(f.startswith("topology:") for f in batch.failures)
-            ),
-            n_topology_failures=len(batch.failures),
+        failure_summary = _classify_composite_failure(
+            batch.failures, n_configs=len(groups)
         )
     return JointTupletScreenOutcome(
         valid_configs=batch.valid,
@@ -563,6 +577,7 @@ def screen_joint_tuplet_multi(
     slots_by_mol = _slots_by_molecule(compositions, per_comp_budgets, active_molecules)
 
     pools: dict[str, list[ScreeningResult]] = {}
+    mol_energies: dict[str, float] = {}
     missing_ref_failure: FailureSummary | None = None
     per_molecule_failures: dict[str, FailureSummary] = {}
     untried_mols: list[str] = []
@@ -603,6 +618,7 @@ def screen_joint_tuplet_multi(
             per_molecule_failures[mol] = ref_fail
             pools[mol] = []
             return
+        mol_energies[mol] = e_mol
         pool_size = max(1, int(math.ceil(slots * oversample)))
         pools[mol] = _build_pool(mol, pool_size, e_mol)
         if not pools[mol]:
@@ -660,14 +676,24 @@ def screen_joint_tuplet_multi(
     if unspent > 0:
         old_slots = dict(slots_by_mol)
         viable_order = [i for i in funding_order if _is_viable(compositions[i])]
+        if not viable_order:
+            return JointTupletScreenOutcome(
+                valid_configs=[],
+                flat_results=[],
+                failure_summary=PlacementFailure(
+                    n_placements_attempted=n_configs,
+                    n_initial_placements=0,
+                ),
+                slots_by_molecule=old_slots,
+                per_molecule_failures=per_molecule_failures,
+            )
         per_comp_budgets = [0] * len(compositions)
-        if viable_order:
-            for comp_i, share in zip(
-                viable_order,
-                _equal_split_budget(int(n_configs), len(viable_order)),
-                strict=True,
-            ):
-                per_comp_budgets[comp_i] = share
+        for comp_i, share in zip(
+            viable_order,
+            _equal_split_budget(int(n_configs), len(viable_order)),
+            strict=True,
+        ):
+            per_comp_budgets[comp_i] = share
         slots_by_mol = _slots_by_molecule(
             compositions, per_comp_budgets, active_molecules
         )
@@ -678,10 +704,7 @@ def screen_joint_tuplet_multi(
             target_pool_size = max(1, int(math.ceil(new_slots * oversample)))
             if len(pools[mol]) >= target_pool_size:
                 continue
-            e_mol = ref_step.get_molecule_energy(mol)
-            if e_mol is None:
-                continue
-            topped = _build_pool(mol, target_pool_size, e_mol)
+            topped = _build_pool(mol, target_pool_size, mol_energies[mol])
             if len(topped) > len(pools[mol]):
                 pools[mol] = topped
 
@@ -897,47 +920,6 @@ def _assemble_bo_joint_groups_from_specs(
             slab_size=slab_size,
         )
 
-    def _site_at(pos: int) -> int | None:
-        if catalog is not None:
-            return all_specs[valid_spec_indices[pos]].site_index
-        stub = stub_cache.get(pos)
-        if stub is None:
-            return None
-        return _pose_site(stub)
-
-    def _pose_at(pos: int) -> ScreeningResult | None:
-        if pos not in stub_cache:
-            stub_cache[pos] = _stub_from_pool(pos)
-        return stub_cache[pos]
-
-    n_pool = len(valid_spec_indices)
-    resolved_table = catalog_table
-    if catalog is None:
-        if not p_state.fallback_resolved:
-            all_stubs: list[ScreeningResult] = []
-            for pos in range(n_pool):
-                if pos not in stub_cache:
-                    stub_cache[pos] = _stub_from_pool(pos)
-                stub = stub_cache[pos]
-                if stub is not None:
-                    all_stubs.append(stub)
-            p_state.fallback_positions = _site_positions(
-                all_stubs, material_type=slab.material_type
-            )
-            p_state.fallback_table = (
-                _neighbor_table_for_poses(
-                    all_stubs,
-                    slab.atoms,
-                    slab.material_type,
-                    p_state.fallback_positions,
-                    catalog_types,
-                )
-                if p_state.fallback_positions
-                else None
-            )
-            p_state.fallback_resolved = True
-        resolved_table = p_state.fallback_table
-
     frag_cache = p_state.frag_cache
     frame_cache = p_state.frame_cache
     seen_motifs = p_state.seen_motifs
@@ -951,6 +933,64 @@ def _assemble_bo_joint_groups_from_specs(
         if stub is not None:
             return _fragment_of(stub, frag_cache), stub.placement_descriptor
         return None
+
+    def _site_at(pos: int) -> int | None:
+        if catalog is not None:
+            return all_specs[valid_spec_indices[pos]].site_index
+        peeked = _peek_ads(pos)
+        return int(peeked[1].site_index) if peeked is not None else None
+
+    def _pose_at(pos: int) -> ScreeningResult | None:
+        if pos not in stub_cache:
+            stub_cache[pos] = _stub_from_pool(pos)
+        return stub_cache[pos]
+
+    n_pool = len(valid_spec_indices)
+    resolved_table = catalog_table
+    if catalog is None:
+        if not p_state.fallback_resolved:
+            cell = np.asarray(slab.atoms.get_cell(), dtype=float)
+            pbc = material_aware_pbc(slab.material_type)
+            acc: dict[int, list[np.ndarray]] = {}
+            pose_labels: dict[int, str] = {}
+            for pos in range(n_pool):
+                peeked = _peek_ads(pos)
+                if peeked is None:
+                    continue
+                ads, desc = peeked
+                sid = int(desc.site_index)
+                _, com = _unwrapped_positions_and_com(
+                    np.asarray(ads.get_positions(), dtype=float),
+                    cell=cell,
+                    pbc=pbc,
+                )
+                acc.setdefault(sid, []).append(com)
+                if desc.site_type is not None:
+                    pose_labels[sid] = str(desc.site_type)
+            fallback_positions = {
+                sid: np.mean(np.stack(rows), axis=0) for sid, rows in acc.items()
+            }
+            p_state.fallback_positions = fallback_positions
+            if fallback_positions:
+                labels: dict[int, str] = (
+                    {int(s): str(lbl) for s, lbl in catalog_types.items()}
+                    if catalog_types is not None
+                    else {}
+                )
+                if not (labels and set(fallback_positions).issubset(labels)):
+                    labels.update(pose_labels)
+                typed = (
+                    labels
+                    if labels and set(fallback_positions).issubset(labels)
+                    else None
+                )
+                p_state.fallback_table = build_site_neighbor_table(
+                    fallback_positions, cell, pbc, typed
+                )
+            else:
+                p_state.fallback_table = None
+            p_state.fallback_resolved = True
+        resolved_table = p_state.fallback_table
 
     pending_anchors: set[int] = set(anchor_indices)
     for anchor_pos in anchor_indices:
@@ -1069,6 +1109,7 @@ def process_joint_tuplet_bayesian(
                 debug_sites_step=debug_sites_step,
             ),
             bo_context_label="joint BO",
+            poses_per_eval=n,
             prepare_fn=_prepare_molecule_screening,
             pool_stage_fn=_prepare_bo_pool_stage,
         )
@@ -1096,11 +1137,7 @@ def process_joint_tuplet_bayesian(
         all_batch_failures: list[str] = []
         transfer_state = _TransferRoundState()
         acq_state = _BOAcquisitionState()
-        freeze_ref = (
-            ctx.effective_base_slab_for_frozen
-            if ctx.effective_base_slab_for_frozen is not None
-            else slab.atoms
-        )
+        freeze_ref = ctx.freeze_ref
         site_ref = ctx.slab_for_sites
         activity = require_saturation_activity(molecule_name, activity_by_molecule)
 
@@ -1218,10 +1255,7 @@ def process_joint_tuplet_bayesian(
         )
         failure_summary: FailureSummary | None = None
         if not valid_configs:
-            topo_only = bool(
-                all_batch_failures
-                and all(reason.startswith("topology:") for reason in all_batch_failures)
-            )
+            _, topo_only = _composite_failure_stats(all_batch_failures)
             failure_summary = _resolve_bo_empty_failure(
                 n_candidate_specs=len(pool.all_specs),
                 n_valid_pool=len(pool.valid_spec_indices),

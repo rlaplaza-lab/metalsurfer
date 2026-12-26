@@ -170,7 +170,7 @@ _TransferWeightResult = tuple[
     pd.DataFrame, np.ndarray, np.ndarray, float, np.ndarray | None
 ]
 _TransferWeightBuilder = Callable[
-    [pd.DataFrame, np.ndarray, pd.DataFrame, np.ndarray, np.ndarray | None],
+    [pd.DataFrame, np.ndarray, pd.DataFrame, np.ndarray | None],
     _TransferWeightResult | None,
 ]
 
@@ -354,7 +354,7 @@ def _transfer_trust_gate(
             base_pred[test_idx] = np.asarray(base_fold.predict(X_te)).ravel()
 
             fold_weighted = build_fold_transfer_weights(
-                X_prev_raw, y_prev_raw, X_tr, y_tr, prior_recency
+                X_prev_raw, y_prev_raw, X_tr, prior_recency
             )
             if fold_weighted is None:
                 transfer_pred[test_idx] = base_pred[test_idx]
@@ -403,10 +403,8 @@ def _transfer_trust_gate(
     base_mae = float(np.mean(np.abs((y_current - base_pred)[active_eval])))
     transfer_oof_resid = (y_current - transfer_pred)[active_eval]
     transfer_mae = float(np.mean(np.abs(transfer_oof_resid)))
-    if (
-        not (math.isfinite(base_mae) and math.isfinite(transfer_mae))
-        or transfer_mae > base_mae + mae_tolerance
-    ):
+    mae_delta = transfer_mae - base_mae
+    if not math.isfinite(mae_delta) or mae_delta > mae_tolerance:
         return base_mae, transfer_mae, None, safe_base_oof, True
     return (
         base_mae,
@@ -471,7 +469,6 @@ def _similarity_transfer_weights(
     X_prior: pd.DataFrame,
     y_prior: np.ndarray,
     X_current: pd.DataFrame,
-    _y_current: np.ndarray,
     *,
     prior_recency: np.ndarray | None = None,
     similarity_lengthscale: float,
@@ -490,7 +487,7 @@ def _similarity_transfer_weights(
     similarity = prior_similarity_to_current(
         X_prior,
         X_current,
-        lengthscale=float(similarity_lengthscale),
+        lengthscale=similarity_lengthscale,
     )
     keep = np.flatnonzero(similarity >= min_similarity)
     if keep.size == 0:
@@ -668,9 +665,7 @@ def _run_transfer_round(
 
     X_prev_raw = X_prev
     y_prev_raw = y_prev
-    weighted = build_transfer_weights(
-        X_prev, y_prev, X_current, y_current_arr, recency_arr
-    )
+    weighted = build_transfer_weights(X_prev, y_prev, X_current, recency_arr)
     if weighted is None:
         return _no_transfer(_fit_baseline(), transfer_bad_rounds)
     X_prev, y_prev, transfer_weights, transfer_weight_share, prior_keep_idx = weighted
@@ -798,9 +793,9 @@ def build_transfer_surrogate(
     precomputed_recency: np.ndarray | None = None
     if prior_step_ages is not None and len(prior_step_ages) == len(observed_X_prev):
         recency_ls = (
-            float(similarity_lengthscale)
+            similarity_lengthscale
             if recency_lengthscale is None
-            else float(recency_lengthscale)
+            else recency_lengthscale
         )
         precomputed_recency = prior_recency_weights(
             prior_step_ages, lengthscale=recency_ls
@@ -810,14 +805,12 @@ def build_transfer_surrogate(
         X_p: pd.DataFrame,
         y_p: np.ndarray,
         X_c: pd.DataFrame,
-        y_c: np.ndarray,
         rec: np.ndarray | None,
     ) -> _TransferWeightResult | None:
         return _similarity_transfer_weights(
             X_p,
             y_p,
             X_c,
-            y_c,
             prior_recency=rec,
             similarity_lengthscale=similarity_lengthscale,
             min_similarity=min_similarity,
@@ -873,7 +866,6 @@ def build_cumulative_refit_surrogate(
         X_p: pd.DataFrame,
         y_p: np.ndarray,
         X_c: pd.DataFrame,
-        _y_c: np.ndarray,
         _rec: np.ndarray | None,
     ) -> _TransferWeightResult | None:
         return _cumulative_refit_weights(

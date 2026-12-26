@@ -116,6 +116,7 @@ def wait_for_kernel(
     fetch_seconds: int,
     timeout_seconds: int = _DEFAULT_WAIT_TIMEOUT_SECONDS,
     max_poll_failures: int = _MAX_CONSECUTIVE_POLL_FAILURES,
+    active_state: list[bool] | None = None,
 ) -> str:
     saw_active = False
     stale_elapsed = 0
@@ -123,15 +124,21 @@ def wait_for_kernel(
     deadline = (
         time.monotonic() + float(timeout_seconds) if timeout_seconds > 0 else None
     )
+
+    def _finish(result: str) -> str:
+        if active_state is not None:
+            active_state.append(saw_active)
+        return result
+
     while True:
         if deadline is not None and time.monotonic() >= deadline:
             print(
                 f"Kaggle kernel wait timed out after {timeout_seconds}s.",
                 file=sys.stderr,
             )
-            return "timeout"
+            return _finish("timeout")
         completed = run_cmd(["kaggle", "kernels", "status", slug], check=False)
-        status = (completed.stdout or completed.stderr or "").strip()
+        status = (completed.stdout or "").strip() or (completed.stderr or "").strip()
         if completed.returncode != 0:
             poll_failures += 1
             print(
@@ -140,7 +147,7 @@ def wait_for_kernel(
                 file=sys.stderr,
             )
             if poll_failures >= max_poll_failures:
-                return "error"
+                return _finish("error")
             time.sleep(fetch_seconds)
             continue
         poll_failures = 0
@@ -156,9 +163,9 @@ def wait_for_kernel(
                 "refusing the previous log.",
                 file=sys.stderr,
             )
-            return decision
+            return _finish(decision)
         if decision is not None:
-            return decision
+            return _finish(decision)
         if not saw_active and stale_elapsed > 0:
             print(
                 "Kernel status is still terminal from the previous run; "
@@ -220,12 +227,15 @@ def main() -> int:
         )
         return 1
 
+    active_state: list[bool] = []
     final_status = wait_for_kernel(
         resolved_id,
         fetch_seconds=args.fetch_seconds,
         timeout_seconds=args.timeout_seconds,
+        active_state=active_state,
     )
-    if final_status != "stale":
+    saw_active = active_state[-1] if active_state else True
+    if final_status != "stale" and saw_active:
         _, log_files = download_and_dump_kernel_logs(resolved_id, Path(args.log_dir))
         if not log_files:
             print("No Kaggle kernel .log file found", file=sys.stderr)

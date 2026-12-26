@@ -155,6 +155,29 @@ def test_default_config():
             "autobatcher_max_memory_padding.*0.1",
         ),
         ({"autobatcher_max_memory_padding": 1.5}, "autobatcher_max_memory_padding"),
+        ({"autobatcher_max_memory_scaler": -1.0}, "autobatcher_max_memory_scaler"),
+        ({"autobatcher_max_atoms_to_try": 0}, "autobatcher_max_atoms_to_try.*positive"),
+        ({"ts_optimizer": "adam"}, "ts_optimizer"),
+        ({"steps_between_swaps": -1}, "steps_between_swaps"),
+        ({"slab_relaxation_mode": "invalid"}, "slab_relaxation_mode"),
+        ({"slab_relaxation_optimizer": "invalid"}, "slab_relaxation_optimizer"),
+        ({"slab_relaxation_fmax": 0.0}, "slab_relaxation_fmax"),
+        ({"slab_relaxation_steps": 0}, "slab_relaxation_steps"),
+        ({"placement_x_range": (1.0,)}, "placement_x_range.*2-tuple.*length"),
+        ({"placement_x_range": (1.0, 2.0, 3.0)}, "placement_x_range.*2-tuple.*length"),
+        ({"placement_x_range": (4.0, -4.0)}, "placement_x_range.*lower bound"),
+        ({"placement_y_range": (1.0, -1.0)}, "placement_y_range.*lower bound"),
+        ({"placement_y_range": (1.0,)}, "placement_y_range.*2-tuple.*length"),
+        ({"flat_aromatic_parallel_fraction": -0.1}, "flat_aromatic_parallel_fraction"),
+        ({"flat_aromatic_parallel_fraction": 1.5}, "flat_aromatic_parallel_fraction"),
+        ({"site_include_voids": "yes"}, "site_include_voids"),
+        ({"min_contact_ratio": 0.3}, "min_contact_ratio"),
+        ({"min_contact_ratio": 0.49}, "min_contact_ratio"),
+        ({"min_contact_ratio": 1.21}, "min_contact_ratio"),
+        ({"min_contact_ratio": 1.5}, "min_contact_ratio"),
+        ({"contact_covalent_scale": 0.49}, "contact_covalent_scale"),
+        ({"contact_covalent_scale": 2.01}, "contact_covalent_scale"),
+        ({"max_initial_distance": 0.0}, "max_initial_distance"),
     ],
 )
 def test_single_field_invalid_values_rejected(kwargs, error_match):
@@ -405,41 +428,10 @@ def test_slab_relaxation_mode_values(mode):
     assert config.slab_relaxation_mode == mode
 
 
-@pytest.mark.parametrize(
-    ("kwargs", "error_match"),
-    [
-        ({"ts_optimizer": "adam"}, "ts_optimizer"),
-        ({"steps_between_swaps": -1}, "steps_between_swaps"),
-        ({"slab_relaxation_mode": "invalid"}, "slab_relaxation_mode"),
-        (
-            {"slab_relaxation_optimizer": "invalid"},
-            "slab_relaxation_optimizer",
-        ),
-        ({"slab_relaxation_fmax": 0.0}, "slab_relaxation_fmax"),
-        ({"slab_relaxation_steps": 0}, "slab_relaxation_steps"),
-    ],
-)
-def test_optimizer_config_invalid_rejected(kwargs, error_match):
-    with pytest.raises(ValueError, match=error_match):
-        AdsorptionConfig(**kwargs)
-
-
 @pytest.mark.parametrize("padding", [0.1, 1.0])
 def test_autobatcher_max_memory_padding_inclusive_edges_accepted(padding):
     config = AdsorptionConfig(autobatcher_max_memory_padding=padding)
     assert config.autobatcher_max_memory_padding == padding
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "error_match"),
-    [
-        ({"autobatcher_max_memory_scaler": -1.0}, "autobatcher_max_memory_scaler"),
-        ({"autobatcher_max_atoms_to_try": 0}, "autobatcher_max_atoms_to_try.*positive"),
-    ],
-)
-def test_autobatcher_invalid_rejected(kwargs, error_match):
-    with pytest.raises(ValueError, match=error_match):
-        AdsorptionConfig(**kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -447,6 +439,7 @@ def test_autobatcher_invalid_rejected(kwargs, error_match):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("bad_val", [0, -1])
 @pytest.mark.parametrize(
     "field",
     [
@@ -460,24 +453,9 @@ def test_autobatcher_invalid_rejected(kwargs, error_match):
         "saturation_molecules_per_step",
     ],
 )
-def test_zero_positive_int_rejected(field):
+def test_nonpositive_int_rejected(field, bad_val):
     with pytest.raises(ValueError, match=f"{field}.*positive integer"):
-        AdsorptionConfig(**{field: 0})
-
-
-@pytest.mark.parametrize(
-    "field",
-    [
-        "num_conformers",
-        "num_placements",
-        "relaxation_steps",
-        "min_contact_atoms",
-        "saturation_molecules_per_step",
-    ],
-)
-def test_negative_int_rejected(field):
-    with pytest.raises(ValueError, match=f"{field}.*positive integer"):
-        AdsorptionConfig(**{field: -1})
+        AdsorptionConfig(**{field: bad_val})
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +463,7 @@ def test_negative_int_rejected(field):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("bad_val", [0.0, -0.1])
 @pytest.mark.parametrize(
     "field",
     [
@@ -504,32 +483,14 @@ def test_negative_int_rejected(field):
         "max_closest_approach",
         "symmetry_tolerance",
         "site_equivalence_tolerance",
+        "vdw_overlap_scale",
+        "min_adsorbate_separation",
+        "min_pbc_image_separation",
     ],
 )
-def test_zero_positive_float_rejected(field):
+def test_nonpositive_float_rejected(field, bad_val):
     with pytest.raises(ValueError, match=f"{field}.*positive"):
-        AdsorptionConfig(**{field: 0.0})
-
-
-@pytest.mark.parametrize(
-    "field",
-    [
-        "fmax",
-        "min_initial_distance",
-        "top_layer_tolerance",
-        "site_probe_radius",
-        "site_void_min_clearance",
-        "max_closest_approach",
-        "symmetry_tolerance",
-        "site_equivalence_tolerance",
-        "saturation_temperature",
-        "saturation_pressure",
-        "boltzmann_temperature",
-    ],
-)
-def test_negative_float_rejected(field):
-    with pytest.raises(ValueError, match=f"{field}.*positive"):
-        AdsorptionConfig(**{field: -0.1})
+        AdsorptionConfig(**{field: bad_val})
 
 
 def test_saturation_activities_coerce_list_and_reject_invalid():
@@ -584,7 +545,13 @@ def test_dedup_threshold_non_negative(field):
 
 @pytest.mark.parametrize(
     "field",
-    ["fmax", "min_initial_distance", "vacuum_box_size", "connectivity_multiplier"],
+    [
+        "fmax",
+        "min_initial_distance",
+        "vacuum_box_size",
+        "connectivity_multiplier",
+        "site_void_min_clearance",
+    ],
 )
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 def test_nonfinite_positive_float_rejected(field, bad):
@@ -602,21 +569,6 @@ def test_nonfinite_dedup_threshold_rejected(field, bad):
 # ---------------------------------------------------------------------------
 # range tuple checks
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "error_match"),
-    [
-        ({"placement_x_range": (1.0,)}, "placement_x_range.*2-tuple.*length"),
-        ({"placement_x_range": (1.0, 2.0, 3.0)}, "placement_x_range.*2-tuple.*length"),
-        ({"placement_x_range": (4.0, -4.0)}, "placement_x_range.*lower bound"),
-        ({"placement_y_range": (1.0, -1.0)}, "placement_y_range.*lower bound"),
-        ({"placement_y_range": (1.0,)}, "placement_y_range.*2-tuple.*length"),
-    ],
-)
-def test_placement_range_invalid_rejected(kwargs, error_match):
-    with pytest.raises(ValueError, match=error_match):
-        AdsorptionConfig(**kwargs)
 
 
 def test_equal_xy_range_allowed_disables_lateral_recovery():
@@ -811,28 +763,6 @@ def test_conformer_weighting_does_not_warn():
 )
 def test_placement_and_pbc_bounds_valid(kwargs, expected_attr, expected_val):
     assert getattr(AdsorptionConfig(**kwargs), expected_attr) == expected_val
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "match"),
-    [
-        ({"flat_aromatic_parallel_fraction": -0.1}, "flat_aromatic_parallel_fraction"),
-        ({"flat_aromatic_parallel_fraction": 1.5}, "flat_aromatic_parallel_fraction"),
-        ({"site_include_voids": "yes"}, "site_include_voids"),
-        ({"min_contact_ratio": 0.3}, "min_contact_ratio"),
-        ({"min_contact_ratio": 0.49}, "min_contact_ratio"),
-        ({"min_contact_ratio": 1.21}, "min_contact_ratio"),
-        ({"min_contact_ratio": 1.5}, "min_contact_ratio"),
-        ({"contact_covalent_scale": 0.49}, "contact_covalent_scale"),
-        ({"contact_covalent_scale": 2.01}, "contact_covalent_scale"),
-        ({"max_initial_distance": 0.0}, "max_initial_distance"),
-        ({"min_pbc_image_separation": 0.0}, "min_pbc_image_separation.*positive"),
-        ({"min_pbc_image_separation": -1.0}, "min_pbc_image_separation.*positive"),
-    ],
-)
-def test_placement_and_pbc_bounds_rejected(kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        AdsorptionConfig(**kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -1159,17 +1089,6 @@ def test_numeric_fields_reject_bool(field):
         AdsorptionConfig(**{field: True})
     with pytest.raises(ValueError, match=f"{field}.*must be a number"):
         AdsorptionConfig(**{field: False})
-
-
-def test_site_void_min_clearance_and_overlap_scales_validated():
-    with pytest.raises(ValueError, match="site_void_min_clearance.*positive"):
-        AdsorptionConfig(site_void_min_clearance=-1.0)
-    with pytest.raises(ValueError, match="site_void_min_clearance.*positive"):
-        AdsorptionConfig(site_void_min_clearance=float("nan"))
-    with pytest.raises(ValueError, match="vdw_overlap_scale.*positive"):
-        AdsorptionConfig(vdw_overlap_scale=0.0)
-    with pytest.raises(ValueError, match="min_adsorbate_separation.*positive"):
-        AdsorptionConfig(min_adsorbate_separation=-0.5)
 
 
 def test_placement_filter_kpoints_device_and_bo_typo_hints():

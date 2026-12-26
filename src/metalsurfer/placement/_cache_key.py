@@ -54,24 +54,24 @@ def pack_site_config_bytes(
     return cfg_bytes
 
 
+def _pack_f64_bytes(arr: object, *, decimals: int | None = None) -> bytes:
+    """Canonical little-endian float64 bytes with ``-0.0`` normalized to ``+0.0``."""
+    data = np.asarray(arr, dtype=np.float64)
+    if decimals is not None:
+        data = np.round(data, int(decimals))
+    return np.ascontiguousarray(data + 0.0, dtype="<f8").tobytes()
+
+
 def pack_atoms_geometry_bytes(atoms: Atoms, *, include_pbc: bool = False) -> bytes:
     """Pack positions, cell, atomic numbers; optionally PBC (byte-stable order)."""
-    pos = np.ascontiguousarray(
-        np.asarray(atoms.get_positions(), dtype=np.float64) + 0.0,
-        dtype="<f8",
-    )
-    cell = np.ascontiguousarray(
-        np.asarray(atoms.get_cell(), dtype=np.float64) + 0.0,
-        dtype="<f8",
-    )
     numbers = np.ascontiguousarray(
         np.asarray(atoms.get_atomic_numbers()),
         dtype="<i4",
     )
     parts = [
         struct.pack("<i", int(len(atoms))),
-        pos.tobytes(),
-        cell.tobytes(),
+        _pack_f64_bytes(atoms.get_positions()),
+        _pack_f64_bytes(atoms.get_cell()),
     ]
     if include_pbc:
         pbc = np.ascontiguousarray(

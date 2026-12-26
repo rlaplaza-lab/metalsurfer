@@ -84,15 +84,25 @@ def _calculator_model(calculator: object) -> object:
     return None
 
 
-def _predictor_atom_refs(ts_model: object, calculator: object) -> object:
+def _resolve_fairchem_atom_refs(
+    ts_model: object, calculator: object
+) -> tuple[object, bool]:
+    """Return ``(atom_refs, has_fairchem_backbone)`` from a single backbone walk."""
+    has_backbone = False
     for obj in (ts_model, _calculator_model(calculator)):
         backbone = fairchem_backbone(obj)
         if backbone is None:
             continue
+        has_backbone = True
         refs = getattr(getattr(backbone, "predictor", None), "atom_refs", None)
         if refs is not None:
-            return refs
-    return None
+            return refs, True
+    return None, has_backbone
+
+
+def _predictor_atom_refs(ts_model: object, calculator: object) -> object:
+    refs, _ = _resolve_fairchem_atom_refs(ts_model, calculator)
+    return refs
 
 
 def calculate_reference_energies(
@@ -142,10 +152,8 @@ def calculate_reference_energies(
 
     molecule_energies: dict[str, float] = {}
     conformer_packs: dict[str, tuple[list[Atoms], list[float]]] = {}
-    atom_refs = _predictor_atom_refs(resolved_ts_model, calculator)
-    has_fairchem_backbone = any(
-        fairchem_backbone(obj) is not None
-        for obj in (resolved_ts_model, _calculator_model(calculator))
+    atom_refs, has_fairchem_backbone = _resolve_fairchem_atom_refs(
+        resolved_ts_model, calculator
     )
     raw_by_smiles: dict[str, tuple[list[Atoms], list[float]] | None] = {}
     multi_atom_mols_by_smiles: dict[str, list[str]] = {}

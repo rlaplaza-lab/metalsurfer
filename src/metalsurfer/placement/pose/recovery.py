@@ -1,6 +1,7 @@
 """Distance and clash recovery for posed adsorbates."""
 
 import dataclasses
+import math
 import random
 from typing import Literal
 
@@ -247,12 +248,19 @@ def _analytic_height_recovery(
         excess = actual - target
         if excess <= _DISTANCE_ZERO_EPS:
             return None
-        denom = (
-            max(abs(n_dot), _RECOVERY_INPLANE_PENETRATION_DOT)
-            if n_dot is not None
-            else 1.0
-        )
-        step = (excess / denom) + _CONTACT_CLEARANCE_PAD_ANGSTROM
+        if n_dot is not None:
+            z_comp = actual * abs(n_dot)
+            lat_sq = max(0.0, actual * actual - z_comp * z_comp)
+            if lat_sq < target * target:
+                step = (
+                    z_comp
+                    - math.sqrt(target * target - lat_sq)
+                    + _CONTACT_CLEARANCE_PAD_ANGSTROM
+                )
+            else:
+                step = z_comp
+        else:
+            step = excess + _CONTACT_CLEARANCE_PAD_ANGSTROM
         if is_void and n_dot is not None and abs(n_dot) > _DISTANCE_ZERO_EPS:
             signed = step if n_dot > 0.0 else -step
         elif (
@@ -594,11 +602,14 @@ def _try_clash_descent_recovery(
     normal: np.ndarray | None = None,
 ) -> tuple[_PlacementContext, str | None]:
     """Attempt bounded rigid-body clash descent; return updated ctx or last reason."""
-    _, slab_scratch = _ensure_slab_distance_scratch(
-        slab, slab_for_sites, ctx.mat_type, slab_scratch
-    )
-
     enforce_vdw = fail_reason == "vdw_overlap" or bool(config.reject_vdw_overlaps)
+    _, slab_scratch = _ensure_slab_distance_scratch(
+        slab,
+        slab_for_sites,
+        ctx.mat_type,
+        slab_scratch,
+        include_vdw=enforce_vdw,
+    )
     z_window = _ctx_z_span(ctx)
     fp_scale = float(config.occupancy_footprint_scale)
     fp_key = (int(ctx.pose.conformer_index), fp_scale)

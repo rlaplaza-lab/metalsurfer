@@ -49,6 +49,8 @@ from ._constants import (
     _DISTANCE_ZERO_EPS,
     _DISTINCT_NORMAL_DOT_MAX,
     _EXPOSED_SHADOW_NN_SCALE,
+    _GEOM_TOL_FINE,
+    _GEOM_TOL_TINY,
     _MIC_NN_DIRECT_MAX_POINTS,
     _STEP_TERRACE_MAX_GAP_ANGSTROM,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
@@ -450,17 +452,15 @@ def batch_clearances(
 def _normals_distinct(
     n_a: np.ndarray,
     n_b: np.ndarray,
-    *,
-    max_dot: float = _DISTINCT_NORMAL_DOT_MAX,
 ) -> bool:
-    """Return True when both normals are valid and separated by >= acos(max_dot)."""
+    """Return True when both normals are valid and separated by >= 45 deg."""
     a = np.asarray(n_a, dtype=float).reshape(3)
     b = np.asarray(n_b, dtype=float).reshape(3)
     na = float(np.linalg.norm(a))
     nb = float(np.linalg.norm(b))
     if na <= _VECTOR_NORM_EPS or nb <= _VECTOR_NORM_EPS:
         return False
-    return float(np.dot(a / na, b / nb)) < float(max_dot)
+    return float(np.dot(a / na, b / nb)) < _DISTINCT_NORMAL_DOT_MAX
 
 
 def deduplicate_points_hemisphere_aware(
@@ -526,16 +526,14 @@ def deduplicate_points_hemisphere_aware(
 
 def _build_periodic_images(
     positions: np.ndarray,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    margin: float = 0.0,
-    *,
-    offsets: list[np.ndarray] | None = None,
+    offsets: Sequence[np.ndarray] | np.ndarray,
 ) -> np.ndarray:
-    """Return extended positions including enough periodic images for *margin*."""
-    if offsets is None:
-        offsets = _periodic_image_offsets(cell, pbc, margin)
-    return np.vstack([positions + off for off in offsets])
+    """Return extended positions shifted by each Cartesian offset in *offsets*."""
+    pos = np.asarray(positions, dtype=float).reshape(-1, 3)
+    off_arr = np.asarray(offsets, dtype=float).reshape(-1, 3)
+    if len(pos) == 0 or len(off_arr) == 0:
+        return np.empty((0, 3), dtype=float)
+    return (pos[None, :, :] + off_arr[:, None, :]).reshape(-1, 3)
 
 
 def mic_nn_distances(
@@ -578,7 +576,15 @@ def mic_nn_distances(
         dists = np.asarray(dists_raw, dtype=float).reshape(n, -1)
         idxs = np.asarray(idxs_raw, dtype=int).reshape(n, -1)
         valid = (idxs != np.arange(n, dtype=int)[:, None]) & (dists > min_d)
-        return np.where(valid, dists, np.inf).min(axis=1)
+        out = np.where(valid, dists, np.inf).min(axis=1)
+        missing = np.flatnonzero(~np.isfinite(out))
+        if len(missing) > 0 and k < n:
+            deltas = pts[missing, None, :] - pts[None, :, :]
+            d_sq = np.einsum("ijk,ijk->ij", deltas, deltas)
+            d_sq[np.arange(len(missing)), missing] = np.inf
+            d_sq = np.where(d_sq > min_d * min_d, d_sq, np.inf)
+            out[missing] = np.sqrt(np.min(d_sq, axis=1))
+        return out
 
     assert cell is not None
     cell_arr = np.asarray(cell, dtype=float)
@@ -623,9 +629,11 @@ def mic_nn_distances(
         resolved_margin = float(margin)
     offsets = _periodic_image_offsets(cell_arr, pbc_arr, resolved_margin)
     short_self_images = sum(
-        1 for off in offsets if float(np.linalg.norm(off)) <= resolved_margin + 1e-9
+        1
+        for off in offsets
+        if float(np.linalg.norm(off)) <= resolved_margin + _GEOM_TOL_TINY
     )
-    ext = np.vstack([pts + off for off in offsets])
+    ext = _build_periodic_images(pts, offsets)
     tree = KDTree(ext)
     k = min(len(ext), max(4 if min_d > 0.0 else 2, short_self_images + 1))
     dists_raw, idxs_raw = tree.query(
@@ -734,7 +742,7 @@ def periodic_accessibility_tree_with_shifts(
     wrapped = _wrap_cartesian(pos, cell_arr, pbc_arr)
     shifts = periodic_image_shifts(cell_arr, pbc_arr, float(max_distance))
     cart_offsets = shifts.astype(float) @ cell_arr
-    extended = (wrapped[None, :, :] + cart_offsets[:, None, :]).reshape(-1, 3)
+    extended = _build_periodic_images(wrapped, cart_offsets)
     return KDTree(extended), shifts
 
 
@@ -782,7 +790,7 @@ def _pbc_ball_hits(
 ) -> tuple[np.ndarray, list[list[int]]]:
     """Query primary points against periodic replica images within *radius*."""
     reduced = _half_space_offsets(image_offsets)
-    all_pts = np.vstack([pts + off for off in reduced])
+    all_pts = _build_periodic_images(pts, reduced)
     return all_pts, KDTree(pts).query_ball_tree(KDTree(all_pts), r=float(radius))
 
 
@@ -791,34 +799,33 @@ def _pbc_origin_pair_arrays(
     radius: float,
     *,
     image_offsets: list[np.ndarray] | None = None,
+    return_dists: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """Return ``(lo, hi, dists_or_none)`` origin-index pairs within *radius*."""
     pts = np.asarray(coords, dtype=float)
     n = len(pts)
     if n < 2:
         empty = np.empty(0, dtype=int)
-        return empty, empty, np.empty(0, dtype=float)
+        return empty, empty, (np.empty(0, dtype=float) if return_dists else None)
     r = float(radius)
     if not image_offsets or len(image_offsets) <= 1:
         raw_pairs = KDTree(pts).query_pairs(r=r, output_type="ndarray")
         if len(raw_pairs) == 0:
             empty = np.empty(0, dtype=int)
-            return empty, empty, np.empty(0, dtype=float)
+            return empty, empty, (np.empty(0, dtype=float) if return_dists else None)
         a, b = raw_pairs[:, 0], raw_pairs[:, 1]
-        return a, b, np.linalg.norm(pts[a] - pts[b], axis=1)
+        dists = np.linalg.norm(pts[a] - pts[b], axis=1) if return_dists else None
+        return a, b, dists
     all_pts, hits = _pbc_ball_hits(pts, r, image_offsets)
     pairs_ij = [(i, k) for i, nbrs in enumerate(hits) for k in nbrs if (k % n) != i]
     if not pairs_ij:
         empty = np.empty(0, dtype=int)
-        return empty, empty, np.empty(0, dtype=float)
+        return empty, empty, (np.empty(0, dtype=float) if return_dists else None)
     src = np.fromiter((p[0] for p in pairs_ij), dtype=int, count=len(pairs_ij))
     dst = np.fromiter((p[1] for p in pairs_ij), dtype=int, count=len(pairs_ij))
     origin_b = dst % n
-    return (
-        np.minimum(src, origin_b),
-        np.maximum(src, origin_b),
-        np.linalg.norm(pts[src] - all_pts[dst], axis=1),
-    )
+    dists = np.linalg.norm(pts[src] - all_pts[dst], axis=1) if return_dists else None
+    return np.minimum(src, origin_b), np.maximum(src, origin_b), dists
 
 
 def _pbc_pair_min_distances(
@@ -846,7 +853,9 @@ def _pbc_merge_pair_set(
     image_offsets: list[np.ndarray] | None = None,
 ) -> set[tuple[int, int]]:
     """Origin-index pairs within *radius*, PBC-aware when *image_offsets* given."""
-    lo, hi, _ = _pbc_origin_pair_arrays(coords, radius, image_offsets=image_offsets)
+    lo, hi, _ = _pbc_origin_pair_arrays(
+        coords, radius, image_offsets=image_offsets, return_dists=False
+    )
     return set(zip(lo.tolist(), hi.tolist(), strict=True))
 
 
@@ -1020,6 +1029,8 @@ def ray_exposure_mask(
     step: float = 0.25,
     n_steps: int = 4,
     tolerance: float = _SURFACE_NORMAL_FALLBACK_NORM_EPS,
+    tree: KDTree | None = None,
+    tree_margin: float | None = None,
 ) -> np.ndarray:
     """Return whether clearance along *normals* is non-decreasing.
 
@@ -1057,13 +1068,28 @@ def ray_exposure_mask(
         has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
         max_r = float(np.max(radii_arr))
         ray_span = float(n_steps_i) * float(step)
-        margin = max(2.0 * max_r + ray_span + 2.0, _RAY_EXPOSURE_MARGIN_MIN_ANG)
-        tree = periodic_accessibility_tree(framework_arr, cell_arr, pbc_arr, margin)
+        req_margin = max(2.0 * max_r + ray_span + 2.0, _RAY_EXPOSURE_MARGIN_MIN_ANG)
+        if tree is not None and (
+            not has_pbc
+            or (
+                tree_margin is not None
+                and float(tree_margin) >= req_margin - _DISTANCE_ZERO_EPS
+            )
+        ):
+            use_tree = tree
+            margin = float(tree_margin) if tree_margin is not None else req_margin
+        else:
+            margin = req_margin
+            use_tree = periodic_accessibility_tree(
+                framework_arr, cell_arr, pbc_arr, margin
+            )
         n_ex_cols = 0 if excluded is None else int(excluded.shape[1])
         # Periodic self-images + heterogeneity buffer for excluded atoms.
         k_query = min(
-            len(tree.data),
-            k_for_radii(radii_arr, len(tree.data)) + n_ex_cols + _RAY_EXPOSURE_K_PAD,
+            len(use_tree.data),
+            k_for_radii(radii_arr, len(use_tree.data))
+            + n_ex_cols
+            + _RAY_EXPOSURE_K_PAD,
         )
         all_pts = (
             origins_arr[:, None, :]
@@ -1074,18 +1100,19 @@ def ray_exposure_mask(
             if has_pbc
             else all_pts.reshape(-1, 3)
         )
-        d_raw, i_raw = tree.query(np.asarray(flat_pts, dtype=np.float64), k=k_query)
+        d_raw, i_raw = use_tree.query(np.asarray(flat_pts, dtype=np.float64), k=k_query)
         d_arr = np.asarray(d_raw, dtype=float).reshape(n, n_steps_i + 1, k_query)
         i_arr = np.asarray(i_raw, dtype=int).reshape(n, n_steps_i + 1, k_query)
         base_idx = i_arr % n_fw
         c_arr = d_arr - radii_arr[base_idx]
         if excluded is not None:
-            for row_i in range(n):
-                ex_vals = [int(ex) for ex in excluded[row_i] if 0 <= int(ex) < n_fw]
-                if ex_vals:
-                    c_arr[row_i] = np.where(
-                        np.isin(base_idx[row_i], ex_vals), np.inf, c_arr[row_i]
-                    )
+            ex_ok = (excluded >= 0) & (excluded < n_fw)
+            is_ex = np.any(
+                (base_idx[..., None] == excluded[:, None, None, :])
+                & ex_ok[:, None, None, :],
+                axis=-1,
+            )
+            c_arr = np.where(is_ex, np.inf, c_arr)
         clear = np.min(c_arr, axis=-1)
         if (
             np.all(np.isfinite(clear))
@@ -1183,7 +1210,7 @@ def exposed_lower_band_indices(
     )
     hout = heights * face_sign
     h_ext = float(np.max(hout[primary]))
-    band = (hout >= h_ext - float(median_nn)) & (hout < h_ext - 1e-6)
+    band = (hout >= h_ext - float(median_nn)) & (hout < h_ext - _GEOM_TOL_FINE)
     band[primary] = False
     cand = np.nonzero(band)[0]
     if len(cand) == 0:

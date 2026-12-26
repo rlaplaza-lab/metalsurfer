@@ -125,7 +125,11 @@ def _finalize_placement(
 
     # Share slab scratch across first validation and any recovery attempts.
     _, slab_scratch = _ensure_slab_distance_scratch(
-        slab, slab_for_sites, ctx.mat_type, slab_scratch
+        slab,
+        slab_for_sites,
+        ctx.mat_type,
+        slab_scratch,
+        include_vdw=bool(config.reject_vdw_overlaps),
     )
 
     fail_reason = _validate_posed_adsorbate(

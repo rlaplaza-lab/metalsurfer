@@ -7,15 +7,9 @@ from ase import Atoms
 
 from .._logging import log_context
 from ..config import AdsorptionConfig
-from ..models import (
-    ReferenceEnergies,
-    ScreeningResult,
-)
+from ..models import ReferenceEnergies
 from ..placement.site_context import SiteContext
-from ..reporting import (
-    FailureSummary,
-    PlacementFailure,
-)
+from ..reporting import PlacementFailure
 from ..surface_prep import Substrate
 from .placement_fill import (
     fill_materialized_placements,
@@ -107,12 +101,6 @@ def process_molecule(
         Atom count of the permanent substrate prefix when counting adsorbate
         components (optional; defaults to ``len(slab.atoms)``).
     """
-
-    def _outcome(
-        results: list[ScreeningResult], failure: FailureSummary | None
-    ) -> MoleculeScreenOutcome:
-        return MoleculeScreenOutcome(results=results, failure_summary=failure)
-
     with log_context(
         molecule=molecule_name,
         surface_type=surface_type,
@@ -145,7 +133,7 @@ def process_molecule(
             )
         )
         if ctx is None:
-            return _outcome([], early_failure)
+            return MoleculeScreenOutcome(results=[], failure_summary=early_failure)
 
         t0 = time.perf_counter()
         fill = fill_materialized_placements(
@@ -193,9 +181,9 @@ def process_molecule(
 
         if not all_combined:
             logger.warning("No valid placements")
-            return _outcome(
-                [],
-                PlacementFailure(
+            return MoleculeScreenOutcome(
+                results=[],
+                failure_summary=PlacementFailure(
                     n_placements_attempted=fill.n_specs_attempted,
                     n_initial_placements=0,
                     generation_failures=_failure_reason_counts(
@@ -208,17 +196,13 @@ def process_molecule(
             )
 
         surface_prefix_atoms = len(ctx.slab_for_sites)
-        if base_slab_for_frozen is not None:
+        if base_slab_for_frozen is not None or base_slab_for_sites is not None:
             logger.info(
                 "Saturation surface reference: full_slab_atoms=%d, "
                 "surface_ref_atoms=%d, freeze_ref_atoms=%d",
                 len(ctx.slab.atoms),
                 surface_prefix_atoms,
-                len(
-                    ctx.effective_base_slab_for_frozen
-                    if ctx.effective_base_slab_for_frozen is not None
-                    else ctx.slab.atoms
-                ),
+                len(ctx.freeze_ref),
             )
 
         t0 = time.perf_counter()
@@ -254,9 +238,9 @@ def process_molecule(
 
         if not results:
             logger.warning("No valid placements after validation")
-            return _outcome(
-                [],
-                _classify_relaxation_failure(
+            return MoleculeScreenOutcome(
+                results=[],
+                failure_summary=_classify_relaxation_failure(
                     n_attempted=fill.n_specs_attempted,
                     n_initial=len(all_combined),
                     n_opt_failed=n_optimization_failed,
@@ -298,4 +282,4 @@ def process_molecule(
             t_mol_total,
         )
 
-        return _outcome(results, filter_failure)
+        return MoleculeScreenOutcome(results=results, failure_summary=filter_failure)

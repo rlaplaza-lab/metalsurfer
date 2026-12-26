@@ -32,6 +32,7 @@ from ..config import validate_site_generator_for_material
 from ..site_plugin_ids import PLUGIN_ALLOWED_MATERIALS, SITE_GENERATORS
 from ._constants import (
     _BOUNDING_BOX_CELL_PAD_ANGSTROM,
+    _SITE_COORD_SHELL_BASE_K,
     _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
     _SURFACE_NORMAL_FALLBACK_NORM_EPS,
@@ -225,7 +226,7 @@ class VoronoiGenerator:
             # first coordination shell (within min_d + 0.05 Å) so symmetric
             # high-coordination cages (e.g. 24-vertex sodalite) don't tie-break
             # arbitrarily on k_shell truncation.
-            k_shell = min(12, len(tree.data))
+            k_shell = min(_SITE_COORD_SHELL_BASE_K, len(tree.data))
             d_raw, idx_raw = tree.query(
                 np.asarray(verts, dtype=np.float64).reshape(-1, 3), k=k_shell
             )

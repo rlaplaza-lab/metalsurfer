@@ -9,6 +9,14 @@ from metalsurfer.campaigns import run_campaign
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "campaigns"
 
+_VALID_BASE = {
+    "campaign": "saturation",
+    "surface_type": "ok",
+    "substrate": {"bulk_id": "mp-30", "material_type": "slab"},
+    "molecules": [{"smiles": "C", "name": "methane"}],
+    "config": {},
+}
+
 
 @pytest.mark.parametrize(
     ("yaml_name", "campaign"),
@@ -55,91 +63,56 @@ def test_load_campaign_yaml_unreadable_directory(tmp_path):
         load_campaign_yaml(tmp_path)
 
 
-def test_parse_campaign_rejects_unknown_substrate_key():
-    with pytest.raises(ValueError, match="unknown keys"):
-        parse_campaign_dict(
-            {
-                "campaign": "saturation",
-                "surface_type": "bad",
-                "substrate": {
-                    "bulk_id": "mp-30",
-                    "material_type": "slab",
-                    "unexpected": True,
-                },
-                "molecules": [{"smiles": "C", "name": "methane"}],
-                "config": {},
-            }
-        )
-
-
-def test_parse_campaign_rejects_non_atoms_slab():
-    with pytest.raises(ValueError, match="substrate.slab must be"):
-        parse_campaign_dict(
-            {
-                "campaign": "saturation",
-                "surface_type": "bad",
-                "substrate": {"slab": "not-an-atoms", "material_type": "slab"},
-                "molecules": [{"smiles": "C", "name": "methane"}],
-                "config": {},
-            }
-        )
-
-
-def test_parse_campaign_rejects_unknown_root_key():
-    with pytest.raises(ValueError, match="unknown keys"):
-        parse_campaign_dict(
-            {
-                "campaign": "saturation",
-                "surface_type": "bad",
-                "confgi": "oops",
-                "substrate": {"bulk_id": "mp-30", "material_type": "slab"},
-                "molecules": [{"smiles": "C", "name": "methane"}],
-            }
-        )
-
-
-def test_parse_campaign_rejects_unknown_config_key():
-    with pytest.raises(ValueError, match="unknown key"):
-        parse_campaign_dict(
-            {
-                "campaign": "saturation",
-                "surface_type": "bad",
-                "substrate": {"bulk_id": "mp-30", "material_type": "slab"},
-                "molecules": [{"smiles": "C", "name": "methane"}],
-                "config": {"num_placementz": 5},
-            }
-        )
-
-
 @pytest.mark.parametrize(
-    "removed_key",
+    ("patch", "match"),
     [
-        "optimize_isolated_sequentially",
-        "saturation_autobatcher_reuse",
-        "saturation_autobatcher_reuse_growth_atoms",
-        "saturation_autobatcher_reuse_growth_fraction",
+        (
+            {"substrate": {**_VALID_BASE["substrate"], "unexpected": True}},
+            "unknown keys",
+        ),
+        (
+            {"substrate": {"slab": "not-an-atoms", "material_type": "slab"}},
+            "substrate.slab must be",
+        ),
+        ({"confgi": "oops"}, "unknown keys"),
+        ({"config": {"num_placementz": 5}}, "unknown key"),
+        (
+            {"config": {"optimize_isolated_sequentially": True}},
+            r"unknown keys:.*optimize_isolated_sequentially",
+        ),
+        (
+            {"config": {"saturation_autobatcher_reuse": True}},
+            r"unknown keys:.*saturation_autobatcher_reuse",
+        ),
+        (
+            {"config": {"saturation_autobatcher_reuse_growth_atoms": True}},
+            r"unknown keys:.*saturation_autobatcher_reuse_growth_atoms",
+        ),
+        (
+            {"config": {"saturation_autobatcher_reuse_growth_fraction": True}},
+            r"unknown keys:.*saturation_autobatcher_reuse_growth_fraction",
+        ),
+        ({"campaign": "vibrations"}, "campaign must be "),
+        ({"config": 5}, "config must be a mapping"),
+        ({"substrate": {"material_type": "slab"}}, "exactly one of bulk_id"),
+        (
+            {"substrate": {**_VALID_BASE["substrate"], "miller_indices": [1, 1]}},
+            "substrate.miller_indices must be a 3-element",
+        ),
+        ({"substrate": {"bulk_id": "mp-30"}}, "substrate.material_type is required"),
+        (
+            {"config": {"material_type": "slab"}},
+            "material_type belongs under substrate",
+        ),
+        (
+            {"molecules": [{"smiles": "C", "name": "methane", "activity": 1.0}]},
+            "unknown keys",
+        ),
     ],
 )
-def test_parse_campaign_rejects_removed_config_keys(removed_key):
-    with pytest.raises(ValueError, match=rf"unknown keys:.*{removed_key}"):
-        parse_campaign_dict(
-            {
-                "campaign": "saturation",
-                "surface_type": "bad",
-                "substrate": {"bulk_id": "mp-30", "material_type": "slab"},
-                "molecules": [{"smiles": "C", "name": "methane"}],
-                "config": {removed_key: True},
-            }
-        )
-
-
-_VALID_BASE = {
-    "campaign": "saturation",
-    "surface_type": "ok",
-    "substrate": {"bulk_id": "mp-30", "material_type": "slab"},
-    "molecules": [{"smiles": "C", "name": "methane"}],
-    "config": {},
-}
+def test_parse_campaign_rejects_invalid_payloads(patch, match):
+    with pytest.raises(ValueError, match=match):
+        parse_campaign_dict({**_VALID_BASE, **patch})
 
 
 @pytest.mark.parametrize(
@@ -149,11 +122,6 @@ _VALID_BASE = {
 def test_parse_campaign_accepts_all_valid_kinds(kind):
     doc = parse_campaign_dict({**_VALID_BASE, "campaign": kind})
     assert doc.campaign == kind
-
-
-def test_parse_campaign_rejects_invalid_kind():
-    with pytest.raises(ValueError, match="campaign must be "):
-        parse_campaign_dict({**_VALID_BASE, "campaign": "vibrations"})
 
 
 @pytest.mark.parametrize("bad", [None, "", "   "])
@@ -224,37 +192,11 @@ def test_parse_campaign_coerces_saturation_omega_shift_sequence():
     assert doc.config.saturation_omega_shift == (0.05, 0.0)
 
 
-def test_parse_campaign_rejects_non_mapping_config():
-    with pytest.raises(ValueError, match="config must be a mapping"):
-        parse_campaign_dict({**_VALID_BASE, "config": 5})
-
-
 def test_parse_campaign_rejects_non_mapping_root(tmp_path):
     list_yaml = tmp_path / "list.yaml"
     list_yaml.write_text("- not\n- a\n- mapping\n", encoding="utf-8")
     with pytest.raises(ValueError, match="campaign root must be a mapping"):
         load_campaign_yaml(list_yaml)
-
-
-def test_parse_campaign_requires_exactly_one_substrate_source():
-    with pytest.raises(ValueError, match="exactly one of bulk_id"):
-        parse_campaign_dict({**_VALID_BASE, "substrate": {"material_type": "slab"}})
-
-
-def test_parse_campaign_rejects_wrong_length_miller_indices():
-    with pytest.raises(
-        ValueError, match="substrate.miller_indices must be a 3-element"
-    ):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "substrate": {
-                    "bulk_id": "mp-30",
-                    "material_type": "slab",
-                    "miller_indices": [1, 1],
-                },
-            }
-        )
 
 
 @pytest.mark.parametrize("tuple_key", ["miller_indices", "supercell"])
@@ -292,10 +234,8 @@ def test_parse_campaign_accepts_integral_float_geometry_tuples(tuple_key):
 def test_parse_campaign_accepts_nested_bo_config():
     doc = parse_campaign_dict(
         {
+            **_VALID_BASE,
             "campaign": "saturation_bo",
-            "surface_type": "ok",
-            "substrate": {"bulk_id": "mp-30", "material_type": "slab"},
-            "molecules": [{"smiles": "C", "name": "methane"}],
             "config": {
                 "bo": {"transfer": {"enabled": False, "weight_cap": 0.25}},
             },
@@ -303,29 +243,6 @@ def test_parse_campaign_accepts_nested_bo_config():
     )
     assert doc.config.bo.transfer.enabled is False
     assert doc.config.bo.transfer.weight_cap == pytest.approx(0.25)
-
-
-def test_parse_campaign_requires_substrate_material_type():
-    with pytest.raises(ValueError, match="substrate.material_type is required"):
-        parse_campaign_dict(
-            {
-                "campaign": "saturation",
-                "surface_type": "ok",
-                "substrate": {"bulk_id": "mp-30"},
-                "molecules": [{"smiles": "C", "name": "methane"}],
-                "config": {},
-            }
-        )
-
-
-def test_parse_campaign_rejects_config_material_type():
-    with pytest.raises(ValueError, match="material_type belongs under substrate"):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "config": {"material_type": "slab"},
-            }
-        )
 
 
 def test_run_campaign_dispatches_with_mocks(monkeypatch):
@@ -413,16 +330,6 @@ def test_parse_campaign_rejects_path_traversal_and_cross_field_mismatches():
                     "multi_molecule_saturation": True,
                     "saturation_molecules_per_step": 2,
                 },
-            }
-        )
-
-
-def test_parse_campaign_rejects_unknown_molecule_entry_key():
-    with pytest.raises(ValueError, match="unknown keys"):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "molecules": [{"smiles": "C", "name": "methane", "activity": 1.0}],
             }
         )
 

@@ -123,18 +123,20 @@ def _identity_round_pose(
     *,
     x_abs: float,
     y_abs: float,
-    z_abs: float,
+    z_abs: float | None = 0.0,
     z_fraction: float = 0.5,
     site_type: str = "atop",
     site_index: int = 0,
+    quat_w: float = 1.0,
+    orientation_type: str = "round",
 ) -> PlacementPose:
-    """Identity-quaternion round pose at the given absolute position."""
+    """Identity-quaternion pose at the given absolute position."""
     return PlacementPose(
         conformer_index=0,
         site_index=site_index,
         site_type=site_type,
         placement_index=0,
-        quat_w=1.0,
+        quat_w=quat_w,
         quat_x=0.0,
         quat_y=0.0,
         quat_z=0.0,
@@ -142,7 +144,7 @@ def _identity_round_pose(
         y_abs=y_abs,
         z_fraction=z_fraction,
         z_abs=z_abs,
-        orientation_type="round",
+        orientation_type=orientation_type,
     )
 
 
@@ -208,6 +210,7 @@ def _make_site(
     kind="wall",
     nn_distance=None,
     clearance=None,
+    tangent_basis=None,
 ):
     # Default env_fingerprint: (support_symbols, dist_bins, side_label).
     if normal is None:
@@ -225,7 +228,38 @@ def _make_site(
         kind=kind,
         nn_distance=nn_distance,
         clearance=clearance,
+        tangent_basis=tangent_basis,
     )
+
+
+def make_hex_ring(radius: float = 1.4, symbol: str = "C") -> Atoms:
+    """Planar 6-atom regular ring in the xy plane."""
+    angles = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
+    pos = np.column_stack(
+        [radius * np.cos(angles), radius * np.sin(angles), np.zeros(6)]
+    )
+    return Atoms(symbol * 6, positions=pos)
+
+
+def assert_placements_clash_free(
+    placed: list[tuple[Atoms, PlacementDescriptor]],
+    substrate: Atoms,
+    *,
+    material_type: str,
+    label: str = "",
+) -> None:
+    """Assert every placed adsorbate passes distance checks against *substrate*."""
+    from metalsurfer.placement.geometry import check_initial_placement_distance
+
+    prefix = f"[{label}] " if label else ""
+    for idx, (ads, desc) in enumerate(placed):
+        ok, min_d, reason = check_initial_placement_distance(
+            ads, substrate, material_type=material_type
+        )
+        assert ok, (
+            f"{prefix}placement {idx} ({desc.site_type}) failed: "
+            f"reason={reason}, min_d={min_d:.3f}"
+        )
 
 
 def dissoc_placement_spec(**overrides) -> PlacementSpec:

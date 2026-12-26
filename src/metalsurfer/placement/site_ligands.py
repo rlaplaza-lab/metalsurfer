@@ -12,11 +12,13 @@ from typing import cast
 
 import numpy as np
 from ase import Atoms
+from scipy.spatial import KDTree
 
 from .._numeric_defaults import CONTACT_COVALENT_SCALE_DEFAULT
 from .._utils import cell_has_volume
 from ._constants import (
     _DISTANCE_ZERO_EPS,
+    _MIC_NN_DIRECT_MAX_POINTS,
     _NP_NN_BOND_MAX_SCALE,
     _NP_NN_BOND_MIN_SCALE,
     _SURFACE_NORMAL_FALLBACK_NORM_EPS,
@@ -31,6 +33,7 @@ from .geometry import (
 )
 from .site_classify import _side_label_from_normal, site_env_fingerprint
 from .site_coords import (
+    _RAY_EXPOSURE_MARGIN_MIN_ANG,
     SidePolicy,
     _normals_distinct,
     _periodic_delta,
@@ -105,6 +108,13 @@ def ligand_local_sites(
             for ai, j in zip(lig_idx, nearest_j, strict=True)
         ]
     )
+    full_tree: KDTree | None = None
+    full_tree_margin: float | None = None
+    if len(positions) > _MIC_NN_DIRECT_MAX_POINTS:
+        full_tree_margin = max(
+            2.0 * float(np.max(radii)) + 3.0, _RAY_EXPOSURE_MARGIN_MIN_ANG
+        )
+        full_tree = periodic_accessibility_tree(positions, cell, pbc, full_tree_margin)
     exposed = ray_exposure_mask(
         positions[lig_idx],
         normals,
@@ -113,6 +123,8 @@ def ligand_local_sites(
         exclude_indices=lig_idx,
         cell=cell,
         pbc=pbc,
+        tree=full_tree,
+        tree_margin=full_tree_margin,
     )
     if not np.any(exposed):
         return []
@@ -231,6 +243,8 @@ def ligand_local_sites(
                 exclude_indices=excl[p_arr],
                 cell=cell,
                 pbc=pbc,
+                tree=full_tree,
+                tree_margin=full_tree_margin,
             )
             for local_pos, ok in enumerate(exp_round):
                 if bool(ok):

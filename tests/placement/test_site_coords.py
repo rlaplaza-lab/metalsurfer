@@ -10,12 +10,16 @@ from metalsurfer.placement.site_coords import (
     _pbc_merge_pair_set,
     _pbc_pair_min_distances,
     _periodic_image_offsets,
+    clearance_monotonic_mask,
     deduplicate_points_hemisphere_aware,
     mic_nn_distances,
     mic_support_positions,
+    periodic_accessibility_tree,
     periodic_accessibility_tree_with_shifts,
     project_anchor_to_support_plane,
     project_supported_anchor_with_supports,
+    ray_exposure_mask,
+    shadowed_by_higher_mask,
     top_layer_mask_by_normal,
 )
 from metalsurfer.placement.site_types import SiteCandidateBatch
@@ -412,3 +416,137 @@ def test_mic_nn_distances_respects_min_distance_on_large_coincident_cluster():
     dists = mic_nn_distances(pts, cell, pbc, min_distance=1e-12)
     assert np.all(dists > 1e-12)
     assert dists[0] == pytest.approx(float(np.hypot(2.0, 2.0)), abs=1e-6)
+
+
+def test_mic_nn_distances_non_pbc_dense_cluster_with_min_distance():
+    """Non-PBC cluster > k=8 within min_distance falls back to exact finite neighbor."""
+    cluster = np.column_stack([np.linspace(0.0, 0.2, 10), np.zeros(10), np.zeros(10)])
+    far = np.array([[5.0, 0.0, 0.0]], dtype=float)
+    pts = np.vstack([cluster, far])
+    dists = mic_nn_distances(pts, min_distance=0.6)
+    assert np.all(np.isfinite(dists))
+    np.testing.assert_allclose(dists[:10], 5.0 - cluster[:, 0], atol=1e-9)
+    assert float(dists[10]) == pytest.approx(4.8, abs=1e-9)
+
+
+def test_clearance_monotonic_mask_handles_nan_and_posinf():
+    """Monotonicity rejects NaN/drops and treats (+inf, +inf) steps as exposed."""
+    clear = np.array(
+        [
+            [0.5, 0.8, 1.2],  # strictly increasing -> True
+            [1.0, 1.0 - 1e-9, 1.1],  # within tolerance -> True
+            [1.0, 0.7, 1.2],  # dip -> False
+            [1.0, np.inf, np.inf],  # +inf plateau -> True
+            [np.inf, 2.0, 3.0],  # +inf -> finite drop -> False
+            [0.5, np.nan, 1.5],  # NaN -> False
+        ],
+        dtype=float,
+    )
+    mask = clearance_monotonic_mask(clear, tolerance=1e-6)
+    assert mask.tolist() == [True, True, False, True, False, False]
+    single = np.array([[1.0], [np.nan], [np.inf]], dtype=float)
+    assert clearance_monotonic_mask(single).tolist() == [True, False, True]
+
+
+def test_ray_exposure_mask_kdtree_matches_direct_with_tree_and_excludes():
+    """KDTree path (n_fw > 128) matches direct periodic pairwise clearance and excludes."""
+    cell = np.diag([16.0, 16.0, 20.0])
+    pbc = np.array([True, True, False], dtype=bool)
+    # 140 framework atoms (> 128) in a slab-like band plus an overhead blocker.
+    xs, ys = np.meshgrid(np.linspace(1.0, 15.0, 10), np.linspace(1.0, 15.0, 14))
+    fw = np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, 5.0)])
+    fw[0, 2] = 7.2  # overhead blocker directly above (1.0, 1.0, 5.0)
+    radii = np.full(len(fw), 1.0, dtype=float)
+    radii[::5] = 1.4
+
+    origins = np.array(
+        [
+            [1.0, 1.0, 5.1],  # blocked by atom 0 unless excluded
+            [8.0, 8.0, 5.1],  # open upward
+            [8.0, 8.0, 4.9],  # pointing down into slab
+        ],
+        dtype=float,
+    )
+    normals = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=float)
+    excludes = np.array([[0], [-1], [-1]], dtype=int)
+
+    # Direct reference via _MIC_NN_DIRECT_MAX_POINTS bypass (explicit pairwise).
+    steps = np.arange(0, 5, dtype=float) * 0.25
+    pts = origins[:, None, :] + steps[None, :, None] * normals[:, None, :]
+    from metalsurfer._geom_pbc import minimum_image_cartesian_delta
+
+    delta = minimum_image_cartesian_delta(
+        pts[:, :, None, :] - fw[None, None, :, :], cell, pbc
+    )
+    dist = np.linalg.norm(delta, axis=-1) - radii.reshape(1, 1, -1)
+    dist[0, :, 0] = np.inf
+    expected = clearance_monotonic_mask(np.min(dist, axis=-1))
+
+    tree = periodic_accessibility_tree(fw, cell, pbc, max_distance=10.0)
+    got_auto = ray_exposure_mask(
+        origins, normals, fw, radii, exclude_indices=excludes, cell=cell, pbc=pbc
+    )
+    got_prebuilt = ray_exposure_mask(
+        origins,
+        normals,
+        fw,
+        radii,
+        exclude_indices=excludes,
+        cell=cell,
+        pbc=pbc,
+        tree=tree,
+        tree_margin=10.0,
+    )
+    np.testing.assert_array_equal(got_auto, expected)
+    np.testing.assert_array_equal(got_prebuilt, expected)
+    # Without excluding atom 0, origin 0 moves toward the overhead blocker -> False.
+    blocked = ray_exposure_mask(
+        origins[:1],
+        normals[:1],
+        fw,
+        radii,
+        cell=cell,
+        pbc=pbc,
+        tree=tree,
+        tree_margin=10.0,
+    )
+    assert blocked.tolist() == [False]
+    assert got_auto[0] and got_auto[1]
+
+
+def test_shadowed_by_higher_mask_covers_subsurface_and_exposes_step():
+    """Atoms under a higher atom within shadow radius are masked; open steps survive."""
+    cell = np.diag([10.0, 10.0, 20.0])
+    pbc = np.array([True, True, False], dtype=bool)
+    positions = np.array(
+        [
+            [0.2, 5.0, 5.0],  # 0: higher atom near x=0 boundary
+            [9.9, 5.0, 3.0],  # 1: shadowed across PBC (dx=0.3 <= shadow radius)
+            [5.0, 5.0, 3.0],  # 2: exposed lower-terrace step (dx=4.8 > shadow radius)
+            [0.2, 5.0, 6.0],  # 3: above atom 0 -> not shadowed by atom 0
+        ],
+        dtype=float,
+    )
+    mask = shadowed_by_higher_mask(
+        np.array([1, 2, 3]),
+        np.array([0]),
+        positions,
+        np.array([0.0, 0.0, 1.0]),
+        median_nn=2.7,
+        cell=cell,
+        pbc=pbc,
+    )
+    assert mask.tolist() == [True, False, False]
+    assert (
+        shadowed_by_higher_mask(
+            np.array([], dtype=int),
+            np.array([0]),
+            positions,
+            np.array([0, 0, 1.0]),
+            2.7,
+        ).tolist()
+        == []
+    )
+    assert shadowed_by_higher_mask(
+        np.array([1, 2]), np.array([], dtype=int), positions, np.array([0, 0, 1.0]), 2.7
+    ).tolist() == [False, False]

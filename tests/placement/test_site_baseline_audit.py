@@ -37,6 +37,7 @@ from metalsurfer.placement.site_enumeration import (
     get_unified_sites,
 )
 
+from ._helpers import assert_placements_clash_free
 from ._site_systems import (
     BASELINE_AUDIT_SYSTEMS,
     SiteSystem,
@@ -47,6 +48,7 @@ from ._site_systems import (
     make_pt211_stepped_slab,
     make_pt_cu_coreshell_disordered_np,
     make_regular_slab,
+    make_sio_channel,
     make_sio_dual_channel_porous,
     make_tio2_110_o_vacancy_slab,
     make_tio2_110_slab,
@@ -490,6 +492,12 @@ def test_multi_adsorbate_end_to_end_placement_matrix() -> None:
                 if aname in ("H", "CO", "H2O", "CO2", "C2H4", "CH4"):
                     assert len(types) >= 3, f"{sname}/{aname}: types={types}"
 
+            assert_placements_clash_free(
+                placed,
+                slab,
+                material_type=system.material_type,
+                label=f"{sname}/{aname}",
+            )
             for placed_mol, _desc in placed:
                 ads_xyz = np.asarray(placed_mol.get_positions(), dtype=float)
                 assert len(ads_xyz) == len(mol), f"{sname}/{aname}: wrong atom count"
@@ -498,16 +506,12 @@ def test_multi_adsorbate_end_to_end_placement_matrix() -> None:
                     assert float(np.min(ads_xyz[:, 2])) > z_floor, (
                         f"{sname}/{aname}: adsorbate buried below slab bottom"
                     )
-                dist_ok, min_d, reason = check_initial_placement_distance(
+                _dist_ok, min_d, _reason = check_initial_placement_distance(
                     placed_mol,
                     slab,
                     min_distance=cfg.min_initial_distance,
                     min_contact_ratio=cfg.min_contact_ratio,
                     material_type=system.material_type,
-                )
-                assert dist_ok, (
-                    f"{sname}/{aname}: initial distance gate failed "
-                    f"({reason}, min_d={min_d:.3f})"
                 )
                 max_d = (
                     5.5
@@ -522,7 +526,6 @@ def test_multi_adsorbate_end_to_end_placement_matrix() -> None:
     # Dissociative H2 placement on both slab and non-convex Marks decahedron NP.
     from metalsurfer._geom_pbc import minimum_image_cartesian_delta
     from metalsurfer.placement.cutoffs import tabulated_radii
-    from metalsurfer.placement.geometry import check_initial_placement_distance
 
     h2 = molecule("H2")
     r_h = float(tabulated_radii(["H"], kind="covalent")[0])
@@ -556,15 +559,13 @@ def test_multi_adsorbate_end_to_end_placement_matrix() -> None:
         )
         placed = [item[0] for item in out if item[0] is not None]
         assert len(placed) >= 5, f"dissociative H2 on {sname}: got {len(placed)}/6"
+        assert_placements_clash_free(
+            placed,
+            slab,
+            material_type=system.material_type,
+            label=f"dissociative H2 on {sname}",
+        )
         for placed_mol, _desc in placed:
-            dist_ok, min_d, reason = check_initial_placement_distance(
-                placed_mol,
-                slab,
-                min_distance=diss_cfg.min_initial_distance,
-                min_contact_ratio=diss_cfg.min_contact_ratio,
-                material_type=system.material_type,
-            )
-            assert dist_ok, f"dissociative H2 on {sname}: {reason} (min_d={min_d:.3f})"
             hh_delta = minimum_image_cartesian_delta(
                 placed_mol.positions[1] - placed_mol.positions[0],
                 np.asarray(slab.cell, dtype=float),
@@ -573,25 +574,6 @@ def test_multi_adsorbate_end_to_end_placement_matrix() -> None:
             assert float(np.linalg.norm(hh_delta)) > min_hh_sep, (
                 f"dissociative H2 on {sname}: fragments still bonded"
             )
-
-
-def _make_tight_sio_channel() -> Atoms:
-    """Periodic Si-O channel with ~1.44 Å mid-layer clearance (0 voids at 1.5 Å, open at 1.0 Å)."""
-    lx, ly, lz = 7.4, 7.4, 7.8
-    cx, cy = lx / 2.0, ly / 2.0
-    r_o, r_si = 1.65, 3.27  # mid-layer clearance = sqrt(1.65^2 + 1.3^2) - 0.66 = 1.44 Å
-    dirs = ((1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0))
-    symbols: list[str] = []
-    positions: list[list[float]] = []
-    for z in (1.3, 3.9, 6.5):
-        for dx, dy in dirs:
-            symbols.extend(["Si", "O"])
-            positions.append([cx + r_si * dx, cy + r_si * dy, z])
-            positions.append([cx + r_o * dx, cy + r_o * dy, z])
-        for fx, fy in ((0.7, 0.7), (0.7, 6.7), (6.7, 0.7), (6.7, 6.7)):
-            symbols.append("Si")
-            positions.append([fx, fy, z])
-    return Atoms(symbols=symbols, positions=positions, cell=[lx, ly, lz], pbc=True)
 
 
 def test_adsorbate_aware_auto_void_clearance() -> None:
@@ -612,10 +594,20 @@ def test_adsorbate_aware_auto_void_clearance() -> None:
     assert h2_cyl == pytest.approx(1.0, abs=1e-6)
     assert 2.0 < pme3_cyl < cam_cyl
 
-    # 2. Tight ~1.15 Å channel: 0 voids at standalone 1.5 Å, unlocked automatically
+    # 2. Tight ~1.44 Å channel: 0 voids at standalone 1.5 Å, unlocked automatically
     # for H2 under auto (site_void_min_clearance=None), skipped for bulky PMe3,
     # and blocked when user explicitly pins site_void_min_clearance=1.5.
-    tight = _make_tight_sio_channel()
+    tight = make_sio_channel(a=7.4, c=5.2, r_si=3.27, r_o=1.65)
+    tight += Atoms(
+        "Si8",
+        positions=[
+            [fx, fy, z]
+            for z in (1.3, 3.9)
+            for fx, fy in ((0.7, 0.7), (0.7, 6.7), (6.7, 0.7), (6.7, 6.7))
+        ],
+        cell=tight.cell,
+        pbc=True,
+    )
     standalone_voids = [
         s
         for s in get_unified_sites(tight, material_type="porous", n_jobs=1)

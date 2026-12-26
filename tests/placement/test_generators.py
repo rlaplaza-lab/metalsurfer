@@ -134,25 +134,21 @@ def test_generate_placements_from_specs_preserves_order(monkeypatch, workers):
     assert len(combined) == 3
 
 
-@pytest.mark.parametrize("workers", [1, 4])
-def test_generate_placements_from_specs_all_cached_skips_pose_cache(
-    monkeypatch, workers
-):
+def _patch_materialize_mocks(monkeypatch, *, generate_fn=None, pose_cache=None):
     from metalsurfer.placement import generators as gen_mod
 
-    specs = [make_placement_spec(0), make_placement_spec(0)]
-    cached_adsorbate = Atoms("H")
-    descriptor = make_placement_descriptor(placement_id=0)
-    cache = {0: (cached_adsorbate, descriptor)}
-    build_calls = []
-    generate_calls = []
+    sentinel = object() if pose_cache is None else pose_cache
+    build_calls: list[tuple] = []
+    generate_calls: list[tuple] = []
 
     def fake_build_pose_cache(*args, **kwargs):
         build_calls.append((args, kwargs))
-        return object()
+        return sentinel
 
     def fake_generate(spec, *args, **kwargs):
-        generate_calls.append(spec.placement_index)
+        generate_calls.append((spec, args, kwargs))
+        if generate_fn is not None:
+            return generate_fn(spec, *args, **kwargs)
         return (
             Atoms("H"),
             make_placement_descriptor(placement_id=spec.placement_index),
@@ -162,6 +158,18 @@ def test_generate_placements_from_specs_all_cached_skips_pose_cache(
     monkeypatch.setattr(
         gen_mod, "generate_placement_from_spec_with_reason", fake_generate
     )
+    return sentinel, build_calls, generate_calls
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_generate_placements_from_specs_all_cached_skips_pose_cache(
+    monkeypatch, workers
+):
+    specs = [make_placement_spec(0), make_placement_spec(0)]
+    cached_adsorbate = Atoms("H")
+    descriptor = make_placement_descriptor(placement_id=0)
+    cache = {0: (cached_adsorbate, descriptor)}
+    _, build_calls, generate_calls = _patch_materialize_mocks(monkeypatch)
 
     config = AdsorptionConfig(placement_materialize_workers=workers)
     results = generate_placements_from_specs(
@@ -187,8 +195,6 @@ def test_generate_placements_from_specs_all_cached_skips_pose_cache(
 def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
     monkeypatch,
 ):
-    from metalsurfer.placement import generators as gen_mod
-
     specs = [make_placement_spec(index) for index in range(4)]
     slab = make_slab()
     site_slab = make_slab(nx=1, ny=1, n_layers=1)
@@ -201,20 +207,8 @@ def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
         2: None,
         3: (hit_adsorbate.copy(), hit_descriptor),
     }
-    pose_cache = object()
-    build_calls = []
-    generate_calls = {}
 
-    def fake_build_pose_cache(*args, **kwargs):
-        build_calls.append((args, kwargs))
-        return pose_cache
-
-    def fake_generate(spec, _conformers, passed_slab, _passed_config, **kwargs):
-        generate_calls[spec.placement_index] = (
-            passed_slab,
-            kwargs.get("slab_for_sites"),
-            kwargs.get("pose_cache"),
-        )
+    def _custom_generate(spec, *_args, **_kwargs):
         if spec.placement_index == 1:
             return None, "too_close"
         if spec.placement_index == 2:
@@ -224,9 +218,8 @@ def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
             make_placement_descriptor(placement_id=spec.placement_index),
         ), None
 
-    monkeypatch.setattr(gen_mod, "build_pose_batch_cache", fake_build_pose_cache)
-    monkeypatch.setattr(
-        gen_mod, "generate_placement_from_spec_with_reason", fake_generate
+    pose_cache, build_calls, generate_calls = _patch_materialize_mocks(
+        monkeypatch, generate_fn=_custom_generate
     )
 
     results = generate_placements_from_specs(
@@ -242,11 +235,11 @@ def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
     assert len(build_calls) == 1
     assert build_calls[0][0][0] is site_slab
     assert build_calls[0][0][1] is conformers
-    assert set(generate_calls) == {1, 2}
-    for passed_slab, passed_site_slab, passed_pose_cache in generate_calls.values():
-        assert passed_slab is slab
-        assert passed_site_slab is site_slab
-        assert passed_pose_cache is pose_cache
+    assert {spec.placement_index for spec, _, _ in generate_calls} == {1, 2}
+    for _spec, args, kwargs in generate_calls:
+        assert args[1] is slab
+        assert kwargs.get("slab_for_sites") is site_slab
+        assert kwargs.get("pose_cache") is pose_cache
     assert [reason for _result, reason in results] == [
         None,
         "too_close",
@@ -259,43 +252,13 @@ def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
 
 
 def test_generate_placements_from_specs_without_cache_builds_pose_cache(monkeypatch):
-    from metalsurfer.placement import generators as gen_mod
-
     specs = [make_placement_spec(0)]
     slab = make_slab()
     conformers = [make_water()]
     config = AdsorptionConfig()
 
     for materialization_cache in (None, {}):
-        pose_cache = object()
-        build_calls = []
-        generate_calls = []
-
-        def fake_build_pose_cache(
-            *args,
-            _build_calls=build_calls,
-            _pose_cache=pose_cache,
-            **kwargs,
-        ):
-            _build_calls.append((args, kwargs))
-            return _pose_cache
-
-        def fake_generate(
-            spec,
-            *_args,
-            _generate_calls=generate_calls,
-            **kwargs,
-        ):
-            _generate_calls.append(kwargs)
-            return (
-                Atoms("H"),
-                make_placement_descriptor(placement_id=spec.placement_index),
-            ), None
-
-        monkeypatch.setattr(gen_mod, "build_pose_batch_cache", fake_build_pose_cache)
-        monkeypatch.setattr(
-            gen_mod, "generate_placement_from_spec_with_reason", fake_generate
-        )
+        pose_cache, build_calls, generate_calls = _patch_materialize_mocks(monkeypatch)
 
         results = generate_placements_from_specs(
             specs,
@@ -309,7 +272,7 @@ def test_generate_placements_from_specs_without_cache_builds_pose_cache(monkeypa
         assert len(build_calls) == 1
         assert build_calls[0][0][0] is slab
         assert build_calls[0][0][1] is conformers
-        assert generate_calls[0]["pose_cache"] is pose_cache
+        assert generate_calls[0][2]["pose_cache"] is pose_cache
         assert results[0][0] is not None
         assert results[0][1] is None
 
@@ -424,34 +387,51 @@ def test_boltzmann_weighting_is_deterministic_and_proportional():
 
 
 def test_boltzmann_weighting_falls_back_to_uniform_without_energies():
-    """Without conformer_energies the per-conformer allocation is the uniform one."""
-    from collections import Counter
+    """Without conformer_energies, boltzmann falls back identically to uniform."""
+    from metalsurfer.placement.policy import resolve_conformer_weights
 
-    from metalsurfer.placement.policy import _weighted_conformer_order
-
-    # No energies => resolve_conformer_weights returns None => the parent
-    # stratified draw is used unchanged, i.e. the conformer mix is whatever the
-    # seeded prior produces (deterministic, not energy-skewed).
-    specs = [
-        PlacementSpec(
-            conformer_index=ci,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=0,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=0,
+    assert (
+        resolve_conformer_weights(
+            n_conformers=3,
+            conformer_energies=None,
+            conformer_weighting="boltzmann",
+            boltzmann_temperature=300.0,
         )
-        for ci in (list(range(3)) * 40)
-    ]
-    # Explicit uniform interleave (the weighting applied when weights are equal).
-    ordered = _weighted_conformer_order(specs, [1.0, 1.0, 1.0], 120)
-    hist = Counter(s.conformer_index for s in ordered)
-    assert hist == {0: 40, 1: 40, 2: 40}
+        is None
+    )
+    slab = make_slab()
+    conformers = [make_water() for _ in range(3)]
+    cfg_boltz = AdsorptionConfig(
+        seed=0,
+        num_conformers=3,
+        num_placements=36,
+        conformer_weighting="boltzmann",
+    )
+    cfg_uni = AdsorptionConfig(
+        seed=0,
+        num_conformers=3,
+        num_placements=36,
+        conformer_weighting="uniform",
+    )
+    specs_boltz = enumerate_placement_specs(
+        conformers,
+        slab,
+        cfg_boltz,
+        "O",
+        n_desired=36,
+        conformer_energies=None,
+        material_type="slab",
+    )
+    specs_uni = enumerate_placement_specs(
+        conformers,
+        slab,
+        cfg_uni,
+        "O",
+        n_desired=36,
+        conformer_energies=None,
+        material_type="slab",
+    )
+    assert specs_boltz == specs_uni
 
 
 def test_boltzmann_weights_helper():
@@ -477,22 +457,7 @@ def test_boltzmann_weights_helper():
     assert w2 is not None and w2[0] == 0.0 and w2[1] > w2[2] > 0.0
 
     # Largest-remainder interleave: prefix histograms stay proportional.
-    specs = [
-        PlacementSpec(
-            conformer_index=ci,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=0,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=0,
-        )
-        for ci in (list(range(3)) * 10)
-    ]
+    specs = [make_placement_spec(0, conformer_index=ci) for ci in (list(range(3)) * 10)]
     from collections import Counter
 
     ordered = _weighted_conformer_order(specs, [1.0, 0.5, 0.0], 13)

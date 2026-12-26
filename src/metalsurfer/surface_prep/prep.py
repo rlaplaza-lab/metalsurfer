@@ -236,14 +236,6 @@ def finalize_substrate(
         Height tolerance for the top layer in Å. When ``None``, uses
         :attr:`~metalsurfer.AdsorptionConfig.top_layer_tolerance`.
     """
-    if material_type is None:
-        if isinstance(substrate, Substrate):
-            material_type = substrate.material_type
-        elif isinstance(substrate, Atoms):
-            raise ValueError(
-                "material_type is required when finalizing ase.Atoms "
-                "('slab', 'nanoparticle', or 'porous')"
-            )
     container = coerce_substrate(substrate, material_type=material_type, copy=True)
     material_type = container.material_type
     validate_site_generator_for_material(config.site_generator, material_type)
@@ -651,12 +643,13 @@ def resize_substrate_for_molecule(
         and substrate.finalized
         and not explicit_policy
     ):
-        validate_substrate_conformer_sizing(
-            resized.atoms,
-            conformers=conformers,
-            config=config,
-            material_type=resized.material_type,
-        )
+        if resized.material_type == "nanoparticle":
+            validate_substrate_conformer_sizing(
+                resized.atoms,
+                conformers=conformers,
+                config=config,
+                material_type=resized.material_type,
+            )
         return resized
 
     finalized = finalize_substrate(

@@ -107,7 +107,7 @@ def generate_voronoi_void_sites(
     # Guaranteed isotropic coverage across all 3 axes (smallest per-axis margin).
     extension_margin = float(np.min(per_axis_margin))
     image_offsets = _periodic_image_offsets(eff_cell, pbc_arr, per_axis_margin)
-    extended = _build_periodic_images(pos, eff_cell, pbc_arr, offsets=image_offsets)
+    extended = _build_periodic_images(pos, image_offsets)
     if len(extended) < 4:
         return empty
 

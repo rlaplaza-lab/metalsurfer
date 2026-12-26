@@ -287,6 +287,10 @@ class TestSurrogate:
         assert np.all(np.isfinite(sigma))
         assert np.all(sigma >= 0)
         assert np.any(sigma > 0)
+        if surrogate == "ensemble":
+            reg = model.named_steps["regressor"]
+            assert isinstance(reg, EnsembleRegressor)
+            assert len(reg.members_) == len(reg.member_surrogates)
 
     def test_gp_variance_monotonicity(self):
         """GP predictive variance is higher far from training data than near it."""
@@ -356,15 +360,6 @@ class TestSurrogate:
         assert called["oof"]
         assert reg.bo_residual_std_ >= floor
 
-    def test_ensemble_trains_multiple_members(self):
-        X, y = _make_synthetic_training_data(30)
-        model = train_surrogate(
-            X, y, surrogate="ensemble", n_estimators=10, random_state=3
-        )
-        reg = model.named_steps["regressor"]
-        assert isinstance(reg, EnsembleRegressor)
-        assert len(reg.members_) == len(reg.member_surrogates)
-
 
 # ---------------------------------------------------------------------------
 # LCB acquisition (lower confidence bound for minimisation)
@@ -430,13 +425,13 @@ class TestAcquisition:
     def test_select_fewer_than_batch_when_exhausted(self):
         scores = np.array([1.0, 2.0])
         selected = select_candidates(scores, batch_size=5, evaluated_indices={0})
-        assert len(selected) == 1
+        assert selected == [1]
 
     def test_no_duplicate_selections(self):
         rng = np.random.RandomState(42)
         scores = rng.randn(50)
         selected = select_candidates(scores, batch_size=10, evaluated_indices=set())
-        assert len(selected) == len(set(selected))
+        assert selected == list(np.argsort(scores)[:10])
 
 
 class TestInitialSampling:
@@ -670,15 +665,16 @@ class TestScoreAndSelect:
         assert len(set(greedy)) == 5
 
     def test_batch_diverse_differs_from_pure_topk(self):
-        X, y = _make_synthetic_training_data(40)
-        model = train_surrogate(X, y, n_estimators=20, random_state=0)
-        mu, sigma = predict_with_uncertainty(model, X)
-        scores = lcb_scores(mu, sigma, kappa=1.0)
+        xs = [0.0, 0.01, 0.02, 0.03, 0.04, 10.0, 20.0, 30.0, 40.0]
+        X = _feature_frame([_feature_row(x=v) for v in xs])
+        scores = np.array([-5.0, -4.99, -4.98, -4.97, -4.96, -4.9, -4.8, -4.7, -4.6])
         topk = select_candidates(scores, batch_size=5)
         diverse = select_candidates_batch_diverse(
             scores, X, batch_size=5, higher_is_better=False
         )
+        assert topk == [0, 1, 2, 3, 4]
         assert diverse[0] == topk[0]
+        assert diverse != topk
         assert len(diverse) == 5
         assert len(set(diverse)) == 5
 
@@ -1012,22 +1008,12 @@ def _x_only_frame(values):
     return pd.DataFrame({"x": np.asarray(values, dtype=float)})
 
 
-_BO_FEATURES = [
-    "x",
-    "y",
-    "z",
-    "conformer_index",
-    "quat_w",
-    "quat_x",
-    "quat_y",
-    "quat_z",
-]
-
-
-def _bo_training_data(n=24, seed=0):
+def _bo_training_data(n=24, seed=0, *, noise=0.1):
     rng = np.random.default_rng(seed)
-    X = pd.DataFrame(rng.normal(size=(n, len(_BO_FEATURES))), columns=_BO_FEATURES)
-    y = 1.5 * X["x"] - 0.7 * X["z"] + rng.normal(scale=0.1, size=n)
+    X = pd.DataFrame(rng.normal(size=(n, len(FEATURE_NAMES))), columns=FEATURE_NAMES)
+    y = 1.5 * X["x"] - 0.7 * X["z"]
+    if noise > 0.0:
+        y = y + rng.normal(scale=noise, size=n)
     return X, np.asarray(y, dtype=float)
 
 
@@ -1124,10 +1110,7 @@ def test_expected_improvement_is_not_identically_zero(surrogate):
     Bayesian optimisation.
     """
     X, y = _bo_training_data()
-    rng = np.random.default_rng(7)
-    X_pool = pd.DataFrame(
-        rng.normal(size=(200, len(_BO_FEATURES))), columns=_BO_FEATURES
-    )
+    X_pool, _ = _bo_training_data(200, seed=7)
 
     model = train_surrogate(X, y, surrogate=surrogate)
     mu, sigma = predict_with_uncertainty(model, X_pool)
@@ -1165,17 +1148,8 @@ def test_transfer_gate_rejects_a_misleading_prior():
     current step, the delta came out at ~1e-4 (far below ``mae_tolerance``), and
     a prior encoding the opposite relationship was trusted indefinitely.
     """
-
-    rng_c = np.random.default_rng(2)
-    X_current = pd.DataFrame(
-        rng_c.normal(size=(20, len(_BO_FEATURES))), columns=_BO_FEATURES
-    )
-    y_current = np.asarray(X_current["x"] - 0.4 * X_current["y"], dtype=float)
-
-    rng_p = np.random.default_rng(3)
-    X_prior = pd.DataFrame(
-        rng_p.normal(size=(30, len(_BO_FEATURES))), columns=_BO_FEATURES
-    )
+    X_current, y_current = _bo_training_data(20, seed=2, noise=0.0)
+    X_prior, _ = _bo_training_data(30, seed=3, noise=0.0)
     # Deliberately contradicts the current-step relationship.
     y_prior = np.asarray(-3.0 * X_prior["x"] + 5.0, dtype=float)
 
@@ -1202,15 +1176,8 @@ def test_transfer_trust_gate_oof_failure_rejects_transfer(monkeypatch):
         transfer as transfer_mod,
     )
 
-    rng = np.random.default_rng(11)
-    X_current = pd.DataFrame(
-        rng.normal(size=(12, len(_BO_FEATURES))), columns=_BO_FEATURES
-    )
-    y_current = np.asarray(X_current["x"] - 0.2 * X_current["y"], dtype=float)
-    X_prior = pd.DataFrame(
-        rng.normal(size=(20, len(_BO_FEATURES))), columns=_BO_FEATURES
-    )
-    y_prior = np.asarray(X_prior["x"] - 0.2 * X_prior["y"], dtype=float)
+    X_current, y_current = _bo_training_data(12, seed=11, noise=0.0)
+    X_prior, y_prior = _bo_training_data(20, seed=12, noise=0.0)
 
     class _BoomSplit:
         def split(self, *_a, **_k):
@@ -1241,23 +1208,16 @@ def test_transfer_trust_gate_oof_weights_use_train_anchors_only(monkeypatch):
         transfer as transfer_mod,
     )
 
-    rng = np.random.default_rng(19)
     n_current = 8
-    X_current = pd.DataFrame(
-        rng.normal(size=(n_current, len(_BO_FEATURES))), columns=_BO_FEATURES
-    )
-    y_current = np.asarray(X_current["x"] - 0.2 * X_current["y"], dtype=float)
-    X_prior = pd.DataFrame(
-        rng.normal(size=(15, len(_BO_FEATURES))), columns=_BO_FEATURES
-    )
-    y_prior = np.asarray(X_prior["x"] - 0.2 * X_prior["y"], dtype=float)
+    X_current, y_current = _bo_training_data(n_current, seed=19, noise=0.0)
+    X_prior, y_prior = _bo_training_data(15, seed=20, noise=0.0)
 
     seen_anchor_sizes: list[int] = []
     real_builder = transfer_mod._similarity_transfer_weights
 
-    def _tracking_builder(X_p, y_p, X_anchor, y_anchor, **kwargs):
+    def _tracking_builder(X_p, y_p, X_anchor, **kwargs):
         seen_anchor_sizes.append(len(X_anchor))
-        return real_builder(X_p, y_p, X_anchor, y_anchor, **kwargs)
+        return real_builder(X_p, y_p, X_anchor, **kwargs)
 
     monkeypatch.setattr(transfer_mod, "_similarity_transfer_weights", _tracking_builder)
     build_transfer_surrogate(
@@ -1276,15 +1236,8 @@ def test_transfer_trust_gate_oof_weights_use_train_anchors_only(monkeypatch):
 
 
 def test_transfer_gate_accepts_a_consistent_prior():
-
-    def _sample(seed):
-        rng = np.random.default_rng(seed)
-        X = pd.DataFrame(rng.normal(size=(20, len(_BO_FEATURES))), columns=_BO_FEATURES)
-        y = np.asarray(X["x"] - 0.4 * X["y"], dtype=float)
-        return X, y
-
-    X_current, y_current = _sample(2)
-    X_prior, y_prior = _sample(7)
+    X_current, y_current = _bo_training_data(20, seed=2, noise=0.0)
+    X_prior, y_prior = _bo_training_data(20, seed=7, noise=0.0)
 
     result = build_transfer_surrogate(
         X_current,
@@ -1696,7 +1649,7 @@ def test_rejected_transfer_reuses_oof_residuals_and_ignores_penalty_mae(
 
     rng = np.random.default_rng(23)
     X_curr = pd.DataFrame(
-        rng.normal(size=(12, len(_BO_FEATURES))), columns=_BO_FEATURES
+        rng.normal(size=(12, len(FEATURE_NAMES))), columns=FEATURE_NAMES
     )
     y_curr = np.array(X_curr["x"] - 0.3 * X_curr["y"], dtype=float)
     is_pen = np.zeros(len(y_curr), dtype=bool)
@@ -1704,7 +1657,7 @@ def test_rejected_transfer_reuses_oof_residuals_and_ignores_penalty_mae(
     y_curr[-1] = 25.0
 
     X_prev = pd.DataFrame(
-        rng.normal(size=(16, len(_BO_FEATURES))), columns=_BO_FEATURES
+        rng.normal(size=(16, len(FEATURE_NAMES))), columns=FEATURE_NAMES
     )
     y_prev = np.asarray(-4.0 * X_prev["x"] + 6.0, dtype=float)
 
@@ -2445,7 +2398,6 @@ def test_surrogate_empty_ensemble_recency_and_gp_warning(monkeypatch):
             X_cur.iloc[:3],
             y_cur[:3],
             X_cur.iloc[:3],
-            y_cur[:3],
             prior_recency=np.ones(2),
             similarity_lengthscale=1.0,
             min_similarity=0.0,
@@ -2467,3 +2419,131 @@ def test_surrogate_empty_ensemble_recency_and_gp_warning(monkeypatch):
         train_surrogate(
             X_cur.iloc[:4], y_cur[:4], surrogate="gaussian_process", random_state=0
         )
+
+
+def test_transfer_trust_gate_1ulp_boundary_parity(monkeypatch):
+    """1-ULP boundary (0.1 + 0.05 vs 0.05) never marks transfer used while incrementing bad_rounds."""
+    from metalsurfer.ml.bayesian import transfer as transfer_mod
+
+    X_current, _ = _bo_training_data(8, seed=31, noise=0.0)
+    y_current = np.zeros(len(X_current), dtype=float)
+    X_prior, y_prior = _bo_training_data(8, seed=32, noise=0.0)
+
+    class _ConstPred:
+        def __init__(self, val: float) -> None:
+            self._val = val
+
+        def predict(self, X: pd.DataFrame) -> np.ndarray:
+            return np.full(len(X), self._val, dtype=float)
+
+    for transfer_mae in (0.1 + 0.05, 0.15):
+        monkeypatch.setattr(
+            transfer_mod,
+            "train_surrogate",
+            lambda _X, _y, *, sample_weight=None, _t=transfer_mae, **_k: _ConstPred(
+                0.1 if sample_weight is None else _t
+            ),
+        )
+        res = build_transfer_surrogate(
+            X_current,
+            y_current,
+            X_prior,
+            y_prior,
+            surrogate="ridge",
+            min_similarity=0.0,
+            mae_tolerance=0.05,
+            trust_patience=3,
+        )
+        assert not (res.transfer_used_this_round and res.transfer_bad_rounds > 0)
+        if transfer_mae - 0.1 > 0.05:
+            assert res.transfer_used_this_round is False
+            assert res.transfer_bad_rounds == 1
+        else:
+            assert res.transfer_used_this_round is True
+            assert res.transfer_bad_rounds == 0
+
+
+def test_transfer_lengthscale_rejects_bool():
+    """Boolean lengthscales are rejected in _similarity_transfer_weights and build_transfer_surrogate."""
+    from metalsurfer.ml.bayesian.transfer import _similarity_transfer_weights
+
+    X_c, y_c = _bo_training_data(8, seed=41, noise=0.0)
+    X_p, y_p = _bo_training_data(8, seed=42, noise=0.0)
+    with pytest.raises(ValueError, match="lengthscale"):
+        _similarity_transfer_weights(
+            X_p,
+            y_p,
+            X_c,
+            similarity_lengthscale=cast(Any, True),
+            min_similarity=0.0,
+            weight_cap=0.35,
+        )
+    with pytest.raises(ValueError, match="lengthscale"):
+        build_transfer_surrogate(
+            X_c,
+            y_c,
+            X_p,
+            y_p,
+            surrogate="ridge",
+            similarity_lengthscale=cast(Any, True),
+        )
+    with pytest.raises(ValueError, match="lengthscale"):
+        build_transfer_surrogate(
+            X_c,
+            y_c,
+            X_p,
+            y_p,
+            surrogate="ridge",
+            prior_step_ages=[0] * len(X_p),
+            recency_lengthscale=cast(Any, True),
+        )
+
+
+@pytest.mark.parametrize(
+    "surrogate",
+    [
+        "ridge",
+        "random_forest",
+        "extra_trees",
+        "gradient_boost",
+        "gaussian_process",
+        "ensemble",
+    ],
+)
+def test_predict_with_uncertainty_empty_rows_all_surrogates(surrogate: SurrogateType):
+    """0-row inputs return empty (0,) float arrays across all 6 surrogates and EnsembleRegressor.predict."""
+    X, y = _bo_training_data(20, seed=5)
+    kwargs: dict[str, Any] = {"random_state": 0}
+    if surrogate in ("random_forest", "extra_trees", "gradient_boost", "ensemble"):
+        kwargs["n_estimators"] = 10
+    model = train_surrogate(X, y, surrogate=surrogate, **kwargs)
+    X_empty = X.iloc[0:0]
+    mu, sigma = predict_with_uncertainty(model, X_empty)
+    assert mu.shape == (0,) and mu.dtype == float
+    assert sigma.shape == (0,) and sigma.dtype == float
+    if surrogate == "ensemble":
+        ens_pred = model.named_steps["regressor"].predict(X_empty)
+        assert ens_pred.shape == (0,) and ens_pred.dtype == float
+
+
+def test_ei_huge_finite_z_no_warning_and_score_and_select_empty_pool_guards():
+    """Huge negative z emits no RuntimeWarning; score_and_select validates args on empty pool."""
+    import warnings
+
+    mu = np.array([1e308, 0.0], dtype=float)
+    sigma = np.array([1.0, 1.0], dtype=float)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        scores = ei_scores(mu, sigma, f_best=0.0, xi=0.0)
+    assert np.all(np.isfinite(scores))
+    assert not np.any(np.isnan(scores))
+    assert scores[1] > scores[0]
+
+    X, y = _bo_training_data(12, seed=9)
+    model = train_surrogate(X, y, surrogate="ridge", random_state=0)
+    X_empty = X.iloc[0:0]
+    with pytest.raises(ValueError, match="Unknown acquisition"):
+        score_and_select(model, X_empty, batch_size=2, acquisition=cast(Any, "bogus"))
+    for acq in ("ei", "pi"):
+        with pytest.raises(ValueError, match="f_best"):
+            score_and_select(model, X_empty, batch_size=2, acquisition=acq, f_best=None)

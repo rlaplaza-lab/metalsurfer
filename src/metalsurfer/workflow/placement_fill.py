@@ -292,7 +292,13 @@ def materialize_specs(
         build_pose_batch_cache(
             slab_for_sites if slab_for_sites is not None else slab_atoms,
             conformers,
-            full_slab=slab_atoms if slab_for_sites is not None else None,
+            full_slab=(
+                slab_atoms
+                if (
+                    slab_for_sites is not None and len(slab_atoms) > len(slab_for_sites)
+                )
+                else None
+            ),
         )
         if materialization_cache is None
         else None

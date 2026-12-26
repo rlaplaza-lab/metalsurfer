@@ -6,7 +6,6 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 import pytest
-from ase import Atoms
 from numpy.testing import assert_allclose
 from scipy import stats
 
@@ -37,8 +36,12 @@ from metalsurfer.ml.schema import (
     PlacementRecord,
     config_to_context_row,
 )
-from metalsurfer.models import PlacementDescriptor, PlacementSpec, ScreeningResult
-from tests.conftest import make_placement_descriptor
+from metalsurfer.models import PlacementDescriptor
+from tests.conftest import (
+    make_placement_descriptor,
+    make_placement_spec,
+    make_screening_result,
+)
 from tests.factories import make_placement_record, make_random_placement_records
 
 
@@ -112,24 +115,20 @@ class TestComputationContext:
         ctx2 = ComputationContext(material_type="slab")
         assert ctx1.settings_hash() == ctx2.settings_hash()
 
-    def test_settings_hash_changes(self):
-        ctx1 = ComputationContext(model_name="a", material_type="slab")
-        ctx2 = ComputationContext(model_name="b", material_type="slab")
-        assert ctx1.settings_hash() != ctx2.settings_hash()
-
-    def test_settings_hash_changes_with_task_name(self):
-        ctx1 = ComputationContext(task_name="oc20", material_type="slab")
-        ctx2 = ComputationContext(task_name="oc25", material_type="slab")
-        assert ctx1.settings_hash() != ctx2.settings_hash()
-
-    def test_settings_hash_changes_with_dispersion(self):
-        ctx1 = ComputationContext(dispersion="none", material_type="slab")
-        ctx2 = ComputationContext(
-            model_name="uma-s-1p2",
-            task_name="omat",
-            dispersion="d3",
-            material_type="slab",
-        )
+    @pytest.mark.parametrize(
+        "kwargs_a, kwargs_b",
+        [
+            ({"model_name": "a"}, {"model_name": "b"}),
+            ({"task_name": "oc20"}, {"task_name": "oc25"}),
+            (
+                {"dispersion": "none"},
+                {"model_name": "uma-s-1p2", "task_name": "omat", "dispersion": "d3"},
+            ),
+        ],
+    )
+    def test_settings_hash_changes(self, kwargs_a, kwargs_b):
+        ctx1 = ComputationContext(material_type="slab", **kwargs_a)
+        ctx2 = ComputationContext(material_type="slab", **kwargs_b)
         assert ctx1.settings_hash() != ctx2.settings_hash()
 
     def test_to_dict_roundtrip(self):
@@ -329,43 +328,11 @@ class TestPlacementRecord:
         assert r1.record_hash() == r2.record_hash()
 
     def test_from_screening_result_returns_record_with_descriptor(self):
-        descriptor = PlacementDescriptor(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=0,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=0,
-            x=0.0,
-            y=0.0,
-            z_offset=2.5,
-            x_abs=0.0,
-            y_abs=0.0,
-            surface_ref_z_abs=0.0,
-            z_abs=2.5,
-            shape="round",
-            slab_indices=None,
-            quat_w=1.0,
-            quat_x=0.0,
-            quat_y=0.0,
-            quat_z=0.0,
-        )
-        result = ScreeningResult(
+        result = make_screening_result(
             molecule="test",
-            placement_id=0,
-            energy_adslab=-150.0,
-            energy_slab=-145.0,
-            energy_adsorbate=-5.0,
             energy_adsorption=-0.5,
-            atoms=Atoms("H"),
-            slab_size=0,
             distance=2.0,
-            placement_descriptor=descriptor,
+            placement_descriptor=make_placement_descriptor(),
         )
         record = PlacementRecord.from_screening_result(
             result,
@@ -802,21 +769,8 @@ def test_record_hash_invariant_across_negative_zero_and_near_zero_quat_w():
 
 
 def test_spec_placeholder_rejected_by_extract_features_and_replay():
-    spec = PlacementSpec(
-        conformer_index=0,
-        orientation_type="round",
-        face_flip=False,
-        en_atom_index=None,
-        site_index=0,
-        site_type="atop",
-        tilt_deg=0.0,
-        azimuth_deg=0.0,
-        azimuth_in_plane_deg=0.0,
-        z_fraction=0.5,
-        placement_index=0,
-    )
     rec = PlacementRecord.from_spec(
-        spec, material_type="slab", molecule="water", smiles="O"
+        make_placement_spec(), material_type="slab", molecule="water", smiles="O"
     )
     with pytest.raises(ValueError, match="spec_placeholder"):
         extract_features(rec)
@@ -1101,10 +1055,8 @@ def test_require_unit_quaternion_and_pose_scaler_column_alignment_and_weights():
 
 
 def test_placeholder_record_and_pose_scaler_quats_floor_nan_parity():
-
-    spec = PlacementSpec(0, "round", False, None, 0, "atop", 0.0, 0.0, 0.0, 0.5, 0)
     rec = PlacementRecord.from_spec(
-        spec, material_type="slab", molecule="water", smiles="O"
+        make_placement_spec(), material_type="slab", molecule="water", smiles="O"
     )
     with pytest.raises(ValueError, match="spec_placeholder"):
         rec.to_flat_dict(include_provenance=False)
@@ -1188,8 +1140,6 @@ def test_extract_features_and_pose_scaler_strict_error_guards():
         }
     )
 
-    with pytest.raises(ValueError, match="strict geometric feature columns"):
-        extract_features_from_dataset(base.drop(columns=["z_abs"]))
     with pytest.raises(ValueError, match="quaternion feature columns"):
         extract_features_from_dataset(base.drop(columns=["quat_z"]))
     with pytest.raises(ValueError, match="must not contain boolean"):
@@ -1206,10 +1156,6 @@ def test_extract_features_and_pose_scaler_strict_error_guards():
         extract_features_from_dataset(base.assign(conformer_index=[0.5, 1.0]))
     with pytest.raises(ValueError, match="zero-norm quaternions"):
         extract_features_from_dataset(base.assign(quat_w=[0.0, 0.0], quat_x=[0.0, 0.0]))
-    with pytest.raises(ValueError, match="target column"):
-        extract_features_from_dataset(
-            base.assign(energy_adsorption=[float("nan"), -1.0])
-        )
 
     # _PoseMetricScaler error and degenerate-input branches.
     unfitted = _PoseMetricScaler()

@@ -161,6 +161,7 @@ def generate_placements_from_specs(
             slab,
             _saturation_exclude_count(slab, slab_for_sites),
             material_type,
+            include_vdw=bool(config.reject_vdw_overlaps),
         )
         dissoc_specs = [s for s in specs if s.orientation_type == "dissociative"]
         if dissoc_specs:
@@ -892,14 +893,11 @@ def _grid_batch_kwargs(
     round_robin_sites: bool = False,
     dissociative: bool | None = None,
     n_hollow_pairs: int | None = None,
-    site_indices: list[int] | None = None,
 ) -> dict:
     """Shared kwargs for :func:`policy.build_batch_placement_specs` grid draws."""
     return {
         "n_conformers": n_conformers,
-        "site_indices": list(
-            info.site_indices if site_indices is None else site_indices
-        ),
+        "site_indices": list(info.site_indices),
         "site_type_for_index": lambda site_idx: _site_type_for_grid(info, site_idx),
         "shape": info.shape,
         "n_binders": info.n_binders,

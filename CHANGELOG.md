@@ -434,6 +434,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       and pytest ``-v`` OOM-line matching in Kaggle CI scripts; froze
       module-level default mappings with ``MappingProxyType`` and consolidated
       duplicated helpers, validators, and tests.
+    - Pre-v1.0.0 deep bug, performance & complexity pass: rejected non-finite
+      positions in ``count_adsorbate_connected_components`` and non-finite cell
+      vectors in ``ensure_slab_z_alignment`` / ``slab_normal`` /
+      ``_slab_ortho_basis``; validated ``substitute_alloy`` relaxation settings
+      upfront, propagated 0D-nanoparticle ``ValueError`` unwrapped, and checked
+      post-relax energy finiteness; expanded tilted-normal 2D-PBC height
+      intervals on small slabs, fixed left-handed slab ``site=None`` pose
+      replay, hashed ``site.tangent_basis`` in height cache keys, switched
+      oblique ``too_far`` / ``contact_distance_too_large`` recovery to exact
+      chord steps, widened dense non-PBC ``mic_nn_distances`` clusters,
+      preserved ``symmetry_broken=True`` across ``source="no_sites"`` auto-void
+      relaxation, and gated 2D-slab dissociative pairs on 3D MIC lengths;
+      eliminated 1-ULP BO transfer trust-gate boundary disagreement, preserved
+      ``bool`` lengthscale rejection, handled 0-row inputs across all 6
+      surrogates, installed the PyTorch 2.13+ ``torch.jit.script`` shim before
+      importing FairChem/TorchSim, fixed the ``_put_bounded_cache`` finalizer
+      TOCTOU race, honored explicit ``batch_static(..., max_memory_padding=)``
+      with ``config``, and rejected ``compute_stress=False`` models on
+      ``cell_only`` / ``full`` modes in ``relax_structures_batched``; guarded
+      empty groups in ``evaluate_composite_batch``, retained
+      ``slots_by_molecule`` on sub-viable multi-mol joint-tuplet pools,
+      populated per-molecule relaxation failures alongside winning species, and
+      scaled auto BO pool caps by ``poses_per_eval``; fixed Kaggle CI
+      self-destructing ``PYTEST_MARKER`` template replacement, truncated
+      JSON/JSONL log parsing, whitespace-stdout ``stderr`` fallback,
+      never-active stale-log downloads, and word-bounded dataset readiness
+      polling. Consolidated ``assemble_joint_config_groups`` onto
+      ``assemble_quota_joint_configs``, unified saturation step callbacks and
+      ``omega_sort_key`` / ``freeze_ref`` / ``_normalize_molecules_input`` /
+      ``_pack_f64_bytes`` / ``_build_periodic_images``, removed dead code
+      (``_validate_distinct_bo_memories``, unreachable ``not unique_sites``
+      branch, unused private kwargs, redundant ``deepcopy``), and centralized
+      placement epsilon constants.
 
 ### Performance
 
@@ -466,6 +499,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pairs in pose materialization, precomputed array-level covalent ratios in
   lateral packing and BO occupancy scoring, and avoiding duplicate
   ``_SITE_CONTEXT_CACHE`` / rotated-box symmetry evaluations.
+- Dropped the package's sole ``scipy.stats`` import in ``ml.bayesian.acquisition``
+  via a masked ``_norm_pdf`` helper (also fixing deep-tail overflow warnings),
+  cached slab/adsorbate radii on ``_PoseBatchCache`` / ``_SlabDistanceScratch``,
+  reused ``periodic_accessibility_tree`` in ``ligand_local_sites``, skipped
+  unused norms in ``_pbc_merge_pair_set`` and double ``_PoseMetricScaler``
+  transforms in ``_attach_residual_uncertainty``, precomputed slab rescue
+  clouds and avoided eager combined-slab stub copies in joint-tuplet packing,
+  and skipped duplicate sizing/dedup/validation work in ``surface_prep``,
+  ``filters``, and ``optimization``.
 
 ### Removed
 
@@ -504,6 +546,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   half-spans, staggered porous walls, ligand bridges, lateral-contact packing,
   joint-BO persistence, real PyTorch ``int32`` ``index_add_``, pure epistemic
   GP surrogates, and rotated ``O_h``/C1 cluster symmetry.
+- Tightened 23 weak/loose assertions across ``tests/`` and ``tests/placement/``,
+  closed 9 placement coverage gaps (azimuth/PBC clash descent, ``cutoffs``,
+  ``spec_height_policy``, ``site_coords`` exposure masks, pose recovery,
+  dissociative failure gates, ``tangent_basis`` orientation, mismatched PBC,
+  and parallel ``rolling_probe`` determinism), added targeted regression tests
+  for all audit fixes, and consolidated duplicated test fixtures and
+  parametrized suites for a net LOC reduction.
 
 ## [0.11.0] - 2026-12-01
 

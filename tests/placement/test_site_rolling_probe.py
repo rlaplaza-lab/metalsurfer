@@ -16,7 +16,6 @@ from metalsurfer.placement.site_context import (
     resolve_site_context_for_sampling,
 )
 from metalsurfer.placement.site_enumeration import (
-    get_hollow_sites_for_adatoms,
     get_unified_sites,
 )
 from metalsurfer.placement.site_rolling_probe import (
@@ -27,8 +26,8 @@ from metalsurfer.placement.site_rolling_probe import (
     _two_sphere_circle_geometry,
 )
 
-from ..conftest import make_nanoparticle, make_porous_framework, make_slab, mic_delta
-from ._helpers import MATERIAL_CASES
+from ..conftest import make_porous_framework, make_slab, mic_delta
+from ._helpers import assert_placements_clash_free
 
 
 def test_rolling_probe_accepted_on_adsorption_config():
@@ -138,10 +137,21 @@ def test_rolling_probe_matches_topology_sites_on_slab():
     )
     assert len(rp) == len(topo) > 0
     assert {s.site_source for s in rp} == {"rolling_probe"}
+    types = {s.site_type for s in rp}
+    assert {"atop", "bridge", "hollow"} <= types
     dists, _ = KDTree(np.asarray([s.xyz for s in rp], dtype=float)).query(
         np.asarray([s.xyz for s in topo], dtype=float), k=1
     )
     assert float(np.max(dists)) < 1e-5
+
+    # Periodic translation across cell boundary preserves site count and types.
+    shifted = slab.copy()
+    shifted.positions += np.array([1.35, 1.35, 0.0], dtype=float)
+    shifted_sites = get_unified_sites(
+        shifted, material_type="slab", site_generator="rolling_probe", n_jobs=1
+    )
+    assert len(shifted_sites) == len(rp)
+    assert {s.site_type for s in shifted_sites} == types
 
 
 def test_side_policy_splits_slab_faces():
@@ -162,28 +172,6 @@ def test_side_policy_splits_slab_faces():
     )
     assert pos and neg
     assert np.mean([s.xyz[2] for s in pos]) > np.mean([s.xyz[2] for s in neg])
-
-
-def test_rolling_probe_has_bridges_and_hollows_on_slab():
-    slab = make_slab(nx=3, ny=3, n_layers=3)
-    sites = get_unified_sites(
-        slab, material_type="slab", site_generator="rolling_probe", n_jobs=1
-    )
-    types = {s.site_type for s in sites}
-    assert {"atop", "bridge", "hollow"} <= types
-    topo = get_unified_sites(
-        slab, material_type="slab", site_generator="topology", n_jobs=1
-    )
-    assert len(sites) == len(topo)
-
-    # Periodic translation across cell boundary preserves site count and types.
-    shifted = slab.copy()
-    shifted.positions += np.array([1.35, 1.35, 0.0], dtype=float)
-    shifted_sites = get_unified_sites(
-        shifted, material_type="slab", site_generator="rolling_probe", n_jobs=1
-    )
-    assert len(shifted_sites) == len(sites)
-    assert {s.site_type for s in shifted_sites} == types
 
 
 def test_porous_wall_near_not_pore_centres():
@@ -227,95 +215,41 @@ def test_porous_wall_near_not_pore_centres():
         smiles="O=C=O",
         material_type="porous",
     )
-    assert any(pair is not None for pair, _reason in results)
-
-
-def test_nanoparticle_sites_are_external():
-    atoms = make_nanoparticle()
-    sites = get_unified_sites(
-        atoms, material_type="nanoparticle", site_generator="rolling_probe", n_jobs=1
+    placed = [pair for pair, _reason in results if pair is not None]
+    assert len(placed) >= max(2, len(specs) // 2), (
+        f"porous/rolling_probe/CO2: only {len(placed)}/{len(specs)} materialized"
     )
-    assert sites
-    com = np.mean(atoms.get_positions(), dtype=float, axis=0)
-    r_hull = float(np.max(np.linalg.norm(atoms.get_positions() - com, axis=1)))
-    for s in sites:
-        r = float(np.linalg.norm(np.asarray(s.xyz, dtype=float) - com))
-        assert r > 0.5 * r_hull
-
-
-def test_rolling_probe_placement_materialization_on_slab():
-    ads = Atoms("CO", positions=[[0.0, 0.0, 0.0], [1.13, 0.0, 0.0]])
-    atoms = make_slab()
-    cfg = AdsorptionConfig(
-        site_generator="rolling_probe",
-        num_placements=8,
-        num_conformers=1,
-        n_jobs=1,
-        slab_relaxation_mode="none",
+    assert_placements_clash_free(
+        placed, framework, material_type="porous", label="porous/rolling_probe/CO2"
     )
-    specs = enumerate_placement_specs(
-        [ads], atoms, cfg, smiles="C=O", n_desired=8, material_type="slab"
-    )
-    assert specs
-    results = generate_placements_from_specs(
-        specs, [ads], atoms, cfg, smiles="C=O", material_type="slab"
-    )
-    ok = [pair for pair, _reason in results if pair is not None]
-    assert len(ok) >= 6, f"only {len(ok)}/{len(results)} CO placements succeeded"
-    from metalsurfer.placement.geometry import check_initial_placement_distance
-
-    z_top = float(np.max(atoms.get_positions()[:, 2]))
-    for placed, _desc in ok:
-        pos = np.asarray(placed.get_positions(), dtype=float)
-        assert pos.shape == (len(ads), 3)
-        assert np.all(np.isfinite(pos))
-        assert float(np.min(pos[:, 2])) > z_top
-        dist_ok, min_d, reason = check_initial_placement_distance(
-            placed,
-            atoms,
-            min_distance=cfg.min_initial_distance,
-            min_contact_ratio=cfg.min_contact_ratio,
-            material_type="slab",
-        )
-        assert dist_ok, f"CO slab clash: {reason} (min_d={min_d})"
-
-
-def test_rolling_probe_dissociative_hollows_on_slab():
-    hollows = get_hollow_sites_for_adatoms(
-        make_slab(nx=3, ny=3, n_layers=3),
-        site_generator="rolling_probe",
-        material_type="slab",
-    )
-    assert hollows
-    assert all(s.site_type in ("hollow", "pore") for s in hollows)
-
-
-@pytest.mark.parametrize(
-    ("material_type", "factory"),
-    MATERIAL_CASES,
-)
-def test_rolling_probe_same_path_on_all_materials(material_type, factory):
-    sites = get_unified_sites(
-        factory(),
-        material_type=material_type,
-        site_generator="rolling_probe",
-        n_jobs=1,
-    )
-    assert sites
-    assert {s.site_source for s in sites} <= {"rolling_probe"}
-    assert all(s.tangent_basis is not None for s in sites)
 
 
 def test_rolling_probe_porous_keeps_all_walls():
     """3D-periodic porous catalogs keep every wall; side_policy is ignored."""
     porous = make_porous_framework()
     assert all(porous.get_pbc())
-    sites = get_unified_sites(
-        porous, material_type="porous", site_generator="rolling_probe", n_jobs=1
-    )
-    assert sites
-    assert all(s.kind in ("wall", "void") for s in sites)
-    assert all(s.site_type != "pore" or s.kind == "void" for s in sites)
+    by_policy = {
+        policy: get_unified_sites(
+            porous,
+            material_type="porous",
+            site_generator="rolling_probe",
+            side_policy=policy,
+            n_jobs=1,
+        )
+        for policy in ("positive", "negative", "all")
+    }
+    ref = by_policy["all"]
+    assert ref
+    assert all(s.kind == "wall" for s in ref)
+    assert any(float(s.normal[2]) > 0.5 for s in ref)
+    assert any(float(s.normal[2]) < -0.5 for s in ref)
+    ref_xyz = np.asarray([s.xyz for s in ref], dtype=float)
+    for policy in ("positive", "negative"):
+        sites = by_policy[policy]
+        assert len(sites) == len(ref)
+        np.testing.assert_allclose(
+            np.asarray([s.xyz for s in sites], dtype=float), ref_xyz, atol=1e-9
+        )
 
 
 def test_rolling_probe_site_context_uses_shared_symmetry_path():

@@ -914,10 +914,9 @@ class TestMoleculeDiameter:
         assert _molecule_diameter([]) == 0.0
 
     def test_water(self):
-        water = make_water()
-        d = _molecule_diameter([water])
-        assert d > 1.0
-        assert d < 3.0
+        assert _molecule_diameter([make_water()]) == pytest.approx(
+            np.hypot(1.20, 0.93), abs=1e-6
+        )
 
 
 class TestComputeMinimumSupercell:
@@ -1041,6 +1040,17 @@ class TestValidateSubstrate:
 
 
 class TestAutoResizeSlabForMolecule:
+    @staticmethod
+    def _small_ru_slab_and_mol(*, pbc=True) -> tuple[Substrate, list[Atoms]]:
+        atoms = Atoms(
+            "Ru4",
+            positions=[[0, 0, 0], [1.5, 0, 0], [0, 1.5, 0], [1.5, 1.5, 0]],
+            cell=[3, 3, 20],
+            pbc=pbc,
+        )
+        mol = Atoms("C2", positions=[[0, 0, 0], [5, 0, 0]])
+        return Substrate(atoms, material_type="slab"), [mol]
+
     def test_no_resize_when_already_sufficient(self):
         slab = Substrate(make_slab(), material_type="slab")
         water = make_water()
@@ -1051,16 +1061,9 @@ class TestAutoResizeSlabForMolecule:
         assert len(result.atoms) == len(slab.atoms)
 
     def test_resize_expands_slab(self):
-        atoms = Atoms(
-            "Ru4",
-            positions=[[0, 0, 0], [1.5, 0, 0], [0, 1.5, 0], [1.5, 1.5, 0]],
-            cell=[3, 3, 20],
-            pbc=True,
-        )
-        slab = Substrate(atoms, material_type="slab")
-        mol = Atoms("C2", positions=[[0, 0, 0], [5, 0, 0]])
+        slab, mols = self._small_ru_slab_and_mol()
         result, was_resized = auto_resize_substrate_for_molecule(
-            slab, [mol], min_separation=8.0
+            slab, mols, min_separation=8.0
         )
         assert was_resized
         assert len(result.atoms) > len(slab.atoms)
@@ -1068,31 +1071,17 @@ class TestAutoResizeSlabForMolecule:
         assert float(np.min(reciprocal_plane_spacings(new_cell[:2]))) >= 5.0 + 8.0
 
     def test_does_not_modify_original(self):
-        atoms = Atoms(
-            "Ru4",
-            positions=[[0, 0, 0], [1.5, 0, 0], [0, 1.5, 0], [1.5, 1.5, 0]],
-            cell=[3, 3, 20],
-            pbc=True,
-        )
-        slab = Substrate(atoms, material_type="slab")
+        slab, mols = self._small_ru_slab_and_mol()
         original_len = len(slab.atoms)
-        mol = Atoms("C2", positions=[[0, 0, 0], [5, 0, 0]])
         _, was_resized = auto_resize_substrate_for_molecule(
-            slab, [mol], min_separation=8.0
+            slab, mols, min_separation=8.0
         )
         assert was_resized
         assert len(slab.atoms) == original_len
 
     def test_preserves_pbc(self):
-        atoms = Atoms(
-            "Ru4",
-            positions=[[0, 0, 0], [1.5, 0, 0], [0, 1.5, 0], [1.5, 1.5, 0]],
-            cell=[3, 3, 20],
-            pbc=[True, True, True],
-        )
-        slab = Substrate(atoms, material_type="slab")
-        mol = Atoms("C2", positions=[[0, 0, 0], [5, 0, 0]])
-        result, _ = auto_resize_substrate_for_molecule(slab, [mol], min_separation=8.0)
+        slab, mols = self._small_ru_slab_and_mol(pbc=[True, True, True])
+        result, _ = auto_resize_substrate_for_molecule(slab, mols, min_separation=8.0)
         assert list(result.atoms.get_pbc()) == [True, True, True]
 
 
@@ -1210,23 +1199,19 @@ def test_relax_slab_structure_restores_multiple_constraints_and_masks_2d_cell():
 def test_mixed_pbc_alloy_and_adatom_scoring_preserves_material_pbc(tmp_path):
     """UMA-like calculators rejecting mixed PBC still score variants and return [T,T,F]."""
 
-    class _StrictPbcCalc:
-        def get_potential_energy(self, atoms=None, force_consistent=False):
-            _ = force_consistent
-            assert atoms is not None
-            pbc = [bool(x) for x in atoms.get_pbc()]
-            if pbc not in ([True, True, True], [False, False, False]):
-                raise ValueError(f"mixed PBC {pbc} rejected by UMA")
-            return -float(len(atoms))
+    def _check_uniform_pbc(atoms):
+        assert atoms is not None
+        pbc = [bool(x) for x in atoms.get_pbc()]
+        if pbc not in ([True, True, True], [False, False, False]):
+            raise ValueError(f"mixed PBC {pbc} rejected by UMA")
 
-        def get_forces(self, atoms=None):
-            assert atoms is not None
-            pbc = [bool(x) for x in atoms.get_pbc()]
-            if pbc not in ([True, True, True], [False, False, False]):
-                raise ValueError(f"mixed PBC {pbc} rejected by UMA")
-            return np.zeros_like(atoms.get_positions())
-
-    calc = _StrictPbcCalc()
+    calc = StubCalculator(
+        energy_fn=lambda atoms: (_check_uniform_pbc(atoms), -float(len(atoms)))[1],
+        forces_fn=lambda atoms: (
+            _check_uniform_pbc(atoms),
+            np.zeros_like(atoms.get_positions()),
+        )[1],
+    )
     base = Substrate(
         make_slab(nx=3, ny=3, n_layers=2, symbol="Ru"), material_type="slab"
     )
@@ -1980,3 +1965,81 @@ def test_porous_deposit_adatoms_rank_alloy_and_null_results_guards(monkeypatch):
     probe = cage.copy()
     probe.calc = _NullResultsCalc()
     assert surf_mod._has_valid_cached_energy(probe) is False
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf")])
+def test_nonfinite_cell_rejected_by_alignment_and_fallback_in_geom_pbc(bad_val):
+    """Non-finite cells raise in ensure_slab_z_alignment and fall back cleanly in _geom_pbc."""
+    from metalsurfer._geom_pbc import _slab_ortho_basis, slab_normal
+
+    slab = make_slab(nx=2, ny=2, n_layers=1)
+    bad_cell = np.asarray(slab.get_cell(), dtype=float).copy()
+    bad_cell[0, 0] = bad_val
+    slab.set_cell(bad_cell, scale_atoms=False)
+
+    with pytest.raises(GeometryValidationError, match="non-finite cell"):
+        ensure_slab_z_alignment(slab)
+
+    np.testing.assert_allclose(slab_normal(bad_cell), [0.0, 0.0, 1.0])
+    basis = _slab_ortho_basis(bad_cell)
+    assert basis.shape == (2, 3) and np.all(np.isfinite(basis))
+    np.testing.assert_allclose(basis @ basis.T, np.eye(2), atol=1e-12)
+
+
+def test_substitute_alloy_validation_pbc_propagation_and_nonfinite_post_energy(
+    monkeypatch, tmp_path
+):
+    """substitute_alloy validates mode at fraction=0, propagates 0D ValueError, rejects NaN post_energy."""
+    from .conftest import make_nanoparticle
+
+    slab = Substrate(make_slab(symbol="Ru"), material_type="slab")
+    with pytest.raises(ValueError, match="relaxation_mode"):
+        substitute_alloy(
+            slab,
+            "Ru",
+            "Cu",
+            guest_fraction=0.0,
+            relaxation_mode="bogus",  # type: ignore[arg-type]
+            config=AdsorptionConfig(),
+            results_dir=str(tmp_path),
+        )
+
+    np_sub = Substrate(make_nanoparticle(), material_type="nanoparticle")
+    with pytest.raises(ValueError, match="non-periodic") as exc_info:
+        substitute_alloy(
+            np_sub,
+            "Au",
+            "Cu",
+            guest_fraction=0.25,
+            calculator=StubCalculator(energy=-1.0),
+            n_variants=1,
+            relax=True,
+            relaxation_mode="full",
+            config=AdsorptionConfig(),
+            results_dir=str(tmp_path),
+        )
+    assert not isinstance(exc_info.value, OptimizationError)
+
+    calls = {"n": 0}
+
+    def _nan_after_rank(_atoms):
+        calls["n"] += 1
+        return -1.0 if calls["n"] == 1 else float("nan")
+
+    monkeypatch.setattr(
+        "metalsurfer.surface_prep._surfaces._relax_slab_structure",
+        lambda atoms, *_a, **_k: atoms,
+    )
+    with pytest.raises(OptimizationError, match="non-finite post-relax energy"):
+        substitute_alloy(
+            slab,
+            "Ru",
+            "Cu",
+            guest_fraction=0.25,
+            calculator=StubCalculator(energy_fn=_nan_after_rank),
+            n_variants=1,
+            relax=True,
+            relaxation_mode="ionic_only",
+            config=AdsorptionConfig(),
+            results_dir=str(tmp_path),
+        )

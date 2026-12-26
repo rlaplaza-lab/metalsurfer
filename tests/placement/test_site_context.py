@@ -33,7 +33,9 @@ from ..conftest import (
 )
 from ._helpers import (
     _first_successful_placement,
+    _site_ordering_key,
     _tilted_make_slab,
+    assert_placements_clash_free,
 )
 
 
@@ -54,105 +56,91 @@ def test_site_context_cache_keys_differ_by_symmetry_broken():
     assert ctx_intact.source == "symmetry_aware"
 
 
-def test_unique_sites_cache_key_includes_atoms_pbc():
-    """Every generator hashes atoms PBC; TTF vs TTT are distinct keys."""
-    from metalsurfer.placement.site_context import (
-        _get_unique_sites_for_specs,
-        _unique_sites_cache_key,
-    )
-
-    slab_mat = make_slab(nx=2, ny=2)
-    slab_mat.set_pbc([True, True, False])
-    slab_calc = slab_mat.copy()
-    slab_calc.set_pbc([True, True, True])
-    config = AdsorptionConfig()
-
-    assert _unique_sites_cache_key(
-        slab_mat, config, material_type="nanoparticle"
-    ) != _unique_sites_cache_key(
-        slab_calc,
-        config,
-        material_type="nanoparticle",
-    )
-    _get_unique_sites_for_specs(slab_mat, config, material_type="slab")
-    assert len(_SITE_CONTEXT_CACHE) == 1
-
-    # Different material_type must still split the cache.
-    np_config = AdsorptionConfig()
-    assert _unique_sites_cache_key(
-        slab_mat, config, material_type="slab"
-    ) != _unique_sites_cache_key(
-        slab_mat,
-        np_config,
-        material_type="nanoparticle",
-    )
-
-
-def test_unique_sites_cache_key_atoms_pbc_for_all_plugins():
-    """Topology and rolling_probe all key on atoms PBC."""
+@pytest.mark.parametrize(
+    ("pbc_a", "cfg_a", "mat_a", "pbc_b", "cfg_b", "mat_b"),
+    [
+        pytest.param(
+            [True, True, False],
+            {},
+            "nanoparticle",
+            [True, True, True],
+            {},
+            "nanoparticle",
+            id="atoms_pbc_auto",
+        ),
+        pytest.param(
+            [True, True, False],
+            {},
+            "slab",
+            [True, True, False],
+            {},
+            "nanoparticle",
+            id="material_type",
+        ),
+        pytest.param(
+            [True, True, False],
+            {"site_generator": "topology"},
+            "slab",
+            [True, True, True],
+            {"site_generator": "topology"},
+            "slab",
+            id="atoms_pbc_topology",
+        ),
+        pytest.param(
+            [True, True, False],
+            {"site_generator": "rolling_probe"},
+            "slab",
+            [True, True, True],
+            {"site_generator": "rolling_probe"},
+            "slab",
+            id="atoms_pbc_rolling_probe",
+        ),
+        pytest.param(
+            [True, True, False],
+            {"site_generator": "auto"},
+            "slab",
+            [True, True, False],
+            {"site_generator": "topology"},
+            "slab",
+            id="site_generator_auto_vs_topology",
+        ),
+        pytest.param(
+            [True, True, False],
+            {"site_generator": "topology"},
+            "slab",
+            [True, True, False],
+            {"site_generator": "voronoi"},
+            "slab",
+            id="site_generator_topology_vs_voronoi",
+        ),
+        *[
+            pytest.param(
+                [True, True, False],
+                {"site_generator": plugin, "side_policy": "positive"},
+                "slab",
+                [True, True, False],
+                {"site_generator": plugin, "side_policy": other},
+                "slab",
+                id=f"side_policy_{plugin}_{other}",
+            )
+            for plugin in ("auto", "topology", "voronoi", "rolling_probe")
+            for other in ("negative", "all")
+        ],
+    ],
+)
+def test_unique_sites_cache_key_discriminators(
+    pbc_a, cfg_a, mat_a, pbc_b, cfg_b, mat_b
+):
+    """Unique-sites cache key splits on PBC, material_type, generator, and side_policy."""
     from metalsurfer.placement.site_context import _unique_sites_cache_key
 
-    slab_tt = make_slab(nx=2, ny=2)
-    slab_tt.set_pbc([True, True, False])
-    slab_ttt = slab_tt.copy()
-    slab_ttt.set_pbc([True, True, True])
-    for plugin in ("topology", "rolling_probe"):
-        cfg = AdsorptionConfig(site_generator=plugin)
-        assert _unique_sites_cache_key(
-            slab_tt, cfg, material_type="slab"
-        ) != _unique_sites_cache_key(
-            slab_ttt,
-            cfg,
-            material_type="slab",
-        )
-
-
-def test_unique_sites_cache_key_includes_site_generator():
-    from metalsurfer.placement.site_context import _unique_sites_cache_key
-
-    slab = make_slab(nx=2, ny=2)
-    auto = AdsorptionConfig(site_generator="auto")
-    topology = AdsorptionConfig(site_generator="topology")
-    voronoi = AdsorptionConfig(site_generator="voronoi")
+    slab_a = make_slab(nx=2, ny=2)
+    slab_a.set_pbc(pbc_a)
+    slab_b = slab_a.copy()
+    slab_b.set_pbc(pbc_b)
     assert _unique_sites_cache_key(
-        slab, auto, material_type="slab"
-    ) != _unique_sites_cache_key(
-        slab,
-        topology,
-        material_type="slab",
-    )
-    assert _unique_sites_cache_key(
-        slab, topology, material_type="slab"
-    ) != _unique_sites_cache_key(
-        slab,
-        voronoi,
-        material_type="slab",
-    )
-
-
-def test_side_policy_cache_key_for_all_plugins():
-    """side_policy splits the unique-sites cache across all site generators."""
-    from metalsurfer.placement.site_context import _unique_sites_cache_key
-
-    slab = make_slab(nx=2, ny=2)
-    for plugin in ("auto", "topology", "voronoi", "rolling_probe"):
-        pos = AdsorptionConfig(site_generator=plugin, side_policy="positive")
-        neg = AdsorptionConfig(site_generator=plugin, side_policy="negative")
-        all_sides = AdsorptionConfig(site_generator=plugin, side_policy="all")
-        assert _unique_sites_cache_key(
-            slab, pos, material_type="slab"
-        ) != _unique_sites_cache_key(
-            slab,
-            all_sides,
-            material_type="slab",
-        )
-        assert _unique_sites_cache_key(
-            slab, pos, material_type="slab"
-        ) != _unique_sites_cache_key(
-            slab,
-            neg,
-            material_type="slab",
-        )
+        slab_a, AdsorptionConfig(**cfg_a), material_type=mat_a
+    ) != _unique_sites_cache_key(slab_b, AdsorptionConfig(**cfg_b), material_type=mat_b)
 
 
 def test_extract_features_depends_only_on_absolute_geometry():
@@ -361,14 +349,9 @@ def test_tilted_slab_site_xy_frac_uses_full_3d_projection():
     assert descriptor.placement_mode_resolved == "sites"
 
 
-def _site_xyz_type_key(site) -> tuple:
-    xyz = np.asarray(site.xyz, dtype=float)
-    return (
-        round(float(xyz[0]), 6),
-        round(float(xyz[1]), 6),
-        round(float(xyz[2]), 6),
-        str(site.site_type),
-    )
+def _site_key(site) -> tuple:
+    x, y, z, site_type, _src = _site_ordering_key(site)
+    return (round(x, 6), round(y, 6), round(z, 6), site_type)
 
 
 def test_hollow_sites_match_clustered_catalog_slab_and_np():
@@ -383,7 +366,7 @@ def test_hollow_sites_match_clustered_catalog_slab_and_np():
         )
         assert core.clustered_sites is not None
         expected = {
-            _site_xyz_type_key(s)
+            _site_key(s)
             for s in core.clustered_sites
             if s.site_type in ("hollow", "pore")
         }
@@ -392,7 +375,7 @@ def test_hollow_sites_match_clustered_catalog_slab_and_np():
             material_type=material_type,
             site_equivalence_tolerance=config.site_equivalence_tolerance,
         )
-        assert {_site_xyz_type_key(s) for s in hollows} == expected
+        assert {_site_key(s) for s in hollows} == expected
 
 
 def test_enumerate_without_context_matches_resolved_sampling_catalog():
@@ -406,8 +389,8 @@ def test_enumerate_without_context_matches_resolved_sampling_catalog():
     info = _spec_grid_info(
         [make_water()], slab, config, "O", site_context=None, material_type="slab"
     )
-    assert [_site_xyz_type_key(s) for s in info.unique_sites] == [
-        _site_xyz_type_key(s) for s in resolved.sites
+    assert [_site_key(s) for s in info.unique_sites] == [
+        _site_key(s) for s in resolved.sites
     ]
 
 
@@ -436,11 +419,11 @@ def test_shared_site_frame_across_molecules_keeps_site_index():
         big_pack, slab, config, "O", site_context=shared, material_type="slab"
     )
     # Shared frame: identical site_index catalog identity.
-    assert [_site_xyz_type_key(s) for s in info_w.unique_sites] == [
-        _site_xyz_type_key(s) for s in shared.sites
+    assert [_site_key(s) for s in info_w.unique_sites] == [
+        _site_key(s) for s in shared.sites
     ]
-    assert [_site_xyz_type_key(s) for s in info_b.unique_sites] == [
-        _site_xyz_type_key(s) for s in shared.sites
+    assert [_site_key(s) for s in info_b.unique_sites] == [
+        _site_key(s) for s in shared.sites
     ]
     # Bare slab: no occupancy prune; both packs see all sites.
     assert info_w.site_indices == info_b.site_indices
@@ -467,7 +450,7 @@ def test_sampling_rebuilds_catalog_when_substrate_symmetry_drops():
     )
     assert reduced.source == "symmetry_aware"
     assert reduced.clustered_sites is not None
-    old_keys = [_site_xyz_type_key(s) for s in reduced.clustered_sites]
+    old_keys = [_site_key(s) for s in reduced.clustered_sites]
 
     moved = slab.copy()
     pos = moved.get_positions()
@@ -487,10 +470,8 @@ def test_sampling_rebuilds_catalog_when_substrate_symmetry_drops():
         moved, config, symmetry_broken=True, material_type="slab"
     )
     assert rebuilt.source != "symmetry_aware"
-    assert [_site_xyz_type_key(s) for s in rebuilt.sites] == [
-        _site_xyz_type_key(s) for s in fresh.sites
-    ]
-    assert [_site_xyz_type_key(s) for s in rebuilt.sites] != old_keys
+    assert [_site_key(s) for s in rebuilt.sites] == [_site_key(s) for s in fresh.sites]
+    assert [_site_key(s) for s in rebuilt.sites] != old_keys
 
 
 def test_skip_symmetry_for_sampling_when_adsorbate_suffix_present():
@@ -535,9 +516,9 @@ def test_occupied_surface_samples_full_lattice_and_drops_occupied_sites():
         slab, config, reduced, full_slab=full, material_type="slab"
     )
     assert len(expanded.sites) >= len(reduced.clustered_sites)
-    assert [
-        _site_xyz_type_key(s) for s in expanded.sites[: len(reduced.clustered_sites)]
-    ] == [_site_xyz_type_key(s) for s in reduced.clustered_sites]
+    assert [_site_key(s) for s in expanded.sites[: len(reduced.clustered_sites)]] == [
+        _site_key(s) for s in reduced.clustered_sites
+    ]
     assert (
         site_context_for_sampling(
             slab, config, expanded, full_slab=full, material_type="slab"
@@ -554,17 +535,17 @@ def test_occupied_surface_samples_full_lattice_and_drops_occupied_sites():
         full_slab=full,
         material_type="slab",
     )
-    clustered_keys = [_site_xyz_type_key(s) for s in reduced.clustered_sites]
-    got_keys = [_site_xyz_type_key(s) for s in info.unique_sites]
+    clustered_keys = [_site_key(s) for s in reduced.clustered_sites]
+    got_keys = [_site_key(s) for s in info.unique_sites]
     assert got_keys[: len(clustered_keys)] == clustered_keys
     assert any(
         any(int(atom) >= len(slab) for atom in site.slab_indices)
         for site in info.unique_sites[len(clustered_keys) :]
     )
-    kept_keys = {_site_xyz_type_key(info.unique_sites[i]) for i in info.site_indices}
-    occupied_key = _site_xyz_type_key(occupied)
+    kept_keys = {_site_key(info.unique_sites[i]) for i in info.site_indices}
+    occupied_key = _site_key(occupied)
     assert occupied_key not in kept_keys
-    reduced_keys = {_site_xyz_type_key(s) for s in reduced.sites}
+    reduced_keys = {_site_key(s) for s in reduced.sites}
     assert kept_keys - reduced_keys, (
         "coverage sampling must include unoccupied orbit copies "
         "that symmetry reduction dropped"
@@ -603,42 +584,6 @@ def test_occupied_surface_samples_full_lattice_and_drops_occupied_sites():
     assert placed is not None
 
 
-def test_n_tuplet_config_samples_full_lattice_on_clean_slab():
-    """Co-adsorption needs distinct orbit copies before anything is adsorbed."""
-    slab = make_slab(nx=2, ny=2)
-    reduced = resolve_site_context_for_sampling(
-        slab, AdsorptionConfig(), symmetry_broken=False, material_type="slab"
-    )
-    assert reduced.clustered_sites is not None
-    assert len(reduced.clustered_sites) > len(reduced.sites)
-    tuplet_cfg = AdsorptionConfig(seed=0, saturation_molecules_per_step=2)
-    assert (
-        skip_symmetry_for_sampling(
-            symmetry_broken=False,
-            slab_for_sites=slab,
-            full_slab=slab,
-            config=tuplet_cfg,
-        )
-        is True
-    )
-    info = _spec_grid_info(
-        [make_water()],
-        slab,
-        tuplet_cfg,
-        "O",
-        site_context=reduced,
-        material_type="slab",
-    )
-    assert [_site_xyz_type_key(s) for s in info.unique_sites] == [
-        _site_xyz_type_key(s) for s in reduced.clustered_sites
-    ]
-    type_counts: dict[str, int] = {}
-    for i in info.site_indices:
-        key = str(info.unique_sites[i].site_type)
-        type_counts[key] = type_counts.get(key, 0) + 1
-    assert max(type_counts.values()) > 1
-
-
 def test_multi_molecule_coverage_shares_pruned_clustered_catalog():
     """Competing adsorbates see the same expanded lattice minus occupied vertices."""
     slab = make_slab(nx=2, ny=2)
@@ -653,7 +598,7 @@ def test_multi_molecule_coverage_shares_pruned_clustered_catalog():
     )
     water = make_water()
     oh = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]])
-    occupied_key = _site_xyz_type_key(occupied)
+    occupied_key = _site_key(occupied)
     kept = []
     for mol in (water, oh):
         info = _spec_grid_info(
@@ -665,10 +610,10 @@ def test_multi_molecule_coverage_shares_pruned_clustered_catalog():
             full_slab=full,
             material_type="slab",
         )
-        clustered_keys = [_site_xyz_type_key(s) for s in reduced.clustered_sites]
-        got_keys = [_site_xyz_type_key(s) for s in info.unique_sites]
+        clustered_keys = [_site_key(s) for s in reduced.clustered_sites]
+        got_keys = [_site_key(s) for s in info.unique_sites]
         assert got_keys[: len(clustered_keys)] == clustered_keys
-        keys = {_site_xyz_type_key(info.unique_sites[i]) for i in info.site_indices}
+        keys = {_site_key(info.unique_sites[i]) for i in info.site_indices}
         assert occupied_key not in keys
         kept.append(keys)
     assert kept[0] == kept[1]
@@ -735,82 +680,39 @@ def test_bo_pool_capacity_matches_clustered_catalog_under_coverage():
         slab_for_sites=slab,
         material_type="slab",
     )
-    assert any(result is not None for result, _reason in generated)
+    placed = [result for result, _reason in generated if result is not None]
+    assert len(placed) >= max(8, len(specs) // 2), (
+        f"only {len(placed)}/{len(specs)} placements materialized under coverage"
+    )
+    assert_placements_clash_free(
+        placed, slab, material_type="slab", label="bo_pool_under_coverage"
+    )
     assert any(spec.site_index >= len(reduced.sites) for spec in specs)
 
 
-def test_unique_sites_context_stores_plugin_vertices():
+def test_unique_sites_cache_hit_miss_and_plugin_vertices():
+    """Cache hits return cloned lists and frozen plugin_vertices; distinct slabs miss."""
     _SITE_CONTEXT_CACHE.clear()
-    slab = make_slab(nx=2, ny=2)
+    slab_a = make_slab(nx=2, ny=2)
+    slab_b = make_slab(nx=3, ny=3)
     config = AdsorptionConfig()
-    ctx = _get_unique_sites_for_specs(slab, config, material_type="slab")
-    assert ctx.use_sites
-    assert ctx.plugin_vertices is not None
-    assert ctx.plugin_vertices.ndim == 2
-    assert ctx.plugin_vertices.shape[1] == 3
-    assert len(ctx.plugin_vertices) > 0
-    assert ctx.clustered_sites is not None
-    assert len(ctx.clustered_sites) > 0
+    ctx_a1 = _get_unique_sites_for_specs(slab_a, config, material_type="slab")
+    assert len(_SITE_CONTEXT_CACHE) == 1
+    assert ctx_a1.use_sites
+    assert ctx_a1.plugin_vertices is not None
+    assert ctx_a1.plugin_vertices.ndim == 2 and ctx_a1.plugin_vertices.shape[1] == 3
+    assert len(ctx_a1.plugin_vertices) > 0
+    assert not ctx_a1.plugin_vertices.flags.writeable
+    assert ctx_a1.clustered_sites is not None and len(ctx_a1.clustered_sites) > 0
 
+    ctx_a2 = _get_unique_sites_for_specs(slab_a, config, material_type="slab")
+    assert len(_SITE_CONTEXT_CACHE) == 1
+    assert ctx_a1.sites == ctx_a2.sites
+    assert ctx_a1.sites is not ctx_a2.sites
 
-def test_debug_write_sites_writes_plugin_and_final_overlays(tmp_path, monkeypatch):
-    from ase.io import read
-
-    from metalsurfer.surface_prep import Substrate
-    from metalsurfer.workflow.shared import (
-        ScreeningPrepareRequest,
-        _prepare_molecule_screening,
-    )
-
-    from ..conftest import DummyReferenceEnergies
-
-    _SITE_CONTEXT_CACHE.clear()
-    monkeypatch.chdir(tmp_path)
-    surface_type = "debug_sites_test"
-    slab_atoms = make_slab(nx=4, ny=4)
-    water = make_water()
-    config = AdsorptionConfig(
-        debug_write_sites=True,
-        num_placements=2,
-        num_conformers=1,
-    )
-    ctx, failure, _ = _prepare_molecule_screening(
-        ScreeningPrepareRequest(
-            smiles="O",
-            molecule_name="water",
-            slab=Substrate(slab_atoms, material_type="slab"),
-            calculator=None,
-            reference_energies=DummyReferenceEnergies(
-                molecule_energies={"water": -10.0},
-                conformer_packs={"water": ([water], [0.0])},
-            ),
-            ts_model=None,
-            config=config,
-            skip_workload_autotune=True,
-            surface_type=surface_type,
-        )
-    )
-    assert failure is None
-    assert ctx is not None
-    assert ctx.site_context is not None
-
-    xyz_dir = tmp_path / f"results_{surface_type}" / "xyz_structures"
-    plugin_path = xyz_dir / "sites_plugin.xyz"
-    final_path = xyz_dir / "sites_final.xyz"
-    assert plugin_path.exists()
-    assert final_path.exists()
-
-    n_sub = len(ctx.slab_for_sites)
-    plugin_verts = ctx.site_context.plugin_vertices
-    clustered = ctx.site_context.clustered_sites or []
-    assert plugin_verts is not None
-
-    plugin_atoms = read(str(plugin_path))
-    final_atoms = read(str(final_path))
-    assert len(plugin_atoms) == n_sub + len(plugin_verts)
-    assert len(final_atoms) == n_sub + len(clustered)
-    assert np.all(plugin_atoms.get_atomic_numbers()[n_sub:] == 0)
-    assert np.all(final_atoms.get_atomic_numbers()[n_sub:] == 0)
+    ctx_b = _get_unique_sites_for_specs(slab_b, config, material_type="slab")
+    assert len(_SITE_CONTEXT_CACHE) == 2
+    assert len(ctx_a1.sites) != len(ctx_b.sites)
 
 
 @pytest.mark.parametrize(
@@ -821,8 +723,19 @@ def test_debug_write_sites_writes_plugin_and_final_overlays(tmp_path, monkeypatc
         "debug_sites_step",
         "expected_present",
         "expected_absent",
+        "check_overlay_contents",
     ),
     [
+        pytest.param(
+            "debug_sites_test",
+            True,
+            False,
+            None,
+            ("sites_plugin.xyz", "sites_final.xyz"),
+            (),
+            True,
+            id="default_overlays_written_with_contents",
+        ),
         pytest.param(
             "debug_sites_step",
             True,
@@ -830,6 +743,7 @@ def test_debug_write_sites_writes_plugin_and_final_overlays(tmp_path, monkeypatc
             3,
             ("sites_plugin_step003.xyz", "sites_final_step003.xyz"),
             ("sites_plugin.xyz",),
+            False,
             id="step_suffix_written",
         ),
         pytest.param(
@@ -839,6 +753,7 @@ def test_debug_write_sites_writes_plugin_and_final_overlays(tmp_path, monkeypatc
             1,
             (),
             ("sites_plugin_step001.xyz", "sites_plugin.xyz"),
+            False,
             id="presupplied_context_skips_write",
         ),
         pytest.param(
@@ -848,6 +763,7 @@ def test_debug_write_sites_writes_plugin_and_final_overlays(tmp_path, monkeypatc
             None,
             (),
             ("sites_plugin.xyz", "sites_final.xyz"),
+            False,
             id="disabled_writes_nothing",
         ),
     ],
@@ -861,7 +777,10 @@ def test_debug_write_sites_from_prepare(
     debug_sites_step,
     expected_present,
     expected_absent,
+    check_overlay_contents,
 ):
+    from ase.io import read
+
     from metalsurfer.surface_prep import Substrate
     from metalsurfer.workflow.shared import (
         ScreeningPrepareRequest,
@@ -909,6 +828,18 @@ def test_debug_write_sites_from_prepare(
         assert (xyz_dir / name).exists()
     for name in expected_absent:
         assert not (xyz_dir / name).exists()
+    if check_overlay_contents:
+        assert ctx.site_context is not None
+        n_sub = len(ctx.slab_for_sites)
+        plugin_verts = ctx.site_context.plugin_vertices
+        clustered = ctx.site_context.clustered_sites or []
+        assert plugin_verts is not None
+        plugin_atoms = read(str(xyz_dir / expected_present[0]))
+        final_atoms = read(str(xyz_dir / expected_present[1]))
+        assert len(plugin_atoms) == n_sub + len(plugin_verts)
+        assert len(final_atoms) == n_sub + len(clustered)
+        assert np.all(plugin_atoms.get_atomic_numbers()[n_sub:] == 0)
+        assert np.all(final_atoms.get_atomic_numbers()[n_sub:] == 0)
 
 
 def test_attach_ligand_sites_content_key_caches_empty_extra():
@@ -934,6 +865,7 @@ def test_attach_ligand_sites_content_key_caches_empty_extra():
         raw_unclustered=ctx1.raw_unclustered,
         clustered_sites=list(ctx1.clustered_sites or []),
         plugin_vertices=ctx1.plugin_vertices,
+        symmetry_broken=ctx1.symmetry_broken,
     )
     _LIGAND_CONTEXT_CACHE.clear()
     out1 = attach_ligand_sites(ctx1, slab, full, material_type="slab")
@@ -1006,3 +938,16 @@ def test_auto_void_relax_preserves_symmetry_from_no_sites_context():
     )
     assert ctx_from_empty.source == ctx_fresh.source == "symmetry_aware"
     assert len(ctx_from_empty.sites) == len(ctx_fresh.sites)
+
+    # Pre-resolved source='no_sites' with symmetry_broken=True must preserve broken symmetry.
+    broken_empty_ctx = SiteContext(
+        sites=[], use_sites=False, source="no_sites", symmetry_broken=True
+    )
+    ctx_from_broken, _ = _resolve_site_context_for_conformers(
+        cage, [h2], cfg, broken_empty_ctx, material_type="porous"
+    )
+    assert ctx_from_broken.symmetry_broken is True
+    assert ctx_from_broken.source != "symmetry_aware"
+    assert ctx_from_broken.clustered_sites is not None
+    assert len(ctx_from_broken.sites) == len(ctx_from_broken.clustered_sites)
+    assert len(ctx_from_broken.sites) > len(ctx_fresh.sites)

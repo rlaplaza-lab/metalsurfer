@@ -164,7 +164,6 @@ def _put_bounded_cache(
     scaler = _valid_positive_scaler(value)
     if key is None or scaler is None:
         return
-    _register_model_finalizer(ts_model)
     with _CACHE_LOCK:
         if keep_min:
             prev = cache.get(key)
@@ -183,6 +182,7 @@ def _put_bounded_cache(
                     if fin is not None:
                         fin.detach()
         cache[key] = scaler
+        _register_model_finalizer(ts_model)
 
 
 def _record_scaler(
@@ -465,6 +465,7 @@ def _build_constrained_sim_state(
     ts_model: Any,
     device: Any,
     frozen_indices_per_system: Sequence[Sequence[int]] | None = None,
+    global_frozen: Sequence[int] | None = None,
 ) -> Any:
     """Convert *systems* into one batched ``SimState`` with merged ``FixAtoms``."""
     items = list(systems)
@@ -474,16 +475,25 @@ def _build_constrained_sim_state(
         device=device,
         dtype=getattr(ts_model, "dtype", None),
     )
-    if not frozen_indices_per_system or not hasattr(state, "positions"):
+    if not hasattr(state, "positions"):
         return state
-    global_frozen = _validate_frozen_indices(items, frozen_indices_per_system)
-    if not global_frozen:
+    if global_frozen is None:
+        if not frozen_indices_per_system:
+            return state
+        resolved_frozen = _validate_frozen_indices(items, frozen_indices_per_system)
+    else:
+        resolved_frozen = list(global_frozen)
+        if not resolved_frozen and not frozen_indices_per_system:
+            return state
+    if not resolved_frozen:
         state.constraints = []
         return state
     torch = _deps.torch
     if torch is None or _deps.ts_constraints is None:
         raise _deps.missing_torch_sim("_build_constrained_sim_state")
-    idx_t = torch.tensor(global_frozen, dtype=torch.long, device=state.positions.device)
+    idx_t = torch.tensor(
+        resolved_frozen, dtype=torch.long, device=state.positions.device
+    )
     state.constraints = [_deps.ts_constraints.FixAtoms(atom_idx=idx_t)]
     return state
 
@@ -793,7 +803,7 @@ def batch_static(
     validate_pbc: bool = True,
     require_energy: bool = True,
     require_finite_energy: bool = True,
-    max_memory_padding: float = AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT,
+    max_memory_padding: float | None = None,
     config: AdsorptionConfig | None = None,
 ) -> list[tuple[float, np.ndarray | None]]:
     """Evaluate a batch of single points via ``ts.static()``.
@@ -816,7 +826,9 @@ def batch_static(
         Raise if a system returns non-finite energy when ``True`` (and
         *require_energy* is ``True``).
     max_memory_padding
-        Safety factor applied to ``BinningAutoBatcher`` GPU memory scaling.
+        Optional safety factor applied to ``BinningAutoBatcher`` GPU memory
+        scaling; defaults to ``config.autobatcher_max_memory_padding`` when
+        *config* is provided, else :data:`AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT`.
     config
         Optional configuration forwarding explicit memory-scaler / atom-try caps.
     """
@@ -836,11 +848,12 @@ def batch_static(
         else getattr(ts_model, "device", None)
     )
     dtype = getattr(ts_model, "dtype", None)
-    padding = (
-        float(config.autobatcher_max_memory_padding)
-        if config is not None
-        else float(max_memory_padding)
-    )
+    if max_memory_padding is not None:
+        padding = float(max_memory_padding)
+    elif config is not None:
+        padding = float(config.autobatcher_max_memory_padding)
+    else:
+        padding = float(AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT)
     binning_ab, make_binning, key, seeded_scaler, max_n_atoms = _prepare_autobatcher(
         _deps.BinningAutoBatcher,
         ts_model=ts_model,
@@ -1083,6 +1096,7 @@ def _run_batched_optimize(
             ts_model=ts_model,
             device=model_device,
             frozen_indices_per_system=frozen_indices_per_system,
+            global_frozen=global_frozen,
         )
         opt_kwargs: dict[str, Any] = {
             "system": sim_state,
@@ -1334,6 +1348,11 @@ def relax_structures_batched(
     _validate_systems_pbc(items, context)
     include_cell = mode in ("cell_only", "full")
     if include_cell:
+        if getattr(ts_model, "compute_stress", None) is False:
+            raise ValueError(
+                f"{context}: mode={mode!r} requires stress computation, but "
+                "ts_model has compute_stress=False"
+            )
         for i, atoms in enumerate(items):
             if not any(atoms.get_pbc()):
                 raise ValueError(

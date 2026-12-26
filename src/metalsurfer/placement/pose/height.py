@@ -8,9 +8,6 @@ import numpy as np
 from ase import Atoms
 
 from ..._geom_pbc import (
-    height_along_slab_normal as _height_along_slab_normal,
-)
-from ..._geom_pbc import (
     minimum_image_cartesian_delta,
     project_out_normal,
 )
@@ -22,6 +19,7 @@ from .._constants import (
     _CONTACT_CLEARANCE_PAD_ANGSTROM,
     _CONTACT_SHELL_MARGIN_ANGSTROM,
     _DISTANCE_ZERO_EPS,
+    _FRAME_PROJECTION_TIE_EPS,
     _GRID_AXIS_KEY_DECIMALS,
     _VECTOR_NORM_EPS,
     _VOID_DEFAULT_CLEARANCE_ANGSTROM,
@@ -35,6 +33,7 @@ from ..cutoffs import (
     max_pair_gate,
     mixed_covalent_vdw_thresholds,
     pair_thresholds,
+    radii_or_cached,
     tabulated_radii,
     within_cutoff,
 )
@@ -42,6 +41,8 @@ from ..site_coords import (
     _directional_mic_half_span,
     _periodic_image_offsets,
     _reciprocal_plane_spacings,
+    _slab_cell_for_2d_pbc,
+    _slab_normal,
     _slab_outward_normal,
     mic_support_positions,
 )
@@ -245,20 +246,25 @@ def _allowed_clearances(
     clearance: Callable[[AdsorptionConfig, str, str], float] | None,
     *,
     n_substrate: int | None = None,
+    mol_cov_r: np.ndarray | None = None,
+    slab_cov_r: np.ndarray | None = None,
+    mol_vdw_r: np.ndarray | None = None,
+    slab_vdw_r: np.ndarray | None = None,
 ) -> np.ndarray:
     """Pair gates shaped ``(n_mol, n_slab)``."""
     if (
         clearance is None
         and geom.min_pair_clearance_angstrom is _DEFAULT_MIN_PAIR_CLEARANCE
     ):
-        cov_m = tabulated_radii(symbols, kind="covalent")
-        cov_s = tabulated_radii(slab_symbols, kind="covalent")
+        cov_m = radii_or_cached(symbols, mol_cov_r, kind="covalent")
+        cov_s = radii_or_cached(slab_symbols, slab_cov_r, kind="covalent")
         n_sub = (
             len(slab_symbols)
             if n_substrate is None or int(n_substrate) >= len(slab_symbols)
             else int(n_substrate)
         )
         enforce_vdw = bool(config.reject_vdw_overlaps) and n_sub > 0
+        sub_vdw_cached = None if slab_vdw_r is None else slab_vdw_r[:n_sub]
         return mixed_covalent_vdw_thresholds(
             cov_m,
             cov_s,
@@ -268,18 +274,18 @@ def _allowed_clearances(
             absolute_floor=float(config.min_initial_distance),
             enforce_vdw=enforce_vdw,
             moving_vdw_radii=(
-                tabulated_radii(symbols, kind="vdw") if enforce_vdw else None
+                radii_or_cached(symbols, mol_vdw_r, kind="vdw") if enforce_vdw else None
             ),
             fixed_sub_vdw_radii=(
-                tabulated_radii(slab_symbols[:n_sub], kind="vdw")
+                radii_or_cached(slab_symbols[:n_sub], sub_vdw_cached, kind="vdw")
                 if enforce_vdw
                 else None
             ),
             vdw_scale=float(config.vdw_overlap_scale),
         )
     if clearance is _vdw_pair_clearance:
-        vdw_m = tabulated_radii(symbols, kind="vdw")
-        vdw_s = tabulated_radii(slab_symbols, kind="vdw")
+        vdw_m = radii_or_cached(symbols, mol_vdw_r, kind="vdw")
+        vdw_s = radii_or_cached(slab_symbols, slab_vdw_r, kind="vdw")
         return pair_thresholds(vdw_m, vdw_s, float(config.vdw_overlap_scale))
 
     gate = _pair_clearance if clearance is None else clearance
@@ -346,13 +352,12 @@ def _cleared_height_intervals(
     allowed: np.ndarray,
     *,
     window: tuple[float, float],
-    pad: float = _CONTACT_CLEARANCE_PAD_ANGSTROM,
 ) -> tuple[list[tuple[float, float]], bool]:
     """Return ``(cleared_shift_intervals, any_active)`` inside *window* along ``n_hat``."""
     w_lo, w_hi = float(window[0]), float(window[1])
     if frame.empty or w_hi < w_lo:
         return ([(w_lo, w_hi)] if w_hi >= w_lo else []), False
-    work_allowed = np.asarray(allowed, dtype=float) + float(pad)
+    work_allowed = np.asarray(allowed, dtype=float) + _CONTACT_CLEARANCE_PAD_ANGSTROM
     lat = frame.lateral
     active = lat < work_allowed
     if not np.any(active):
@@ -373,6 +378,37 @@ def _pbc3d_max_travel(mol_extent: float, max_gate: float) -> float:
         + 2.0 * _WALL_SHELL_MIN_GAP_ANGSTROM
         + _CONTACT_SHELL_MARGIN_ANGSTROM
     )
+
+
+def _tilted_2d_pbc_expand_reach(
+    n_hat_unit: np.ndarray,
+    cell_arr: np.ndarray,
+    pbc_arr: np.ndarray,
+    mol_extent: float,
+    max_gate: float,
+) -> float:
+    """Return 3D reach when a tilted 2D-slab normal approaches PBC half-span, else 0.0."""
+    if (
+        not bool(np.any(pbc_arr))
+        or bool(np.all(pbc_arr))
+        or not cell_has_volume(cell_arr)
+    ):
+        return 0.0
+    slab_n = (
+        _slab_normal(_slab_cell_for_2d_pbc(cell_arr, pbc_arr))
+        if int(np.count_nonzero(pbc_arr)) == 2
+        else _slab_normal(cell_arr)
+    )
+    sin_tilt = float(np.linalg.norm(project_out_normal(n_hat_unit, slab_n)))
+    if sin_tilt <= _FRAME_PROJECTION_TIE_EPS:
+        return 0.0
+    max_travel = _pbc3d_max_travel(mol_extent, max_gate)
+    inplane_reach = float(mol_extent) + float(max_gate) + max_travel * sin_tilt
+    spacings = _reciprocal_plane_spacings(cell_arr)[pbc_arr]
+    min_spacing = float(np.min(spacings)) if spacings.size > 0 else float("inf")
+    if inplane_reach < 0.5 * min_spacing:
+        return 0.0
+    return float(mol_extent) + float(max_gate) + max_travel
 
 
 def _expand_pbc_contact_frame(
@@ -658,13 +694,19 @@ def _contact_shell_indices(
     pbc: list[bool],
     place_normal: np.ndarray,
     has_pre_adsorbates: bool = False,
+    mol_cov_r: np.ndarray | None = None,
+    slab_cov_r: np.ndarray | None = None,
+    mol_vdw_r: np.ndarray | None = None,
+    slab_vdw_r: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return substrate indices that can affect contact along *place_normal*.
 
     Under 2D/0D PBC, membership is a lateral cylinder around the site:
-    lateral MIC distance <= molecule extent + max pair gate. Under 3D PBC,
-    uses a conservative spherical MIC bound ``mol_extent + max_gate + max_travel``
-    so oblique normals never miss periodic images along the approach ray.
+    lateral MIC distance <= molecule extent + max pair gate (widened by the
+    tilted spherical reach when a tilted 2D-slab normal approaches the PBC
+    half-span). Under 3D PBC, uses a conservative spherical MIC bound
+    ``mol_extent + max_gate + max_travel`` so oblique normals never miss
+    periodic images along the approach ray.
     """
     n_slab = len(slab_positions)
     if n_slab == 0:
@@ -673,9 +715,7 @@ def _contact_shell_indices(
     mol_extent = (
         float(np.max(np.linalg.norm(rot_arr, axis=1))) if len(rot_arr) > 0 else 0.0
     )
-    uniq_m = list(dict.fromkeys(symbols))
-    uniq_s = list(dict.fromkeys(slab_symbols))
-    if not uniq_m or not uniq_s:
+    if not symbols or not slab_symbols:
         max_gate = float(config.min_initial_distance)
     elif geom.min_pair_clearance_angstrom is _DEFAULT_MIN_PAIR_CLEARANCE:
         eff_contact_ratio = (
@@ -683,22 +723,44 @@ def _contact_shell_indices(
             if has_pre_adsorbates
             else float(config.min_contact_ratio)
         )
-        max_gate = max_pair_gate(
-            uniq_m,
-            uniq_s,
-            min_distance=float(config.min_initial_distance),
-            min_contact_ratio=eff_contact_ratio,
-            connectivity_multiplier=float(config.connectivity_multiplier),
-            n_substrate=len(uniq_s),
-            include_vdw=True,
-            vdw_overlap_scale=float(config.vdw_overlap_scale),
-            contact_covalent_scale=(
-                float(config.contact_covalent_scale)
-                if (config.strict_initial_placement or config.require_multiple_contact)
-                else None
-            ),
+        contact_scale = (
+            float(config.contact_covalent_scale)
+            if (config.strict_initial_placement or config.require_multiple_contact)
+            else None
         )
+        if mol_cov_r is not None and slab_cov_r is not None:
+            max_gate = max_pair_gate(
+                symbols,
+                slab_symbols,
+                min_distance=float(config.min_initial_distance),
+                min_contact_ratio=eff_contact_ratio,
+                connectivity_multiplier=float(config.connectivity_multiplier),
+                n_substrate=len(slab_symbols),
+                include_vdw=True,
+                vdw_overlap_scale=float(config.vdw_overlap_scale),
+                contact_covalent_scale=contact_scale,
+                moving_cov_radii=mol_cov_r,
+                fixed_cov_radii=slab_cov_r,
+                moving_vdw_radii=mol_vdw_r,
+                fixed_sub_vdw_radii=slab_vdw_r,
+            )
+        else:
+            uniq_m = list(dict.fromkeys(symbols))
+            uniq_s = list(dict.fromkeys(slab_symbols))
+            max_gate = max_pair_gate(
+                uniq_m,
+                uniq_s,
+                min_distance=float(config.min_initial_distance),
+                min_contact_ratio=eff_contact_ratio,
+                connectivity_multiplier=float(config.connectivity_multiplier),
+                n_substrate=len(uniq_s),
+                include_vdw=True,
+                vdw_overlap_scale=float(config.vdw_overlap_scale),
+                contact_covalent_scale=contact_scale,
+            )
     else:
+        uniq_m = list(dict.fromkeys(symbols))
+        uniq_s = list(dict.fromkeys(slab_symbols))
         max_gate = max(
             max(
                 _pair_clearance(config, sym_m, sym_s),
@@ -725,8 +787,17 @@ def _contact_shell_indices(
                 np.nonzero(sph_d <= mol_extent + max_gate + max_travel)[0], dtype=int
             )
         lat = project_out_normal(mic, n_hat)
-    else:
-        lat = project_out_normal(deltas, n_hat)
+        lat_d = np.linalg.norm(lat, axis=1)
+        tilted_reach = _tilted_2d_pbc_expand_reach(
+            n_hat, cell_arr, pbc_arr, mol_extent, max_gate
+        )
+        if tilted_reach > 0.0:
+            sph_d = np.linalg.norm(mic, axis=1)
+            return np.asarray(
+                np.nonzero((lat_d <= radius) | (sph_d <= tilted_reach))[0], dtype=int
+            )
+        return np.asarray(np.nonzero(lat_d <= radius)[0], dtype=int)
+    lat = project_out_normal(deltas, n_hat)
     lat_d = np.linalg.norm(lat, axis=1)
 
     return np.asarray(np.nonzero(lat_d <= radius)[0], dtype=int)
@@ -744,6 +815,10 @@ def _feasible_height_interval(
     pbc: list[bool],
     config: AdsorptionConfig,
     n_substrate: int | None = None,
+    mol_cov_r: np.ndarray | None = None,
+    slab_cov_r: np.ndarray | None = None,
+    mol_vdw_r: np.ndarray | None = None,
+    slab_vdw_r: np.ndarray | None = None,
 ) -> _HeightInterval | None:
     """Feasible COM height interval along *place_normal* for one rigid pose.
 
@@ -762,6 +837,19 @@ def _feasible_height_interval(
     n_sub_val = len(slab_symbols) if n_substrate is None else int(n_substrate)
     has_pre_ads = 0 <= n_sub_val < len(slab_symbols)
 
+    use_default_gate = geom.min_pair_clearance_angstrom is _DEFAULT_MIN_PAIR_CLEARANCE
+    cov_m: np.ndarray | None = None
+    cov_s: np.ndarray | None = None
+    vdw_m: np.ndarray | None = None
+    vdw_s: np.ndarray | None = None
+    if use_default_gate and symbols and slab_symbols:
+        cov_m = radii_or_cached(symbols, mol_cov_r, kind="covalent")
+        vdw_m = radii_or_cached(symbols, mol_vdw_r, kind="vdw")
+        if slab_cov_r is not None:
+            cov_s = radii_or_cached(slab_symbols, slab_cov_r, kind="covalent")
+        if slab_vdw_r is not None:
+            vdw_s = radii_or_cached(slab_symbols, slab_vdw_r, kind="vdw")
+
     shell_idx = _contact_shell_indices(
         base,
         rotated_pos=rotated_pos,
@@ -773,8 +861,14 @@ def _feasible_height_interval(
         pbc=pbc,
         place_normal=place_normal,
         has_pre_adsorbates=has_pre_ads,
+        mol_cov_r=cov_m,
+        slab_cov_r=cov_s,
+        mol_vdw_r=vdw_m,
+        slab_vdw_r=vdw_s,
     )
     shell_n_sub: int | None = n_substrate
+    shell_cov_r: np.ndarray | None = None
+    shell_vdw_r: np.ndarray | None = None
     if shell_idx.size > 0:
         if has_pre_ads:
             sub_sel = shell_idx[shell_idx < n_sub_val]
@@ -783,6 +877,17 @@ def _feasible_height_interval(
             shell_n_sub = int(len(sub_sel))
         shell_pos = np.asarray(slab_positions, dtype=float)[shell_idx]
         shell_syms = [slab_symbols[int(i)] for i in shell_idx]
+        if use_default_gate:
+            shell_cov_r = (
+                cov_s[shell_idx]
+                if cov_s is not None
+                else tabulated_radii(shell_syms, kind="covalent")
+            )
+            shell_vdw_r = (
+                vdw_s[shell_idx]
+                if vdw_s is not None
+                else tabulated_radii(shell_syms, kind="vdw")
+            )
     else:
         shell_pos = np.empty((0, 3), dtype=float)
         shell_syms = []
@@ -804,15 +909,37 @@ def _feasible_height_interval(
             vdw_mat = base_cov.copy()
             if shell_n_sub > 0:
                 vdw_mat[:, :shell_n_sub] = _allowed_clearances(
-                    symbols, shell_syms[:shell_n_sub], config, _vdw_pair_clearance
+                    symbols,
+                    shell_syms[:shell_n_sub],
+                    config,
+                    _vdw_pair_clearance,
+                    mol_vdw_r=vdw_m,
+                    slab_vdw_r=(
+                        None if shell_vdw_r is None else shell_vdw_r[:shell_n_sub]
+                    ),
                 )
             return vdw_mat
-        return _allowed_clearances(symbols, shell_syms, config, _vdw_pair_clearance)
+        return _allowed_clearances(
+            symbols,
+            shell_syms,
+            config,
+            _vdw_pair_clearance,
+            mol_vdw_r=vdw_m,
+            slab_vdw_r=shell_vdw_r,
+        )
 
     if is_void:
         if not shell_empty:
             cov_allowed = _allowed_clearances(
-                symbols, shell_syms, config, None, n_substrate=shell_n_sub
+                symbols,
+                shell_syms,
+                config,
+                None,
+                n_substrate=shell_n_sub,
+                mol_cov_r=cov_m,
+                slab_cov_r=shell_cov_r,
+                mol_vdw_r=vdw_m,
+                slab_vdw_r=shell_vdw_r,
             )
             vdw_allowed = _vdw_allowed_with_pre_ads(cov_allowed)
             local_vdw_gap = (
@@ -854,7 +981,15 @@ def _feasible_height_interval(
             vdw_h = contact_h
         else:
             cov_allowed = _allowed_clearances(
-                symbols, shell_syms, config, None, n_substrate=shell_n_sub
+                symbols,
+                shell_syms,
+                config,
+                None,
+                n_substrate=shell_n_sub,
+                mol_cov_r=cov_m,
+                slab_cov_r=shell_cov_r,
+                mol_vdw_r=vdw_m,
+                slab_vdw_r=shell_vdw_r,
             )
             vdw_allowed = (
                 cov_allowed
@@ -874,7 +1009,8 @@ def _feasible_height_interval(
             pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
             cell_arr = np.asarray(cell, dtype=float)
             reach = 0.0
-            if bool(np.all(pbc_arr)) and cell_has_volume(cell_arr):
+            require_all_pbc = True
+            if bool(np.any(pbc_arr)) and cell_has_volume(cell_arr):
                 mol_extent = float(np.max(np.linalg.norm(rot_arr, axis=1)))
                 max_gate = (
                     float(
@@ -886,9 +1022,17 @@ def _feasible_height_interval(
                     if (cov_allowed.size > 0 or vdw_allowed.size > 0)
                     else float(config.min_initial_distance)
                 )
-                max_travel = _pbc3d_max_travel(mol_extent, max_gate)
-                reach = mol_extent + max_gate + max_travel
-                wall_max_shift = max_travel
+                if bool(np.all(pbc_arr)):
+                    max_travel = _pbc3d_max_travel(mol_extent, max_gate)
+                    reach = mol_extent + max_gate + max_travel
+                    wall_max_shift = max_travel
+                else:
+                    tilted_reach = _tilted_2d_pbc_expand_reach(
+                        n_hat_unit, cell_arr, pbc_arr, mol_extent, max_gate
+                    )
+                    if tilted_reach > 0.0:
+                        reach = tilted_reach
+                        require_all_pbc = False
             wall_frame, orig_idx = _resolve_pbc_contact_frame(
                 rotated_pos,
                 site_xyz=base,
@@ -897,7 +1041,7 @@ def _feasible_height_interval(
                 cell=cell_arr,
                 pbc=pbc_arr,
                 reach=reach,
-                require_all_pbc=True,
+                require_all_pbc=require_all_pbc,
             )
             if orig_idx is not None:
                 wall_cov_allowed = cov_allowed[:, orig_idx]
@@ -978,9 +1122,14 @@ def _feasible_height_interval(
             if dists_nom.size == 0:
                 n_contact = 0
             else:
+                sub_cov = (
+                    cov_s[:n_sub_val]
+                    if cov_s is not None and len(cov_s) >= n_sub_val
+                    else tabulated_radii(sub_only_syms, kind="covalent")
+                )
                 thresh = pair_thresholds(
-                    tabulated_radii(symbols, kind="covalent"),
-                    tabulated_radii(sub_only_syms, kind="covalent"),
+                    radii_or_cached(symbols, cov_m, kind="covalent"),
+                    sub_cov,
                     float(config.contact_covalent_scale),
                 )
                 n_contact = int(
@@ -1055,8 +1204,9 @@ def _resolve_surface_ref(
     if len(pos) == 0:
         return 0.0, False
     if cell_has_volume(cell_arr):
+        outward = _slab_outward_normal(pos, cell_arr)
         return (
-            float(np.max(_height_along_slab_normal(pos, cell_arr))),
+            float(np.max(pos @ outward)),
             False,
         )
     com = np.mean(pos, axis=0)

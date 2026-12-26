@@ -405,14 +405,14 @@ def _slab_ortho_basis(cell: np.ndarray) -> np.ndarray:
     a = np.asarray(cell[0], dtype=float)
     b = np.asarray(cell[1], dtype=float)
     norm_a = float(np.linalg.norm(a))
-    if norm_a < SURFACE_NORMAL_FALLBACK_NORM_EPS:
+    if not np.isfinite(norm_a) or norm_a < SURFACE_NORMAL_FALLBACK_NORM_EPS:
         e1 = np.array([1.0, 0.0, 0.0])
     else:
         e1 = a / norm_a
 
     b_perp = b - np.dot(b, e1) * e1
     norm_b_perp = float(np.linalg.norm(b_perp))
-    if norm_b_perp < SURFACE_NORMAL_FALLBACK_NORM_EPS:
+    if not np.isfinite(norm_b_perp) or norm_b_perp < SURFACE_NORMAL_FALLBACK_NORM_EPS:
         trial = np.array([0.0, 0.0, 1.0])
         if abs(np.dot(trial, e1)) > AXIS_ALIGNMENT_SWITCH_DOT:
             trial = np.array([0.0, 1.0, 0.0])
@@ -458,7 +458,7 @@ def slab_normal(cell: np.ndarray) -> np.ndarray:
     b = np.asarray(cell[1], dtype=float)
     n = np.cross(a, b)
     norm_n = float(np.linalg.norm(n))
-    if norm_n < SURFACE_NORMAL_FALLBACK_NORM_EPS:
+    if not np.isfinite(norm_n) or norm_n < SURFACE_NORMAL_FALLBACK_NORM_EPS:
         return np.array([0.0, 0.0, 1.0])
     return n / norm_n
 

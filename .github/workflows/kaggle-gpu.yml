@@ -106,19 +106,17 @@ jobs:
           import os
           from pathlib import Path
 
-          template = Path(".github/scripts/kaggle_gpu_runner.template.py").read_text()
-          rendered = (
-              template.replace('"__GPU_MODE__"', json.dumps(os.environ["GPU_MODE"]))
-              .replace(
-                  '"__EXAMPLE_SHARD__"',
-                  json.dumps(os.environ.get("EXAMPLE_SHARD", "all")),
-              )
-              .replace(
-                  '"__PYTEST_MARKER__"',
-                  json.dumps(os.environ.get("PYTEST_MARKER", "")),
-              )
-              .replace('"__HF_TOKEN__"', json.dumps(os.environ["HF_TOKEN"]))
-          )
+          rendered = Path(".github/scripts/kaggle_gpu_runner.template.py").read_text()
+          replacements = {
+              '"__GPU_MODE__"': json.dumps(os.environ["GPU_MODE"]),
+              '"__EXAMPLE_SHARD__"': json.dumps(os.environ.get("EXAMPLE_SHARD", "all")),
+              '"__PYTEST_MARKER__"': json.dumps(os.environ.get("PYTEST_MARKER", "")),
+              '"__HF_TOKEN__"': json.dumps(os.environ["HF_TOKEN"]),
+          }
+          for placeholder, value in replacements.items():
+              if rendered.count(placeholder) != 1:
+                  raise SystemExit(f"Expected 1 occurrence of {placeholder}")
+              rendered = rendered.replace(placeholder, value, 1)
           out = Path(".github/scripts/kaggle_gpu_runner.py")
           out.write_text(rendered)
           print(f"Wrote {out} ({len(rendered)} bytes)")
@@ -159,17 +157,20 @@ jobs:
             "licenses": [{"name": "MIT"}]
           }
           EOF
-          if ! kaggle datasets status rlaplaza/metalsurfercisrc >/dev/null 2>&1; then
+          if status_out="$(kaggle datasets status rlaplaza/metalsurfercisrc 2>&1)"; then
+            kaggle datasets version -p metalsurfer-dataset -m "CI bundle for ${GIT_REF}"
+          elif echo "$status_out" | grep -Eqi '404|not[[:space:]_-]*found'; then
             kaggle datasets create -p metalsurfer-dataset
           else
-            kaggle datasets version -p metalsurfer-dataset -m "CI bundle for ${GIT_REF}"
+            echo "Failed to inspect Kaggle dataset rlaplaza/metalsurfercisrc: $status_out" >&2
+            exit 1
           fi
           echo "Waiting for dataset version to finish processing..."
           ready=0
           for attempt in $(seq 1 60); do
             status="$(kaggle datasets status rlaplaza/metalsurfercisrc 2>&1 || true)"
             echo "[$attempt] $status"
-            if echo "$status" | grep -Eqi 'complete|ready|done'; then
+            if echo "$status" | grep -Eqi '(^|[^a-z0-9_])(complete|ready|done)([^a-z0-9_]|$)'; then
               ready=1
               break
             fi

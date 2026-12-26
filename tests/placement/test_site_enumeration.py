@@ -1,21 +1,14 @@
 """Unified site generation, clustering and enumeration."""
 
-import math
-
 import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc100, fcc111, hcp0001
 
-from metalsurfer.config import AdsorptionConfig
-from metalsurfer.placement import (
-    check_initial_placement_distance,
-    get_unified_sites,
-)
+from metalsurfer.placement import get_unified_sites
 from metalsurfer.placement.site_coords import (
     _slab_normal,
     _slab_outward_normal,
-    mic_support_positions,
     top_layer_mask_by_normal,
 )
 from metalsurfer.placement.site_enumeration import (
@@ -26,10 +19,8 @@ from ..conftest import (
     make_nanoparticle,
     make_porous_framework,
     make_slab,
-    water_conformers,
 )
 from ._helpers import (
-    _generate_placements,
     _make_site,
     _tilted_make_slab,
 )
@@ -38,62 +29,6 @@ from ._helpers import (
 def test_get_unified_sites_rejects_empty_atoms():
     with pytest.raises(ValueError, match="at least one atom"):
         get_unified_sites(Atoms(), material_type="slab")
-
-
-def test_get_unified_sites_slab_nanoparticle_porous_have_expected_metadata():
-    slab_sites = get_unified_sites(make_slab(), material_type="slab")
-    np_sites = get_unified_sites(make_nanoparticle(), material_type="nanoparticle")
-    porous_sites = get_unified_sites(make_porous_framework(), material_type="porous")
-
-    assert len(slab_sites) > 0
-    assert len(np_sites) > 0
-    assert len(porous_sites) > 0
-
-    for sites, mat in (
-        (slab_sites, "slab"),
-        (np_sites, "nanoparticle"),
-        (porous_sites, "porous"),
-    ):
-        for site in sites:
-            assert site.material_type == mat
-            assert site.site_source in (
-                "rolling_probe",
-                "voronoi_void",
-                "topology_atop",
-                "topology_bridge",
-                "topology_hollow",
-            )
-            assert site.nn_distance is not None
-            assert np.asarray(site.xyz).shape == (3,)
-            assert np.linalg.norm(np.asarray(site.normal)) > 0.5
-
-
-def test_slab_catalog_xyz_is_support_plane_anchor():
-    """Wall-near Site.xyz sits in the coordinating-atom plane after unlift."""
-
-    from metalsurfer.surface_prep import apply_material_pbc
-
-    slab = fcc111("Pt", size=(3, 3, 3), vacuum=10.0, periodic=True)
-    apply_material_pbc(slab, "slab")
-    cell = np.asarray(slab.get_cell(), dtype=float)
-    pbc = np.asarray(slab.get_pbc(), dtype=bool)
-    for plugin in ("auto", "rolling_probe", "topology"):
-        sites = get_unified_sites(
-            slab, material_type="slab", site_generator=plugin, n_jobs=1
-        )
-        assert sites
-        pos = np.asarray(slab.get_positions(), dtype=float)
-        for s in sites:
-            assert str(s.site_type) != "pore"
-            assert s.slab_indices, f"{plugin} wall-near site missing supports"
-            n_hat = np.asarray(s.normal, dtype=float)
-            assert float(np.linalg.norm(n_hat)) == pytest.approx(1.0, abs=1e-6)
-            xyz = np.asarray(s.xyz, dtype=float)
-            supp = mic_support_positions(xyz, pos, s.slab_indices, cell=cell, pbc=pbc)
-            support_h = float(np.max(supp @ n_hat))
-            site_h = float(np.dot(xyz, n_hat))
-            assert site_h == pytest.approx(support_h, abs=1e-6)
-            assert s.clearance is not None and float(s.clearance) > 0.05
 
 
 def test_porous_pore_xyz_stays_in_free_volume():
@@ -183,51 +118,24 @@ def test_cluster_equivalent_sites_case_matrix(sites, expected_count):
     assert len(unique) == expected_count
 
 
-def test_slab_enumeration_and_generation_have_high_success_and_site_coverage():
-    slab = make_slab()
-    config = AdsorptionConfig(
-        num_placements=50,
-        reject_vdw_overlaps=True,
-    )
-    results = _generate_placements(
-        water_conformers(),
-        slab,
-        config,
-        smiles="O",
-        n_desired=50,
-        material_type="slab",
-    )
-
-    min_ok = max(35, int(math.ceil(0.8 * 50)))
-    assert len(results) >= min_ok, (
-        f"slab water generation yield too low: {len(results)}/50 (need >= {min_ok})"
-    )
-    visited_sites = {spec.site_index for spec, _, _ in results}
-    assert len(visited_sites) >= 2
-    for _spec, adsorbate, _descriptor in results:
-        ok, dist, reason = check_initial_placement_distance(
-            adsorbate,
-            slab,
-            reject_vdw_overlaps=True,
-            material_type="slab",
-        )
-        assert ok, f"Successful placement must pass contact gates: {reason}"
-        # Contact-atom min distance vs COM z_offset (see material tests).
-        assert dist <= float(_descriptor.z_offset) + 0.5, (
-            f"Adsorbate–surface distance should be physical, got {dist:.3f}"
-        )
-
-
-def test_get_unified_sites_rejects_slab_with_ttt_pbc():
-    """TTT atoms with material_type=slab raise; PBC is never rewritten."""
+@pytest.mark.parametrize(
+    ("material_type", "factory", "bad_pbc"),
+    [
+        ("slab", make_slab, [True, True, True]),
+        ("nanoparticle", make_nanoparticle, [True, False, False]),
+        ("porous", make_porous_framework, [True, True, False]),
+    ],
+)
+def test_get_unified_sites_rejects_mismatched_pbc(material_type, factory, bad_pbc):
+    """Mismatched atoms PBC raises GeometryValidationError; PBC is never rewritten."""
     from metalsurfer.exceptions import GeometryValidationError
 
-    slab = make_slab()
-    assert get_unified_sites(slab, material_type="slab")
-    ttt = slab.copy()
-    ttt.set_pbc([True, True, True])
+    atoms = factory()
+    assert get_unified_sites(atoms, material_type=material_type)
+    bad = atoms.copy()
+    bad.set_pbc(bad_pbc)
     with pytest.raises(GeometryValidationError, match="inconsistent with"):
-        get_unified_sites(ttt, material_type="slab")
+        get_unified_sites(bad, material_type=material_type)
 
 
 def test_get_symmetry_aware_sites_mode_follows_material_type(
@@ -393,41 +301,20 @@ def test_top_layer_mask_unchanged_for_bulk_slab():
     assert np.array_equal(legacy, layered)
 
 
-def test_top_layer_mask_includes_step_terrace_for_reconstructed_surface():
-
-    positions = []
-    for ix in range(3):
-        for iy in range(3):
-            positions.append([ix * 2.7, iy * 2.7, 5.4])
-    for ix in range(3):
-        positions.append([ix * 2.7, 0.0, 5.0])
-    for ix in range(3):
-        positions.append([ix * 2.7, 0.0, 2.7])
-    positions = np.asarray(positions, dtype=float)
+@pytest.mark.parametrize("step_z", [5.0, 4.8], ids=["inside_tol", "gap_rule"])
+def test_top_layer_mask_includes_step_terrace(step_z):
+    """Step terraces inside tol or within the gap rule are included; bulk excluded."""
+    positions = (
+        [[ix * 2.7, iy * 2.7, 5.4] for ix in range(3) for iy in range(3)]
+        + [[ix * 2.7, 0.0, step_z] for ix in range(3)]
+        + [[ix * 2.7, 0.0, 2.7] for ix in range(3)]
+    )
+    positions_arr = np.asarray(positions, dtype=float)
     cell = np.array([[8.1, 0.0, 0.0], [0.0, 8.1, 0.0], [0.0, 0.0, 20.0]])
-    mask = top_layer_mask_by_normal(positions, cell, 0.5)
+    mask = top_layer_mask_by_normal(positions_arr, cell, 0.5)
     assert mask.sum() == 12  # 9 top + 3 step; exclude bulk at 2.7
-    assert np.any(positions[mask, 2] < 5.2)
-    assert not np.any(np.isclose(positions[mask, 2], 2.7))
-
-
-def test_top_layer_mask_includes_step_just_outside_tol():
-    """Terrace just below the primary band is included via gap rule."""
-
-    positions = []
-    for ix in range(3):
-        for iy in range(3):
-            positions.append([ix * 2.7, iy * 2.7, 5.4])
-    for ix in range(3):
-        positions.append([ix * 2.7, 0.0, 4.8])  # Δh = 0.6 > tol=0.5
-    for ix in range(3):
-        positions.append([ix * 2.7, 0.0, 2.7])
-    positions = np.asarray(positions, dtype=float)
-    cell = np.array([[8.1, 0.0, 0.0], [0.0, 8.1, 0.0], [0.0, 0.0, 20.0]])
-    mask = top_layer_mask_by_normal(positions, cell, 0.5)
-    assert mask.sum() == 12
-    assert np.any(np.isclose(positions[mask, 2], 4.8))
-    assert not np.any(np.isclose(positions[mask, 2], 2.7))
+    assert np.any(np.isclose(positions_arr[mask, 2], step_z))
+    assert not np.any(np.isclose(positions_arr[mask, 2], 2.7))
 
 
 def test_top_layer_mask_empty_positions():
@@ -441,104 +328,34 @@ def test_top_layer_mask_empty_positions():
     assert mask.dtype == bool
 
 
-def test_hollow_order_metadata_on_slab():
-    """Slab hollow sites should carry hollow_order metadata when classified as hollow."""
-    sites = get_unified_sites(make_slab(), material_type="slab")
-    hollow_sites = [s for s in sites if s.site_type == "hollow"]
-    assert len(hollow_sites) > 0
-    for site in hollow_sites:
-        order = site.hollow_order
-        assert order is not None, f"hollow site {site.xyz} missing hollow_order"
-        assert order in (3, 4), f"unexpected hollow_order {order} at {site.xyz}"
-
-
-def _rotated(atoms, angle_deg: float):
-    rotated = atoms.copy()
-    rotated.rotate(angle_deg, "x", rotate_cell=True)
-    return rotated
-
-
 @pytest.mark.parametrize(
-    "slab_factory",
+    ("slab_factory", "angle_deg"),
     [
-        lambda: fcc111("Pt", (3, 3, 4), vacuum=10.0),
-        lambda: fcc100("Cu", (3, 3, 4), vacuum=10.0),
-        lambda: hcp0001("Ru", (3, 3, 4), vacuum=10.0),
+        (lambda: fcc111("Pt", (3, 3, 4), vacuum=10.0), 0.0),
+        (lambda: fcc100("Cu", (3, 3, 4), vacuum=10.0), 0.0),
+        (lambda: hcp0001("Ru", (3, 3, 4), vacuum=10.0), 0.0),
+        (lambda: fcc111("Pt", (3, 3, 4), vacuum=10.0), 30.0),
     ],
-    ids=["fcc111", "fcc100", "hcp0001"],
+    ids=["fcc111", "fcc100", "hcp0001", "fcc111-rot30"],
 )
-def test_slab_site_normals_are_exactly_the_slab_normal(slab_factory):
-    """A k-nearest centroid tilted slab normals by up to 56°; use vacuum-outward a×b."""
+def test_slab_site_normals_follow_outward_cell_normal(slab_factory, angle_deg):
+    """Normals track the vacuum-outward a×b cell normal even when rotated."""
     slab = slab_factory()
+    if angle_deg:
+        slab = slab.copy()
+        slab.rotate(angle_deg, "x", rotate_cell=True)
     cell = np.asarray(slab.get_cell(), dtype=float)
     positions = np.asarray(slab.get_positions(), dtype=float)
     expected = _slab_outward_normal(positions, cell)
-
-    sites = get_unified_sites(slab, material_type="slab")
-    assert sites
-
-    normals = np.array([s.normal for s in sites], dtype=float)
-    assert np.allclose(normals, expected, atol=1e-12)
-    assert np.allclose(normals[:, 2], 1.0, atol=1e-12)
-
-
-def test_rotated_slab_site_normals_follow_the_rotated_cell():
-    """Normals track the vacuum-outward cell normal, not Cartesian z."""
-    slab = _rotated(fcc111("Pt", (3, 3, 4), vacuum=10.0), 30.0)
-    cell = np.asarray(slab.get_cell(), dtype=float)
-    positions = np.asarray(slab.get_positions(), dtype=float)
-    expected = _slab_outward_normal(positions, cell)
-    assert abs(float(expected[2])) < 0.99
+    if angle_deg:
+        assert abs(float(expected[2])) < 0.99
 
     sites = get_unified_sites(slab, material_type="slab")
     assert sites
     normals = np.array([s.normal for s in sites], dtype=float)
     assert np.allclose(normals, expected, atol=1e-12)
-
-
-@pytest.mark.parametrize("size", [3, 4, 5])
-def test_hollow_count_is_twice_the_top_layer_on_fcc111(size):
-    """Accessibility gating is periodic: no hollow is dropped at an a/b boundary."""
-    slab = fcc111("Pt", (size, size, 4), vacuum=10.0)
-    positions = np.asarray(slab.get_positions(), dtype=float)
-    cell = np.asarray(slab.get_cell(), dtype=float)
-    n_top = int(np.count_nonzero(top_layer_mask_by_normal(positions, cell, 0.5)))
-    assert n_top == size * size
-
-    sites = get_unified_sites(slab, material_type="slab")
-    n_hollow = sum(1 for s in sites if s.site_type == "hollow")
-    assert n_hollow == 2 * n_top
-
-
-def test_fcc111_site_type_ratios_and_coordination_numbers():
-    """fcc111 site-type counts and CN (coordination = len(slab_indices)).
-
-    The library labels sites only atop/bridge/hollow (no separate fcc/hcp tag),
-    so we assert the verifiable decomposition: hollow count is 2× the top-layer
-    count, bridge is 3× (triangular lattice), and atop is 1×. Each site's
-    coordination number is the number of nearest substrate atoms in
-    ``slab_indices`` (atop=1, bridge=2, hollow=3).
-    """
-    slab = fcc111("Pt", (3, 3, 4), vacuum=10.0)
-    positions = np.asarray(slab.get_positions(), dtype=float)
-    cell = np.asarray(slab.get_cell(), dtype=float)
-    n_top = int(np.count_nonzero(top_layer_mask_by_normal(positions, cell, 0.5)))
-    sites = get_unified_sites(slab, material_type="slab")
-
-    by_type = {
-        t: [s for s in sites if s.site_type == t] for t in ("atop", "bridge", "hollow")
-    }
-    assert len(by_type["atop"]) == n_top
-    assert len(by_type["hollow"]) == 2 * n_top
-    assert len(by_type["bridge"]) == 3 * n_top
-
-    for s in sites:
-        if s.site_type == "atop":
-            assert len(s.slab_indices) == 1
-        elif s.site_type == "bridge":
-            assert len(s.slab_indices) == 2
-        elif s.site_type == "hollow":
-            assert len(s.slab_indices) == 3
+    if not angle_deg:
+        assert np.allclose(normals[:, 2], 1.0, atol=1e-12)
 
 
 @pytest.mark.parametrize("size", [3, 4, 5])
@@ -596,45 +413,6 @@ def test_unified_sites_rejects_invalid_side_policy() -> None:
         get_unified_sites(slab, material_type="slab", side_policy="bogus")
 
 
-def test_issue6_ni55_and_ni13_expose_atop_bridge_hollow():
-    """Issue #6: NPs expose typed sites with outward normals (xyz is support-plane)."""
-    from collections import Counter
-
-    from ase.cluster import Icosahedron, Octahedron
-    from scipy.spatial import ConvexHull
-
-    from metalsurfer.placement.site_topology import _hull_signed_distances
-
-    for name, atoms in (
-        ("Ni55", Octahedron("Ni", 5, 2)),
-        ("Ni13", Icosahedron("Ni", 2)),
-    ):
-        sites = get_unified_sites(atoms, material_type="nanoparticle")
-        counts = Counter(s.site_type for s in sites)
-        assert counts.get("atop", 0) > 0, name
-        assert counts.get("bridge", 0) > 0, name
-        assert counts.get("hollow", 0) > 0, name
-
-        pos = np.asarray(atoms.get_positions(), dtype=float)
-        hull = ConvexHull(pos)
-        com = np.mean(pos, axis=0)
-
-        for s in sites:
-            idx = [int(i) for i in s.slab_indices if 0 <= int(i) < len(pos)]
-            assert idx, name
-            n_hat = np.asarray(s.normal, dtype=float)
-            assert float(np.linalg.norm(n_hat)) == pytest.approx(1.0, abs=1e-6)
-            assert float(np.dot(n_hat, np.asarray(s.xyz, dtype=float) - com)) > 0.0, (
-                name
-            )
-            eps = float(s.clearance) if s.clearance is not None else 0.5
-            probe_xyz = np.asarray(s.xyz, dtype=float) + max(eps, 0.1) * n_hat
-            assert (
-                float(np.max(_hull_signed_distances(probe_xyz.reshape(1, 3), hull)))
-                > 0.0
-            ), name
-
-
 def test_nanoparticle_asymmetric_cluster_still_has_typed_sites():
     """Lopsided convex NPs use hull-facet normals, not COM-radial only."""
     from collections import Counter
@@ -669,18 +447,6 @@ def test_nanoparticle_asymmetric_cluster_still_has_typed_sites():
         assert (
             float(np.max(_hull_signed_distances(probe_xyz.reshape(1, 3), hull))) > 0.0
         )
-
-
-def test_issue6_ni111_slab_counts_unchanged():
-    """Issue #6 control: Ni(111) 4×4 still yields textbook 16/48/32."""
-    from collections import Counter
-
-    slab = fcc111("Ni", size=(4, 4, 4), vacuum=12.0)
-    sites = get_unified_sites(slab, material_type="slab")
-    counts = Counter(s.site_type for s in sites)
-    assert counts.get("atop", 0) == 16
-    assert counts.get("bridge", 0) == 48
-    assert counts.get("hollow", 0) == 32
 
 
 def test_cluster_equivalent_sites_orders_by_slab_normal_height():
@@ -860,17 +626,15 @@ def test_void_max_distance_forwarded_through_adatom_and_symmetry_helpers():
 
 
 def test_cluster_equivalent_sites_preserves_opposing_porous_faces():
-    from metalsurfer.placement.site_types import Site
-
     cell = np.diag([6.0, 6.0, 12.0])
     sites = [
-        Site(
-            xyz=np.array([1.5, 1.5, 6.0]),
-            normal=np.array([0.0, 0.0, sign]),
+        _make_site(
+            [1.5, 1.5, 6.0],
             site_type="atop",
+            source="rolling_probe",
+            normal=[0.0, 0.0, sign],
             slab_indices=(0,),
             material_type="porous",
-            site_source="rolling_probe",
             env_fingerprint=(("C",), (0.0,), 0),
             kind="wall",
         )

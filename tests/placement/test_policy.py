@@ -36,12 +36,30 @@ from metalsurfer.placement.policy import (
 )
 
 from ..conftest import (
+    make_placement_spec,
     make_slab,
 )
 from ._helpers import (
     TEST_SEED,
     _site_type_atop,
 )
+
+
+def _build_specs(**overrides: object) -> list[PlacementSpec]:
+    """Build placement specs with compact defaults for policy tests."""
+    params: dict[str, object] = {
+        "n_conformers": 1,
+        "site_indices": [0],
+        "site_type_for_index": _site_type_atop,
+        "shape": "round",
+        "n_binders": 1,
+        "flat_aromatic": False,
+        "parallel_fraction": 0.0,
+        "n_desired": 10**6,
+        "seed": TEST_SEED,
+    }
+    params.update(overrides)
+    return build_batch_placement_specs(**params)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -61,32 +79,25 @@ def test_max_batch_specs_matches_build_batch_uncapped(
         flat_aromatic=flat_aromatic,
         site_type_for_index=_site_type_atop,
     )
-    actual = build_batch_placement_specs(
+    actual = _build_specs(
         n_conformers=n_conformers,
         site_indices=site_indices,
-        site_type_for_index=_site_type_atop,
         shape=shape,
         n_binders=n_binders,
         flat_aromatic=flat_aromatic,
         parallel_fraction=0.5,
         n_desired=10**7,
-        seed=TEST_SEED,
     )
     assert len(actual) == expected
 
 
 def test_build_batch_specs_tilt_zero_drops_redundant_azimuth_in_plane():
     """At tilt=0, azimuth_in_plane is fixed to 0 (azimuth already covers in-plane)."""
-    specs = build_batch_placement_specs(
-        n_conformers=1,
-        site_indices=[0],
-        site_type_for_index=_site_type_atop,
+    specs = _build_specs(
         shape="flat",
-        n_binders=1,
         flat_aromatic=True,
         parallel_fraction=1.0,
         n_desired=10**7,
-        seed=TEST_SEED,
     )
     tilt0 = [s for s in specs if s.orientation_type == "parallel" and s.tilt_deg == 0.0]
     assert tilt0
@@ -132,32 +143,23 @@ def test_tilt_zero_azimuth_pairs_collapse_to_eight_geometries():
 
 def test_build_batch_specs_respects_n_desired():
     n_desired = 7
-    specs = build_batch_placement_specs(
+    specs = _build_specs(
         n_conformers=3,
         site_indices=[0, 1, 2],
-        site_type_for_index=_site_type_atop,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
         parallel_fraction=0.5,
         n_desired=n_desired,
-        seed=TEST_SEED,
     )
     assert len(specs) <= n_desired
 
 
 def test_build_batch_specs_dissociative_branch():
     n_hollow_pairs = 3
-    specs = build_batch_placement_specs(
+    specs = _build_specs(
         n_conformers=2,
-        site_indices=[0],
         site_type_for_index=lambda idx: "hollow",
         shape="linear",
         n_binders=0,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
         n_desired=100,
-        seed=TEST_SEED,
         dissociative=True,
         n_hollow_pairs=n_hollow_pairs,
     )
@@ -167,16 +169,11 @@ def test_build_batch_specs_dissociative_branch():
 
 
 def test_build_batch_specs_dissociative_zero_pairs_returns_empty():
-    specs = build_batch_placement_specs(
-        n_conformers=1,
-        site_indices=[0],
+    specs = _build_specs(
         site_type_for_index=lambda idx: "hollow",
         shape="linear",
         n_binders=0,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
         n_desired=10,
-        seed=TEST_SEED,
         dissociative=True,
         n_hollow_pairs=0,
     )
@@ -198,16 +195,11 @@ def test_build_batch_specs_dissociative_samples_beyond_prefix_pairs():
     """Early-cap must not keep only the first pair indices after z expansion."""
     n_hollow_pairs = 200
     n_desired = 40
-    specs = build_batch_placement_specs(
-        n_conformers=1,
-        site_indices=[0],
+    specs = _build_specs(
         site_type_for_index=lambda idx: "hollow",
         shape="linear",
         n_binders=0,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
         n_desired=n_desired,
-        seed=TEST_SEED,
         dissociative=True,
         n_hollow_pairs=n_hollow_pairs,
     )
@@ -232,72 +224,28 @@ def test_max_batch_specs_dissociative_equals_pairs_times_z_fractions():
 
 def test_short_draw_cycles_wall_height_shells():
     """A short batch includes contact, halfway, and van der Waals starts."""
-    specs = build_batch_placement_specs(
-        n_conformers=1,
-        site_indices=[0],
-        site_type_for_index=_site_type_atop,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
-        n_desired=3,
-        seed=TEST_SEED,
-    )
+    specs = _build_specs(n_desired=3)
     assert [float(spec.z_fraction) for spec in specs[:3]] == list(_WALL_Z_FRACTIONS)
 
 
 def test_wall_near_grid_collapses_contact_z_fractions():
     """Wall-near z < 0.5 repeats the contact COM; pores keep every fraction."""
-    wall = build_batch_placement_specs(
-        n_conformers=1,
-        site_indices=[0],
-        site_type_for_index=_site_type_atop,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
-        n_desired=10**6,
-        seed=TEST_SEED,
-    )
+    wall = _build_specs()
     wall_z = {float(s.z_fraction) for s in wall}
     assert wall_z
     assert wall_z <= {0.5, 0.7, 0.9}
     assert 0.5 in wall_z
 
-    def _pore(_index: int) -> str:
-        return "pore"
-
-    pores = build_batch_placement_specs(
-        n_conformers=1,
-        site_indices=[0],
-        site_type_for_index=_pore,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
-        n_desired=10**6,
-        seed=TEST_SEED,
-    )
+    pores = _build_specs(site_type_for_index=lambda _index: "pore")
     pore_z = {float(s.z_fraction) for s in pores}
     assert pore_z == set(_Z_FRACTIONS)
 
 
 def test_mixed_catalog_keeps_each_sites_height_axis():
     """A void site keeps every shell; a wall site keeps contact and above."""
-
-    def _site_type(index: int) -> str:
-        return "pore" if index == 0 else "atop"
-
-    specs = build_batch_placement_specs(
-        n_conformers=1,
+    specs = _build_specs(
         site_indices=[0, 1],
-        site_type_for_index=_site_type,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
-        n_desired=10**6,
-        seed=TEST_SEED,
+        site_type_for_index=lambda index: "pore" if index == 0 else "atop",
         site_is_void_for_index=lambda index: index == 0,
     )
     by_site: dict[int, set[float]] = {}
@@ -305,23 +253,6 @@ def test_mixed_catalog_keeps_each_sites_height_axis():
         by_site.setdefault(int(spec.site_index), set()).add(float(spec.z_fraction))
     assert by_site[0] == set(_Z_FRACTIONS)
     assert by_site[1] == set(_WALL_Z_FRACTIONS)
-
-
-def test_build_batch_specs_flat_aromatic_generates_both_orientation_types():
-    specs = build_batch_placement_specs(
-        n_conformers=1,
-        site_indices=[0],
-        site_type_for_index=_site_type_atop,
-        shape="flat",
-        n_binders=2,
-        flat_aromatic=True,
-        parallel_fraction=0.5,
-        n_desired=10**7,
-        seed=TEST_SEED,
-    )
-    orientation_types = {s.orientation_type for s in specs}
-    assert "parallel" in orientation_types
-    assert "EN-down" in orientation_types
 
 
 @pytest.mark.parametrize(
@@ -336,16 +267,12 @@ def test_build_batch_specs_flat_aromatic_generates_both_orientation_types():
 def test_build_batch_specs_flat_aromatic_honors_parallel_fraction(
     parallel_fraction, n_desired, expect_only
 ):
-    specs = build_batch_placement_specs(
-        n_conformers=1,
-        site_indices=[0],
-        site_type_for_index=_site_type_atop,
+    specs = _build_specs(
         shape="flat",
         n_binders=2,
         flat_aromatic=True,
         parallel_fraction=parallel_fraction,
         n_desired=n_desired,
-        seed=TEST_SEED,
     )
     assert len(specs) == n_desired
     assert {s.orientation_type for s in specs} == {expect_only}
@@ -357,16 +284,9 @@ def test_occupancy_counts_are_equal_and_keep_site_type():
     def _bin(site_idx: int) -> str:
         return "2" if int(site_idx) in {1, 3} else "0"
 
-    specs = build_batch_placement_specs(
-        n_conformers=1,
+    specs = _build_specs(
         site_indices=[0, 1, 2, 3],
-        site_type_for_index=_site_type_atop,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
         n_desired=8,
-        seed=TEST_SEED,
         site_bin_for_index=_bin,
     )
     assert len(specs) == 8
@@ -377,20 +297,10 @@ def test_occupancy_counts_are_equal_and_keep_site_type():
 
 def test_same_count_does_not_hide_atops_behind_bridges():
     """Bridges and vacant atops that share a count both appear in a short draw."""
-
-    def _type(site_idx: int) -> str:
-        return "bridge" if int(site_idx) < 3 else "atop"
-
-    specs = build_batch_placement_specs(
-        n_conformers=1,
+    specs = _build_specs(
         site_indices=[0, 1, 2, 3, 4],
-        site_type_for_index=_type,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
+        site_type_for_index=lambda site_idx: "bridge" if int(site_idx) < 3 else "atop",
         n_desired=8,
-        seed=TEST_SEED,
         site_bin_for_index=lambda _site: "1",
     )
     assert len(specs) == 8
@@ -408,22 +318,13 @@ def test_many_counts_still_open_on_a_contact_pose():
     n_counts = len(modes)
     per_count = len(modes)
 
-    def _type(site_idx: int) -> str:
-        return modes[int(site_idx) % len(modes)]
-
     def _bin(site_idx: int) -> str:
         return str(int(site_idx) // per_count)
 
-    specs = build_batch_placement_specs(
-        n_conformers=1,
+    specs = _build_specs(
         site_indices=list(range(n_counts * per_count)),
-        site_type_for_index=_type,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
+        site_type_for_index=lambda site_idx: modes[int(site_idx) % len(modes)],
         n_desired=n_counts,
-        seed=TEST_SEED,
         site_bin_for_index=_bin,
     )
     assert len(specs) == n_counts
@@ -466,8 +367,7 @@ def test_same_count_reserves_each_finite_site_type(
     """
     contact = float(_WALL_Z_FRACTIONS[0])
     n_desired = len(_WALL_Z_FRACTIONS) + 1
-    specs = build_batch_placement_specs(
-        n_conformers=1,
+    specs = _build_specs(
         site_indices=[0, 1, 2],
         site_type_for_index=_coverage_type,
         shape=shape,
@@ -475,7 +375,6 @@ def test_same_count_reserves_each_finite_site_type(
         flat_aromatic=flat_aromatic,
         parallel_fraction=parallel_fraction,
         n_desired=n_desired,
-        seed=TEST_SEED,
         site_bin_for_index=lambda _site: "0",
         site_clearance_for_index=_coverage_clearance,
         site_is_ligand_for_index=lambda idx: int(idx) == 2,
@@ -495,25 +394,14 @@ def test_same_count_reserves_each_finite_site_type(
 
 def test_en_down_coverage_uses_the_clearer_site():
     """Flat aromatic EN-down keeps the clearer site of an occupancy count."""
-
-    def _bin(site_idx: int) -> str:
-        return "0" if int(site_idx) == 1 else "3"
-
-    def _clearance(site_idx: int) -> float:
-        return 4.0 if int(site_idx) == 1 else 0.2
-
-    specs = build_batch_placement_specs(
-        n_conformers=1,
+    specs = _build_specs(
         site_indices=[0, 1],
-        site_type_for_index=_site_type_atop,
         shape="flat",
         n_binders=2,
         flat_aromatic=True,
-        parallel_fraction=0.0,
         n_desired=4,
-        seed=TEST_SEED,
-        site_bin_for_index=_bin,
-        site_clearance_for_index=_clearance,
+        site_bin_for_index=lambda site_idx: "0" if int(site_idx) == 1 else "3",
+        site_clearance_for_index=lambda site_idx: 4.0 if int(site_idx) == 1 else 0.2,
     )
     en_down = [spec for spec in specs if spec.orientation_type == "EN-down"]
     assert en_down
@@ -525,21 +413,10 @@ def test_en_down_coverage_uses_the_clearer_site():
 
 def test_rare_occupancy_count_survives_large_catalog_cap():
     """A single positive-count site stays in the draw without occupying the front."""
-
-    def _bin(site_idx: int) -> str:
-        return "1" if int(site_idx) == 777 else "0"
-
-    specs = build_batch_placement_specs(
-        n_conformers=1,
+    specs = _build_specs(
         site_indices=list(range(900)),
-        site_type_for_index=_site_type_atop,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
         n_desired=40,
-        seed=TEST_SEED,
-        site_bin_for_index=_bin,
+        site_bin_for_index=lambda site_idx: "1" if int(site_idx) == 777 else "0",
     )
     assert len(specs) == 40
     assert any(int(spec.site_index) == 777 for spec in specs)
@@ -548,17 +425,13 @@ def test_rare_occupancy_count_survives_large_catalog_cap():
 
 def test_build_batch_specs_flat_aromatic_large_grid_capped():
     n_desired = 20
-    site_indices = list(range(50))
-    specs = build_batch_placement_specs(
-        n_conformers=1,
-        site_indices=site_indices,
-        site_type_for_index=_site_type_atop,
+    specs = _build_specs(
+        site_indices=list(range(50)),
         shape="flat",
         n_binders=2,
         flat_aromatic=True,
         parallel_fraction=0.5,
         n_desired=n_desired,
-        seed=TEST_SEED,
     )
     assert len(specs) == n_desired
     n_par = sum(1 for s in specs if s.orientation_type == "parallel")
@@ -571,16 +444,13 @@ def test_build_batch_specs_flat_aromatic_large_grid_capped():
 def test_build_batch_specs_tops_up_when_one_branch_filtered():
     """If filter empties one orientation branch, fill n_desired from the other."""
     n_desired = 20
-    specs = build_batch_placement_specs(
-        n_conformers=1,
+    specs = _build_specs(
         site_indices=list(range(50)),
-        site_type_for_index=_site_type_atop,
         shape="flat",
         n_binders=2,
         flat_aromatic=True,
         parallel_fraction=0.5,
         n_desired=n_desired,
-        seed=TEST_SEED,
         filter_spec=lambda s: s.orientation_type != "parallel",
     )
     assert len(specs) == n_desired
@@ -613,27 +483,17 @@ def test_flat_aromatic_binder_count_scales_en_down_capacity():
 
 
 def test_build_batch_specs_filter_spec_reduces_count():
-    all_specs = build_batch_placement_specs(
+    all_specs = _build_specs(
         n_conformers=2,
         site_indices=[0, 1],
-        site_type_for_index=_site_type_atop,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
         parallel_fraction=0.5,
         n_desired=10**7,
-        seed=TEST_SEED,
     )
-    filtered_specs = build_batch_placement_specs(
+    filtered_specs = _build_specs(
         n_conformers=2,
         site_indices=[0, 1],
-        site_type_for_index=_site_type_atop,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
         parallel_fraction=0.5,
         n_desired=10**7,
-        seed=TEST_SEED,
         filter_spec=lambda s: s.tilt_deg == 0.0,
     )
     assert len(filtered_specs) < len(all_specs)
@@ -641,35 +501,21 @@ def test_build_batch_specs_filter_spec_reduces_count():
 
 
 def test_build_batch_specs_placement_indices_are_unique():
-    specs = build_batch_placement_specs(
+    specs = _build_specs(
         n_conformers=2,
         site_indices=[0, 1, 2],
-        site_type_for_index=_site_type_atop,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
         parallel_fraction=0.5,
         n_desired=50,
-        seed=TEST_SEED,
     )
     ids = [s.placement_index for s in specs]
     assert len(set(ids)) == len(ids), "placement_index values must be unique"
 
 
 def test_policy_subsample_covers_multiple_site_types():
-
     site_types = {0: "atop", 1: "bridge", 2: "hollow"}
-
-    def site_type_for(i: int):
-        return site_types.get(i)
-
-    specs = build_batch_placement_specs(
-        n_conformers=1,
+    specs = _build_specs(
         site_indices=[0, 1, 2],
-        site_type_for_index=site_type_for,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
+        site_type_for_index=site_types.get,
         parallel_fraction=0.5,
         n_desired=24,
         seed=0,
@@ -678,24 +524,37 @@ def test_policy_subsample_covers_multiple_site_types():
     assert len(types) >= 2
 
 
-def test_policy_stratified_is_seed_deterministic():
-
+@pytest.mark.parametrize("flat_aromatic", [False, True])
+def test_policy_stratified_is_seed_deterministic(flat_aromatic):
     kwargs = dict(
-        n_conformers=1,
+        n_conformers=2 if flat_aromatic else 1,
         site_indices=[0, 1, 2],
         site_type_for_index=lambda i: ["atop", "bridge", "hollow"][i],
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
+        shape="flat" if flat_aromatic else "round",
+        n_binders=2 if flat_aromatic else 1,
+        flat_aromatic=flat_aromatic,
         parallel_fraction=0.5,
-        n_desired=18,
+        n_desired=24 if flat_aromatic else 18,
         seed=7,
     )
-    a = build_batch_placement_specs(**kwargs)
-    b = build_batch_placement_specs(**kwargs)
-    assert [(s.site_index, s.tilt_deg, s.azimuth_deg, s.z_fraction) for s in a] == [
-        (s.site_index, s.tilt_deg, s.azimuth_deg, s.z_fraction) for s in b
-    ]
+    a = _build_specs(**kwargs)
+    b = _build_specs(**kwargs)
+
+    def _key(s: PlacementSpec) -> tuple:
+        return (
+            s.conformer_index,
+            s.orientation_type,
+            s.face_flip,
+            s.en_atom_index,
+            s.site_index,
+            s.tilt_deg,
+            s.azimuth_deg,
+            s.azimuth_in_plane_deg,
+            s.z_fraction,
+        )
+
+    assert len(a) == len(b) == kwargs["n_desired"]
+    assert [_key(s) for s in a] == [_key(s) for s in b]
 
 
 def test_cco_generation_yield_meets_seeded_bar():
@@ -746,16 +605,11 @@ def test_build_batch_specs_else_branch_early_caps_without_prefix_bias():
     )
     assert full_grid > 100_000
 
-    specs = build_batch_placement_specs(
+    specs = _build_specs(
         n_conformers=n_conformers,
         site_indices=site_indices,
-        site_type_for_index=_site_type_atop,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
         parallel_fraction=0.5,
         n_desired=n_desired,
-        seed=TEST_SEED,
     )
     assert len(specs) == n_desired
 
@@ -776,25 +630,20 @@ def test_single_site_type_short_draw_follows_phased_diagonal():
     """One site type: first height cycle is the mild-tilt diagonal of shell ``p``."""
     conformers = (0, 1, 2, 3)
     sites = (0, 1, 2, 3)
-    pool: list[PlacementSpec] = []
-    for zf, tilt, ci, az, site in itertools.product(
-        _Z_FRACTIONS, (0.0, 45.0), conformers, _AZIMUTH, sites
-    ):
-        pool.append(
-            PlacementSpec(
-                conformer_index=ci,
-                orientation_type="round",
-                face_flip=False,
-                en_atom_index=None,
-                site_index=site,
-                site_type=None,
-                tilt_deg=tilt,
-                azimuth_deg=az,
-                azimuth_in_plane_deg=0.0,
-                z_fraction=zf,
-                placement_index=0,
-            )
+    pool = [
+        make_placement_spec(
+            0,
+            conformer_index=ci,
+            site_index=site,
+            site_type=None,
+            tilt_deg=tilt,
+            azimuth_deg=az,
+            z_fraction=zf,
         )
+        for zf, tilt, ci, az, site in itertools.product(
+            _Z_FRACTIONS, (0.0, 45.0), conformers, _AZIMUTH, sites
+        )
+    ]
 
     selected = _stratified_sample(pool, n_desired=10, seed=0)
     assert len(selected) == 10
@@ -833,18 +682,12 @@ def _span_draw(
         if overrides.get("site_is_void_for_index")
         else len(_WALL_Z_FRACTIONS)
     )
-    return build_batch_placement_specs(
-        n_conformers=1,
+    return _build_specs(
         site_indices=site_indices,
         site_type_for_index=site_type,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
         n_desired=_draw_covering_grid(
             n_conformers=1, n_sites=len(site_indices), n_z=n_z
         ),
-        seed=TEST_SEED,
         **overrides,
     )
 
@@ -885,16 +728,14 @@ def test_porous_short_draw_follows_span_order():
 def test_flat_aromatic_large_grid_samples_beyond_prefix():
     """A flat-aromatic cap must not be conformer 0 and the first site indices."""
     n_desired = 12
-    specs = build_batch_placement_specs(
+    specs = _build_specs(
         n_conformers=6,
         site_indices=list(range(400)),
-        site_type_for_index=_site_type_atop,
         shape="flat",
         n_binders=2,
         flat_aromatic=True,
         parallel_fraction=0.5,
         n_desired=n_desired,
-        seed=TEST_SEED,
     )
     assert len(specs) == n_desired
     assert len({s.conformer_index for s in specs}) > 1
@@ -906,75 +747,24 @@ def test_flat_aromatic_large_grid_samples_beyond_prefix():
 def test_policy_prior_prefers_mild_tilt_and_mid_z():
     """When subsampling, prefer milder tilts / mid z vs a uniform shuffle of the same pool."""
     # Build a synthetic pool dominated by extreme tilts/low z so priors matter.
-    pool: list[PlacementSpec] = []
-    for site_i, site_type in enumerate(["atop", "bridge", "hollow"]):
-        for tilt in (0.0, 15.0, 30.0, 45.0, 60.0, 90.0):
-            for zf in (0.1, 0.3, 0.5, 0.7, 0.9):
-                pool.append(
-                    PlacementSpec(
-                        conformer_index=0,
-                        orientation_type="round",
-                        face_flip=False,
-                        en_atom_index=None,
-                        site_index=site_i,
-                        site_type=site_type,
-                        tilt_deg=tilt,
-                        azimuth_deg=0.0,
-                        azimuth_in_plane_deg=0.0,
-                        z_fraction=zf,
-                        placement_index=0,
-                    )
-                )
+    pool = [
+        make_placement_spec(
+            0,
+            site_index=site_i,
+            site_type=site_type,
+            tilt_deg=tilt,
+            z_fraction=zf,
+        )
+        for site_i, site_type in enumerate(["atop", "bridge", "hollow"])
+        for tilt in (0.0, 15.0, 30.0, 45.0, 60.0, 90.0)
+        for zf in (0.1, 0.3, 0.5, 0.7, 0.9)
+    ]
     selected = _stratified_sample(pool, n_desired=18, seed=0)
     assert len(selected) == 18
     assert len({s.site_type for s in selected}) >= 2
     mean_tilt = float(np.mean([s.tilt_deg for s in selected]))
     assert mean_tilt < 40.0, f"mean tilt {mean_tilt:.4f} is not below the 40° grid mean"
     assert {round(s.z_fraction, 1) for s in selected} == {0.1, 0.3, 0.5, 0.7, 0.9}
-
-
-def test_flat_aromatic_indexed_sampling_matches_seed_without_filter():
-    """Unfiltered flat-aromatic specs stay seed-identical under indexed unravel."""
-    specs_a = build_batch_placement_specs(
-        n_conformers=2,
-        site_indices=[0, 1, 2],
-        site_type_for_index=_site_type_atop,
-        shape="flat",
-        n_binders=2,
-        flat_aromatic=True,
-        parallel_fraction=0.5,
-        n_desired=24,
-        filter_spec=None,
-        seed=TEST_SEED,
-    )
-    specs_b = build_batch_placement_specs(
-        n_conformers=2,
-        site_indices=[0, 1, 2],
-        site_type_for_index=_site_type_atop,
-        shape="flat",
-        n_binders=2,
-        flat_aromatic=True,
-        parallel_fraction=0.5,
-        n_desired=24,
-        filter_spec=None,
-        seed=TEST_SEED,
-    )
-    assert len(specs_a) == len(specs_b) == 24
-
-    def _key(s: PlacementSpec) -> tuple:
-        return (
-            s.conformer_index,
-            s.orientation_type,
-            s.face_flip,
-            s.en_atom_index,
-            s.site_index,
-            s.tilt_deg,
-            s.azimuth_deg,
-            s.azimuth_in_plane_deg,
-            s.z_fraction,
-        )
-
-    assert [_key(s) for s in specs_a] == [_key(s) for s in specs_b]
 
 
 def test_parallel_flat_unravel_matches_product_order():
@@ -1058,16 +848,10 @@ def test_parallel_flat_unravel_matches_product_order():
 
 def test_inf_clearance_substrate_site_ranks_ahead_of_finite():
     """Far-side unobstructed substrate sites (+inf clearance) rank first, not dropped."""
-    same_type = build_batch_placement_specs(
-        n_conformers=1,
+    same_type = _build_specs(
         site_indices=[0, 1, 2],
         site_type_for_index=lambda _i: "hollow",
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
         n_desired=3,
-        seed=TEST_SEED,
         site_bin_for_index=lambda _site: "0",
         site_clearance_for_index=lambda idx: (
             float("inf") if int(idx) == 2 else float(idx)
@@ -1076,16 +860,10 @@ def test_inf_clearance_substrate_site_ranks_ahead_of_finite():
     )
     assert same_type and same_type[0].site_index == 2
 
-    multi_type = build_batch_placement_specs(
-        n_conformers=1,
+    multi_type = _build_specs(
         site_indices=[0, 1, 2],
         site_type_for_index=_coverage_type,
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
         n_desired=len(_WALL_Z_FRACTIONS) + 1,
-        seed=TEST_SEED,
         site_bin_for_index=lambda _site: "0",
         site_clearance_for_index=_coverage_clearance,
         site_is_ligand_for_index=lambda _idx: False,
@@ -1095,16 +873,11 @@ def test_inf_clearance_substrate_site_ranks_ahead_of_finite():
 
 def test_covered_non_flat_aromatic_respects_boltzmann_conformer_weights():
     """Boltzmann weights prioritize the lowest-energy conformer on covered round adsorbates."""
-    specs = build_batch_placement_specs(
+    specs = _build_specs(
         n_conformers=3,
         site_indices=list(range(6)),
         site_type_for_index=lambda _i: "hollow",
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
-        parallel_fraction=0.0,
         n_desired=6,
-        seed=TEST_SEED,
         site_bin_for_index=lambda i: "0" if i < 3 else "1",
         site_clearance_for_index=lambda _i: 2.0,
         site_is_ligand_for_index=lambda _i: False,
@@ -1134,8 +907,8 @@ def test_porous_wall_buckets_rotate_sites_across_heights():
     # via recursive ligand_sites forwarding, and mixed void+wall bucket uses wall order.
     from metalsurfer.placement.policy import _phased_axis_order
 
-    sub_spec = PlacementSpec(0, "round", False, None, 0, "atop", 0.0, 0.0, 0.0, 0.5, 0)
-    lig_spec = PlacementSpec(0, "round", False, None, 1, "atop", 0.0, 0.0, 0.0, 0.5, 1)
+    sub_spec = make_placement_spec(0, site_index=0, site_type="atop")
+    lig_spec = make_placement_spec(1, site_index=1, site_type="atop")
     ordered = _phased_axis_order(
         [(lig_spec, 0.0, ("atop", 1)), (sub_spec, 1.0, ("atop", 0))],
         phase=1,
@@ -1144,7 +917,7 @@ def test_porous_wall_buckets_rotate_sites_across_heights():
     assert ordered[0].site_index == 0
 
     mixed_bucket = [
-        PlacementSpec(0, "round", False, None, s, "0", 0.0, 0.0, 0.0, zf, i)
+        make_placement_spec(i, site_index=s, site_type="0", z_fraction=zf)
         for i, (s, zf) in enumerate([(0, 0.5), (0, 0.7), (1, 0.5), (1, 0.7)])
     ]
     picked = _stratified_sample(
@@ -1161,13 +934,11 @@ def test_porous_wall_buckets_rotate_sites_across_heights():
 def test_bare_catalog_covers_all_unique_sites_before_repeating():
     """On a 4-site fcc(111)/hcp(0001) slab (atop, bridge, fcc, hcp), n>=4 visits all 4."""
     site_types = {0: "atop", 1: "bridge", 2: "hollow", 3: "hollow"}
-    specs_5 = build_batch_placement_specs(
-        n_conformers=1,
+    specs_5 = _build_specs(
         site_indices=[0, 1, 2, 3],
         site_type_for_index=lambda i: site_types[i],
         shape="flat",
         n_binders=0,
-        flat_aromatic=False,
         parallel_fraction=0.8,
         n_desired=5,
         seed=42,
@@ -1177,13 +948,11 @@ def test_bare_catalog_covers_all_unique_sites_before_repeating():
     assert {s.site_index for s in specs_5[:4]} == {0, 1, 2, 3}
     assert {s.site_index for s in specs_5} == {0, 1, 2, 3}
 
-    specs_16 = build_batch_placement_specs(
-        n_conformers=1,
+    specs_16 = _build_specs(
         site_indices=[0, 1, 2, 3],
         site_type_for_index=lambda i: site_types[i],
         shape="flat",
         n_binders=0,
-        flat_aromatic=False,
         parallel_fraction=0.8,
         n_desired=16,
         seed=42,
@@ -1202,23 +971,27 @@ def test_policy_small_pool_bounded_stream_flats_and_inf_ligand_key():
     )
 
     specs = [
-        PlacementSpec(0, "flat", False, None, 0, "atop", 0.0, 0.0, 0.0, 0.0, 0),
-        PlacementSpec(0, "flat", False, None, 0, "atop", 0.0, 0.0, 0.0, 1.0, 1),
-        PlacementSpec(0, "flat", False, None, 1, "bridge", 0.0, 0.0, 0.0, 0.5, 2),
-        PlacementSpec(0, "flat", False, None, 2, "hollow", 0.0, 0.0, 0.0, 0.5, 3),
+        make_placement_spec(
+            0, orientation_type="flat", site_index=0, site_type="atop", z_fraction=0.0
+        ),
+        make_placement_spec(
+            1, orientation_type="flat", site_index=0, site_type="atop", z_fraction=1.0
+        ),
+        make_placement_spec(
+            2, orientation_type="flat", site_index=1, site_type="bridge", z_fraction=0.5
+        ),
+        make_placement_spec(
+            3, orientation_type="flat", site_index=2, site_type="hollow", z_fraction=0.5
+        ),
     ]
     out = _stratified_sample(
         specs, 10, seed=0, preferred_site_types=("hollow",), round_robin_sites=True
     )
     assert len(out) == 4 and out[0].site_type == "hollow"
 
-    built = build_batch_placement_specs(
+    built = _build_specs(
         n_conformers=3,
         site_indices=list(range(300)),
-        site_type_for_index=lambda _i: "atop",
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
         parallel_fraction=0.5,
         n_desired=20,
         seed=42,
@@ -1228,12 +1001,10 @@ def test_policy_small_pool_bounded_stream_flats_and_inf_ligand_key():
 
     # Zero conformers with flat_aromatic=True must return [] instead of ZeroDivisionError.
     assert (
-        build_batch_placement_specs(
+        _build_specs(
             n_conformers=0,
             site_indices=[0, 1],
-            site_type_for_index=lambda _i: "atop",
             shape="flat",
-            n_binders=1,
             flat_aromatic=True,
             parallel_fraction=0.5,
             n_desired=5,
@@ -1246,13 +1017,9 @@ def test_policy_small_pool_bounded_stream_flats_and_inf_ligand_key():
 def test_boltzmann_working_set_preserves_dominant_conformer_under_cap():
     """With many conformers and a sharp Boltzmann prior, working-set cap must not starve conformer 0."""
     energies = [0.0] + [1.5] * 24  # ~1.0 Boltzmann weight on conformer 0
-    specs = build_batch_placement_specs(
+    specs = _build_specs(
         n_conformers=len(energies),
         site_indices=list(range(20)),
-        site_type_for_index=lambda _i: "atop",
-        shape="round",
-        n_binders=1,
-        flat_aromatic=False,
         parallel_fraction=0.5,
         n_desired=20,
         seed=7,
@@ -1261,3 +1028,63 @@ def test_boltzmann_working_set_preserves_dominant_conformer_under_cap():
     )
     assert len(specs) == 20
     assert all(s.conformer_index == 0 for s in specs)
+
+
+def test_dedupe_same_height_specs_collapses_wall_contact_preserves_void_and_dissoc():
+    """Wall z_fraction <= 0.5 collapses to closest-to-0.5; >0.5, void/pore, dissoc stay distinct."""
+    from metalsurfer.placement.spec_height_policy import (
+        _dedupe_same_height_specs,
+        _same_height_key,
+    )
+
+    wall_specs = [
+        make_placement_spec(0, site_index=0, site_type="atop", z_fraction=0.1),
+        make_placement_spec(1, site_index=0, site_type="atop", z_fraction=0.5),
+        make_placement_spec(2, site_index=0, site_type="atop", z_fraction=0.3),
+        make_placement_spec(3, site_index=0, site_type="atop", z_fraction=0.7),
+        make_placement_spec(4, site_index=0, site_type="atop", z_fraction=0.9),
+    ]
+    assert _same_height_key(wall_specs[0]) == _same_height_key(wall_specs[1])
+    assert _same_height_key(wall_specs[1]) != _same_height_key(wall_specs[3])
+    deduped = _dedupe_same_height_specs(wall_specs)
+    assert [s.z_fraction for s in deduped] == [0.5, 0.7, 0.9]
+    # Without 0.5 present, closest to 0.5 (0.3 over 0.1) wins.
+    deduped_sub = _dedupe_same_height_specs([wall_specs[0], wall_specs[2]])
+    assert [s.z_fraction for s in deduped_sub] == [0.3]
+
+    # Pore / void sites and dissociative specs stay distinct across all z_fractions.
+    pore_specs = [
+        make_placement_spec(i, site_index=1, site_type="pore", z_fraction=zf)
+        for i, zf in enumerate((0.1, 0.3, 0.5, 0.7))
+    ]
+    assert [s.z_fraction for s in _dedupe_same_height_specs(pore_specs)] == [
+        0.1,
+        0.3,
+        0.5,
+        0.7,
+    ]
+    void_flagged = [
+        make_placement_spec(i, site_index=2, site_type="hollow", z_fraction=zf)
+        for i, zf in enumerate((0.1, 0.3, 0.5))
+    ]
+    assert [
+        s.z_fraction
+        for s in _dedupe_same_height_specs(
+            void_flagged, site_is_void=lambda idx: idx == 2
+        )
+    ] == [0.1, 0.3, 0.5]
+    dissoc_specs = [
+        make_placement_spec(
+            i,
+            site_index=0,
+            site_type="hollow",
+            orientation_type="dissociative",
+            z_fraction=zf,
+        )
+        for i, zf in enumerate((0.1, 0.3, 0.5))
+    ]
+    assert [s.z_fraction for s in _dedupe_same_height_specs(dissoc_specs)] == [
+        0.1,
+        0.3,
+        0.5,
+    ]

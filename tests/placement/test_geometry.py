@@ -9,7 +9,6 @@ from metalsurfer._numeric_defaults import (
     CONTACT_MAX_CLOSEST_APPROACH_ANGSTROM,
     MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
 )
-from metalsurfer.filters import adsorbates_mutually_disconnected
 from metalsurfer.placement import (
     calculate_min_distance,
     check_initial_placement_distance,
@@ -29,24 +28,41 @@ from ..conftest import (
     make_water,
     place_adsorbate_above_slab,
 )
+from ._helpers import make_hex_ring
 
 
-def test_classify_molecule_shape_linear_flat_round():
-    shape_h2, _, _ = _classify_molecule_shape(make_h2().get_positions())
-    assert shape_h2 == "linear"
-
-    shape_flat, _, _ = _classify_molecule_shape(
-        np.array(
-            [
-                [1.4 * np.cos(i * np.pi / 3), 1.4 * np.sin(i * np.pi / 3), 0.0]
-                for i in range(6)
-            ]
-        )
+@pytest.mark.parametrize(
+    ("kind", "expected_shape"),
+    [
+        ("h2", "linear"),
+        ("rod", "linear"),
+        ("hex_ring", "flat"),
+        ("square", "flat"),
+        ("ch4", "round"),
+        ("cube", "round"),
+        ("rod_3d", "round"),
+    ],
+)
+def test_classify_molecule_shape_and_boundary_ratios(kind, expected_shape):
+    """Canonical geometries and ratio-boundary shapes classify as linear/flat/round."""
+    from metalsurfer.placement._constants import (
+        _FLAT_SHAPE_I1_I3_MAX,
+        _FLAT_SHAPE_I2_I3_MIN,
+        _LINEAR_SHAPE_RATIO_MAX,
     )
-    assert shape_flat == "flat"
 
-    shape_ch4, _, _ = _classify_molecule_shape(
-        Atoms(
+    if kind == "h2":
+        pos = make_h2().get_positions()
+    elif kind == "rod":
+        pos = np.array([[float(i), 0.0, 0.0] for i in range(-10, 11)], dtype=float)
+    elif kind == "hex_ring":
+        pos = make_hex_ring(radius=1.4, symbol="C").get_positions()
+    elif kind == "square":
+        pos = np.array(
+            [[x, y, 0.0] for x in (-1.0, 1.0) for y in (-1.0, 1.0)], dtype=float
+        )
+    elif kind == "ch4":
+        pos = Atoms(
             "CH4",
             positions=[
                 [0, 0, 0],
@@ -56,33 +72,59 @@ def test_classify_molecule_shape_linear_flat_round():
                 [1.09, -1.09, -1.09],
             ],
         ).get_positions()
-    )
-    assert shape_ch4 == "round"
+    elif kind == "cube":
+        pos = np.array(
+            [[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)],
+            dtype=float,
+        )
+    else:
+        pos = np.array(
+            [
+                [x, r * np.cos(a), r * np.sin(a)]
+                for x in np.linspace(-5.0, 5.0, 11)
+                for r, a in ((0.8, 0.0), (0.8, 2.1), (0.8, 4.2))
+            ],
+            dtype=float,
+        )
+
+    shape, vals, _ = _classify_molecule_shape(pos)
+    assert shape == expected_shape
+    if kind == "rod":
+        assert vals[0] / vals[2] < _LINEAR_SHAPE_RATIO_MAX
+    elif kind == "square":
+        assert vals[0] / vals[2] < _FLAT_SHAPE_I1_I3_MAX
+        assert vals[1] / vals[2] > _FLAT_SHAPE_I2_I3_MIN
+    elif kind == "cube":
+        assert vals[0] / vals[2] >= _FLAT_SHAPE_I1_I3_MAX
 
 
-def test_binding_atom_candidates_merges_marked_indices():
-    symbols = ["C", "C", "H", "H"]
-    # No EN element: empty without marked atoms.
-    assert _binding_atom_candidates(symbols) == []
-    # Marked indices (charged / [atom:map] tags) are merged in and sorted.
-    assert _binding_atom_candidates(symbols, [1, 3]) == [1, 3]
-    # EN + marked union, deduplicated, ascending.
-    assert _binding_atom_candidates(["O", "C", "C", "N"], [0, 2]) == [0, 2, 3]
-
-
-def test_binding_atom_candidates_exclusive_uses_only_marked():
-    """exclusive=True drops element-based EN atoms (tag-conditioned sampling)."""
-    assert _binding_atom_candidates(["O", "C", "N"], [1], exclusive=True) == [1]
-    assert _binding_atom_candidates(["O", "C", "N"], [0, 2], exclusive=True) == [0, 2]
-    assert _binding_atom_candidates(["O", "C"], (), exclusive=True) == []
-
-
-def test_binding_atom_candidates_drops_out_of_range_marked_indices():
-    symbols = ["C", "C"]
-    assert _binding_atom_candidates(symbols, [5, -1]) == []
-    assert _binding_atom_candidates(symbols, [1]) == [1]
-    # Empty marked input leaves element-only behavior unchanged.
-    assert _binding_atom_candidates(["C", "O"], ()) == [1]
+@pytest.mark.parametrize(
+    ("symbols", "marked", "exclusive", "expected"),
+    [
+        (["C", "C", "H", "H"], (), False, []),
+        (["C", "C", "H", "H"], [1, 3], False, [1, 3]),
+        (["O", "C", "C", "N"], [0, 2], False, [0, 2, 3]),
+        (["O", "C", "N"], [1], True, [1]),
+        (["O", "C", "N"], [0, 2], True, [0, 2]),
+        (["O", "C"], (), True, []),
+        (["C", "C"], [5, -1], False, []),
+        (["C", "C"], [1], False, [1]),
+        (["C", "O"], (), False, [1]),
+    ],
+    ids=[
+        "no_en_no_marked",
+        "marked_only",
+        "en_plus_marked_union",
+        "exclusive_single",
+        "exclusive_multi",
+        "exclusive_empty",
+        "oob_marked_dropped",
+        "valid_marked",
+        "empty_marked_en_unchanged",
+    ],
+)
+def test_binding_atom_candidates(symbols, marked, exclusive, expected):
+    assert _binding_atom_candidates(symbols, marked, exclusive=exclusive) == expected
 
 
 def test_calculate_min_distance_mic_wraps_periodic_boundary():
@@ -104,29 +146,19 @@ def test_calculate_min_distance_requires_explicit_pbc_for_periodic_cell():
 
 def test_initial_placement_distance_accepts_and_rejects_expected_heights():
     slab = make_slab()
-    water = make_water()
-    surface_z = float(np.max(slab.get_positions()[:, 2]))
 
-    near = water.copy()
-    p_near = near.get_positions().copy()
-    p_near[:, 2] += surface_z + 0.3
-    near.set_positions(p_near)
-    near.set_cell(slab.get_cell())
-    near.set_pbc(slab.get_pbc())
+    near = place_adsorbate_above_slab(
+        slab, make_water(), z_offset=0.3, x_shift=0.0, y_shift=0.0
+    )
     ok_near, _, reason_near = check_initial_placement_distance(
         near, slab, material_type="slab"
     )
     assert not ok_near
     assert reason_near == "too_close"
 
-    valid = water.copy()
-    p_valid = valid.get_positions().copy()
-    p_valid[:, 2] += surface_z + 2.4
-    p_valid[:, 0] += 2.0
-    p_valid[:, 1] += 2.0
-    valid.set_positions(p_valid)
-    valid.set_cell(slab.get_cell())
-    valid.set_pbc(slab.get_pbc())
+    valid = place_adsorbate_above_slab(
+        slab, make_water(), z_offset=2.4, x_shift=2.0, y_shift=2.0
+    )
     ok_valid, _, reason_valid = check_initial_placement_distance(
         valid, slab, material_type="slab"
     )
@@ -136,14 +168,9 @@ def test_initial_placement_distance_accepts_and_rejects_expected_heights():
 
 def test_check_initial_placement_distance_too_far_reason():
     slab = make_slab()
-    water = make_water()
-    surface_z = float(np.max(slab.get_positions()[:, 2]))
-    far = water.copy()
-    p = far.get_positions().copy()
-    p[:, 2] += surface_z + 8.0
-    far.set_positions(p)
-    far.set_cell(slab.get_cell())
-    far.set_pbc(slab.get_pbc())
+    far = place_adsorbate_above_slab(
+        slab, make_water(), z_offset=8.0, x_shift=0.0, y_shift=0.0
+    )
     ok, _, reason = check_initial_placement_distance(
         far, slab, max_initial_distance=3.0, material_type="slab"
     )
@@ -300,58 +327,6 @@ def test_calculate_contact_quality_detects_good_contact():
     assert metrics["contact_ratio"] == pytest.approx(1.0848338778549595, abs=1e-6)
 
 
-def test_adsorbates_mutually_disconnected_accepts_well_separated():
-    """Well-separated clouds share no covalent component."""
-    slab = make_slab()
-    water = make_water().copy()
-    pos = water.get_positions()
-    pos[:, 2] += float(np.max(slab.get_positions()[:, 2])) + 2.0
-    pos[:, 0] += 5.0
-    pos[:, 1] += 5.0
-    water.set_positions(pos)
-
-    other = Atoms("O", positions=[[0.0, 0.0, 5.0]])
-    assert adsorbates_mutually_disconnected(
-        water,
-        other,
-        1.3,
-        cell=slab.get_cell(),
-        material_type="slab",
-    )
-
-
-def test_adsorbates_mutually_disconnected_rejects_bonded_pair():
-    """A C–C contact inside the connectivity cutoff merges the clouds."""
-    from ase.data import atomic_numbers, covalent_radii
-
-    r_c = float(covalent_radii[atomic_numbers["C"]])
-    # Midway between 1.5 Å and the default C–C bond cutoff (~1.98 Å).
-    sep = 1.7
-    assert sep < 1.3 * (2.0 * r_c)
-    a = Atoms("C", positions=[[0.0, 0.0, 0.0]])
-    b = Atoms("C", positions=[[sep, 0.0, 0.0]])
-    cell = np.eye(3) * 20.0
-    assert not adsorbates_mutually_disconnected(
-        a, b, 1.3, material_type="nanoparticle", cell=cell
-    )
-
-
-def test_adsorbates_mutually_disconnected_accepts_h_h_outside_cutoff():
-    """H–H just outside the connectivity cutoff stays disconnected."""
-    from ase.data import atomic_numbers, covalent_radii
-
-    r_h = float(covalent_radii[atomic_numbers["H"]])
-    cutoff = 1.3 * (2.0 * r_h)
-    sep = cutoff + 0.05
-    assert sep < 1.5
-    a = Atoms("H", positions=[[0.0, 0.0, 0.0]])
-    b = Atoms("H", positions=[[sep, 0.0, 0.0]])
-    cell = np.eye(3) * 20.0
-    assert adsorbates_mutually_disconnected(
-        a, b, 1.3, material_type="nanoparticle", cell=cell
-    )
-
-
 def test_check_initial_placement_distance_empty_geometry():
     slab = make_slab()
     empty = Atoms()
@@ -437,31 +412,30 @@ def test_strict_contact_gate_accepts_physical_heights_and_rejects_liftoff():
 # ---------------------------------------------------------------------------
 
 
-def test_normalize_quaternion_unit_norm_and_canonical_sign():
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ([2.0, 2.0, 0.0, 0.0], [np.sqrt(0.5), np.sqrt(0.5), 0.0, 0.0]),
+        ([-2.0, -2.0, 0.0, 0.0], [np.sqrt(0.5), np.sqrt(0.5), 0.0, 0.0]),
+        ([0.0, -1.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]),
+        ([-0.0, -0.0, -0.0, -0.0], [1.0, 0.0, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]),
+    ],
+    ids=[
+        "pos_norm",
+        "antipodal_canonical",
+        "w_zero_lex_sign",
+        "signed_zero",
+        "zero_fallback",
+    ],
+)
+def test_normalize_quaternion_canonical_and_edge_cases(raw, expected):
     from metalsurfer.placement.geometry import normalize_quaternion
 
-    q = normalize_quaternion(np.array([2.0, 2.0, 0.0, 0.0]))
+    q = normalize_quaternion(np.array(raw, dtype=float))
     assert float(np.linalg.norm(q)) == pytest.approx(1.0, abs=1e-12)
-    # Canonical sign: w > 0.
-    assert q[0] > 0.0
-    # Antipodal input must map to the identical canonical form.
-    q_neg = normalize_quaternion(np.array([-2.0, -2.0, 0.0, 0.0]))
-    np.testing.assert_allclose(q_neg, q, atol=1e-15)
-
-
-def test_normalize_quaternion_edge_cases():
-    from metalsurfer.placement.geometry import normalize_quaternion
-
-    # w == 0: canonical sign picks the lexicographically positive vector part.
-    q = normalize_quaternion(np.array([0.0, -1.0, 0.0, 0.0]))
-    np.testing.assert_allclose(q, [0.0, 1.0, 0.0, 0.0], atol=1e-15)
-    # Signed zeros must collapse so the canonical form is hash-stable.
-    q_z = normalize_quaternion(np.array([-0.0, -0.0, -0.0, -0.0]))
-    assert not any(np.signbit(component) for component in q_z)
-    # Zero vector falls back to the identity quaternion.
-    np.testing.assert_allclose(
-        normalize_quaternion(np.zeros(4)), [1.0, 0.0, 0.0, 0.0], atol=0.0
-    )
+    np.testing.assert_allclose(q, expected, atol=1e-15)
+    assert not any(np.signbit(component) for component in q)
 
 
 def test_normalize_quaternions_batch_and_validation():
@@ -521,44 +495,6 @@ def test_matrix_to_quaternion_round_trip_preserves_rotation(angle_deg):
     np.testing.assert_allclose(R_back, R, atol=1e-12)
 
 
-# ---------------------------------------------------------------------------
-# Shape classification boundaries
-# ---------------------------------------------------------------------------
-
-
-def test_classify_molecule_shape_boundary_ratios():
-    """Values straddling the documented ratio constants flip the class."""
-    from metalsurfer.placement._constants import (
-        _FLAT_SHAPE_I1_I3_MAX,
-        _FLAT_SHAPE_I2_I3_MIN,
-        _LINEAR_SHAPE_RATIO_MAX,
-    )
-
-    # A very long thin rod: I1/I3 far below the linear cutoff.
-    rod = np.array([[float(i), 0.0, 0.0] for i in range(-10, 11)], dtype=float)
-    shape_rod, vals_rod, _ = _classify_molecule_shape(rod)
-    assert shape_rod == "linear"
-    assert vals_rod[0] / vals_rod[2] < _LINEAR_SHAPE_RATIO_MAX
-
-    # Planar square: oblate tensor, I1 ≈ I2 << I3 within the flat window.
-    square = np.array(
-        [[x, y, 0.0] for x in (-1.0, 1.0) for y in (-1.0, 1.0)], dtype=float
-    )
-    shape_square, vals_square, _ = _classify_molecule_shape(square)
-    assert shape_square == "flat"
-    assert vals_square[0] / vals_square[2] < _FLAT_SHAPE_I1_I3_MAX
-    assert vals_square[1] / vals_square[2] > _FLAT_SHAPE_I2_I3_MIN
-
-    # Isotropic cloud: all ratios ~1 -> round (I1/I3 outside the flat window).
-    cube_corners = np.array(
-        [[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)],
-        dtype=float,
-    )
-    shape_cube, vals_cube, _ = _classify_molecule_shape(cube_corners)
-    assert shape_cube == "round"
-    assert vals_cube[0] / vals_cube[2] >= _FLAT_SHAPE_I1_I3_MAX
-
-
 def test_canonical_frame_3d_rotation_invariance_and_so3_site_frame() -> None:
     from scipy.spatial.transform import Rotation
 
@@ -606,10 +542,7 @@ def test_negative_exclude_slab_atoms_cache_keys_and_parallel_guards() -> None:
         pack_atoms_geometry_bytes,
         pack_site_config_bytes,
     )
-    from metalsurfer.placement._parallel import (
-        parallel_map,
-        resolve_materialize_workers,
-    )
+    from metalsurfer.placement._parallel import parallel_map
     from metalsurfer.placement.geometry import check_initial_placement_distance
 
     slab = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]], cell=[10, 10, 10])
@@ -636,10 +569,6 @@ def test_negative_exclude_slab_atoms_cache_keys_and_parallel_guards() -> None:
         c_neg, "slab"
     )
 
-    with pytest.raises(ValueError, match="n_jobs"):
-        resolve_materialize_workers(0)
-    with pytest.raises(ValueError, match="n_jobs"):
-        resolve_materialize_workers(True)
     assert parallel_map(lambda x: x + 1, [5], n_jobs=4) == [6]
 
 
@@ -765,14 +694,3 @@ def test_central_binder_vertical_exact_floor_dot_and_readonly_shell_cache():
     )
     assert sp_2face[0] == pytest.approx(1.42, abs=1e-4)
     assert 2 in adj_2face[0]
-
-    # Prolate 3D cylindrical rod classifies as "round", not "flat".
-    rod_3d = np.array(
-        [
-            [x, r * np.cos(a), r * np.sin(a)]
-            for x in np.linspace(-5.0, 5.0, 11)
-            for r, a in ((0.8, 0.0), (0.8, 2.1), (0.8, 4.2))
-        ],
-        dtype=float,
-    )
-    assert _classify_molecule_shape(rod_3d)[0] == "round"

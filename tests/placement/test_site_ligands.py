@@ -8,6 +8,8 @@ from metalsurfer.placement.site_ligands import (
     ligand_local_sites,
 )
 
+from ._helpers import _make_site
+
 
 def test_ligand_bridge_uses_mic_neighbor_across_the_cell_face():
     """A ligand near +a bonds to the substrate atom just inside a=0."""
@@ -206,15 +208,12 @@ def test_ligand_local_sites_preserves_symmetric_1x1_periodic_bridges():
     assert xs == [0.75, 2.25]
 
     # Bare-substrate void (pore) sites must not suppress exposed ligand wall sites.
-    from metalsurfer.placement.site_types import Site
-
-    void_site = Site(
-        xyz=bridges[0].xyz.copy(),
-        normal=np.array([0.0, 0.0, 1.0]),
+    void_site = _make_site(
+        bridges[0].xyz.copy(),
         site_type="pore",
+        source="voronoi",
         slab_indices=(),
         material_type="porous",
-        site_source="voronoi",
         env_fingerprint=((), (), 0),
         kind="void",
     )

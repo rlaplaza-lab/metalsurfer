@@ -28,7 +28,6 @@ from metalsurfer.placement.site_enumeration import (
 from metalsurfer.placement.site_plugins import resolved_site_generator_names
 from metalsurfer.placement.site_topology import _hull_signed_distances
 from metalsurfer.placement.site_types import Site
-from metalsurfer.symmetry import SymmetryAnalysisError
 
 from ..conftest import mic_delta
 from ._site_systems import (
@@ -252,7 +251,7 @@ def _assert_porous(
     if plugin == "rolling_probe":
         assert wall and not pores, label
         wall_types = {str(s.site_type) for s in wall}
-        assert "atop" in wall_types and len(wall_types) >= 1, label
+        assert "atop" in wall_types and len(wall_types) >= 2, label
         assert len(wall) >= 3, label
     elif plugin == "voronoi":
         assert pores and not wall, label
@@ -373,18 +372,13 @@ def _assert_symmetry(
     cell = np.asarray(atoms.get_cell(), dtype=float)
     clustered = _cluster_equivalent_sites(sites, cell)
     assert clustered, label
-    try:
-        sym = get_symmetry_aware_sites(
-            atoms,
-            material_type=system.material_type,
-            raw_sites=clustered,
-            site_generator=plugin,
-            n_jobs=1,
-        )
-    except SymmetryAnalysisError:
-        if system.material_type == "porous" and system.channel_axis_xy is None:
-            return
-        raise
+    sym = get_symmetry_aware_sites(
+        atoms,
+        material_type=system.material_type,
+        raw_sites=clustered,
+        site_generator=plugin,
+        n_jobs=1,
+    )
     assert sym, label
     mult_sum = sum(int(s.symmetry_multiplicity or 0) for s in sym)
     assert mult_sum == len(clustered), label

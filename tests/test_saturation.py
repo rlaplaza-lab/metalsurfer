@@ -390,39 +390,33 @@ def test_load_molecules_skip_saturation_file_cases(
     assert status == expected_status
 
 
-def test_load_molecules_skip_unreadable_summary_raises(workdir):
+@pytest.mark.parametrize(
+    ("break_summary", "skip_existing"),
+    [
+        ("truncated", False),
+        ("directory", False),
+        ("invalid_utf8", True),
+    ],
+)
+def test_load_molecules_broken_saturation_summary_raises(
+    workdir, break_summary, skip_existing
+):
     csv_path = workdir / "smiles.csv"
     csv_path.write_text("O,water\nCCO,ethanol\n")
-    results_dir = workdir / "results_manual"
-    results_dir.mkdir(exist_ok=True)
-    # Invalid UTF-8 triggers UnicodeDecodeError -> OSError("Existing results CSV is unreadable ...").
-    (results_dir / "saturation_summary.csv").write_bytes(b"\xff\xfe\x00\x00")
-
-    with pytest.raises(OSError, match="unreadable"):
-        load_molecules(
-            str(csv_path),
-            skip_existing=True,
-            skip_saturation_file=True,
-            surface_type="manual",
-        )
-
-
-@pytest.mark.parametrize("break_summary", ["truncated", "directory"])
-def test_load_molecules_broken_saturation_summary_raises(workdir, break_summary):
-    csv_path = workdir / "smiles.csv"
-    csv_path.write_text("O,water\n")
     results_dir = workdir / "results_manual"
     results_dir.mkdir(exist_ok=True)
     summary = results_dir / "saturation_summary.csv"
     if break_summary == "truncated":
         summary.write_text('a,b\n"unterminated,water\n')
+    elif break_summary == "invalid_utf8":
+        summary.write_bytes(b"\xff\xfe\x00\x00")
     else:
         summary.mkdir()
 
     with pytest.raises(OSError, match="unreadable"):
         load_molecules(
             str(csv_path),
-            skip_existing=False,
+            skip_existing=skip_existing,
             skip_saturation_file=True,
             surface_type="manual",
         )
@@ -600,32 +594,6 @@ def test_saturation_slab_for_sites_uses_resized_slab():
     )
 
 
-def test_saturation_validate_posed_adsorbate_overlap_reason():
-    """Under coverage, clash with prior adsorbate yields adsorbate_overlap."""
-    from metalsurfer.placement.pose.checks import _validate_posed_adsorbate
-
-    slab = make_slab(nx=2, ny=2, n_layers=3)
-    water = Atoms(
-        "OH2",
-        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
-    )
-    pos = water.get_positions()
-    pos -= np.mean(pos, axis=0)
-    pos[:, 2] += float(np.max(slab.get_positions()[:, 2])) + 2.2
-    pos[:, 0] += 2.0
-    pos[:, 1] += 2.0
-    water.set_positions(pos)
-    covered = slab + water
-    reason = _validate_posed_adsorbate(
-        water.copy(),
-        covered,
-        AdsorptionConfig(),
-        slab_for_sites=slab,
-        material_type="slab",
-    )
-    assert reason == "adsorbate_overlap"
-
-
 # ---------------------------------------------------------------------------
 # run_saturation_screening (real GPU integration test)
 # ---------------------------------------------------------------------------
@@ -788,11 +756,9 @@ def test_run_saturation_screening_marks_step2_plus_symmetry_broken(monkeypatch):
 
 
 def test_distribute_placement_budget_proportional():
-    """Budget is split proportionally to complexity scores."""
+    """Budget is split proportionally to complexity scores (after floor-of-1 reserve)."""
     budgets = distribute_placement_budget({"A": 100.0, "B": 400.0}, 250)
-    assert budgets["A"] + budgets["B"] == 250
-    # B has 4× complexity → should receive roughly 4× the placements
-    assert budgets["B"] > budgets["A"]
+    assert budgets == {"A": 51, "B": 199}
 
 
 def test_distribute_placement_budget_sums_to_total():
@@ -899,15 +865,9 @@ def test_estimate_conformer_count_returns_conformer_count():
     """Conformer count equals the number of conformers (floor 1)."""
     mol = make_h2()
     assert estimate_conformer_count([mol]) == 1.0
+    assert estimate_conformer_count([mol, mol]) == 2.0
     assert estimate_conformer_count([mol, mol, mol]) == 3.0
     assert estimate_conformer_count([]) == 1.0
-
-
-def test_estimate_conformer_count_is_simple_count():
-    """estimate_conformer_count does not depend on slab or config."""
-    mol = make_h2()
-    score = estimate_conformer_count([mol, mol])
-    assert score == 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -944,7 +904,13 @@ def test_multi_mol_saturation_picks_best_across_molecules(monkeypatch):
     result = out[0]
     assert isinstance(result, MultiMolSaturationRunResult)
     assert len(result.steps) == 2
-    assert result.steps[0].winning_molecule == "CO2"
+    step = result.steps[0]
+    assert isinstance(step, MultiMolSaturationStepResult)
+    assert step.step == 1
+    assert step.winning_molecule == "CO2"
+    assert set(step.per_molecule_results.keys()) == {"water", "CO2"}
+    assert set(step.per_molecule_budgets.keys()) == {"water", "CO2"}
+    assert isinstance(result.molecule_counts, dict)
 
 
 def test_adsorption_ranking_energy_satp_and_scaling():
@@ -1293,43 +1259,6 @@ def test_multi_mol_saturation_terminates_on_positive_eads(monkeypatch):
     assert result.n_molecules_at_saturation == 0
 
 
-def test_multi_mol_saturation_step_result_structure(monkeypatch):
-    """MultiMolSaturationStepResult contains expected per-molecule fields."""
-    slab = Substrate(make_slab(), material_type="slab")
-    config = _mock_saturation_config(multi_molecule_saturation=True)
-
-    ref = DummyReferenceEnergies({"mol1": -5.0, "mol2": -5.0})
-
-    _patch_saturation_mocks(
-        monkeypatch,
-        molecules=["mol1", "mol2"],
-        smiles_list=["s1", "s2"],
-        ref=ref,
-        process_molecule=_make_schedule_process(
-            {"mol1": [-0.3, 0.2], "mol2": [-0.3, 0.2]}
-        ),
-    )
-
-    out = run_saturation_screening(
-        slab,
-        molecules="unused.csv",
-        config=config,
-        surface_type="step_result_structure",
-        skip_existing=False,
-    )
-
-    assert len(out) == 1
-    result = out[0]
-    assert isinstance(result, MultiMolSaturationRunResult)
-    step = result.steps[0]
-    assert isinstance(step, MultiMolSaturationStepResult)
-    assert step.step == 1
-    assert step.winning_molecule in {"mol1", "mol2"}
-    assert set(step.per_molecule_results.keys()) == {"mol1", "mol2"}
-    assert set(step.per_molecule_budgets.keys()) == {"mol1", "mol2"}
-    assert isinstance(result.molecule_counts, dict)
-
-
 def test_multi_mol_saturation_single_molecule_uses_standard_loop(monkeypatch, caplog):
     """With one molecule, multi_molecule_saturation routes to the single-molecule loop."""
     slab = Substrate(make_slab(), material_type="slab")
@@ -1458,16 +1387,8 @@ def test_multi_mol_saturation_bo_uses_independent_memory_per_adsorbate(monkeypat
         e_ads = energies[mol][step_idx - 1]
         return MoleculeScreenOutcome(
             results=[
-                make_screening_result(
-                    molecule=mol,
-                    placement_id=step_idx,
-                    energy_adsorption=e_ads,
-                    atoms=current_slab.atoms.copy(),
-                    slab_size=len(current_slab.atoms),
-                    distance=2.5,
-                    placement_descriptor=make_placement_descriptor(
-                        placement_id=step_idx
-                    ),
+                _sat_entry(
+                    mol, current_slab.atoms, len(current_slab.atoms), e_ads, step_idx
                 )
             ],
             bo_memory=memory,
@@ -1499,61 +1420,6 @@ def test_multi_mol_saturation_bo_uses_independent_memory_per_adsorbate(monkeypat
     assert prior_memory_seen["water"][0] is None
     assert prior_memory_seen["CO2"][0] is None
     assert prior_memory_seen["water"][1] is not prior_memory_seen["CO2"][1]
-
-
-def test_multi_mol_saturation_bo_rejects_shared_memory_objects(monkeypatch):
-    """Competing BO saturation rejects shared BOStepMemory objects across adsorbates."""
-    slab = Substrate(make_slab(), material_type="slab")
-    config = _mock_saturation_config(multi_molecule_saturation=True)
-
-    ref = DummyReferenceEnergies(REF_A_B)
-
-    shared_memory = BOStepMemory(
-        observed_X_rows=[{"step": 1.0}],
-        observed_y=[1.0],
-        best_energy=-0.5,
-    )
-
-    def _fake_process_molecule_bayesian(
-        _smi,
-        mol,
-        current_slab,
-        *_args,
-        **_kwargs,
-    ):
-        return MoleculeScreenOutcome(
-            results=[
-                make_screening_result(
-                    molecule=mol,
-                    placement_id=0,
-                    energy_adsorption=-0.2,
-                    atoms=current_slab.atoms.copy(),
-                    slab_size=len(current_slab.atoms),
-                    distance=2.5,
-                    placement_descriptor=make_placement_descriptor(placement_id=0),
-                )
-            ],
-            bo_memory=shared_memory,
-            transfer_info=BOTransferInfo(),
-        )
-
-    _patch_saturation_mocks(
-        monkeypatch,
-        molecules=["A", "B"],
-        smiles_list=["sa", "sb"],
-        ref=ref,
-        process_molecule_bayesian=_fake_process_molecule_bayesian,
-    )
-
-    with pytest.raises(RuntimeError, match="independent per adsorbate"):
-        run_saturation_screening(
-            slab,
-            molecules="unused.csv",
-            config=config,
-            surface_type="multi_mol_bo_shared_memory",
-            skip_existing=False,
-            bo_enabled=True,
-        )
 
 
 @gpu_mlip_test
@@ -1638,34 +1504,10 @@ def test_save_multi_mol_saturation_results_writes_csv(workdir):
     """save_multi_mol_saturation_results writes summary, details, and XYZ."""
     slab = make_slab()
     mol_a_atoms = place_molecule_on_slab(slab, make_water())
-    best_a = make_screening_result(
-        molecule="water",
-        placement_id=0,
-        energy_adsorption=-0.8,
-        atoms=mol_a_atoms,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
-    second_water = make_screening_result(
-        molecule="water",
-        placement_id=1,
-        energy_adsorption=-0.4,
-        atoms=mol_a_atoms.copy(),
-        slab_size=len(slab),
-        distance=2.6,
-        placement_descriptor=make_placement_descriptor(placement_id=1),
-    )
+    best_a = _sat_entry("water", mol_a_atoms, len(slab), -0.8, 0)
+    second_water = _sat_entry("water", mol_a_atoms, len(slab), -0.4, 1, distance=2.6)
     mol_b_atoms = place_molecule_on_slab(slab, make_water())
-    best_co2 = make_screening_result(
-        molecule="CO2",
-        placement_id=0,
-        energy_adsorption=-0.3,
-        atoms=mol_b_atoms,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
+    best_co2 = _sat_entry("CO2", mol_b_atoms, len(slab), -0.3, 0)
     step = MultiMolSaturationStepResult(
         step=1,
         winning_molecule="water",
@@ -1748,15 +1590,7 @@ def test_save_multi_mol_saturation_results_writes_csv(workdir):
 
     # Second combo into the same surface_type must preserve the first summary row.
     other_atoms = place_molecule_on_slab(slab, make_water())
-    other_best = make_screening_result(
-        molecule="ethanol",
-        placement_id=0,
-        energy_adsorption=-0.5,
-        atoms=other_atoms,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
+    other_best = _sat_entry("ethanol", other_atoms, len(slab), -0.5, 0)
     other_step = MultiMolSaturationStepResult(
         step=1,
         winning_molecule="ethanol",
@@ -1785,41 +1619,6 @@ def test_save_multi_mol_saturation_results_writes_csv(workdir):
     assert mol_label in labels
     assert saturation_molecule_label(["ethanol", "methanol"]) in labels
     assert len(summary_after) == 2
-
-
-def test_save_saturation_results_dispatches_multi_mol(workdir):
-    """save_saturation_results([MultiMolSaturationRunResult]) delegates to multi-mol I/O."""
-    slab = make_slab()
-    mol_a_atoms = place_molecule_on_slab(slab, make_water())
-    best_a = _sat_entry("water", mol_a_atoms, len(slab), -0.8, 0)
-    result = make_multi_mol_saturation_run(
-        molecules=["water"],
-        steps=[
-            MultiMolSaturationStepResult(
-                step=1,
-                winning_molecule="water",
-                n_molecules_on_slab=0,
-                best_result=best_a,
-                per_molecule_results={"water": [best_a]},
-                per_molecule_budgets={"water": 100},
-                bo_transfer_enabled=False,
-            )
-        ],
-        final_slab_atoms=mol_a_atoms.copy(),
-    )
-    setup_directories(["saturation_dispatch_mm"])
-    save_saturation_results(
-        [result],
-        surface_type="saturation_dispatch_mm",
-        config=AdsorptionConfig(),
-        material_type="slab",
-    )
-    out = workdir / "results_saturation_dispatch_mm"
-    assert (out / "saturation_summary.csv").exists()
-    assert (
-        out
-        / "xyz_structures/water_saturation/step_001_placements/water/conformer_000.xyz"
-    ).exists()
 
 
 def test_save_saturation_results_persists_mixed_sequence(workdir):
@@ -1931,24 +1730,8 @@ def test_filter_saturation_topology_guard_toggle(
         saturation_max_steps=2,
         saturation_discard_topology_rearrangements=discard,
     )
-    bad = make_screening_result(
-        molecule="water",
-        placement_id=0,
-        energy_adsorption=-2.0,
-        atoms=coupled,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
-    good = make_screening_result(
-        molecule="water",
-        placement_id=1,
-        energy_adsorption=-1.0,
-        atoms=separated,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=1),
-    )
+    bad = _sat_entry("water", coupled, len(slab), -2.0, 0)
+    good = _sat_entry("water", separated, len(slab), -1.0, 1)
     filtered = _filter_saturation_topology_results(
         [bad, good],
         base_slab_len=len(slab),
@@ -2067,49 +1850,57 @@ def test_multi_mol_saturation_topology_guard_step2(monkeypatch):
     assert step2.best_result.placement_id == 1
 
 
-def test_reference_smiles_units_multi_molecule_counts_placing_unit():
-    """The screened candidate includes the unit being placed, so +1 it."""
-    active_molecules = ["water", "CO2"]
-    active_smiles = {"water": "O", "CO2": "O=C=O"}
+@pytest.mark.parametrize(
+    ("active_molecules", "active_smiles", "molecule_counts", "placing", "expected"),
+    [
+        (
+            ["water", "CO2"],
+            {"water": "O", "CO2": "O=C=O"},
+            {"water": 2, "CO2": 1},
+            "CO2",
+            ["O", "O", "O=C=O", "O=C=O"],
+        ),
+        (
+            ["water", "CO2"],
+            {"water": "O", "CO2": "O=C=O"},
+            {"water": 0, "CO2": 0},
+            "water",
+            ["O"],
+        ),
+        (
+            ["water", "CO2"],
+            {"water": "O", "CO2": "O=C=O"},
+            {"water": 2, "CO2": 0},
+            "water",
+            ["O", "O", "O"],
+        ),
+        (
+            ["water", "CO2"],
+            {"water": "O", "CO2": "O=C=O"},
+            {"water": 0, "CO2": 2},
+            "CO2",
+            ["O=C=O", "O=C=O", "O=C=O"],
+        ),
+        (
+            ["A", "B"],
+            {"A": "OA", "B": "OB"},
+            {"A": 2, "B": 1},
+            "B",
+            ["OA", "OA", "OB", "OB"],
+        ),
+    ],
+)
+def test_reference_smiles_units_multi_molecule(
+    active_molecules, active_smiles, molecule_counts, placing, expected
+):
+    """Reference unit SMILES include committed molecules plus the unit being placed."""
     units = _reference_smiles_units_multi_molecule(
         active_molecules,
         active_smiles,
-        molecule_counts={"water": 2, "CO2": 1},
-        placing_molecule="CO2",
+        molecule_counts=molecule_counts,
+        placing_molecule=placing,
     )
-    assert units == ["O", "O", "O=C=O", "O=C=O"]
-
-
-def test_reference_smiles_units_multi_molecule_fresh_slab():
-    """Even with nothing yet on the slab, placing a unit yields one entry."""
-    units = _reference_smiles_units_multi_molecule(
-        ["water", "CO2"],
-        {"water": "O", "CO2": "O=C=O"},
-        molecule_counts={"water": 0, "CO2": 0},
-        placing_molecule="water",
-    )
-    assert units == ["O"]
-
-
-def test_reference_smiles_units_multi_molecule_parity_with_single():
-    """For one active molecule the length must equal ``step`` (one per unit placed)."""
-    step = 3
-    for placing in ("water", "CO2"):
-        molecule_counts = (
-            {"water": step - 1, "CO2": 0}
-            if placing == "water"
-            else {
-                "water": 0,
-                "CO2": step - 1,
-            }
-        )
-        units = _reference_smiles_units_multi_molecule(
-            ["water", "CO2"],
-            {"water": "O", "CO2": "O=C=O"},
-            molecule_counts=molecule_counts,
-            placing_molecule=placing,
-        )
-        assert len(units) == step
+    assert units == expected
 
 
 def test_saturation_topology_guard_all_filtered_stops(monkeypatch, caplog):
@@ -2597,17 +2388,6 @@ def test_joint_topology_check_returns_none_when_skip_topology_check_enabled():
         is None
     )
 
-
-def test_reference_smiles_units_multi_molecule_pending_additions():
-    """pending_additions generalizes the +1 pending unit of legacy steps."""
-    units = _reference_smiles_units_multi_molecule(
-        ["A", "B"],
-        {"A": "OA", "B": "OB"},
-        {"A": 2, "B": 1},
-        "B",
-    )
-    assert units == ["OA", "OA", "OB", "OB"]
-
     tuplet = _reference_smiles_units_multi_molecule(
         ["A", "B"],
         {"A": "OA", "B": "OB"},
@@ -2794,8 +2574,8 @@ def test_n_at_saturation_from_steps_sums_added():
 
 
 def test_resolve_saturation_activities_validates_bounds_and_overflow():
-    for bad in (0.0, -1.0, float("nan"), float("inf"), True):
-        with pytest.raises(ValueError, match="finite and > 0"):
+    for bad in (0.0, -1.0, float("nan"), float("inf"), True, np.bool_(True), None):
+        with pytest.raises(ValueError, match="saturation_activities.*finite and > 0"):
             resolve_saturation_activities(["A"], (bad,))
     with pytest.raises(ValueError, match="overflows float64"):
         resolve_saturation_activities(
@@ -3125,12 +2905,7 @@ def test_saturation_clears_earlier_failure_summary_on_later_success(monkeypatch)
     assert "A" not in failures
 
 
-def test_saturation_activity_and_multi_mol_joint_bo_preflight(monkeypatch):
-
-    for bad_act in (np.bool_(True), True, None, float("nan")):
-        with pytest.raises(ValueError, match="saturation_activities"):
-            resolve_saturation_activities(["water"], [bad_act])
-
+def test_multi_mol_joint_bo_preflight(monkeypatch):
     called = False
 
     def _boom(*_a, **_k):

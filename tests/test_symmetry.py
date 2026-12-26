@@ -8,6 +8,7 @@ import pytest
 import spglib
 from ase import Atoms
 from ase.build import bulk, fcc111, graphene
+from scipy.spatial.transform import Rotation
 
 from metalsurfer._geom_pbc import minimum_image_cartesian_delta
 from metalsurfer.config import AdsorptionConfig
@@ -215,28 +216,11 @@ def test_cluster_octahedron_oh_operation_count():
     assert len(an._frac_ops_from_dataset()) == 48
 
 
-def test_get_symmetry_aware_sites_nanoparticle_envelope():
-    """Non-periodic cluster: envelope sites with cluster symmetry analyzer."""
-    atoms = make_nanoparticle()  # Au₁₃ icosahedral
-    raw = get_unified_sites(
-        atoms, material_type="nanoparticle", top_layer_tolerance=2.0
-    )
-    assert raw and len(raw) >= 1
-    sites = get_symmetry_aware_sites(
-        atoms,
-        top_layer_tolerance=2.0,
-        symmetry_tolerance=0.3,
-        raw_sites=raw,
-        material_type="nanoparticle",
-    )
-    assert len(sites) >= 1
-    # Orbit multiplicities must partition the raw site list exactly.
-    assert sum(int(s.symmetry_multiplicity or 0) for s in sites) == len(raw)
-    assert all(int(s.symmetry_multiplicity or 0) >= 1 for s in sites)
-
-
-def test_cube_nanoparticle_symmetry_reduces_redundant_sites_deterministically():
-    """Icosahedral Au₁₃ should collapse redundant sites consistently."""
+@pytest.mark.parametrize("symmetry_tolerance", [0.1, 0.3])
+def test_cube_nanoparticle_symmetry_reduces_redundant_sites_deterministically(
+    symmetry_tolerance,
+):
+    """Icosahedral Au₁₃ collapses redundant envelope sites deterministically."""
     atoms = make_nanoparticle()  # Au₁₃ icosahedral
     raw = get_unified_sites(
         atoms, material_type="nanoparticle", top_layer_tolerance=2.0
@@ -245,21 +229,21 @@ def test_cube_nanoparticle_symmetry_reduces_redundant_sites_deterministically():
     sites1 = get_symmetry_aware_sites(
         atoms,
         top_layer_tolerance=2.0,
-        symmetry_tolerance=0.1,
+        symmetry_tolerance=symmetry_tolerance,
         raw_sites=raw,
         material_type="nanoparticle",
     )
     sites2 = get_symmetry_aware_sites(
         atoms,
         top_layer_tolerance=2.0,
-        symmetry_tolerance=0.1,
+        symmetry_tolerance=symmetry_tolerance,
         raw_sites=raw,
         material_type="nanoparticle",
     )
 
-    assert len(sites1) == len(sites2)
-    assert len(sites1) >= 1
+    assert len(sites1) == len(sites2) >= 1
     assert sum(int(s.symmetry_multiplicity or 0) for s in sites1) == len(raw)
+    assert all(int(s.symmetry_multiplicity or 0) >= 1 for s in sites1)
     assert len(sites1) < len(raw), "symmetry should collapse redundant envelope sites"
     assert any(int(s.symmetry_multiplicity or 0) > 1 for s in sites1)
     for s1, s2 in zip(sites1, sites2, strict=True):
@@ -327,7 +311,7 @@ def test_fcc111_pt_slab_symmetry_reduces_sites_and_verifies_orbits():
     assert raw is not None and len(raw) >= 1
     sym = get_symmetry_aware_sites(slab, symmetry_tolerance=0.15, material_type="slab")
     assert len(sym) >= 1
-    assert len(sym) <= len(raw)
+    assert len(sym) < len(raw)
     assert sum((s.symmetry_multiplicity or 0) for s in sym) == len(raw)
 
     an = SymmetryAnalyzer(slab, symmetry_tolerance=0.15)
@@ -686,7 +670,7 @@ def test_rolling_probe_nanoparticle_symmetry_reduces():
         cluster, cfg, symmetry_broken=False, material_type="nanoparticle"
     )
     assert ctx.use_sites and len(ctx.sites) > 0
-    assert len(ctx.sites) <= len(sites)
+    assert len(ctx.sites) < len(sites)
 
 
 def test_skewed_cell_orbit_matches_cartesian_mic_not_fractional_fold():
@@ -807,29 +791,7 @@ def test_rotated_centrosymmetric_cluster_recovers_full_symmetry():
 
     cluster = Octahedron("Au", 3, cutoff=1)
     # Arbitrary 3D rotation that breaks cubic box alignment while preserving inversion (2 ops).
-    theta_x, theta_y, theta_z = 0.43, 0.71, 0.29
-    rx = np.array(
-        [
-            [1.0, 0.0, 0.0],
-            [0.0, np.cos(theta_x), -np.sin(theta_x)],
-            [0.0, np.sin(theta_x), np.cos(theta_x)],
-        ]
-    )
-    ry = np.array(
-        [
-            [np.cos(theta_y), 0.0, np.sin(theta_y)],
-            [0.0, 1.0, 0.0],
-            [-np.sin(theta_y), 0.0, np.cos(theta_y)],
-        ]
-    )
-    rz = np.array(
-        [
-            [np.cos(theta_z), -np.sin(theta_z), 0.0],
-            [np.sin(theta_z), np.cos(theta_z), 0.0],
-            [0.0, 0.0, 1.0],
-        ]
-    )
-    rot = rz @ ry @ rx
+    rot = Rotation.from_euler("xyz", [0.43, 0.71, 0.29]).as_matrix()
     rotated = cluster.copy()
     rotated.set_positions(rotated.get_positions() @ rot.T)
 
@@ -914,24 +876,13 @@ def test_cluster_alignment_skips_extra_probes_on_c1_and_recovers_large_oh_shell(
         for sy in (-1.0, 1.0)
         for sz in (-1.0, 1.0)
     ]
-    tx, ty, tz = 0.37, 0.83, 0.51
-    rx = np.array(
-        [[1, 0, 0], [0, np.cos(tx), -np.sin(tx)], [0, np.sin(tx), np.cos(tx)]]
-    )
-    ry = np.array(
-        [[np.cos(ty), 0, np.sin(ty)], [0, 1, 0], [-np.sin(ty), 0, np.cos(ty)]]
-    )
-    rz = np.array(
-        [[np.cos(tz), -np.sin(tz), 0], [np.sin(tz), np.cos(tz), 0], [0, 0, 1]]
-    )
-    oh_rot = Atoms("Au48", positions=np.asarray(oh_pts) @ (rz @ ry @ rx).T)
+    rot = Rotation.from_euler("xyz", [0.37, 0.83, 0.51]).as_matrix()
+    oh_rot = Atoms("Au48", positions=np.asarray(oh_pts) @ rot.T)
     an_oh = SymmetryAnalyzer(oh_rot, symmetry_tolerance=0.05, mode="cluster")
     assert len(an_oh._frac_ops_from_dataset()) == 48
 
 
 def test_symmetry_opposing_normals_asymmetric_sheet_and_prolate_d4h():
-    from scipy.spatial.transform import Rotation
-
     atoms = Atoms(
         "C4O",
         positions=[
@@ -1015,8 +966,6 @@ def test_orbit_verification_accepts_order_two_merge_within_symtol():
 
 def test_cluster_symmetry_outside_padded_box_and_rotated_trimer():
     """Cluster sites past the padded box radius do not wrap-split, and rotated Cu3 aligns."""
-    from scipy.spatial.transform import Rotation
-
     # Octahedral Cu6: sites at (±7.5, 0, 0) sit outside half_width ≈ 6.5 Å.
     cu6 = Atoms(
         "Cu6",

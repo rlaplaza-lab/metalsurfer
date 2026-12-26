@@ -12,7 +12,6 @@ from metalsurfer.filters import (
     adsorbates_mutually_disconnected,
     interadsorbate_clearance,
 )
-from metalsurfer.models import PlacementPose, PlacementSpec
 from metalsurfer.placement import (
     check_initial_placement_distance,
     get_unified_sites,
@@ -42,6 +41,7 @@ from metalsurfer.workflow.composite import pack_exact_tuplet
 from ..conftest import (
     make_h2,
     make_placement_descriptor,
+    make_placement_spec,
     make_screening_result,
     make_slab,
     make_water,
@@ -50,6 +50,7 @@ from ..conftest import (
 from ._helpers import (
     MATERIAL_CASES,
     _generate_placements,
+    _identity_round_pose,
     _make_site,
     dissoc_placement_spec,
 )
@@ -86,46 +87,6 @@ def _site_footprint_clearances(
     return _footprint_clearances_from_mic(
         sites, mic_vecs, existing_radii, incoming_radius
     )
-
-
-def test_env_fingerprint_present_in_unified_sites():
-    """Sites carry a shared env_fingerprint after classify."""
-    sites = get_unified_sites(make_slab(), material_type="slab")
-    assert len(sites) > 0
-    for s in sites:
-        fp = s.env_fingerprint
-        assert isinstance(fp, tuple) and len(fp) == 3
-        assert isinstance(fp[0], tuple)
-        assert isinstance(fp[1], tuple)
-        assert isinstance(fp[2], int)
-        assert s.tangent_basis is not None
-        assert np.asarray(s.tangent_basis).shape == (2, 3)
-
-
-def test_filter_sites_by_occupancy_drops_near_adsorbate():
-    from metalsurfer.placement._material import material_aware_pbc
-
-    slab = make_slab()
-    near = _make_site([1.0, 1.0, 6.0])
-    far = _make_site([8.0, 8.0, 6.0])
-    existing = np.array([[1.05, 1.05, 6.1]])
-    kept = filter_sites_by_occupancy(
-        [near, far],
-        existing,
-        cell=np.asarray(slab.get_cell(), dtype=float),
-        pbc=material_aware_pbc("slab"),
-        min_separation=2.0,
-    )
-    assert len(kept) == 1
-    assert np.allclose(kept[0].xyz, far.xyz)
-    unchanged = filter_sites_by_occupancy(
-        [near, far],
-        np.empty((0, 3)),
-        cell=np.asarray(slab.get_cell(), dtype=float),
-        pbc=material_aware_pbc("slab"),
-        min_separation=2.0,
-    )
-    assert len(unchanged) == 2
 
 
 def test_estimate_complexity_shrinks_under_coverage():
@@ -380,20 +341,11 @@ def test_overlap_recovery_rescues_lateral_clash():
         placement_y_range=(-2.0, 2.0),
         seed=1,
     )
-    pose = PlacementPose(
-        conformer_index=0,
-        site_index=0,
-        site_type="atop",
-        placement_index=0,
-        quat_w=1.0,
-        quat_x=0.0,
-        quat_y=0.0,
-        quat_z=0.0,
+    pose = _identity_round_pose(
         x_abs=2.0,
         y_abs=2.0,
         z_fraction=0.5,
         z_abs=z_top + 2.2,
-        orientation_type="round",
     )
     ctx = _PlacementContext(
         pose=pose,
@@ -446,18 +398,9 @@ def test_clearance_aware_height_raises_protruding_pose():
     chain.center()
     ctx_sites = _get_unique_sites_for_specs(slab, config, material_type="slab")
     assert ctx_sites.use_sites and ctx_sites.sites
-    spec = PlacementSpec(
-        conformer_index=0,
-        orientation_type="round",
-        face_flip=False,
-        en_atom_index=None,
-        site_index=0,
+    spec = make_placement_spec(
         site_type=str(ctx_sites.sites[0].site_type),
         tilt_deg=45.0,
-        azimuth_deg=0.0,
-        azimuth_in_plane_deg=0.0,
-        z_fraction=0.5,
-        placement_index=0,
     )
     ctx, pose_fail = _pose_from_spec(
         chain, spec, slab, config, "OCC", site_context=ctx_sites, material_type="slab"
@@ -520,22 +463,18 @@ def test_place_dissociative_two_sites_matches_spec_path():
     placed_a, desc_a = via_diss
 
     pair = pairs[0]
-    site_a = Site(
-        xyz=pair.xyz1,
+    site_a = _make_site(
+        pair.xyz1,
         normal=pair.normal1,
-        site_type="hollow",
         slab_indices=(),
-        material_type="slab",
-        site_source="dissociative_hollow_pair",
+        source="dissociative_hollow_pair",
         env_fingerprint=((), (), 0),
     )
-    site_b = Site(
-        xyz=pair.xyz2,
+    site_b = _make_site(
+        pair.xyz2,
         normal=pair.normal2,
-        site_type="hollow",
         slab_indices=(),
-        material_type="slab",
-        site_source="dissociative_hollow_pair",
+        source="dissociative_hollow_pair",
         env_fingerprint=((), (), 0),
     )
     via_place, place_reason = _place_dissociative_two_sites_with_reason(
@@ -693,6 +632,14 @@ def test_occupancy_filter_excludes_near_adsorbate_each_material(material_type, f
     )
     assert len(kept) == 1
     assert np.allclose(kept[0].xyz, far.xyz)
+    unchanged = filter_sites_by_occupancy(
+        [site, far],
+        np.empty((0, 3)),
+        cell=cell,
+        pbc=pbc,
+        min_separation=2.0,
+    )
+    assert len(unchanged) == 2
 
 
 @pytest.mark.parametrize("material_type, factory", MATERIAL_CASES)
@@ -729,7 +676,7 @@ def test_initial_placement_distance_packs_free_rejects_blocked_each_material(
         blocked, structure, material_type=material_type
     )
     assert not ok_blocked
-    assert reason_blocked in ("too_close", "empty_geometry")
+    assert reason_blocked == "too_close"
 
 
 # ---------------------------------------------------------------------------
@@ -746,70 +693,77 @@ def _water_suffix_at(x_shift: float) -> Atoms:
     return mol
 
 
-def test_adsorbates_mutually_disconnected_accepts_separated_fragments():
-    """Fragments several Å apart under the slab MIC are mutually clear."""
-    slab = make_slab()
-    clear = adsorbates_mutually_disconnected(
-        _water_suffix_at(3.0),
-        _water_suffix_at(7.0),
-        1.3,
-        cell=slab.get_cell(),
-        material_type="slab",
-    )
-    assert clear
-
-
-def test_adsorbates_mutually_disconnected_rejects_overlapping_fragments():
-    """Two fragments at the same site share a connected component."""
-    slab = make_slab()
-    clear = adsorbates_mutually_disconnected(
-        _water_suffix_at(5.0),
-        _water_suffix_at(5.2),
-        1.3,
-        cell=slab.get_cell(),
-        material_type="slab",
-    )
-    assert not clear
-
-
-def test_adsorbates_mutually_disconnected_honours_connectivity_boundary():
-    """Just outside the H–H cutoff is clear; just inside is not."""
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("slab_waters_separated", True),
+        ("slab_waters_overlapping", False),
+        ("slab_water_and_far_o", True),
+        ("slab_hh_outside_cutoff", True),
+        ("slab_hh_inside_cutoff", False),
+        ("slab_hh_pbc_wrap_clash", False),
+        ("np_cc_bonded", False),
+        ("np_hh_outside_cutoff", True),
+    ],
+)
+def test_adsorbates_mutually_disconnected(case, expected):
+    """Pairwise adsorbate connectivity gate across slab PBC and nanoparticle geometries."""
     from ase.data import atomic_numbers, covalent_radii
 
     slab = make_slab()
+    slab_cell = np.asarray(slab.get_cell(), dtype=float)
     r_h = float(covalent_radii[atomic_numbers["H"]])
-    cutoff = 1.3 * (2.0 * r_h)
-    a = Atoms("H", positions=[[10.0, 5.4, 5.7]])
-    b_ok = Atoms("H", positions=[[10.0 + cutoff + 0.05, 5.4, 5.7]])
-    b_bad = Atoms("H", positions=[[10.0 + cutoff - 0.05, 5.4, 5.7]])
-    assert adsorbates_mutually_disconnected(
-        a,
-        b_ok,
-        1.3,
-        cell=slab.get_cell(),
-        material_type="slab",
-    )
-    assert not adsorbates_mutually_disconnected(
-        a,
-        b_bad,
-        1.3,
-        cell=slab.get_cell(),
-        material_type="slab",
-    )
+    r_c = float(covalent_radii[atomic_numbers["C"]])
+    hh_cutoff = 1.3 * (2.0 * r_h)
 
+    if case == "slab_waters_separated":
+        a, b, cell, mat = (
+            _water_suffix_at(3.0),
+            _water_suffix_at(7.0),
+            slab_cell,
+            "slab",
+        )
+    elif case == "slab_waters_overlapping":
+        a, b, cell, mat = (
+            _water_suffix_at(5.0),
+            _water_suffix_at(5.2),
+            slab_cell,
+            "slab",
+        )
+    elif case == "slab_water_and_far_o":
+        w = make_water().copy()
+        w.positions += np.array(
+            [5.0, 5.0, float(np.max(slab.get_positions()[:, 2])) + 2.0]
+        )
+        a, b, cell, mat = w, Atoms("O", positions=[[0.0, 0.0, 5.0]]), slab_cell, "slab"
+    elif case == "slab_hh_outside_cutoff":
+        a = Atoms("H", positions=[[10.0, 5.4, 5.7]])
+        b = Atoms("H", positions=[[10.0 + hh_cutoff + 0.05, 5.4, 5.7]])
+        cell, mat = slab_cell, "slab"
+    elif case == "slab_hh_inside_cutoff":
+        a = Atoms("H", positions=[[10.0, 5.4, 5.7]])
+        b = Atoms("H", positions=[[10.0 + hh_cutoff - 0.05, 5.4, 5.7]])
+        cell, mat = slab_cell, "slab"
+    elif case == "slab_hh_pbc_wrap_clash":
+        a = Atoms("H", positions=[[slab_cell[0, 0] - 0.2, 5.4, 5.7]])
+        b = Atoms("H", positions=[[0.2, 5.4, 5.7]])
+        cell, mat = slab_cell, "slab"
+    elif case == "np_cc_bonded":
+        sep = 1.7
+        assert sep < 1.3 * (2.0 * r_c)
+        a = Atoms("C", positions=[[0.0, 0.0, 0.0]])
+        b = Atoms("C", positions=[[sep, 0.0, 0.0]])
+        cell, mat = np.eye(3) * 20.0, "nanoparticle"
+    else:
+        sep = hh_cutoff + 0.05
+        assert sep < 1.5
+        a = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+        b = Atoms("H", positions=[[sep, 0.0, 0.0]])
+        cell, mat = np.eye(3) * 20.0, "nanoparticle"
 
-def test_adsorbates_mutually_disconnected_wraps_periodic_images():
-    """A fragment near +x edge clashes with its -x periodic image."""
-    slab = make_slab()
-    cell = np.asarray(slab.get_cell(), dtype=float)
-    near_edge = Atoms("H", positions=[[cell[0][0] - 0.2, 5.4, 5.7]])
-    other_side = Atoms("H", positions=[[0.2, 5.4, 5.7]])
-    assert not adsorbates_mutually_disconnected(
-        near_edge,
-        other_side,
-        1.3,
-        cell=slab.get_cell(),
-        material_type="slab",
+    assert (
+        adsorbates_mutually_disconnected(a, b, 1.3, cell=cell, material_type=mat)
+        is expected
     )
 
 
@@ -925,33 +879,29 @@ def test_porous_wall_overhead_cone_and_void_3d_distance() -> None:
     """Opposite pore wall across a 6 Å cavity is not falsely blocked along +normal."""
     cell = np.diag([20.0, 20.0, 20.0])
     pbc = [True, True, True]
-    wall_bottom = Site(
-        xyz=np.array([5.0, 5.0, 2.0]),
-        normal=np.array([0.0, 0.0, 1.0]),
+    wall_bottom = _make_site(
+        [5.0, 5.0, 2.0],
         site_type="atop",
         slab_indices=(0,),
         material_type="porous",
-        site_source="test",
+        source="test",
         env_fingerprint=(("Si",), (), 0),
-        kind="wall",
     )
-    wall_opposite = Site(
-        xyz=np.array([5.0, 5.0, 10.0]),
-        normal=np.array([0.0, 0.0, -1.0]),
+    wall_opposite = _make_site(
+        [5.0, 5.0, 10.0],
         site_type="atop",
+        normal=(0.0, 0.0, -1.0),
         slab_indices=(1,),
         material_type="porous",
-        site_source="test",
+        source="test",
         env_fingerprint=(("Si",), (), 0),
-        kind="wall",
     )
-    void_center = Site(
-        xyz=np.array([5.0, 5.0, 6.0]),
-        normal=np.array([0.0, 0.0, 1.0]),
+    void_center = _make_site(
+        [5.0, 5.0, 6.0],
         site_type="pore",
         slab_indices=(),
         material_type="porous",
-        site_source="test",
+        source="test",
         env_fingerprint=((), (), 0),
         kind="void",
     )

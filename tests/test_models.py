@@ -12,9 +12,7 @@ from metalsurfer.models import (
     PlacementDescriptor,
     ReferenceEnergies,
     SaturationCampaignResult,
-    SaturationRunResult,
     SaturationStepResult,
-    ScreeningResult,
     ScreeningRunResult,
     build_molecule_summary,
     merge_bo_step_memories,
@@ -26,9 +24,7 @@ from .conftest import (
     assert_lines_contain,
     make_h2,
     make_placement_descriptor,
-    make_slab,
-    make_water,
-    place_molecule_on_slab,
+    make_screening_result,
 )
 from .factories import make_multi_mol_saturation_run, make_saturation_run
 
@@ -50,18 +46,14 @@ def test_reference_energies_empty():
 
 
 def test_screening_result():
-    atoms = make_h2()
-    sr = ScreeningResult(
+    sr = make_screening_result(
         molecule="water",
         placement_id=5,
-        energy_adslab=-110.0,
-        energy_slab=-100.0,
-        energy_adsorbate=-10.0,
         energy_adsorption=-0.5,
-        atoms=atoms,
+        energy_slab=-100.0,
+        atoms=make_h2(),
         slab_size=0,
         distance=2.3,
-        placement_descriptor=make_placement_descriptor(placement_id=5),
     )
     assert sr.molecule == "water"
     assert sr.placement_id == 5
@@ -116,20 +108,11 @@ def test_build_molecule_summary_empty_raises():
 
 def test_build_molecule_summary():
     """build_molecule_summary computes aggregate statistics from results."""
-    slab = make_slab()
-    combined = place_molecule_on_slab(slab, make_water())
     results = [
-        ScreeningResult(
+        make_screening_result(
             molecule="water",
             placement_id=i,
-            energy_adslab=-190.0 - i * 0.1,
-            energy_slab=-200.0,
-            energy_adsorbate=-10.0,
             energy_adsorption=-1.5 - i * 0.1,
-            atoms=combined,
-            slab_size=len(slab),
-            distance=2.5,
-            placement_descriptor=make_placement_descriptor(placement_id=i),
         )
         for i in range(3)
     ]
@@ -145,17 +128,14 @@ def test_build_molecule_summary():
 def test_screening_run_result():
     atoms = make_h2()
     atoms.set_cell([10.0, 10.0, 10.0])
-    sr = ScreeningResult(
+    sr = make_screening_result(
         molecule="water",
         placement_id=0,
-        energy_adslab=-110.0,
-        energy_slab=-100.0,
-        energy_adsorbate=-10.0,
         energy_adsorption=-0.5,
+        energy_slab=-100.0,
         atoms=atoms,
         slab_size=0,
         distance=2.3,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
     )
     summary = MoleculeSummary(
         molecule="water",
@@ -189,8 +169,6 @@ def test_screening_run_result():
 
 def test_screening_run_result_uses_run_level_molecule_in_to_rows():
     """Flattened exports must use ScreeningRunResult.molecule, not inner placement names."""
-    from tests.conftest import make_screening_result
-
     inner = make_screening_result(
         molecule="demo", placement_id=0, energy_adsorption=-1.0
     )
@@ -207,19 +185,8 @@ def test_screening_run_result_uses_run_level_molecule_in_to_rows():
 
 def test_saturation_step_result():
     """SaturationStepResult holds step metadata and best result."""
-    slab = make_slab()
-    combined = place_molecule_on_slab(slab, make_water())
-    best = ScreeningResult(
-        molecule="water",
-        placement_id=0,
-        energy_adslab=-190.0,
-        energy_slab=-200.0,
-        energy_adsorbate=-10.0,
-        energy_adsorption=-1.0,
-        atoms=combined,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
+    best = make_screening_result(
+        molecule="water", placement_id=0, energy_adsorption=-1.0
     )
     step = SaturationStepResult(
         step=1,
@@ -266,18 +233,8 @@ def test_multi_mol_saturation_step_to_detail_row():
 
 def test_saturation_step_result_n_added_defaults_and_committed():
     """Legacy steps default to one committed placement; unbound steps to none."""
-    slab = make_slab()
-    bound = ScreeningResult(
-        molecule="water",
-        placement_id=0,
-        energy_adslab=-190.0,
-        energy_slab=-200.0,
-        energy_adsorbate=-10.0,
-        energy_adsorption=-1.0,
-        atoms=place_molecule_on_slab(slab, make_water()),
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
+    bound = make_screening_result(
+        molecule="water", placement_id=0, energy_adsorption=-1.0
     )
     legacy = SaturationStepResult(
         step=1,
@@ -290,17 +247,8 @@ def test_saturation_step_result_n_added_defaults_and_committed():
     assert legacy.committed_results == []
     assert legacy.committed() == [bound]
 
-    unbound_best = ScreeningResult(
-        molecule="water",
-        placement_id=1,
-        energy_adslab=-199.0,
-        energy_slab=-200.0,
-        energy_adsorbate=-10.0,
-        energy_adsorption=1.0,
-        atoms=place_molecule_on_slab(slab, make_water()),
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=1),
+    unbound_best = make_screening_result(
+        molecule="water", placement_id=1, energy_adsorption=1.0
     )
     unbound = SaturationStepResult(
         step=2,
@@ -340,33 +288,7 @@ def test_saturation_step_result_n_added_defaults_and_committed():
 
 def test_saturation_run_result():
     """SaturationRunResult holds steps and saturation count."""
-    slab = make_slab()
-    combined = place_molecule_on_slab(slab, make_water())
-    best = ScreeningResult(
-        molecule="water",
-        placement_id=0,
-        energy_adslab=-190.0,
-        energy_slab=-200.0,
-        energy_adsorbate=-10.0,
-        energy_adsorption=-1.0,
-        atoms=combined,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
-    step = SaturationStepResult(
-        step=1,
-        molecule="water",
-        n_molecules_on_slab=0,
-        best_result=best,
-        all_results=[best],
-    )
-    sr = SaturationRunResult(
-        molecule="water",
-        steps=[step],
-        n_molecules_at_saturation=1,
-        final_slab_atoms=combined.copy(),
-    )
+    sr = make_saturation_run(molecule="water")
     assert sr.molecule == "water"
     assert len(sr.steps) == 1
     assert sr.n_molecules_at_saturation == 1
@@ -737,17 +659,14 @@ def test_models_hardening_nonfinite_summary_lean_merged_row_and_poscar_cell():
     zero_cell = make_h2()
     lh_cell = make_h2()
     lh_cell.set_cell(np.diag([5.0, 5.0, -5.0]))
-    sr_nan = ScreeningResult(
+    sr_nan = make_screening_result(
         molecule="water",
         placement_id=0,
-        energy_adslab=-110.0,
-        energy_slab=-100.0,
-        energy_adsorbate=-10.0,
         energy_adsorption=float("nan"),
+        energy_slab=-100.0,
         atoms=zero_cell,
         slab_size=0,
         distance=2.0,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
     )
     with pytest.raises(ValueError, match="finite"):
         build_molecule_summary("water", [sr_nan])
@@ -776,12 +695,9 @@ def test_models_hardening_nonfinite_summary_lean_merged_row_and_poscar_cell():
 
 def test_multi_mol_to_flattened_runs_preserves_species_and_merge_memory_clones_rows():
     from metalsurfer.models import (
-        BOStepMemory,
         MultiMolSaturationRunResult,
         MultiMolSaturationStepResult,
-        merge_bo_step_memories,
     )
-    from tests.conftest import make_screening_result
 
     r_a = make_screening_result(molecule="CO", placement_id=0, energy_adsorption=-1.2)
     r_b = make_screening_result(molecule="H2O", placement_id=0, energy_adsorption=-0.6)

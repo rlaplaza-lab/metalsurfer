@@ -10,6 +10,8 @@ PBC-straddling bulky molecules, and full-placement SO(3) invariance.
 
 from __future__ import annotations
 
+from collections import Counter
+
 import numpy as np
 from ase import Atoms
 from ase.build import fcc100, fcc110, fcc111, graphene, molecule, mx2
@@ -32,27 +34,7 @@ from metalsurfer.placement.site_enumeration import (
     get_unified_sites,
 )
 
-
-def _assert_all_clash_free(
-    placed_list: list[tuple[Atoms, object]],
-    slab: Atoms,
-    cfg: AdsorptionConfig,
-    *,
-    material_type: str,
-    label: str,
-) -> None:
-    assert placed_list, f"{label}: zero valid placements"
-    for placed_atoms, _desc in placed_list:
-        pos = np.asarray(placed_atoms.get_positions(), dtype=float)
-        assert np.all(np.isfinite(pos)), f"{label}: non-finite coordinates"
-        ok, min_d, reason = check_initial_placement_distance(
-            placed_atoms,
-            slab,
-            min_distance=cfg.min_initial_distance,
-            min_contact_ratio=cfg.min_contact_ratio,
-            material_type=material_type,
-        )
-        assert ok, f"{label}: clash check failed ({reason}, min_d={min_d:.3f})"
+from ._helpers import assert_placements_clash_free
 
 
 def _make_triclinic_slab() -> Atoms:
@@ -134,8 +116,8 @@ def test_triclinic_slab_and_porous_sites_and_placement() -> None:
         if r is not None
     ]
     assert len(placed) == 8
-    _assert_all_clash_free(
-        placed, slab, cfg, material_type="slab", label="triclinic_slab"
+    assert_placements_clash_free(
+        placed, slab, material_type="slab", label="triclinic_slab"
     )
 
     porous = _make_triclinic_porous()
@@ -160,8 +142,8 @@ def test_triclinic_slab_and_porous_sites_and_placement() -> None:
         if r is not None
     ]
     assert len(p_placed) >= 6
-    _assert_all_clash_free(
-        p_placed, porous, cfg, material_type="porous", label="triclinic_porous"
+    assert_placements_clash_free(
+        p_placed, porous, material_type="porous", label="triclinic_porous"
     )
 
 
@@ -216,7 +198,7 @@ def test_standalone_2d_monolayers_graphene_and_mos2() -> None:
         if r is not None
     ]
     assert len(placed) == 8
-    _assert_all_clash_free(placed, mos2, cfg, material_type="slab", label="mos2_2d")
+    assert_placements_clash_free(placed, mos2, material_type="slab", label="mos2_2d")
 
 
 def test_hollow_nanotube_exposes_both_inner_and_outer_wall_sites() -> None:
@@ -251,8 +233,8 @@ def test_hollow_nanotube_exposes_both_inner_and_outer_wall_sites() -> None:
         if r is not None
     ]
     assert len(placed) == 8
-    _assert_all_clash_free(
-        placed, tube, cfg, material_type="nanoparticle", label="nanotube"
+    assert_placements_clash_free(
+        placed, tube, material_type="nanoparticle", label="nanotube"
     )
 
 
@@ -360,7 +342,7 @@ def test_monoatomic_zero_duplicates_and_co_no_both_poles_by_default() -> None:
             if r is not None
         ]
         assert len(placed) == 24
-        _assert_all_clash_free(placed, slab, cfg, material_type="slab", label=smi)
+        assert_placements_clash_free(placed, slab, material_type="slab", label=smi)
         a_down = sum(
             1 for a, _ in placed if a.positions[idx_a, 2] < a.positions[idx_b, 2] - 0.1
         )
@@ -401,7 +383,7 @@ def test_bidentate_multi_binder_cycling_and_dissociative_o2_cl2() -> None:
             if r is not None
         ]
         assert len(placed) >= 12
-        _assert_all_clash_free(placed, slab_pt, cfg, material_type="slab", label=smi)
+        assert_placements_clash_free(placed, slab_pt, material_type="slab", label=smi)
 
     # Dissociative O2 and Cl2 on dense Pt(111) and Cu(111).
     diss_cfg = AdsorptionConfig(
@@ -424,10 +406,9 @@ def test_bidentate_multi_binder_cycling_and_dissociative_o2_cl2() -> None:
             assert len(placed) >= 10, (
                 f"dissociative {smi} on {metal}(111): only {len(placed)}/12"
             )
-            _assert_all_clash_free(
+            assert_placements_clash_free(
                 placed,
                 slab,
-                diss_cfg,
                 material_type="slab",
                 label=f"dissoc_{smi}_{metal}",
             )
@@ -461,6 +442,8 @@ def test_full_placement_so3_rotation_shift_invariance_and_pbc_straddling() -> No
 
     cfg = AdsorptionConfig(num_placements=12, seed=42, n_jobs=1)
     bz = molecule("C6H6")
+    records: dict[str, list[tuple[str, float, float]]] = {}
+    straddles_pbc = False
     for label, slab in (("base", slab0), ("rotated_shifted", slab1)):
         specs = enumerate_placement_specs(
             [bz], slab, cfg, "c1ccccc1", 12, material_type="slab"
@@ -473,9 +456,79 @@ def test_full_placement_so3_rotation_shift_invariance_and_pbc_straddling() -> No
             if r is not None
         ]
         assert len(placed) == 12
-        _assert_all_clash_free(
-            placed, slab, cfg, material_type="slab", label=f"so3_{label}"
+        assert_placements_clash_free(
+            placed, slab, material_type="slab", label=f"so3_{label}"
         )
+        cell_inv = np.linalg.inv(np.asarray(slab.cell, dtype=float))
+        summary: list[tuple[str, float, float]] = []
+        for ads, desc in placed:
+            ok, min_d, reason = check_initial_placement_distance(
+                ads, slab, material_type="slab"
+            )
+            assert ok, reason
+            summary.append((str(desc.site_type), float(min_d), float(desc.z_offset)))
+            frac = np.asarray(ads.get_positions(), dtype=float) @ cell_inv
+            if bool(np.any(frac[:, :2] < 0.0) or np.any(frac[:, :2] >= 1.0)):
+                straddles_pbc = True
+        records[label] = summary
+
+    assert straddles_pbc, "expected at least one benzene pose to straddle [0, 1) PBC"
+    base_rec, rot_rec = records["base"], records["rotated_shifted"]
+    assert Counter(st for st, _, _ in base_rec) == Counter(st for st, _, _ in rot_rec)
+    # Site tangent_basis is lab-projected, so benzene's discrete in-plane azimuths
+    # phase-shift relative to the rotated Pt(111) lattice (≤0.2 Å steric shift).
+    np.testing.assert_allclose(
+        sorted(d for _, d, _ in base_rec),
+        sorted(d for _, d, _ in rot_rec),
+        atol=0.2,
+    )
+    np.testing.assert_allclose(
+        sorted(z for _, _, z in base_rec),
+        sorted(z for _, _, z in rot_rec),
+        atol=0.2,
+    )
+
+    # Azimuth-independent monoatomic O must preserve sorted (min_d, z_offset) to <1e-2 Å.
+    atom_o = Atoms("O", positions=[[0.0, 0.0, 0.0]])
+    o_records: dict[str, list[tuple[str, float, float]]] = {}
+    for label, slab in (("base", slab0), ("rotated_shifted", slab1)):
+        o_specs = enumerate_placement_specs(
+            [atom_o], slab, cfg, "[O]", 12, material_type="slab"
+        )
+        o_placed = [
+            r
+            for r, _ in generate_placements_from_specs(
+                o_specs, [atom_o], slab, cfg, material_type="slab", smiles="[O]"
+            )
+            if r is not None
+        ]
+        assert len(o_placed) == 12
+        assert_placements_clash_free(
+            o_placed, slab, material_type="slab", label=f"so3_O_{label}"
+        )
+        o_records[label] = [
+            (
+                str(desc.site_type),
+                float(
+                    check_initial_placement_distance(ads, slab, material_type="slab")[1]
+                ),
+                float(desc.z_offset),
+            )
+            for ads, desc in o_placed
+        ]
+    assert Counter(st for st, _, _ in o_records["base"]) == Counter(
+        st for st, _, _ in o_records["rotated_shifted"]
+    )
+    np.testing.assert_allclose(
+        sorted(d for _, d, _ in o_records["base"]),
+        sorted(d for _, d, _ in o_records["rotated_shifted"]),
+        atol=1e-2,
+    )
+    np.testing.assert_allclose(
+        sorted(z for _, _, z in o_records["base"]),
+        sorted(z for _, _, z in o_records["rotated_shifted"]),
+        atol=1e-2,
+    )
 
 
 def test_config_explicit_overrides_auto_knobs() -> None:

@@ -42,8 +42,18 @@ from .._numeric_defaults import (
 )
 from .._utils import cell_has_volume
 from ._constants import (
+    _BRIDGE_REPULSION_BALANCE_FRAC,
+    _DISTANCE_ZERO_EPS,
     _DISTINCT_NORMAL_DOT_MAX,
+    _GEOM_TOL_FINE,
+    _GEOM_TOL_H2,
+    _GEOM_TOL_TIGHT,
+    _GEOM_TOL_TINY,
+    _NEWTON_ARMIJO_EPS,
+    _NEWTON_DET_EPS,
+    _NEWTON_GRAD_TOL,
     _ROLLING_PROBE_CLASH_TOL,
+    _SITE_COORD_SHELL_BASE_K,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
     _VECTOR_NORM_EPS,
     _VORONOI_DEDUP_TOLERANCE,
@@ -237,7 +247,7 @@ def local_surface_normal(
         return unit_normal(outward, eps=_VECTOR_NORM_EPS)
     centered = supp - centroid
     eigvals, eigvecs = np.linalg.eigh(centered.T @ centered)
-    if float(eigvals[1]) <= max(1e-10, 1e-6 * float(eigvals[2])):
+    if float(eigvals[1]) <= max(_GEOM_TOL_H2, _GEOM_TOL_FINE * float(eigvals[2])):
         axis = eigvecs[:, 2]
         perp = outward - float(np.dot(outward, axis)) * axis
         hat = unit_normal(perp, fallback=None, eps=_VECTOR_NORM_EPS)
@@ -502,11 +512,11 @@ def _three_sphere_intersections(
     if d2 < _VECTOR_NORM_EPS * _VECTOR_NORM_EPS:
         return []
     d = math.sqrt(d2)
-    if d > r1 + r2 + 1e-9 or d < abs(r1 - r2) - 1e-9:
+    if d > r1 + r2 + _GEOM_TOL_TINY or d < abs(r1 - r2) - _GEOM_TOL_TINY:
         return []
     a = (r1 * r1 - r2 * r2 + d2) / (2.0 * d)
     h2 = r1 * r1 - a * a
-    if h2 < -1e-10:
+    if h2 < -_GEOM_TOL_H2:
         return []
     h = math.sqrt(h2) if h2 > 0.0 else 0.0
     inv_d = 1.0 / d
@@ -526,7 +536,7 @@ def _three_sphere_intersections(
         dy3 = my - float(c3[1])
         dz3 = mz - float(c3[2])
         dist3 = math.sqrt(dx3 * dx3 + dy3 * dy3 + dz3 * dz3)
-        if abs(dist3 - r3) <= 1e-6 and h <= 1e-8:
+        if abs(dist3 - r3) <= _GEOM_TOL_FINE and h <= _GEOM_TOL_TIGHT:
             return [np.array([mx, my, mz], dtype=float)]
         return []
     y3 = math.sqrt(ey2)
@@ -540,7 +550,7 @@ def _three_sphere_intersections(
     denom = 2.0 * h * y3
     if abs(denom) < _VECTOR_NORM_EPS:
         lhs = (a - x3) * (a - x3) + ey2 + h * h
-        if abs(lhs - r3 * r3) > 1e-6:
+        if abs(lhs - r3 * r3) > _GEOM_TOL_FINE:
             return []
         if h < _VECTOR_NORM_EPS:
             return [np.array([mx, my, mz], dtype=float)]
@@ -549,7 +559,7 @@ def _three_sphere_intersections(
             np.array([mx - h * ezx, my - h * ezy, mz - h * ezz], dtype=float),
         ]
     cos_t = ((a - x3) * (a - x3) + h * h + ey2 - r3 * r3) / denom
-    if abs(cos_t) > 1.0 + 1e-8:
+    if abs(cos_t) > 1.0 + _GEOM_TOL_TIGHT:
         return []
     cos_t = max(-1.0, min(1.0, cos_t))
     sin2 = 1.0 - cos_t * cos_t
@@ -558,7 +568,7 @@ def _three_sphere_intersections(
     hz = h * sin_t
     bx, by, bz = mx + y * eyx, my + y * eyy, mz + y * eyz
     out = [np.array([bx + hz * ezx, by + hz * ezy, bz + hz * ezz], dtype=float)]
-    if sin_t > 1e-8:
+    if sin_t > _GEOM_TOL_TIGHT:
         out.append(np.array([bx - hz * ezx, by - hz * ezy, bz - hz * ezz], dtype=float))
     return out
 
@@ -578,11 +588,11 @@ def _two_sphere_circle_geometry(
     if d2 < _VECTOR_NORM_EPS * _VECTOR_NORM_EPS:
         return None
     d = math.sqrt(d2)
-    if d > r1 + r2 + 1e-9 or d < abs(r1 - r2) - 1e-9:
+    if d > r1 + r2 + _GEOM_TOL_TINY or d < abs(r1 - r2) - _GEOM_TOL_TINY:
         return None
     a = (r1 * r1 - r2 * r2 + d2) / (2.0 * d)
     h2 = r1 * r1 - a * a
-    if h2 < -1e-10:
+    if h2 < -_GEOM_TOL_H2:
         return None
     h = math.sqrt(h2) if h2 > 0.0 else 0.0
     scale = a / d
@@ -626,7 +636,7 @@ def _refine_atop_cap_direction(
         return u
     u = u / nrm
     s = c_nbr - v_nbr @ u
-    if float(np.min(s)) <= 1e-12:
+    if float(np.min(s)) <= _DISTANCE_ZERO_EPS:
         return u
     phi = float(np.sum(np.log(s)))
     for _ in range(16):
@@ -635,7 +645,7 @@ def _refine_atop_cap_direction(
         gu = float(g[0] * u[0] + g[1] * u[1] + g[2] * u[2])
         gt = g - gu * u
         gt_norm = math.sqrt(float(gt[0] * gt[0] + gt[1] * gt[1] + gt[2] * gt[2]))
-        if gt_norm < 1e-13:
+        if gt_norm < _NEWTON_GRAD_TOL:
             break
         e1, e2 = _fast_tangent_basis(float(u[0]), float(u[1]), float(u[2]))
         g1 = float(gt[0] * e1[0] + gt[1] * e1[1] + gt[2] * e1[2])
@@ -643,12 +653,12 @@ def _refine_atop_cap_direction(
         v1 = v_nbr @ e1
         v2 = v_nbr @ e2
         w = inv_s * inv_s
-        curv = (gu if gu > 0.0 else 0.0) + 1e-9
+        curv = (gu if gu > 0.0 else 0.0) + _GEOM_TOL_TINY
         h11 = float(np.dot(w, v1 * v1)) + curv
         h12 = float(np.dot(w, v1 * v2))
         h22 = float(np.dot(w, v2 * v2)) + curv
         det = h11 * h22 - h12 * h12
-        if det <= 1e-24:
+        if det <= _NEWTON_DET_EPS:
             step_vec = (0.1 / max(gt_norm, 1.0)) * gt
         else:
             dt1 = (h22 * g1 - h12 * g2) / det
@@ -667,9 +677,9 @@ def _refine_atop_cap_direction(
             if un > _VECTOR_NORM_EPS:
                 u_try = u_try / un
                 s_try = c_nbr - v_nbr @ u_try
-                if float(np.min(s_try)) > 1e-12:
+                if float(np.min(s_try)) > _DISTANCE_ZERO_EPS:
                     phi_try = float(np.sum(np.log(s_try)))
-                    if phi_try >= phi - 1e-15:
+                    if phi_try >= phi - _NEWTON_ARMIJO_EPS:
                         u = u_try
                         s = s_try
                         phi = phi_try
@@ -713,7 +723,7 @@ def _exact_bridge_arc_midpoints(
         bm = float(b_arr[m])
         cm = float(c_arr[m])
         amp = math.hypot(am, bm)
-        if amp <= 1e-12:
+        if amp <= _DISTANCE_ZERO_EPS:
             if cm < 0.0:
                 return []
             continue
@@ -747,7 +757,7 @@ def _exact_bridge_arc_midpoints(
         if np.any(other):
             w_o = w[other]
             d_o = np.linalg.norm(w_o, axis=1)
-            valid = d_o > 1e-9
+            valid = d_o > _GEOM_TOL_TINY
             if np.any(valid):
                 w_v = w_o[valid]
                 d_v = d_o[valid]
@@ -755,22 +765,24 @@ def _exact_bridge_arc_midpoints(
                 rep_scale = float(np.sum(1.0 / (d_v * d_v)))
                 rx = float(np.dot(rep, u))
                 ry = float(np.dot(rep, v))
-                if math.hypot(rx, ry) > 0.05 * max(rep_scale, 1e-12):
+                if math.hypot(rx, ry) > _BRIDGE_REPULSION_BALANCE_FRAC * max(
+                    rep_scale, _DISTANCE_ZERO_EPS
+                ):
                     return [math.atan2(ry, rx) % two_pi]
                 a_v = a_arr[other][valid]
                 b_v = b_arr[other][valid]
-                wt = 1.0 / np.maximum(d_v**4, 1e-12)
+                wt = 1.0 / np.maximum(d_v**4, _DISTANCE_ZERO_EPS)
                 c_uu = float(np.sum(wt * a_v * a_v))
                 c_uv = float(np.sum(wt * a_v * b_v))
                 c_vv = float(np.sum(wt * b_v * b_v))
                 tr = c_uu + c_vv
                 disc = math.hypot(c_uu - c_vv, 2.0 * c_uv)
-                if tr > 1e-12 and disc > 1e-6 * tr:
+                if tr > _DISTANCE_ZERO_EPS and disc > _GEOM_TOL_FINE * tr:
                     # Minor eigenvector of [[c_uu, c_uv], [c_uv, c_vv]].
                     lam_min = 0.5 * (tr - disc)
                     vx = c_uv
                     vy = lam_min - c_uu
-                    if math.hypot(vx, vy) < 1e-12:
+                    if math.hypot(vx, vy) < _DISTANCE_ZERO_EPS:
                         vx = lam_min - c_vv
                         vy = c_uv
                     th = math.atan2(vy, vx) % two_pi
@@ -780,7 +792,7 @@ def _exact_bridge_arc_midpoints(
     blocked.sort()
     merged: list[list[float]] = [[blocked[0][0], blocked[0][1]]]
     for lo, hi in blocked[1:]:
-        if lo <= merged[-1][1] + 1e-12:
+        if lo <= merged[-1][1] + _DISTANCE_ZERO_EPS:
             if hi > merged[-1][1]:
                 merged[-1][1] = hi
         else:
@@ -790,11 +802,11 @@ def _exact_bridge_arc_midpoints(
     for k in range(len(merged) - 1):
         start = merged[k][1]
         end = merged[k + 1][0]
-        if end - start > 1e-6:
+        if end - start > _GEOM_TOL_FINE:
             midpoints.append(0.5 * (start + end))
     wrap_start = merged[-1][1]
     wrap_end = merged[0][0] + two_pi
-    if wrap_end - wrap_start > 1e-6:
+    if wrap_end - wrap_start > _GEOM_TOL_FINE:
         midpoints.append((0.5 * (wrap_start + wrap_end)) % two_pi)
     return midpoints
 
@@ -817,7 +829,7 @@ def _atom_contacts(
     pos_i = np.asarray(positions[atom_i], dtype=float)
     r_i = float(radii[atom_i]) + skin
     max_r = setup.max_framework_radius
-    ball_radius = float(radii[atom_i]) + max_r + 2.0 * skin + 1e-6
+    ball_radius = float(radii[atom_i]) + max_r + 2.0 * skin + _GEOM_TOL_FINE
     ball_hits = tree.query_ball_point(pos_i, r=ball_radius)
 
     self_imgs: set[int] = set()
@@ -831,11 +843,11 @@ def _atom_contacts(
         dy = float(img_pos[1]) - py
         dz = float(img_pos[2]) - pz
         d = math.sqrt(dx * dx + dy * dy + dz * dz)
-        if base == atom_i and d < 1e-6:
+        if base == atom_i and d < _GEOM_TOL_FINE:
             self_imgs.add(img_n)
             continue
         r_m = float(radii[base]) + skin
-        if d <= r_i + r_m + 1e-6:
+        if d <= r_i + r_m + _GEOM_TOL_FINE:
             row_sh = setup.tree_image_shifts[img_n // n_atoms]
             shift = (int(row_sh[0]), int(row_sh[1]), int(row_sh[2]))
             nbrs_raw.append((d, img_n, base, shift, img_pos.copy(), r_m))
@@ -923,7 +935,10 @@ def _atom_contacts(
                 best_i = cap[int(np.argmin(max_pen[cap]))]
                 seed_u = atop_dirs[best_i].copy()
             # Refine seed direction to the exact analytic center of the open cap.
-            if len(v_exact) > 0 and float(np.min(c_exact - v_exact @ seed_u)) > 1e-9:
+            if (
+                len(v_exact) > 0
+                and float(np.min(c_exact - v_exact @ seed_u)) > _GEOM_TOL_TINY
+            ):
                 u_opt = _refine_atop_cap_direction(seed_u, v_exact, c_exact)
             else:
                 if v_tol is None:
@@ -937,7 +952,10 @@ def _atom_contacts(
                     v_tol = v_all[clip_tol]
                     c_tol = c_tol_all[clip_tol]
                 assert c_tol is not None
-                if len(v_tol) > 0 and float(np.min(c_tol - v_tol @ seed_u)) > 1e-9:
+                if (
+                    len(v_tol) > 0
+                    and float(np.min(c_tol - v_tol @ seed_u)) > _GEOM_TOL_TINY
+                ):
                     u_opt = _refine_atop_cap_direction(seed_u, v_tol, c_tol)
                 else:
                     u_opt = seed_u
@@ -996,7 +1014,7 @@ def _atom_contacts(
         canon_r = nbr_r[canon]
         diff_cc = canon_pos[:, None, :] - canon_pos[None, :, :]
         d2_cc = diff_cc[:, :, 0] ** 2 + diff_cc[:, :, 1] ** 2 + diff_cc[:, :, 2] ** 2
-        rsum_cc = canon_r[:, None] + canon_r[None, :] + 1e-6
+        rsum_cc = canon_r[:, None] + canon_r[None, :] + _GEOM_TOL_FINE
         pair_ok = d2_cc <= rsum_cc * rsum_cc
         for a in range(n_canon):
             idx_j = canon[a]
@@ -1058,7 +1076,7 @@ def _contacts_to_candidates(
         else np.zeros((len(contacts), 3), dtype=int)
     )
 
-    k_shell = k_for_radii(radii, len(tree_data), base_k=12)
+    k_shell = k_for_radii(radii, len(tree_data), base_k=_SITE_COORD_SHELL_BASE_K)
     dists_raw, imgs_raw = tree.query(
         np.asarray(wrapped_verts, dtype=np.float64), k=k_shell
     )
@@ -1066,7 +1084,7 @@ def _contacts_to_candidates(
     imgs_mat = np.asarray(imgs_raw, dtype=int).reshape(len(contacts), -1)
     bases_mat = imgs_mat % n_atoms
     eff_mat = dists_mat - radii[bases_mat]
-    shell_cutoff = skin + tol + 1e-6
+    shell_cutoff = skin + tol + _GEOM_TOL_FINE
     in_shell = eff_mat <= shell_cutoff
     max_r = float(np.max(radii))
     ball_cutoff = max_r + shell_cutoff
@@ -1228,7 +1246,7 @@ def _sightline_clear_mask(
     a_pts = anchors[m_idx]
     p_pts = probes[m_idx]
     mids = 0.5 * (a_pts + p_pts)
-    k = k_for_radii(radii, len(tree_data), base_k=12)
+    k = k_for_radii(radii, len(tree_data), base_k=_SITE_COORD_SHELL_BASE_K)
     _, imgs_mid = setup.tree.query(np.asarray(mids, dtype=np.float64), k=k)
     _, imgs_anc = setup.tree.query(np.asarray(a_pts, dtype=np.float64), k=k)
     imgs_mid_mat = np.asarray(imgs_mid, dtype=int).reshape(len(multi), -1)
@@ -1250,7 +1268,7 @@ def _sightline_clear_mask(
         # Exclude exact support image positions (not base index alone) so 1×1
         # periodic images of atom 0 are still checked as occluders.
         d2_to_supp = np.sum((cand_pos[:, None, :] - supp_pts[None, :, :]) ** 2, axis=-1)
-        non_supp_mask = np.min(d2_to_supp, axis=1) > 1e-6
+        non_supp_mask = np.min(d2_to_supp, axis=1) > _GEOM_TOL_FINE
         if not np.any(non_supp_mask):
             continue
         obs_pos = cand_pos[non_supp_mask]
@@ -1423,8 +1441,9 @@ def generate_rolling_probe_sites(
             )
             centroid = np.mean(supp_pos, axis=0)
             if (
-                float(np.linalg.norm(anchor_unwrapped - centroid)) < 1e-6
-                and float(np.max(np.abs((supp_pos - centroid) @ c.normal))) < 1e-6
+                float(np.linalg.norm(anchor_unwrapped - centroid)) < _GEOM_TOL_FINE
+                and float(np.max(np.abs((supp_pos - centroid) @ c.normal)))
+                < _GEOM_TOL_FINE
             ):
                 anchor_unwrapped = centroid
         raw_anchors.append(anchor_unwrapped)

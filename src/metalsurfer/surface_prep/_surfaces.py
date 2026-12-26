@@ -204,6 +204,8 @@ def ensure_slab_z_alignment(
     if not np.all(np.isfinite(pos)):
         raise GeometryValidationError("Substrate contains non-finite atomic positions")
     cell = np.array(aligned.get_cell(), dtype=float)
+    if not np.all(np.isfinite(cell)):
+        raise GeometryValidationError("Substrate contains non-finite cell vectors")
     n_hat = slab_normal(cell)
     c_proj = float(np.dot(cell[2], n_hat))
     c_perp = abs(c_proj)
@@ -1407,6 +1409,13 @@ def substitute_alloy(
 
     _check_positive_int("n_variants", n_variants)
     _check_in_range("guest_fraction", guest_fraction, 0.0, 1.0)
+    resolved_mode, opt_name, fmax, steps = _resolve_slab_relaxation_settings(
+        config,
+        relaxation_mode=relaxation_mode,
+        relaxation_optimizer=relaxation_optimizer,
+        relaxation_fmax=relaxation_fmax,
+        relaxation_steps=relaxation_steps,
+    )
 
     if seed is None:
         seed = config.seed
@@ -1512,14 +1521,8 @@ def substitute_alloy(
             "Failed to generate any valid alloy slab variants", ranking_failure
         )
 
-    resolved_mode, opt_name, fmax, steps = _resolve_slab_relaxation_settings(
-        config,
-        relaxation_mode=relaxation_mode,
-        relaxation_optimizer=relaxation_optimizer,
-        relaxation_fmax=relaxation_fmax,
-        relaxation_steps=relaxation_steps,
-    )
     if relax and resolved_mode != "none" and calculator is not None:
+        _validate_relax_pbc([best_atoms], resolved_mode, "substitute_alloy")
         try:
             logger.info("Relaxing alloy slab geometry")
             best_atoms = _relax_slab_structure(
@@ -1543,6 +1546,10 @@ def substitute_alloy(
                 )
                 work_post.calc = calculator
                 post_energy = float(work_post.get_potential_energy())
+            if not math.isfinite(post_energy):
+                raise OptimizationError(
+                    f"substitute_alloy produced non-finite post-relax energy: {post_energy}"
+                )
             logger.info("Post-relax slab energy: %.4f eV", post_energy)
         except (OptimizationError, DependencyMissingError, GeometryValidationError):
             raise

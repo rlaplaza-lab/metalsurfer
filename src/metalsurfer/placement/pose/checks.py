@@ -1,5 +1,7 @@
 """Pose validation and slab distance scratch helpers."""
 
+import dataclasses
+
 import numpy as np
 from ase import Atoms
 
@@ -38,6 +40,8 @@ def _build_slab_distance_scratch(
     slab: Atoms,
     exclude_n: int | None,
     mat_type: str,
+    *,
+    include_vdw: bool = False,
 ) -> geom._SlabDistanceScratch:
     """Build the invariant slab-side slice used across candidate validations."""
     all_syms = list(slab.get_chemical_symbols())
@@ -58,7 +62,7 @@ def _build_slab_distance_scratch(
     cell = np.asarray(slab.get_cell(), dtype=float)
     pbc = material_aware_pbc(mat_type)
     slab_cov_r = tabulated_radii(slab_syms, kind="covalent")
-    slab_vdw_r = tabulated_radii(slab_syms, kind="vdw")
+    slab_vdw_r = tabulated_radii(slab_syms, kind="vdw") if include_vdw else None
     return geom._SlabDistanceScratch(
         slab_pos=slab_pos,
         cell=cell,
@@ -77,11 +81,20 @@ def _ensure_slab_distance_scratch(
     slab_for_sites: Atoms | None,
     mat_type: str,
     slab_scratch: geom._SlabDistanceScratch | None,
+    *,
+    include_vdw: bool = False,
 ) -> tuple[int | None, geom._SlabDistanceScratch]:
     """Return ``(exclude_n, slab_scratch)``, rebuilding when missing or PBC differs."""
     exclude_n = _saturation_exclude_count(slab, slab_for_sites)
     if slab_scratch is None or slab_scratch.pbc != material_aware_pbc(mat_type):
-        slab_scratch = _build_slab_distance_scratch(slab, exclude_n, mat_type)
+        slab_scratch = _build_slab_distance_scratch(
+            slab, exclude_n, mat_type, include_vdw=include_vdw
+        )
+    elif include_vdw and slab_scratch.slab_vdw_r is None:
+        slab_scratch = dataclasses.replace(
+            slab_scratch,
+            slab_vdw_r=tabulated_radii(slab_scratch.slab_syms, kind="vdw"),
+        )
     return exclude_n, slab_scratch
 
 
@@ -115,7 +128,11 @@ def _validate_posed_adsorbate(
     """
     mat_type = material_type
     exclude_n, slab_scratch = _ensure_slab_distance_scratch(
-        slab, slab_for_sites, mat_type, slab_scratch
+        slab,
+        slab_for_sites,
+        mat_type,
+        slab_scratch,
+        include_vdw=bool(config.reject_vdw_overlaps),
     )
 
     _mol_pos, _slab_pos, _mol_syms, _slab_syms, _cell, _pbc, dists = (

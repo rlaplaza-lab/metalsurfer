@@ -244,8 +244,12 @@ def test_write_saturation_step_xyz_link_falls_back_on_exdev(tmp_path):
     with patch("metalsurfer.io_results.os.link", side_effect=_exdev_link):
         _write_saturation_step_xyz(best, str(mol_dir), step=1)
 
-    assert (mol_dir / "step_001_best_slab.xyz").exists()
-    assert (mol_dir / "step_001_Eads_-1.0000.xyz").exists()
+    primary_path = mol_dir / "step_001_best_slab.xyz"
+    energy_path = mol_dir / "step_001_Eads_-1.0000.xyz"
+    assert primary_path.exists()
+    assert energy_path.exists()
+    assert energy_path.read_text() == primary_path.read_text()
+    assert len(read(str(energy_path))) == len(slab)
 
 
 def test_write_saturation_step_xyz_replace_keeps_energy_path_visible(tmp_path):

@@ -89,11 +89,17 @@ class _PoseBatchCache:
     n_hat: np.ndarray | None = None
     positions: np.ndarray | None = None
     symbols: list[str] | None = None
+    slab_cov_r: np.ndarray | None = None
+    slab_vdw_r: np.ndarray | None = None
     full_slab: Atoms | None = None
     full_positions: np.ndarray | None = None
     full_symbols: list[str] | None = None
+    full_cov_r: np.ndarray | None = None
+    full_vdw_r: np.ndarray | None = None
     slab_suffix_tag: int | bytes | None = None
     frames: dict[int, tuple[np.ndarray, str]] = dataclasses.field(default_factory=dict)
+    mol_cov_r: dict[int, np.ndarray] = dataclasses.field(default_factory=dict)
+    mol_vdw_r: dict[int, np.ndarray] = dataclasses.field(default_factory=dict)
     inplane_radii: dict[tuple[int, float], float] = dataclasses.field(
         default_factory=dict
     )

@@ -18,6 +18,7 @@ import numpy as np
 from scipy.spatial import KDTree
 
 from .._utils import cell_has_volume
+from ._cache_key import _pack_f64_bytes
 from ._constants import (
     _SITE_ENV_FP_DIST_BIN,
     _SURFACE_NORMAL_FALLBACK_NORM_EPS,
@@ -244,7 +245,7 @@ def build_site_records(
         )
         env_fp = site_env_fingerprint(support, symbols, dists, side_label=side)
         clearance = None if clearances is None else float(clearances[i])
-        n_key = np.ascontiguousarray(normal + 0.0, dtype="<f8").tobytes()
+        n_key = _pack_f64_bytes(normal)
         tb = tangent_cache.get(n_key)
         if tb is None:
             tb = tangent_basis_from_normal(normal)

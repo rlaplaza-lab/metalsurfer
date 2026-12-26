@@ -9,23 +9,33 @@ from ase.data import atomic_numbers, covalent_radii
 
 from metalsurfer._logging import reset_warned_once
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.placement import geometry as geom
+from metalsurfer.placement import (
+    generate_placement_from_pose,
+)
+from metalsurfer.placement import (
+    geometry as geom,
+)
 from metalsurfer.placement.clash import (
     _MERIT_CLEARANCE_PAD_ANGSTROM,
     _acceptance_thresholds,
     _overlap_merit_and_grad,
     _resolve_periodic_basis,
     atom_radii_for_symbols,
+    compose_quaternion_with_azimuth,
     resolve_rigid_clash,
     tuplet_clash_rescue_floor,
 )
 from metalsurfer.placement.cutoffs import (
+    max_pair_gate,
     mixed_covalent_thresholds,
+    mixed_covalent_vdw_thresholds,
+    radii_or_cached,
     radius_for_symbol,
 )
 from metalsurfer.placement.geometry import compute_surface_site_frame
 
-from ..conftest import make_water
+from ..conftest import make_slab, make_water
+from ._helpers import _identity_round_pose, make_hex_ring
 
 
 def _overlap_penalty_and_pos_grad(
@@ -69,26 +79,55 @@ def _penalty_val(
     )[0]
 
 
-def test_overlap_penalty_zero_when_clear():
-    moving = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=float)
-    fixed = np.array([[5.0, 0.0, 0.0]], dtype=float)
-    r_m = np.array([0.7, 0.3], dtype=float)
-    r_f = np.array([0.7], dtype=float)
+def _water_clash_setup(
+    dx: float = 1.2, *, placement_clash_descent: bool = False
+) -> tuple[
+    Atoms, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[bool], AdsorptionConfig
+]:
+    config = AdsorptionConfig(
+        seed=0,
+        placement_x_range=(-1.5, 1.5),
+        placement_y_range=(-1.5, 1.5),
+        min_adsorbate_separation=1.5,
+        connectivity_multiplier=1.3,
+        placement_clash_descent=placement_clash_descent,
+    )
+    water = make_water()
+    pos = water.get_positions().copy()
+    pos -= np.mean(pos, axis=0)
+    fixed_pos = pos + np.array([dx, 0.0, 0.0], dtype=float)
+    moving = water.copy()
+    moving.set_positions(pos)
+    fixed_radii = atom_radii_for_symbols(list(water.get_chemical_symbols()))
+    frame = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
     cell = np.eye(3) * 20.0
     pbc = [False, False, False]
-    f = _penalty_val(moving, r_m, fixed, r_f, cell=cell, pbc=pbc, pair_scales=1.3)
-    assert f == 0.0
+    return moving, fixed_pos, fixed_radii, frame, cell, pbc, config
 
 
-def test_overlap_penalty_positive_when_overlapping():
-    moving = np.array([[0.0, 0.0, 0.0]], dtype=float)
-    fixed = np.array([[0.5, 0.0, 0.0]], dtype=float)
-    r_m = np.array([0.7], dtype=float)
-    r_f = np.array([0.7], dtype=float)
-    cell = np.eye(3) * 20.0
-    pbc = [False, False, False]
-    f = _penalty_val(moving, r_m, fixed, r_f, cell=cell, pbc=pbc)
-    assert f > 0.0
+@pytest.mark.parametrize(
+    ("moving", "r_m", "fixed_x", "pair_scales", "expect_positive"),
+    [
+        ([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], [0.7, 0.3], 5.0, 1.3, False),
+        ([[0.0, 0.0, 0.0]], [0.7], 0.5, None, True),
+        ([[0.0, 0.0, 0.0]], [0.7], 1.5, None, False),
+        ([[0.0, 0.0, 0.0]], [0.7], 1.5, 1.3, True),
+    ],
+    ids=["clear", "overlapping", "clear_unscaled", "inflated_pair_scales"],
+)
+def test_overlap_penalty_clear_overlap_and_pair_scales(
+    moving, r_m, fixed_x, pair_scales, expect_positive
+):
+    f = _penalty_val(
+        np.array(moving, dtype=float),
+        np.array(r_m, dtype=float),
+        np.array([[fixed_x, 0.0, 0.0]], dtype=float),
+        np.array([0.7], dtype=float),
+        cell=np.eye(3) * 20.0,
+        pbc=[False, False, False],
+        pair_scales=pair_scales,
+    )
+    assert (f > 0.0) if expect_positive else (f == 0.0)
 
 
 def test_overlap_penalty_c1_smooth_across_threshold():
@@ -122,46 +161,10 @@ def test_overlap_penalty_c1_smooth_across_threshold():
     assert f_at(d0 - 0.1) > 0.0
 
 
-def test_overlap_penalty_respects_pair_scales():
-    """Adsorbate-scale columns inflate the clearance threshold."""
-    moving = np.array([[0.0, 0.0, 0.0]], dtype=float)
-    fixed = np.array([[1.5, 0.0, 0.0]], dtype=float)
-    r_m = np.array([0.7], dtype=float)
-    r_f = np.array([0.7], dtype=float)
-    cell = np.eye(3) * 20.0
-    pbc = [False, False, False]
-    assert _penalty_val(moving, r_m, fixed, r_f, cell=cell, pbc=pbc) == 0.0
-    assert (
-        _penalty_val(moving, r_m, fixed, r_f, cell=cell, pbc=pbc, pair_scales=1.3) > 0.0
-    )
-
-
 def test_resolve_rigid_clash_separates_near_overlap():
-    config = AdsorptionConfig(
-        seed=0,
-        placement_x_range=(-1.5, 1.5),
-        placement_y_range=(-1.5, 1.5),
-        min_adsorbate_separation=1.5,
-        connectivity_multiplier=1.3,
-        placement_clash_descent=True,
+    moving, fixed_pos, fixed_radii, frame, cell, pbc, config = _water_clash_setup(
+        dx=1.1, placement_clash_descent=True
     )
-    water = make_water()
-    water_pos = water.get_positions().copy()
-    com = np.mean(water_pos, axis=0)
-    water_pos -= com
-    # Fixed water shifted +1.1 Å in x (O–O ~1.1 Å with covalent floor → clash).
-    fixed_atoms = water.copy()
-    fixed_atoms.set_positions(water_pos + np.array([1.1, 0.0, 0.0]))
-    moving = water.copy()
-    moving.set_positions(water_pos)
-
-    fixed_pos = fixed_atoms.get_positions()
-    fixed_radii = atom_radii_for_symbols(
-        list(fixed_atoms.get_chemical_symbols()),
-    )
-    frame = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
-    cell = np.eye(3) * 20.0
-    pbc = [False, False, False]
     scale = float(config.connectivity_multiplier)
 
     new_pos, az, ok = resolve_rigid_clash(
@@ -214,25 +217,7 @@ def test_resolve_rigid_clash_fails_when_stacked():
 
 
 def test_resolve_rigid_clash_deterministic():
-    config = AdsorptionConfig(
-        seed=0,
-        placement_x_range=(-1.5, 1.5),
-        placement_y_range=(-1.5, 1.5),
-        min_adsorbate_separation=1.5,
-        connectivity_multiplier=1.3,
-    )
-    water = make_water()
-    pos = water.get_positions().copy()
-    pos -= np.mean(pos, axis=0)
-    fixed = pos + np.array([1.2, 0.0, 0.0])
-    moving = water.copy()
-    moving.set_positions(pos)
-    fixed_radii = atom_radii_for_symbols(
-        list(water.get_chemical_symbols()),
-    )
-    frame = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
-    cell = np.eye(3) * 20.0
-    pbc = [False, False, False]
+    moving, fixed, fixed_radii, frame, cell, pbc, config = _water_clash_setup(dx=1.2)
     kwargs = dict(
         fixed_pos=fixed,
         fixed_radii=fixed_radii,
@@ -256,13 +241,7 @@ def test_clash_bounds_scale_with_molecule_size():
     from metalsurfer.placement.occupancy import incoming_inplane_radius
 
     water = make_water()
-    bulky = Atoms(
-        "CCCCCC",
-        positions=[
-            [1.4 * np.cos(th), 1.4 * np.sin(th), 0.0]
-            for th in np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
-        ],
-    )
+    bulky = make_hex_ring(radius=1.4, symbol="C")
     r_w = incoming_inplane_radius(water, footprint_scale=1.0)
     r_b = incoming_inplane_radius(bulky, footprint_scale=1.0)
     assert r_b > r_w
@@ -394,25 +373,7 @@ def test_resolve_rigid_clash_final_coords_use_one_mic(monkeypatch):
     """After L-BFGS, Packmol f and max violation share one MIC on final coords."""
     import metalsurfer.placement.clash as clash_mod
 
-    config = AdsorptionConfig(
-        seed=0,
-        placement_x_range=(-1.5, 1.5),
-        placement_y_range=(-1.5, 1.5),
-        min_adsorbate_separation=1.5,
-        connectivity_multiplier=1.3,
-    )
-    water = make_water()
-    pos = water.get_positions().copy()
-    pos -= np.mean(pos, axis=0)
-    fixed = pos + np.array([1.2, 0.0, 0.0])
-    moving = water.copy()
-    moving.set_positions(pos)
-    fixed_radii = atom_radii_for_symbols(
-        list(water.get_chemical_symbols()),
-    )
-    frame = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
-    cell = np.eye(3) * 20.0
-    pbc = [False, False, False]
+    moving, fixed, fixed_radii, frame, cell, pbc, config = _water_clash_setup(dx=1.2)
 
     final_mic_calls = {"n": 0}
     real_combo = clash_mod._overlap_f_and_max_violation
@@ -472,3 +433,269 @@ def test_clash_normalize_pair_scales_and_zero_width_bounds() -> None:
         bounds=((0.0, 0.0), (0.0, 0.0), 0.0),
     )
     assert resolved
+
+
+def test_compose_quaternion_with_azimuth_oblique_and_noop():
+    """Left-composing an azimuth rotates around an oblique normal; near-zero is a no-op."""
+    normal = np.array([1.0, 2.0, 3.0], dtype=float)
+    q0 = geom.rotation_matrix_to_quaternion(
+        geom._rotation_around_axis(np.array([0.0, 1.0, 0.0]), 25.0)
+    )
+    for tiny in (None, 0.0, 1e-12, -1e-12):
+        assert compose_quaternion_with_azimuth(q0, tiny, normal) == tuple(
+            float(c) for c in q0
+        )
+
+    az_deg = 37.0
+    q_new = compose_quaternion_with_azimuth(q0, az_deg, normal)
+    R_expected = geom._rotation_around_axis(
+        normal, az_deg
+    ) @ geom.quaternion_to_rotation_matrix(q0)
+    np.testing.assert_allclose(
+        geom.quaternion_to_rotation_matrix(np.asarray(q_new)),
+        R_expected,
+        atol=1e-12,
+    )
+    # The rotation axis itself is invariant under the left-composed azimuth.
+    n_hat = normal / np.linalg.norm(normal)
+    np.testing.assert_allclose(
+        geom.quaternion_to_rotation_matrix(np.asarray(q_new))
+        @ geom.quaternion_to_rotation_matrix(q0).T
+        @ n_hat,
+        n_hat,
+        atol=1e-12,
+    )
+
+
+def test_resolve_rigid_clash_azimuth_only_and_pose_replay():
+    """Pinned translation resolves a tip clash purely via azimuth and replays from pose."""
+    from metalsurfer.placement.pose.context import canonical_frame_for_conformer
+
+    slab = make_slab(nx=4, ny=4)
+    z_top = float(np.max(slab.get_positions()[:, 2]))
+    rod = Atoms("CCO", positions=[[-1.4, 0.0, 0.0], [0.0, 0.0, 0.0], [1.4, 0.0, 0.0]])
+    canonical_pos, _ = canonical_frame_for_conformer(rod, 0, None)
+    origin = np.array([5.4, 5.4, z_top + 2.6], dtype=float)
+    moving = rod.copy()
+    moving.set_positions(canonical_pos + origin)
+
+    # Place a fixed oxygen just inside the 1.3*(r_O + r_O) = 1.716 Å cutoff
+    # beside the protruding O tip so a small azimuthal swing (<20° bound) clears
+    # the clash while translation remains strictly pinned to 0.
+    o_idx = rod.get_chemical_symbols().index("O")
+    tip = canonical_pos[o_idx]
+    perp = np.array([-tip[1], tip[0], 0.0], dtype=float)
+    perp /= max(float(np.linalg.norm(perp)), 1e-12)
+    obstacle_pos = origin + tip + 1.50 * perp
+    obstacle = Atoms("O", positions=[obstacle_pos])
+    covered = slab.copy() + obstacle
+    covered.set_cell(slab.get_cell())
+    covered.set_pbc(slab.get_pbc())
+
+    normal = np.array([0.0, 0.0, 1.0], dtype=float)
+    frame = compute_surface_site_frame(normal)
+    cfg = AdsorptionConfig(seed=0, connectivity_multiplier=1.3)
+    new_pos, az_delta, ok = resolve_rigid_clash(
+        moving,
+        obstacle_pos.reshape(1, 3),
+        atom_radii_for_symbols(["O"]),
+        origin=origin,
+        site_frame=frame,
+        cell=np.asarray(slab.get_cell(), dtype=float),
+        pbc=[True, True, False],
+        config=cfg,
+        rotate_azimuth=True,
+        fixed_pair_scales=float(cfg.connectivity_multiplier),
+        bounds=((0.0, 0.0), (0.0, 0.0), 0.0),
+    )
+    assert ok
+    assert az_delta is not None and abs(az_delta) > 1.0
+    # Translation remained strictly pinned at origin.
+    np.testing.assert_allclose(
+        np.mean(new_pos, axis=0),
+        np.mean(moving.get_positions(), axis=0),
+        atol=1e-9,
+    )
+
+    q_new = compose_quaternion_with_azimuth((1.0, 0.0, 0.0, 0.0), az_delta, normal)
+    base_pose = _identity_round_pose(
+        x_abs=float(origin[0]),
+        y_abs=float(origin[1]),
+        z_abs=float(origin[2]),
+        z_fraction=0.5,
+    )
+    from dataclasses import replace
+
+    pose = replace(
+        base_pose,
+        quat_w=q_new[0],
+        quat_x=q_new[1],
+        quat_y=q_new[2],
+        quat_z=q_new[3],
+    )
+    replayed = generate_placement_from_pose(
+        pose,
+        [rod],
+        covered,
+        cfg,
+        slab_for_sites=slab,
+        material_type="slab",
+    )
+    assert replayed is not None
+    np.testing.assert_allclose(replayed[0].get_positions(), new_pos, atol=1e-9)
+
+
+def test_resolve_rigid_clash_across_periodic_boundary():
+    """Clash across a periodic cell seam resolves under MIC with pbc=[T, T, F]."""
+    cell = np.diag([10.0, 10.0, 20.0])
+    pbc = [True, True, False]
+    moving = Atoms("O", positions=[[0.2, 5.0, 5.0]])
+    fixed = np.array([[9.5, 5.0, 5.0]], dtype=float)
+    r_o = atom_radii_for_symbols(["O"])
+    scale = 1.3
+    # Euclidean separation is 9.3 Å, but MIC distance across the x seam is 0.7 Å.
+    assert geom.calculate_min_distance(
+        moving.get_positions(), fixed, cell, use_pbc=True, pbc=pbc
+    ) == pytest.approx(0.7, abs=1e-9)
+
+    new_pos, _az, ok = resolve_rigid_clash(
+        moving,
+        fixed,
+        r_o,
+        origin=np.array([0.2, 5.0, 5.0]),
+        site_frame=compute_surface_site_frame(np.array([0.0, 0.0, 1.0])),
+        cell=cell,
+        pbc=pbc,
+        config=AdsorptionConfig(
+            placement_x_range=(-2.5, 2.5),
+            placement_y_range=(-2.5, 2.5),
+            connectivity_multiplier=scale,
+        ),
+        fixed_pair_scales=scale,
+        rotate_azimuth=False,
+    )
+    assert ok
+    mic_d = geom.calculate_min_distance(new_pos, fixed, cell, use_pbc=True, pbc=pbc)
+    assert mic_d > scale * 2.0 * float(r_o[0])
+
+
+@pytest.mark.parametrize(
+    ("cached", "expect_cached"),
+    [
+        (np.array([0.99, 0.88]), True),
+        (None, False),
+        (np.array([0.99]), False),
+        (np.array([0.99, float("nan")]), False),
+        (np.array([0.99, 0.0]), False),
+        (np.array([-0.5, 0.88]), False),
+    ],
+    ids=["valid", "none", "bad_len", "nan", "zero", "negative"],
+)
+def test_cutoffs_radii_or_cached_fallbacks(cached, expect_cached):
+    out = radii_or_cached(["C", "O"], cached, kind="covalent")
+    if expect_cached:
+        np.testing.assert_allclose(out, cached)
+    else:
+        np.testing.assert_allclose(out, atom_radii_for_symbols(["C", "O"]))
+
+
+@pytest.mark.parametrize("enforce_vdw", [False, True])
+def test_cutoffs_mixed_covalent_vdw_thresholds(enforce_vdw):
+    mov_cov = np.array([0.76])
+    fix_cov = np.array([1.36, 0.31])
+    mov_vdw = np.array([1.70])
+    sub_vdw = np.array([2.00])
+    out = mixed_covalent_vdw_thresholds(
+        mov_cov,
+        fix_cov,
+        n_substrate=1,
+        substrate_scale=0.8,
+        adsorbate_scale=1.3,
+        absolute_floor=1.5,
+        enforce_vdw=enforce_vdw,
+        moving_vdw_radii=mov_vdw if enforce_vdw else None,
+        fixed_sub_vdw_radii=sub_vdw if enforce_vdw else None,
+        vdw_scale=0.9,
+    )
+    expected_sub = max(1.5, 0.8 * (0.76 + 1.36))
+    if enforce_vdw:
+        expected_sub = max(expected_sub, 0.9 * (1.70 + 2.00))
+    assert out[0, 0] == pytest.approx(expected_sub)
+    assert out[0, 1] == pytest.approx(1.3 * (0.76 + 0.31))
+
+    if enforce_vdw:
+        with pytest.raises(ValueError, match="moving_vdw_radii"):
+            mixed_covalent_vdw_thresholds(
+                mov_cov,
+                fix_cov,
+                n_substrate=1,
+                substrate_scale=0.8,
+                adsorbate_scale=1.3,
+                absolute_floor=1.5,
+                enforce_vdw=True,
+            )
+
+
+@pytest.mark.parametrize(
+    ("moving_syms", "fixed_syms", "kwargs", "expected"),
+    [
+        ([], ["Pt"], {}, 1.5),
+        (["O"], ["Pt"], {"n_substrate": 1}, max(1.5, 0.8 * (0.66 + 1.36))),
+        (
+            ["O"],
+            ["Pt"],
+            {"n_substrate": 1, "contact_covalent_scale": 1.35},
+            1.35 * (0.66 + 1.36),
+        ),
+        (
+            ["C"],
+            ["Pt", "C"],
+            {"n_substrate": 1},
+            max(1.5, 0.8 * (0.76 + 1.36), 1.3 * (0.76 + 0.76)),
+        ),
+        (
+            ["O"],
+            ["Pt"],
+            {"n_substrate": 1, "include_vdw": True, "vdw_overlap_scale": 1.0},
+            radius_for_symbol("O", "vdw") + radius_for_symbol("Pt", "vdw"),
+        ),
+    ],
+    ids=["empty", "substrate_only", "contact_scale", "mixed_ads", "with_vdw"],
+)
+def test_cutoffs_max_pair_gate(moving_syms, fixed_syms, kwargs, expected):
+    got = max_pair_gate(
+        moving_syms,
+        fixed_syms,
+        min_distance=1.5,
+        min_contact_ratio=0.8,
+        connectivity_multiplier=1.3,
+        **kwargs,
+    )
+    assert got == pytest.approx(expected, abs=1e-6)
+
+
+@pytest.mark.parametrize("bad_n_sub", [-1, 3])
+def test_cutoffs_max_pair_gate_rejects_invalid_n_substrate(bad_n_sub):
+    with pytest.raises(ValueError, match="n_substrate"):
+        max_pair_gate(
+            ["O"],
+            ["Pt", "O"],
+            min_distance=1.5,
+            min_contact_ratio=0.8,
+            connectivity_multiplier=1.3,
+            n_substrate=bad_n_sub,
+        )
+
+
+def test_cutoffs_radius_for_symbol_one_sided_period_anchor_fill(caplog):
+    """Actinides beyond U (Z=92) lack right-hand period-7 vdW anchors; copy U."""
+    radius_for_symbol.cache_clear()
+    reset_warned_once()
+    r_u = radius_for_symbol("U", "vdw")
+    with caplog.at_level(logging.WARNING):
+        r_pu = radius_for_symbol("Pu", "vdw")
+    assert r_pu == pytest.approx(r_u)
+    assert any(
+        "Pu" in rec.getMessage() and "one-sided fill" in rec.getMessage()
+        for rec in caplog.records
+    )

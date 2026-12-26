@@ -57,7 +57,7 @@ jobs:
         run: |
           python -m pytest tests/ \
             -m quick \
-            --cov=src/metalsurfer --cov-report=xml --cov-report=term-missing \
+            --cov=src/metalsurfer --cov-report=term-missing \
             --tb=short -v
 
   # -----------------------------------------------------------------------

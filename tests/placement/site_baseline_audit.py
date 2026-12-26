@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, QhullError
 
 from metalsurfer._numeric_defaults import DEFAULT_SITE_VOID_MIN_CLEARANCE
 from metalsurfer.placement._material import material_aware_pbc
@@ -161,7 +161,7 @@ def _exposed_atoms(
         try:
             hull = ConvexHull(pos)
             return np.unique(hull.vertices)
-        except Exception:
+        except QhullError:
             return np.arange(len(pos), dtype=int)
     return np.arange(len(pos), dtype=int)
 

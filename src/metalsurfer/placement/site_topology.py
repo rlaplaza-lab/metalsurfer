@@ -24,6 +24,7 @@ from .._numeric_defaults import (
 )
 from ._constants import (
     _DISTANCE_ZERO_EPS,
+    _GEOM_TOL_TIGHT,
     _GRID_AXIS_KEY_DECIMALS,
     _NP_HULL_SURFACE_EPS,
     _NP_NN_BOND_MAX_SCALE,
@@ -100,7 +101,6 @@ def _hull_signed_distances(points: np.ndarray, hull: ConvexHull) -> np.ndarray:
 def _convex_hull_surface_mask(
     positions: np.ndarray,
     *,
-    eps: float = _NP_HULL_SURFACE_EPS,
     hull: ConvexHull | None = None,
 ) -> np.ndarray:
     """Atoms on the hull skin (including face-centre / edge atoms)."""
@@ -111,20 +111,18 @@ def _convex_hull_surface_mask(
         hull = _try_convex_hull(pts)
     if hull is None:
         return np.ones(len(pts), dtype=bool)
-    return np.max(_hull_signed_distances(pts, hull), axis=1) > -float(eps)
+    return np.max(_hull_signed_distances(pts, hull), axis=1) > -_NP_HULL_SURFACE_EPS
 
 
 def _surface_atom_normals(
     positions: np.ndarray,
     surf_idx: np.ndarray,
     hull: ConvexHull,
-    *,
-    eps: float = _NP_HULL_SURFACE_EPS,
 ) -> np.ndarray:
     """Outward normals for surface atoms from the hull facets they lie on."""
     eqs = np.asarray(hull.equations, dtype=float)
     signed = _hull_signed_distances(positions[surf_idx], hull)
-    on_facet = np.abs(signed) <= float(eps)
+    on_facet = np.abs(signed) <= _NP_HULL_SURFACE_EPS
     normals = _normalize_rows(
         on_facet.astype(float) @ eqs[:, :3], eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS
     )
@@ -295,7 +293,7 @@ def _expand_top_layer_ab_images(
             vec_a, vec_b = reduced[0][0], reduced[0][1]
             b_red_3d = np.vstack([vec_a, vec_b])
             b_red_2d = b_red_3d @ ortho_basis.T
-            if abs(float(np.linalg.det(b_red_2d))) > 1e-12:
+            if abs(float(np.linalg.det(b_red_2d))) > _DISTANCE_ZERO_EPS:
                 shift_ab = np.floor(top_xy_arr @ np.linalg.inv(b_red_2d))
                 top_xy_arr = top_xy_arr - shift_ab @ b_red_2d
                 if pos3 is not None:
@@ -424,7 +422,6 @@ def _iter_unique_simplex_sites(
     base_points: np.ndarray,
     *,
     points_3d: np.ndarray | None = None,
-    max_edge_length: float | None = None,
     image_shifts: Sequence[tuple[int, int]] | None = None,
     primary_only: bool = False,
 ) -> Iterator[tuple[str, tuple[int, ...], np.ndarray, np.ndarray]]:
@@ -445,18 +442,19 @@ def _iter_unique_simplex_sites(
             np.asarray(pts_metric, dtype=np.float64).reshape(-1, dim), k=2
         )
         nn1 = np.asarray(nn_raw, dtype=float).reshape(len(pts_metric), -1)[:, -1]
-        pos_nn = nn1[np.isfinite(nn1) & (nn1 > 1e-8)]
+        pos_nn = nn1[np.isfinite(nn1) & (nn1 > _GEOM_TOL_TIGHT)]
         if len(pos_nn) > 0:
             median_nn1 = float(np.median(pos_nn))
 
-    edge_cutoff = float(max_edge_length) if max_edge_length is not None else None
-    bridge_cutoff = edge_cutoff
-    if edge_cutoff is None and median_nn1 is not None:
-        # Allow up to 1.80 * nn1 for triangulated rectangular 4-fold diagonals
-        # (fcc(110) diagonal = sqrt(3) * nn1 = 1.732), while keeping bridges
-        # bounded at 1.65 * nn1 so diagonals are never emitted as bridges.
-        bridge_cutoff = _SLAB_BRIDGE_CUTOFF_NN_SCALE * median_nn1
-        edge_cutoff = _SLAB_EDGE_CUTOFF_NN_SCALE * median_nn1
+    # Allow up to 1.80 * nn1 for triangulated rectangular 4-fold diagonals
+    # (fcc(110) diagonal = sqrt(3) * nn1 = 1.732), while keeping bridges
+    # bounded at 1.65 * nn1 so diagonals are never emitted as bridges.
+    bridge_cutoff = (
+        _SLAB_BRIDGE_CUTOFF_NN_SCALE * median_nn1 if median_nn1 is not None else None
+    )
+    edge_cutoff = (
+        _SLAB_EDGE_CUTOFF_NN_SCALE * median_nn1 if median_nn1 is not None else None
+    )
 
     def _edge_shift_key(a: int, b: int) -> tuple[int, int, int, int]:
         oa, ob = int(origin_local[a]), int(origin_local[b])

@@ -14,13 +14,14 @@ from .. import geometry as geom
 from .._cache_key import pack_atoms_geometry_bytes
 from .._constants import _VECTOR_NORM_EPS, _XYZ_HASH_DECIMALS
 from .._material import material_aware_pbc, material_type_for_placement
+from ..cutoffs import tabulated_radii
 from ..orientation import _marked_binders, orient_from_spec
 from ..site_context import (
     SiteContext,
     _resolve_site_context_for_conformers,
     site_context_for_sampling,
 )
-from ..site_coords import _slab_normal, _slab_outward_normal
+from ..site_coords import _slab_outward_normal
 from ..site_types import Site, is_ligand_site
 from .checks import _saturation_exclude_count
 from .context import (
@@ -32,6 +33,7 @@ from .context import (
     pose_cache_positions,
 )
 from .height import (
+    _DEFAULT_MIN_PAIR_CLEARANCE,
     _com_height_from_z_fraction,
     _feasible_height_interval,
     _height_interval_family_key,
@@ -61,14 +63,80 @@ def build_pose_batch_cache(
     cache.n_hat = _slab_outward_normal(positions, cell)
     cache.positions = positions
     cache.symbols = list(slab.get_chemical_symbols())
+    if cache.symbols:
+        cache.slab_cov_r = tabulated_radii(cache.symbols, kind="covalent")
     if full_slab is not None and len(full_slab) > len(slab):
         cache.full_slab = full_slab
         cache.full_positions = np.asarray(full_slab.get_positions(), dtype=float)
         cache.full_symbols = list(full_slab.get_chemical_symbols())
+        suffix_cov = tabulated_radii(cache.full_symbols[len(slab) :], kind="covalent")
+        cache.full_cov_r = (
+            np.concatenate([cache.slab_cov_r, suffix_cov])
+            if cache.slab_cov_r is not None
+            else tabulated_radii(cache.full_symbols, kind="covalent")
+        )
         cache.slab_suffix_tag = _slab_suffix_digest(full_slab[len(slab) :])
     for i, conf in enumerate(conformers):
         cache.frames[i] = canonical_frame_for_conformer(conf, i, None)
+        conf_syms = conf.get_chemical_symbols()
+        if conf_syms:
+            cache.mol_cov_r[i] = tabulated_radii(conf_syms, kind="covalent")
     return cache
+
+
+def _pose_cache_radii(
+    pose_cache: _PoseBatchCache | None,
+    *,
+    conformer_index: int,
+    mol_symbols: list[str],
+    slab_symbols: list[str],
+    has_ligand_suffix: bool,
+    full_slab: Atoms,
+) -> tuple[
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+]:
+    """Fetch cached covalent radii and lazily populate vdW radii on *pose_cache*."""
+    if (
+        pose_cache is None
+        or geom.min_pair_clearance_angstrom is not _DEFAULT_MIN_PAIR_CLEARANCE
+    ):
+        return None, None, None, None
+    ci = int(conformer_index)
+    with pose_cache.lock:
+        mol_cov = pose_cache.mol_cov_r.get(ci)
+        if mol_cov is None or len(mol_cov) != len(mol_symbols):
+            mol_cov = tabulated_radii(mol_symbols, kind="covalent")
+            pose_cache.mol_cov_r[ci] = mol_cov
+        mol_vdw = pose_cache.mol_vdw_r.get(ci)
+        if mol_vdw is None or len(mol_vdw) != len(mol_symbols):
+            mol_vdw = tabulated_radii(mol_symbols, kind="vdw")
+            pose_cache.mol_vdw_r[ci] = mol_vdw
+        if has_ligand_suffix:
+            if (
+                pose_cache.full_slab is full_slab
+                and pose_cache.full_symbols is not None
+                and len(pose_cache.full_symbols) == len(slab_symbols)
+            ):
+                if pose_cache.full_cov_r is None:
+                    pose_cache.full_cov_r = tabulated_radii(
+                        slab_symbols, kind="covalent"
+                    )
+                if pose_cache.full_vdw_r is None:
+                    pose_cache.full_vdw_r = tabulated_radii(slab_symbols, kind="vdw")
+                return mol_cov, pose_cache.full_cov_r, mol_vdw, pose_cache.full_vdw_r
+            return mol_cov, None, mol_vdw, None
+        if pose_cache.symbols is not None and len(pose_cache.symbols) == len(
+            slab_symbols
+        ):
+            if pose_cache.slab_cov_r is None:
+                pose_cache.slab_cov_r = tabulated_radii(slab_symbols, kind="covalent")
+            if pose_cache.slab_vdw_r is None:
+                pose_cache.slab_vdw_r = tabulated_radii(slab_symbols, kind="vdw")
+            return mol_cov, pose_cache.slab_cov_r, mol_vdw, pose_cache.slab_vdw_r
+        return mol_cov, None, mol_vdw, None
 
 
 def _sampling_site_context(
@@ -98,6 +166,8 @@ def _resolve_placement_frame(
 ) -> tuple[str, float, np.ndarray]:
     """Shared site frame: ``(mat_type, surface_ref, normal)``."""
     mat_type = material_type_for_placement(site, when_no_site=material_type)
+    cell_arr = pose_cache_cell(pose_cache, reference)
+    pos_arr = pose_cache_positions(pose_cache, reference)
     if site is not None:
         raw_n = np.asarray(site.normal, dtype=float)
         if float(np.linalg.norm(raw_n)) > _VECTOR_NORM_EPS:
@@ -105,16 +175,12 @@ def _resolve_placement_frame(
         elif pose_cache is not None and pose_cache.n_hat is not None:
             normal = geom.unit_normal(pose_cache.n_hat)
         else:
-            normal = geom.unit_normal(
-                _slab_outward_normal(
-                    np.asarray(reference.get_positions(), dtype=float),
-                    np.asarray(reference.get_cell(), dtype=float),
-                )
-            )
+            normal = geom.unit_normal(_slab_outward_normal(pos_arr, cell_arr))
+    elif pose_cache is not None and pose_cache.n_hat is not None:
+        normal = geom.unit_normal(pose_cache.n_hat)
     else:
-        cell_arr = pose_cache_cell(pose_cache, reference)
         normal = (
-            geom.unit_normal(_slab_normal(cell_arr))
+            geom.unit_normal(_slab_outward_normal(pos_arr, cell_arr))
             if cell_has_volume(cell_arr)
             else np.array([0.0, 0.0, 1.0], dtype=float)
         )
@@ -122,8 +188,8 @@ def _resolve_placement_frame(
         site,
         reference,
         mat_type,
-        cell=pose_cache_cell(pose_cache, reference),
-        positions=pose_cache_positions(pose_cache, reference),
+        cell=cell_arr,
+        positions=pos_arr,
         normal=normal if site is not None else None,
     )
     return mat_type, float(surface_ref), normal
@@ -284,6 +350,14 @@ def _pose_from_spec(
         config.contact_covalent_scale,
         config.placement_distance_recovery,
     )
+    tb0_key = (
+        None
+        if site.tangent_basis is None
+        else tuple(
+            round(float(v), _XYZ_HASH_DECIMALS)
+            for v in np.asarray(site.tangent_basis, dtype=float).reshape(2, 3)[0]
+        )
+    )
     site_geom_key = (
         site.kind,
         None
@@ -291,6 +365,7 @@ def _pose_from_spec(
         else round(float(site.clearance), _XYZ_HASH_DECIMALS),
         tuple(int(i) for i in site.slab_indices),
         *(round(float(v), _XYZ_HASH_DECIMALS) for v in (*site.xyz, *place_normal)),
+        tb0_key,
     )
     family_key = (
         *_height_interval_family_key(spec),
@@ -305,6 +380,14 @@ def _pose_from_spec(
         with pose_cache.lock:
             cached_iv = pose_cache.height_intervals.get(family_key, _MISSING_INTERVAL)
     if cached_iv is _MISSING_INTERVAL:
+        mol_cov_r, slab_cov_r, mol_vdw_r, slab_vdw_r = _pose_cache_radii(
+            pose_cache,
+            conformer_index=int(spec.conformer_index),
+            mol_symbols=symbols,
+            slab_symbols=clear_symbols,
+            has_ligand_suffix=has_ligand_suffix,
+            full_slab=slab,
+        )
         interval = _feasible_height_interval(
             rotated_pos,
             symbols,
@@ -316,6 +399,10 @@ def _pose_from_spec(
             pbc=pbc,
             config=config,
             n_substrate=len(reference) if has_ligand_suffix else None,
+            mol_cov_r=mol_cov_r,
+            slab_cov_r=slab_cov_r,
+            mol_vdw_r=mol_vdw_r,
+            slab_vdw_r=slab_vdw_r,
         )
         if pose_cache is not None:
             with pose_cache.lock:

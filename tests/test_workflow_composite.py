@@ -851,11 +851,16 @@ def test_unwrapped_com_frag_cache_identity_and_incomplete_pack_phase(monkeypatch
     ]
     seen_phases: list[int] = []
 
-    def _fake_grow(_group, _candidates, **kwargs):
+    def _fake_grow(group, _candidates, **kwargs):
         seen_phases.append(kwargs["count_phase"])
-        if len(seen_phases) == 1:
+        call_n = len(seen_phases)
+        if call_n == 1:
             return [poses[0]], [0], kwargs["count_phase"] + 5
-        return [poses[1], poses[2]], [0, 1], kwargs["count_phase"] + 1
+        if call_n == 2:
+            return list(group), [], kwargs["count_phase"] + 5
+        if call_n == 3:
+            return [poses[1]], [0], kwargs["count_phase"] + 1
+        return [*group, poses[2]], [0], kwargs["count_phase"] + 1
 
     monkeypatch.setattr(comp, "_grow_packed_group", _fake_grow)
     groups = comp.assemble_joint_config_groups(
@@ -866,4 +871,23 @@ def test_unwrapped_com_frag_cache_identity_and_incomplete_pack_phase(monkeypatch
         config=AdsorptionConfig(),
         material_type="slab",
     )
-    assert len(groups) == 1 and seen_phases == [0, 0]
+    assert len(groups) == 1 and seen_phases == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("with_nonempty", [False, True])
+def test_evaluate_composite_batch_rejects_empty_group(with_nonempty: bool):
+    """evaluate_composite_batch raises ValueError when config_groups contains []."""
+    slab = make_slab(nx=2, ny=2)
+    groups: list[list[ScreeningResult]] = (
+        [[_winner(slab)], []] if with_nonempty else [[]]
+    )
+    with pytest.raises(ValueError, match="empty groups"):
+        evaluate_composite_batch(
+            groups,
+            slab_atoms=slab,
+            base_slab=slab,
+            ts_model=object(),
+            config=AdsorptionConfig(),
+            material_type="slab",
+            E_slab=-10.0,
+        )

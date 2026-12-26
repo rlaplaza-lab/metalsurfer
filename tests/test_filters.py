@@ -22,6 +22,7 @@ from ase import Atoms
 from ase.data import atomic_numbers, covalent_radii
 
 from metalsurfer.config import AdsorptionConfig
+from metalsurfer.exceptions import GeometryValidationError
 from metalsurfer.filters import (
     _adjacency_mask,
     _bond_counts_from_dist,
@@ -57,6 +58,7 @@ from .conftest import (
     make_screening_result,
     make_slab,
     make_water,
+    place_adsorbate_above_slab,
     place_molecule_on_slab,
 )
 
@@ -245,36 +247,6 @@ def test_coordination_fingerprint_from_mol_ethanol():
 
 
 # ---------------------------------------------------------------------------
-# formula check on combined slab+molecule (via check_decomposition)
-# ---------------------------------------------------------------------------
-
-
-def test_formula_detects_missing_hydrogen():
-    """Simulate H migrating away from the molecule."""
-    slab = _slab()
-    water = make_water()
-    combined = place_molecule_on_slab(slab, water)
-    pos = combined.get_positions()
-    syms = combined.get_chemical_symbols()
-    keep = list(range(len(slab))) + [len(slab), len(slab) + 1]
-    new_atoms = Atoms(
-        symbols=[syms[i] for i in keep],
-        positions=pos[keep],
-    )
-    new_atoms.set_cell(slab.get_cell())
-    new_atoms.set_pbc(slab.get_pbc())
-    ok, reason = check_decomposition(
-        new_atoms,
-        "O",
-        surface_symbols=["Ru"],
-        connectivity_multiplier=1.25,
-        material_type="slab",
-    )
-    assert not ok
-    assert "formula mismatch" in reason.lower()
-
-
-# ---------------------------------------------------------------------------
 # connectivity checks
 # ---------------------------------------------------------------------------
 
@@ -372,6 +344,20 @@ def test_coordination_fingerprint_intact_ethanol():
     assert actual == ref
 
 
+def _h_shifted_ethanol_on_slab(
+    slab: Atoms | None = None, *, z_offset: float = 3.0
+) -> Atoms:
+    """Ethanol on *slab* with H#4 shifted from C1 to C2 (1,2-H shift)."""
+    slab = _slab() if slab is None else slab
+    combined = place_molecule_on_slab(slab, _make_ethanol(), z_offset=z_offset)
+    pos = combined.get_positions().copy()
+    slab_size = len(slab)
+    r_ch = covalent_radii[atomic_numbers["C"]] + covalent_radii[atomic_numbers["H"]]
+    pos[slab_size + 4] = pos[slab_size + 1] + np.array([0.0, 0.0, r_ch * 0.9])
+    combined.set_positions(pos)
+    return combined
+
+
 def test_coordination_fingerprint_detects_h_shift():
     """Simulate a 1,2-H shift: move one H from C1 to C2.
 
@@ -379,19 +365,7 @@ def test_coordination_fingerprint_detects_h_shift():
     per-atom coordination changes: C1 goes from 4 to 3, C2 goes from
     3-ish to 4-ish (or vice versa), changing the sorted fingerprint.
     """
-    slab = _slab()
-    ethanol = _make_ethanol()
-    combined = place_molecule_on_slab(slab, ethanol)
-    pos = combined.get_positions().copy()
-    slab_size = len(slab)
-
-    # H at index slab_size+4 is bonded to C1 (index slab_size+0).
-    # Move it close to C2 (index slab_size+1) instead.
-    c2_pos = pos[slab_size + 1]
-    r_CH = covalent_radii[atomic_numbers["C"]] + covalent_radii[atomic_numbers["H"]]
-    pos[slab_size + 4] = c2_pos + np.array([0.0, 0.0, r_CH * 0.9])
-    combined.set_positions(pos)
-
+    combined = _h_shifted_ethanol_on_slab()
     actual = _coordination_fingerprint_from_dist(
         *_nonsurface_graph(combined, ["Ru"], 1.3)
     )
@@ -755,18 +729,7 @@ def test_decomposition_h_shift_caught_by_coordination():
     coordination fingerprint must change because C1 loses a neighbour
     and C2 gains one.
     """
-    slab = _slab()
-    ethanol = _make_ethanol()
-    combined = place_molecule_on_slab(slab, ethanol)
-    pos = combined.get_positions().copy()
-    slab_size = len(slab)
-
-    # move H#4 (on C1) close to C2
-    c2_pos = pos[slab_size + 1]
-    r_CH = covalent_radii[atomic_numbers["C"]] + covalent_radii[atomic_numbers["H"]]
-    pos[slab_size + 4] = c2_pos + np.array([0.0, 0.0, r_CH * 0.9])
-    combined.set_positions(pos)
-
+    combined = _h_shifted_ethanol_on_slab()
     ok, reason = check_decomposition(
         combined,
         reference_smiles="CCO",
@@ -1210,32 +1173,17 @@ def test_duplicate_different_energy_kept():
 
 def _slab_with_prior_water() -> tuple[Atoms, Atoms]:
     slab_metal = _slab()
-    prior = make_water().copy()
-    prior_pos = prior.get_positions().copy()
-    prior_pos -= np.mean(prior_pos, axis=0)
-    prior_pos[:, 0] += 1.0
-    prior_pos[:, 1] += 1.0
-    prior_pos[:, 2] += float(np.max(slab_metal.get_positions()[:, 2])) + 2.0
-    prior.set_positions(prior_pos)
-
-    slab_with_prior = slab_metal + prior
-    slab_with_prior.set_cell(slab_metal.get_cell())
-    slab_with_prior.set_pbc(slab_metal.get_pbc())
-    return slab_metal, slab_with_prior
+    return slab_metal, place_molecule_on_slab(
+        slab_metal, make_water(), z_offset=2.0, x_shift=1.0, y_shift=1.0
+    )
 
 
 def test_duplicate_removal_ignores_prior_adsorbate_geometry():
     """Saturation dedup compares only the trailing adsorbate, not priors."""
     slab_metal, slab_with_prior = _slab_with_prior_water()
-
-    new_water = make_water().copy()
-    new_pos = new_water.get_positions().copy()
-    new_pos -= np.mean(new_pos, axis=0)
-    new_pos[:, 0] += 5.0
-    new_pos[:, 1] += 5.0
-    new_pos[:, 2] += float(np.max(slab_metal.get_positions()[:, 2])) + 2.5
-    new_water.set_positions(new_pos)
-
+    new_water = place_adsorbate_above_slab(
+        slab_metal, make_water(), z_offset=2.5, x_shift=5.0, y_shift=5.0
+    )
     combined1 = slab_with_prior + new_water
     combined1.set_cell(slab_with_prior.get_cell())
     combined1.set_pbc(slab_with_prior.get_pbc())
@@ -1276,18 +1224,13 @@ def test_duplicate_removal_trailing_adsorbate_with_same_prior(
     slab_metal, slab_with_prior = _slab_with_prior_water()
 
     def _place_new(x_shift: float, *, turn: bool = False) -> Atoms:
-        water = make_water().copy()
-        pos = water.get_positions().copy()
-        pos -= np.mean(pos, axis=0)
+        water = make_water()
         if turn:
-            rel = pos.copy()
-            pos[:, 0] = -rel[:, 1]
-            pos[:, 1] = rel[:, 0]
-        pos[:, 0] += x_shift
-        pos[:, 1] += 5.0
-        pos[:, 2] += float(np.max(slab_metal.get_positions()[:, 2])) + 2.5
-        water.set_positions(pos)
-        combined = slab_with_prior + water
+            water.rotate(90.0, "z", center="COP")
+        adsorbate = place_adsorbate_above_slab(
+            slab_metal, water, z_offset=2.5, x_shift=x_shift, y_shift=5.0
+        )
+        combined = slab_with_prior + adsorbate
         combined.set_cell(slab_with_prior.get_cell())
         combined.set_pbc(slab_with_prior.get_pbc())
         return combined
@@ -1551,15 +1494,7 @@ def test_filter_pipeline_catches_rearranged():
     fragmented ones."""
     slab = _slab()
     good = place_molecule_on_slab(slab, _make_ethanol(), z_offset=2.5)
-
-    rearranged_ethanol = _make_ethanol()
-    rearranged = place_molecule_on_slab(slab, rearranged_ethanol, z_offset=2.5)
-    pos = rearranged.get_positions().copy()
-    slab_size = len(slab)
-    c2_pos = pos[slab_size + 1]
-    r_CH = covalent_radii[atomic_numbers["C"]] + covalent_radii[atomic_numbers["H"]]
-    pos[slab_size + 4] = c2_pos + np.array([0.0, 0.0, r_CH * 0.9])
-    rearranged.set_positions(pos)
+    rearranged = _h_shifted_ethanol_on_slab(slab, z_offset=2.5)
 
     results = [
         _sr(good, -1.5, 0),
@@ -1892,6 +1827,21 @@ def test_count_adsorbate_connected_components_and_bounds():
     for invalid in (-1, len(slab_plus_one) + 1):
         with pytest.raises(ValueError, match="base_slab_len"):
             count_adsorbate_connected_components(slab_plus_one, invalid)
+
+
+@pytest.mark.parametrize("n_ads", [1, 2])
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf")])
+def test_count_adsorbate_connected_components_rejects_non_finite_positions(
+    n_ads, bad_val
+):
+    slab = _slab()
+    coords = [[5.0, 5.0, 5.0]] * n_ads
+    coords[-1] = [bad_val, 5.0, 5.0]
+    combined = slab + Atoms("H" * n_ads, positions=coords)
+    combined.set_cell(slab.get_cell())
+    combined.set_pbc(slab.get_pbc())
+    with pytest.raises(GeometryValidationError, match="non-finite"):
+        count_adsorbate_connected_components(combined, len(slab), material_type="slab")
 
 
 def test_desorption_rejects_zero_surface_prefix_and_empty_smiles_fails_closed():

@@ -27,7 +27,7 @@ from metalsurfer.placement.site_types import Site, SiteCandidateBatch
 from metalsurfer.symmetry import SymmetryAnalyzer
 
 from ..conftest import make_slab
-from ._helpers import _site_ordering_key
+from ._helpers import _make_site, _site_ordering_key
 
 _TRANSLATIONS = [
     np.zeros(3),
@@ -267,14 +267,13 @@ def test_cluster_symmetry_oh_vertex_atops_form_one_orbit():
     vec = vec / np.linalg.norm(vec, axis=1)[:, None]
     fake = pos[hv] + 2.0 * vec
     fake_sites = [
-        Site(
-            xyz=p,
-            normal=np.array([0.0, 0.0, 1.0]),
+        _make_site(
+            p,
             site_type="atop",
+            source="fake_atop",
             slab_indices=(),
-            material_type="slab",
-            site_source="fake_atop",
             env_fingerprint=((), (), 0),
+            kind="void",
             nn_distance=2.0,
         )
         for p in fake
@@ -385,7 +384,8 @@ def test_symmetry_aware_sites_are_consistent_with_core_sites_on_slab():
         symmetry_tolerance=config.symmetry_tolerance,
         material_type="slab",
     )
-    assert 0 < len(reduced) <= len(core_sites)
+    assert 0 < len(reduced) < len(core_sites)
+    assert sum(int(s.symmetry_multiplicity or 0) for s in reduced) == len(core_sites)
 
 
 def test_get_unified_sites_ordering_is_deterministic():
@@ -395,26 +395,6 @@ def test_get_unified_sites_ordering_is_deterministic():
     assert [_site_ordering_key(s) for s in first] == [
         _site_ordering_key(s) for s in second
     ]
-
-
-def test_unique_sites_cache_hit_and_miss():
-    from metalsurfer.placement.site_context import _SITE_CONTEXT_CACHE
-
-    _SITE_CONTEXT_CACHE.clear()
-    slab_a = make_slab(nx=4)
-    slab_b = make_slab(nx=5)
-    config = AdsorptionConfig()
-    ctx_a1 = _get_unique_sites_for_specs(slab_a, config, material_type="slab")
-    assert len(_SITE_CONTEXT_CACHE) == 1
-    ctx_a2 = _get_unique_sites_for_specs(slab_a, config, material_type="slab")
-    assert len(_SITE_CONTEXT_CACHE) == 1
-    assert ctx_a1.sites == ctx_a2.sites
-    assert ctx_a1.sites is not ctx_a2.sites
-    assert ctx_a1.plugin_vertices is not None
-    assert not ctx_a1.plugin_vertices.flags.writeable
-    ctx_b = _get_unique_sites_for_specs(slab_b, config, material_type="slab")
-    assert len(_SITE_CONTEXT_CACHE) == 2
-    assert len(ctx_a1.sites) != len(ctx_b.sites)
 
 
 def test_site_classify_wraps_snapped_xyz_and_side_policy_arbitrary_2d_pbc():
@@ -469,8 +449,6 @@ def test_site_dataclass_immutability_normal_symmetry_and_kind():
         site_kind_from_type_and_supports,
         with_symmetry,
     )
-
-    from ._helpers import _make_site
 
     site = _make_site(
         [1.0, 2.0, 3.0],
