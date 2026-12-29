@@ -140,12 +140,8 @@ def make_random_placement_records(
 
 
 # ---------------------------------------------------------------------------
-# Saturation scaffolding (shared by tests/test_saturation.py)
+# Saturation scaffolding
 # ---------------------------------------------------------------------------
-
-REF_WATER_CO2 = {"water": -5.0, "CO2": -10.0}
-REF_A_B = {"A": -5.0, "B": -5.0}
-REF_CONSTANT = -1.0
 
 
 def make_saturation_step(
@@ -167,7 +163,6 @@ def make_saturation_step(
             placement_id=0,
             energy_adsorption=energy_adsorption,
             distance=2.5,
-            placement_descriptor=make_placement_descriptor(placement_id=0),
             **screening_kwargs,
         )
     if all_results is None:
@@ -227,7 +222,6 @@ def make_multi_mol_saturation_run(
             placement_id=0,
             energy_adsorption=energy_adsorption,
             distance=2.5,
-            placement_descriptor=make_placement_descriptor(placement_id=0),
         )
         steps = [
             MultiMolSaturationStepResult(

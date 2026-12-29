@@ -6,7 +6,7 @@ import pytest
 from ase import Atoms
 
 from metalsurfer.config import AdsorptionConfig, BOConfig
-from metalsurfer.optimization._cache import ParallelCapacity
+from metalsurfer.optimization._optimize import ParallelCapacity
 from metalsurfer.workflow import shared as shared_mod
 from metalsurfer.workflow.shared import (
     needs_workload_autotune,
@@ -62,7 +62,7 @@ def test_resolve_workload_config_fills_all_fields_from_probed_capacity(monkeypat
         bo_enabled=True,
     )
 
-    assert len(capacity_calls) == 1
+    assert capacity_calls == [(len(_REPRESENTATIVE), (0,))]
     assert resolved.num_placements == 7
     assert resolved.bo.initial_random == 7
     assert resolved.bo.batch_size == 7
@@ -73,49 +73,59 @@ def test_resolve_workload_config_fills_all_fields_from_probed_capacity(monkeypat
     assert config.autobatcher_max_memory_scaler is None
 
 
-def test_resolve_workload_config_fills_only_missing_fields(monkeypatch):
+@pytest.mark.parametrize(
+    (
+        "cfg_kwargs",
+        "expected_num",
+        "expected_init",
+        "expected_batch",
+        "expected_scaler",
+    ),
+    [
+        (
+            {"num_placements": 3, "bo": BOConfig(initial_random=5, batch_size=None)},
+            3,
+            5,
+            9,
+            90.0,
+        ),
+        (
+            {
+                "autobatcher_max_memory_scaler": 500.0,
+                "bo": BOConfig(batch_size=None),
+            },
+            9,
+            9,
+            9,
+            500.0,
+        ),
+    ],
+    ids=["fills_only_missing", "keeps_explicit_scaler"],
+)
+def test_resolve_workload_config_respects_explicit_fields(
+    monkeypatch,
+    cfg_kwargs,
+    expected_num,
+    expected_init,
+    expected_batch,
+    expected_scaler,
+):
     monkeypatch.setattr(
         shared_mod,
         "estimate_parallel_relaxation_capacity",
         lambda *a, **k: ParallelCapacity(n_systems=9, max_memory_scaler=90.0),
     )
-    config = AdsorptionConfig(
-        num_placements=3,
-        bo=BOConfig(initial_random=5, batch_size=None),
-    )
     resolved = resolve_workload_config(
-        config,
+        AdsorptionConfig(**cfg_kwargs),
         ts_model=object(),
         representative_atoms=_REPRESENTATIVE,
         frozen_indices=[],
         bo_enabled=True,
     )
-    assert resolved.num_placements == 3  # kept
-    assert resolved.bo.initial_random == 5  # kept
-    assert resolved.bo.batch_size == 9  # filled
-    assert resolved.autobatcher_max_memory_scaler == 90.0
-
-
-def test_resolve_workload_config_keeps_explicit_scaler(monkeypatch):
-    monkeypatch.setattr(
-        shared_mod,
-        "estimate_parallel_relaxation_capacity",
-        lambda *a, **k: ParallelCapacity(n_systems=9, max_memory_scaler=90.0),
-    )
-    config = AdsorptionConfig(
-        autobatcher_max_memory_scaler=500.0,
-        bo=BOConfig(batch_size=None),
-    )
-    resolved = resolve_workload_config(
-        config,
-        ts_model=object(),
-        representative_atoms=_REPRESENTATIVE,
-        frozen_indices=[],
-        bo_enabled=True,
-    )
-    assert resolved.num_placements == 9
-    assert resolved.autobatcher_max_memory_scaler == 500.0
-    assert resolved.bo.batch_size == 9
+    assert resolved.num_placements == expected_num
+    assert resolved.bo.initial_random == expected_init
+    assert resolved.bo.batch_size == expected_batch
+    assert resolved.autobatcher_max_memory_scaler == expected_scaler
 
 
 def test_resolve_workload_config_noop_returns_input_unchanged():
@@ -130,8 +140,8 @@ def test_resolve_workload_config_noop_returns_input_unchanged():
     assert resolved is config
 
 
-def test_resolve_saturation_step_workload_config_resolves_before_split(monkeypatch):
-    """The step wrapper must plumb site/freeze context into the capacity probe."""
+def test_resolve_workload_from_geometry_resolves_before_split(monkeypatch):
+    """Geometry workload resolution must plumb site/freeze context into capacity probe."""
     sentinel_site_context = object()
     recorded: dict[str, object] = {}
 
@@ -144,7 +154,7 @@ def test_resolve_saturation_step_workload_config_resolves_before_split(monkeypat
         symmetry_broken=False,
         full_slab=None,
     ):
-        del material_type
+        del material_type, full_slab
         recorded["symmetry_broken"] = symmetry_broken
         return sentinel_site_context
 
@@ -175,17 +185,18 @@ def test_resolve_saturation_step_workload_config_resolves_before_split(monkeypat
     )
 
     water = Atoms("H2O", positions=[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [0.0, 0.9, 0.0]])
-    resolved = shared_mod.resolve_saturation_step_workload_config(
+    resolved = shared_mod.resolve_workload_from_geometry(
         replace(AdsorptionConfig(), num_placements=None),
         ts_model=object(),
         conformers=[water],
         slab_atoms=water,  # plumbing is fully mocked; identity suffices
         slab_for_sites=water,
         smiles="O",
-        base_slab_for_frozen=None,
+        freeze_ref=None,
         symmetry_broken=True,
         bo_enabled=False,
         material_type="slab",
+        site_context=None,
     )
 
     assert recorded["symmetry_broken"] is True
@@ -193,3 +204,24 @@ def test_resolve_saturation_step_workload_config_resolves_before_split(monkeypat
     assert recorded["site_context_is_sentinel"] is True
     assert resolved.num_placements == 11
     assert resolved.autobatcher_max_memory_scaler == 110.0
+
+
+def test_build_representative_combined_atoms_fallback_slab_and_porous(monkeypatch):
+    from metalsurfer.workflow import shared as shared_mod
+
+    from .conftest import make_slab, make_water
+
+    monkeypatch.setattr(shared_mod, "enumerate_placement_specs", lambda *_a, **_k: [])
+    slab = make_slab()
+    water = make_water()
+    cfg = AdsorptionConfig()
+    comb_slab = shared_mod.build_representative_relaxation_atoms(
+        [water], slab, slab, cfg, "O", material_type="slab", site_context=None
+    )
+    assert len(comb_slab) == len(slab) + len(water)
+    porous = slab.copy()
+    porous.set_pbc([True, True, True])
+    comb_por = shared_mod.build_representative_relaxation_atoms(
+        [water], porous, porous, cfg, "O", material_type="porous", site_context=None
+    )
+    assert len(comb_por) == len(porous) + len(water)

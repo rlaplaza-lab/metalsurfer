@@ -7,6 +7,8 @@ calculator. Regenerate from the repository root with
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from tests.edge_chemistry_helpers import (
@@ -19,16 +21,13 @@ from tests.edge_chemistry_helpers import (
     p_nearer_au_than_carbons,
 )
 from tests.edge_placement_snapshots import frame_atoms, load_snapshot, pose_atoms
-
-
-def _placements(snapshot: dict[str, object]) -> list[dict[str, object]]:
-    placements = snapshot["placements"]
-    assert isinstance(placements, list)
-    return placements
+from tests.edge_placement_snapshots import (
+    snapshot_placements as _placements,
+)
 
 
 def _assert_neighbor_snapshot(
-    snapshot: dict[str, object], *, n_positive: int, n_open: int
+    snapshot: dict[str, Any], *, n_positive: int, n_open: int
 ) -> None:
     catalog = snapshot["catalog"]
     assert isinstance(catalog, dict)
@@ -49,7 +48,7 @@ def test_pme3_au4_short_draw_keeps_every_site_type() -> None:
     hits = sum(
         p_nearer_au_than_carbons(pose_atoms(snapshot, pose), au_pos) for pose in poses
     )
-    assert hits == 7
+    assert hits == 8
     for pose in poses:
         assert_intact(pose_atoms(snapshot, pose), _PME3_FORMULA, config)
 
@@ -64,7 +63,7 @@ def test_pyridone_step2_short_draw_explores_a_neighbor_site() -> None:
     poses = _placements(snapshot)
     for pose in poses:
         assert_intact(pose_atoms(snapshot, pose), _PYRIDONE_FORMULA, config)
-    _assert_neighbor_snapshot(snapshot, n_positive=7, n_open=3)
+    _assert_neighbor_snapshot(snapshot, n_positive=11, n_open=8)
 
 
 def test_pyridone_pool_short_draw_reaches_contact_height() -> None:
@@ -99,4 +98,4 @@ def test_oleic_step2_short_draw_has_a_carboxyl_down_neighbor() -> None:
     assert hits == 10
     for pose in poses:
         assert_intact(pose_atoms(snapshot, pose), _OLEIC_FORMULA, config)
-    _assert_neighbor_snapshot(snapshot, n_positive=6, n_open=3)
+    _assert_neighbor_snapshot(snapshot, n_positive=4, n_open=3)

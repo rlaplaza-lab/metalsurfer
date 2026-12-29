@@ -14,16 +14,22 @@ from collections.abc import Sequence
 import numpy as np
 from ase import Atoms
 
+from .._geom_pbc import project_out_normal
 from .._numeric_defaults import OCCUPANCY_FOOTPRINT_SCALE_DEFAULT
 from . import geometry as geom
-from ._constants import _OCCUPANCY_SIGMA_SHELL_SCALE
-from .clash import atom_radii_for_symbols
+from ._constants import (
+    _BEHIND_SITE_DEPTH_ANGSTROM,
+    _DISTANCE_ZERO_EPS,
+    _FRONT_SITE_HEIGHT_ANGSTROM,
+    _OCCUPANCY_SIGMA_SHELL_SCALE,
+    _OCCUPANCY_TAPER_SPAN_FRACTION,
+    _PHYSISORPTION_H_SURFACE_CUTOFF_ANGSTROM,
+    _PHYSISORPTION_NEIGHBOR_COVALENT_SCALE,
+    _PHYSISORPTION_SURFACE_CUTOFF_ANGSTROM,
+    _VECTOR_NORM_EPS,
+)
+from .cutoffs import pair_thresholds, tabulated_radii, within_cutoff
 from .site_types import Site
-
-# Neighbor ligands on a small particle sit ~0.6–1.4 Å behind the tangent plane;
-# opposite-face atoms sit ~4.5–11 Å behind. Site normals are unit length, so
-# ``mic·n`` is a depth in Å. Only the deep side is ignored.
-_BEHIND_SITE_DEPTH_ANGSTROM = 2.0
 
 
 def lateral_contact_shell(connectivity_multiplier: float) -> tuple[float, float]:
@@ -75,8 +81,84 @@ def existing_adsorbate_cloud(
         return None, None
     n_sub = len(slab_for_sites)
     symbols = list(full_slab.get_chemical_symbols()[n_sub:])
-    radii = atom_radii_for_symbols(symbols)
+    radii = tabulated_radii(symbols, kind="covalent")
     return pos, radii
+
+
+def bound_adsorbate_cloud(
+    positions: np.ndarray,
+    radii: np.ndarray,
+    slab: Atoms,
+    *,
+    cell: np.ndarray,
+    pbc: Sequence[bool],
+    connectivity_multiplier: float,
+    material_type: str = "slab",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Keep adsorbate atoms bound to or contacting *slab* for occupancy pruning.
+
+    Retains covalently bound atoms plus surface-contacting physisorbed or
+    flat-lying segments (``cov_bound | phys_contact``) while excluding upright
+    or detached tails that stand off the surface without blocking neighboring
+    sites. On 3D ``"porous"`` frameworks, pore-centered guests sit at van der
+    Waals distances from pore walls and are kept intact so occupied pores are
+    never treated as empty.
+    """
+    if len(positions) == 0 or len(slab) == 0 or material_type == "porous":
+        return positions, radii
+    slab_pos = np.asarray(slab.get_positions(), dtype=float)
+    slab_radii = tabulated_radii(list(slab.get_chemical_symbols()), kind="covalent")
+    pbc_list = list(pbc)
+    dists = geom._mol_slab_pairwise_distances(positions, slab_pos, cell, pbc_list)
+    r_sum = pair_thresholds(radii, slab_radii, 1.0)
+    cov_bound = np.any(
+        within_cutoff(dists, float(connectivity_multiplier) * r_sum),
+        axis=1,
+    )
+    if bool(np.all(cov_bound)):
+        return positions, radii
+    # Surface-contact window for physisorbed guests and flat-lying segments of
+    # chemisorbed molecules (e.g. aromatic rings at ~2.7-4.0 A), while still
+    # excluding upright tails / floating chains far above the surface.
+    phys_cut = np.minimum(
+        _PHYSISORPTION_SURFACE_CUTOFF_ANGSTROM,
+        np.maximum(
+            _PHYSISORPTION_H_SURFACE_CUTOFF_ANGSTROM,
+            _PHYSISORPTION_NEIGHBOR_COVALENT_SCALE * r_sum,
+        ),
+    )
+    phys_contact = np.any(within_cutoff(dists, phys_cut), axis=1)
+    keep = cov_bound | phys_contact
+    if not bool(np.any(keep)):
+        return (
+            np.zeros((0, positions.shape[-1]), dtype=float),
+            np.zeros((0,), dtype=float),
+        )
+    return positions[keep], radii[keep]
+
+
+def bound_existing_adsorbate_cloud(
+    slab_for_sites: Atoms,
+    full_slab: Atoms | None,
+    *,
+    cell: np.ndarray,
+    pbc: Sequence[bool],
+    connectivity_multiplier: float,
+    material_type: str = "slab",
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Extract and filter the pre-adsorbed occupancy cloud in one call."""
+    pos, radii = existing_adsorbate_cloud(slab_for_sites, full_slab)
+    if pos is None or radii is None:
+        return None, None
+    return bound_adsorbate_cloud(
+        pos,
+        radii,
+        slab_for_sites,
+        cell=cell,
+        pbc=pbc,
+        connectivity_multiplier=connectivity_multiplier,
+        material_type=material_type,
+    )
 
 
 def incoming_inplane_radius(
@@ -84,11 +166,12 @@ def incoming_inplane_radius(
     *,
     footprint_scale: float = OCCUPANCY_FOOTPRINT_SCALE_DEFAULT,
 ) -> float:
-    """COM-centred in-plane envelope after dropping the molecular thickness axis.
+    """COM-centred in-plane envelope after dropping the standing/thickness axis.
 
-    Flat molecules drop the plane normal (largest inertia axis); linear molecules
-    drop the bond axis (smallest inertia axis); round molecules drop the shortest
-    principal axis. Returns ``footprint_scale * max||p_perp||``.
+    Flat molecules drop the plane normal (``eigenvecs[:, 2]``, largest inertia);
+    linear and 3D/chain conformers drop their longest molecular axis
+    (``eigenvecs[:, 0]``, smallest inertia) so upright/tilted chains keep their
+    cross-sectional cylinder radius. Returns ``footprint_scale * max||p_perp||``.
 
     Parameters
     ----------
@@ -98,17 +181,18 @@ def incoming_inplane_radius(
         Scale applied to the raw envelope radius.
     """
     pos = np.asarray(conformer.get_positions(), dtype=float)
-    if len(pos) == 0:
+    if len(pos) <= 1:
         return 0.0
     centered = pos - np.mean(pos, axis=0)
-    if len(centered) == 1:
-        return 0.0
     shape, _, eigenvecs = geom._classify_molecule_shape(centered)
-    # Flat: plane normal = largest-inertia axis; otherwise smallest principal axis.
+    if shape == "linear":
+        return 0.0
     axis = eigenvecs[:, 2] if shape == "flat" else eigenvecs[:, 0]
-    proj = centered - np.outer(centered @ axis, axis)
-    norms = np.linalg.norm(proj, axis=1)
-    return float(footprint_scale) * float(np.max(norms))
+    proj = project_out_normal(centered, axis)
+    max_norm = float(np.max(np.linalg.norm(proj, axis=1)))
+    if max_norm <= _DISTANCE_ZERO_EPS:
+        return 0.0
+    return float(footprint_scale) * max_norm
 
 
 def _normalize_existing_positions(existing: np.ndarray) -> np.ndarray:
@@ -124,19 +208,50 @@ def _normalize_existing_positions(existing: np.ndarray) -> np.ndarray:
     return arr
 
 
-def _lateral_distances(mic_vecs: np.ndarray, normals: np.ndarray) -> np.ndarray:
-    """Return in-plane distances; atoms deep behind the plane are ``inf``.
+def _site_is_void_mask(sites: Sequence[Site]) -> np.ndarray:
+    return np.asarray([s.kind == "void" for s in sites], dtype=bool)
+
+
+def _lateral_distances(
+    mic_vecs: np.ndarray,
+    normals: np.ndarray,
+    *,
+    is_void: np.ndarray | None = None,
+    euclid: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return effective occupancy distances; atoms deep behind wall planes are ``inf``.
 
     *mic_vecs* has shape ``(n_sites, n_existing, 3)`` and is ``site - existing``.
-    *normals* has shape ``(n_sites, 3)`` and must be unit length. An atom more
-    than :data:`_BEHIND_SITE_DEPTH_ANGSTROM` behind the plane does not occupy
-    the site.
+    ``"void"`` sites use 3D Euclidean MIC distance. ``"wall"`` sites use
+    unit-normalized *normals* with a bounded overhead height cone above
+    :data:`_FRONT_SITE_HEIGHT_ANGSTROM` and ignore atoms more than
+    :data:`_BEHIND_SITE_DEPTH_ANGSTROM` behind the support plane.
     """
-    dots = np.einsum("sjd,sd->sj", mic_vecs, normals)
-    perp = mic_vecs - dots[:, :, None] * normals[:, None, :]
+    vecs = np.asarray(mic_vecs, dtype=float)
+    n_sites = vecs.shape[0]
+    n_exist = vecs.shape[1] if vecs.ndim >= 2 else 0
+    if n_sites == 0 or n_exist == 0:
+        return np.zeros((n_sites, n_exist), dtype=float)
+
+    euclid_arr = np.linalg.norm(vecs, axis=2) if euclid is None else euclid
+    n_hat = geom._normalize_rows(normals, eps=_VECTOR_NORM_EPS)
+    valid_n = np.linalg.norm(n_hat, axis=1) > _VECTOR_NORM_EPS
+
+    dots = np.einsum("sjd,sd->sj", vecs, n_hat)
+    perp = vecs - dots[:, :, None] * n_hat[:, None, :]
     lateral = np.linalg.norm(perp, axis=2)
-    lateral[dots > _BEHIND_SITE_DEPTH_ANGSTROM] = np.inf
-    return lateral
+    front_h = float(_FRONT_SITE_HEIGHT_ANGSTROM)
+    taper_span = max(_OCCUPANCY_TAPER_SPAN_FRACTION * front_h, _VECTOR_NORM_EPS)
+    alpha = np.clip((-dots - front_h) / taper_span, 0.0, 1.0)
+    wall_dist = (1.0 - alpha) * lateral + alpha * euclid_arr
+    wall_dist[dots > float(_BEHIND_SITE_DEPTH_ANGSTROM)] = np.inf
+    if not np.all(valid_n):
+        wall_dist[~valid_n] = euclid_arr[~valid_n]
+    if is_void is not None:
+        void_mask = np.asarray(is_void, dtype=bool).reshape(n_sites)
+        if np.any(void_mask):
+            wall_dist[void_mask] = euclid_arr[void_mask]
+    return wall_dist
 
 
 def _sites_clearance_and_anchor_mask(
@@ -148,22 +263,19 @@ def _sites_clearance_and_anchor_mask(
     min_separation: float,
     need_mic_vecs: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return ``(anchor_mask, min_inplane_dists, mic_vecs)`` for sites×existing.
+    """Return ``(anchor_mask, min_dists, lateral_or_empty)`` for sites×existing.
 
-    Reject uses in-plane MIC (``||mic - (mic·n)n||``) against each site normal
-    so unlifted support-plane anchors still mark columns under adsorbates as
-    occupied. MIC vectors are ``site - existing``. Atoms more than
-    :data:`_BEHIND_SITE_DEPTH_ANGSTROM` behind the site (``mic·n`` above that
-    depth) are ignored. When *need_mic_vecs* is False the returned mic
-    placeholder is empty ``(n, 0, 3)`` but the mask still uses in-plane
-    distances.
+    Wall sites use bounded-cone in-plane MIC distances; void sites use 3D MIC.
+    When *need_mic_vecs* is True, the third element is the precomputed
+    ``(n_sites, n_existing)`` effective distance matrix for reuse in
+    :func:`_footprint_clearances_from_mic`; otherwise an empty ``(n, 0)`` array.
     """
     n = len(sites)
     if n == 0:
         return (
             np.zeros(0, dtype=bool),
             np.zeros(0, dtype=float),
-            np.zeros((0, 0, 3), dtype=float),
+            np.zeros((0, 0), dtype=float),
         )
 
     existing_arr = _normalize_existing_positions(existing)
@@ -171,18 +283,21 @@ def _sites_clearance_and_anchor_mask(
         return (
             np.ones(n, dtype=bool),
             np.full(n, np.inf, dtype=float),
-            np.zeros((n, 0, 3), dtype=float),
+            np.zeros((n, 0), dtype=float),
         )
 
     site_xyz = np.asarray([s.xyz for s in sites], dtype=float)
     cell_arr = np.asarray(cell, dtype=float)
-    mic_vecs, _ = geom._mol_slab_pairwise_mic(site_xyz, existing_arr, cell_arr, pbc)
+    mic_vecs, euclid = geom._mol_slab_pairwise_mic(
+        site_xyz, existing_arr, cell_arr, pbc
+    )
     normals = np.asarray([s.normal for s in sites], dtype=float)
-    lateral = _lateral_distances(mic_vecs, normals)
+    lateral = _lateral_distances(
+        mic_vecs, normals, is_void=_site_is_void_mask(sites), euclid=euclid
+    )
     min_dists = np.min(lateral, axis=1)
-    if not need_mic_vecs:
-        mic_vecs = np.zeros((n, 0, 3), dtype=float)
-    return min_dists >= float(min_separation), min_dists, mic_vecs
+    reusable = lateral if need_mic_vecs else np.zeros((n, 0), dtype=float)
+    return min_dists >= float(min_separation), min_dists, reusable
 
 
 def _footprint_clearances_from_mic(
@@ -191,17 +306,12 @@ def _footprint_clearances_from_mic(
     existing_radii: np.ndarray,
     incoming_radius: float,
 ) -> np.ndarray:
-    """``min_j (||d_perp|| - r_j) - incoming_radius`` from precomputed MIC vectors.
-
-    Atoms more than :data:`_BEHIND_SITE_DEPTH_ANGSTROM` behind the site are
-    ignored, matching the anchor gate in :func:`_sites_clearance_and_anchor_mask`.
-    """
-    if mic_vecs.shape[1] == 0:
+    """``min_j (d_eff_ij - r_j) - incoming_radius`` from precomputed lateral distances."""
+    arr = np.asarray(mic_vecs, dtype=float)
+    if arr.ndim >= 2 and arr.shape[1] == 0:
         return np.full(len(sites), np.inf, dtype=float)
-    normals = np.asarray([s.normal for s in sites], dtype=float)
-    lateral = _lateral_distances(mic_vecs, normals)
     r_exist = np.asarray(existing_radii, dtype=float).reshape(1, -1)
-    return np.min(lateral - r_exist, axis=1) - float(incoming_radius)
+    return np.min(arr - r_exist, axis=1) - float(incoming_radius)
 
 
 def available_site_indices(

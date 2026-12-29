@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -12,7 +13,7 @@ from ase.build import fcc111
 from metalsurfer._geom_pbc import minimum_image_cartesian_delta
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.conformers import create_conformers_from_smiles
-from metalsurfer.filters import adsorbate_connected_components
+from metalsurfer.filters import count_adsorbate_connected_components
 from metalsurfer.models import ScreeningResult
 from metalsurfer.placement._material import material_aware_pbc
 from metalsurfer.surface_prep import (
@@ -29,9 +30,9 @@ _SLAB_PBC = material_aware_pbc("slab")
 _COVERAGE_PLACEMENTS = 100
 
 
-def edge_adsorption_config(**overrides: object) -> AdsorptionConfig:
+def edge_adsorption_config(**overrides: Any) -> AdsorptionConfig:
     """CPU edge-placement defaults with optional overrides."""
-    defaults: dict[str, object] = {
+    defaults: dict[str, Any] = {
         "seed": 42,
         "device": "cpu",
         "slab_relaxation_mode": "none",
@@ -71,13 +72,15 @@ def assert_intact(
 ) -> None:
     symbols = ads.get_chemical_symbols()
     assert {sym: symbols.count(sym) for sym in sorted(set(symbols))} == formula
-    parts = adsorbate_connected_components(
-        ads,
-        0,
-        config.connectivity_multiplier,
-        material_type="slab",
+    assert (
+        count_adsorbate_connected_components(
+            ads,
+            0,
+            config.connectivity_multiplier,
+            material_type="slab",
+        )
+        == 1
     )
-    assert len(parts) == 1
 
 
 def cu111_for(

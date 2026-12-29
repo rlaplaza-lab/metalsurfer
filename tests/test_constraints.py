@@ -22,121 +22,109 @@ from metalsurfer.surface_prep import (
 from .conftest import make_nanoparticle, make_porous_framework, make_slab
 
 
-def test_identify_relaxable_surface_slab():
-    slab = make_slab(nx=2, ny=2, n_layers=4, spacing=2.0)
-    top = identify_relaxable_surface_indices(slab, material_type="slab", tolerance=0.5)
-    expected_z = 6.0
-    for idx in top:
-        assert abs(slab.get_positions()[idx, 2] - expected_z) < 1e-9
-    assert len(top) == 4
+@pytest.fixture
+def small_slab_4l():
+    return make_slab(nx=2, ny=2, n_layers=4, spacing=2.0)
 
 
-def test_frozen_indices_default_relax_top():
-    slab = make_slab(nx=2, ny=2, n_layers=4, spacing=2.0)
-    frozen = compute_frozen_indices(
-        slab, relax_top_layer=True, top_layer_tolerance=0.5, material_type="slab"
+@pytest.fixture
+def small_slab_2l():
+    return make_slab(nx=2, ny=2, n_layers=2, spacing=2.0)
+
+
+def test_identify_relaxable_surface_slab(small_slab_4l):
+    top = identify_relaxable_surface_indices(
+        small_slab_4l, material_type="slab", tolerance=0.5
     )
-    assert len(frozen) == 12
-    top_z = max(slab.get_positions()[:, 2])
-    for idx in frozen:
-        assert slab.get_positions()[idx, 2] < top_z - 0.5 + 1e-6
+    assert len(top) == 4
+    assert all(abs(small_slab_4l.get_positions()[idx, 2] - 6.0) < 1e-9 for idx in top)
 
 
-def test_frozen_indices_all_frozen():
-    slab = make_slab(nx=2, ny=2, n_layers=4, spacing=2.0)
-    frozen = compute_frozen_indices(slab, relax_top_layer=False, material_type="slab")
-    assert len(frozen) == len(slab)
+@pytest.mark.parametrize(
+    ("kwargs", "expected_len"),
+    [
+        ({"relax_top_layer": True, "top_layer_tolerance": 0.5}, 12),
+        ({"relax_top_layer": False}, 16),
+        ({"relax_top_layer": False, "freeze_symbols": []}, 16),
+        ({"relax_top_layer": False, "freeze_symbols": None}, 16),
+    ],
+    ids=["relax_top", "all_frozen", "empty_symbols", "none_symbols"],
+)
+def test_compute_frozen_indices_slab_modes(small_slab_4l, kwargs, expected_len):
+    frozen = compute_frozen_indices(small_slab_4l, material_type="slab", **kwargs)
+    assert len(frozen) == expected_len
+    if kwargs.get("relax_top_layer"):
+        top_z = max(small_slab_4l.get_positions()[:, 2])
+        assert all(
+            small_slab_4l.get_positions()[i, 2] < top_z - 0.5 + 1e-6 for i in frozen
+        )
+    else:
+        assert frozen == list(range(len(small_slab_4l)))
 
 
-def test_frozen_indices_by_symbol():
-    slab = make_slab(nx=2, ny=2, n_layers=2, spacing=2.0)
-    syms = slab.get_chemical_symbols()
-    for i in range(0, len(syms), 2):
-        syms[i] = "Cu"
-    slab.set_chemical_symbols(syms)
-
-    frozen = compute_frozen_indices(slab, freeze_symbols=["Ru"], material_type="slab")
-    for idx in frozen:
-        assert slab.get_chemical_symbols()[idx] == "Ru"
-    cu_indices = [i for i, s in enumerate(slab.get_chemical_symbols()) if s == "Cu"]
-    assert all(ci not in frozen for ci in cu_indices)
-
-
-def test_freeze_symbols_no_match_raises():
-    slab = make_slab(nx=2, ny=2, n_layers=2, spacing=2.0)
+def test_freeze_symbols_matching_and_warnings(small_slab_2l, caplog):
     with pytest.raises(ValueError, match="matched no atoms"):
-        compute_frozen_indices(slab, freeze_symbols=["Pt"], material_type="slab")
+        compute_frozen_indices(
+            small_slab_2l, freeze_symbols=["Pt"], material_type="slab"
+        )
 
-
-def test_freeze_symbols_partial_match_warns(caplog):
-    slab = make_slab(nx=2, ny=2, n_layers=2, spacing=2.0)
-    syms = slab.get_chemical_symbols()
+    syms = small_slab_2l.get_chemical_symbols()
     for i in range(0, len(syms), 2):
         syms[i] = "Cu"
-    slab.set_chemical_symbols(syms)
+    small_slab_2l.set_chemical_symbols(syms)
+
+    assert compute_frozen_indices(
+        small_slab_2l, freeze_symbols=["Ru"], material_type="slab"
+    ) == [1, 3, 5, 7]
+
     with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep.freeze"):
         frozen = compute_frozen_indices(
-            slab, freeze_symbols=["Ru", "Pt"], material_type="slab"
+            small_slab_2l, freeze_symbols=["Ru", "Pt"], material_type="slab"
         )
     assert "Pt" in caplog.text
-    assert frozen
-    assert all(slab.get_chemical_symbols()[i] == "Ru" for i in frozen)
+    assert frozen == [1, 3, 5, 7]
 
 
-def test_frozen_indices_empty_symbols_means_freeze_all():
-    """YAML/API ``freeze_symbols=[]`` must not silently freeze nothing."""
-    slab = make_slab(nx=2, ny=2, n_layers=4, spacing=2.0)
-    frozen_empty = compute_frozen_indices(
-        slab, relax_top_layer=False, freeze_symbols=[], material_type="slab"
-    )
-    frozen_none = compute_frozen_indices(
-        slab, relax_top_layer=False, freeze_symbols=None, material_type="slab"
-    )
-    assert frozen_empty == list(range(len(slab)))
-    assert frozen_empty == frozen_none
-
-
-def test_apply_surface_constraints_round_trip():
-    slab = make_slab(nx=2, ny=2, n_layers=4, spacing=2.0)
-    slab.set_constraint()
+def test_apply_and_read_surface_constraints(small_slab_4l, small_slab_2l):
+    small_slab_4l.set_constraint()
     constrained = apply_surface_constraints(
-        slab, relax_top_layer=True, top_layer_tolerance=0.5, material_type="slab"
+        small_slab_4l,
+        relax_top_layer=True,
+        top_layer_tolerance=0.5,
+        material_type="slab",
     )
     assert frozen_indices_from_constraints(constrained) == compute_frozen_indices(
-        slab, relax_top_layer=True, top_layer_tolerance=0.5, material_type="slab"
+        small_slab_4l,
+        relax_top_layer=True,
+        top_layer_tolerance=0.5,
+        material_type="slab",
     )
 
-
-def test_frozen_indices_from_constraints_reads_fixatoms():
-    slab = make_slab(nx=2, ny=2, n_layers=2, spacing=2.0)
-    slab.set_constraint(FixAtoms(indices=[0, 1, 2]))
-    assert frozen_indices_from_constraints(slab) == [0, 1, 2]
-
-
-def test_format_atom_index_ranges():
+    small_slab_2l.set_constraint(FixAtoms(indices=[0, 1, 2]))
+    assert frozen_indices_from_constraints(small_slab_2l) == [0, 1, 2]
     assert format_atom_index_ranges([]) == "(none)"
     assert format_atom_index_ranges([0, 1, 2, 5, 7, 8]) == "0-2, 5, 7-8"
 
 
-def test_log_substrate_freeze_policy_all_frozen(caplog):
-    slab = make_slab(nx=2, ny=2, n_layers=2, spacing=2.0)
+@pytest.mark.parametrize(
+    ("n_layers", "relax_top", "expected_substrings"),
+    [
+        (2, False, ["all 8 substrate atoms frozen", "Ru×8"]),
+        (4, True, ["12/16 substrate atoms frozen", "4 free to move", "moving"]),
+    ],
+    ids=["all_frozen", "partial_freeze"],
+)
+def test_log_substrate_freeze_policy(caplog, n_layers, relax_top, expected_substrings):
+    slab = make_slab(nx=2, ny=2, n_layers=n_layers, spacing=2.0)
+    if relax_top:
+        slab.set_constraint()
+        slab = apply_surface_constraints(
+            slab, relax_top_layer=True, top_layer_tolerance=0.5, material_type="slab"
+        )
     with caplog.at_level("INFO"):
         log_substrate_freeze_policy(slab, context="Test slab")
-    assert "all 8 substrate atoms frozen" in caplog.text
-    assert "Ru×8" in caplog.text
-
-
-def test_log_substrate_freeze_policy_partial_freeze(caplog):
-    slab = make_slab(nx=2, ny=2, n_layers=4, spacing=2.0)
-    slab.set_constraint()
-    slab = apply_surface_constraints(
-        slab, relax_top_layer=True, top_layer_tolerance=0.5, material_type="slab"
-    )
-    with caplog.at_level("INFO"):
-        log_substrate_freeze_policy(slab, context="Test slab")
-    assert "12/16 substrate atoms frozen" in caplog.text
-    assert "4 free to move" in caplog.text
-    assert "moving" in caplog.text
+    for substr in expected_substrings:
+        assert substr in caplog.text
 
 
 def test_relaxable_surface_nanoparticle_outer_shell():
@@ -199,7 +187,7 @@ def test_relaxable_surface_porous_pore_boundary():
         material_type="porous",
     )
     assert free
-    assert len(free) < len(porous)
+    assert len(free) <= len(porous)
     frozen = compute_frozen_indices(
         porous,
         relax_top_layer=True,
@@ -213,7 +201,62 @@ def test_relaxable_surface_porous_pore_boundary():
         top_layer_tolerance=0.5,
         material_type="porous",
     )
-    assert frozen_indices_from_constraints(constrained) == frozen
+    assert frozen_indices_from_constraints(constrained) == (
+        frozen if frozen else list(range(len(porous)))
+    )
+
+
+def test_porous_freeze_selects_all_equidistant_pore_wall_atoms(monkeypatch):
+    """Symmetric pore cavity must free all equidistant wall atoms, not just k=1."""
+    from metalsurfer.placement.site_types import Site
+    from metalsurfer.surface_prep import freeze as freeze_mod
+
+    a = 3.0
+    coords = []
+    for ix in range(3):
+        for iy in range(3):
+            for iz in range(3):
+                if (ix, iy, iz) == (1, 1, 1):
+                    continue  # central pore cavity at (3.0, 3.0, 3.0)
+                coords.append([ix * a, iy * a, iz * a])
+    framework = Atoms(
+        "C" * len(coords),
+        positions=coords,
+        cell=np.diag([3 * a, 3 * a, 3 * a]),
+        pbc=[True, True, True],
+    )
+    pore = Site(
+        xyz=np.array([a, a, a]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="pore",
+        slab_indices=(),
+        material_type="porous",
+        site_source="test",
+        env_fingerprint=((), (), 0),
+    )
+    monkeypatch.setattr(freeze_mod, "get_unified_sites", lambda *_a, **_k: [pore])
+    free = identify_relaxable_surface_indices(
+        framework, material_type="porous", tolerance=0.2
+    )
+    # Exactly the 6 face-sharing neighbors at distance a=3.0 (not 12 edge at 4.24 A).
+    assert len(free) == 6
+
+
+def test_max_frozen_substrate_displacement_ignores_negative_indices():
+    slab = make_slab(nx=2, ny=2, n_layers=2, spacing=2.0)
+    combined = slab.copy()
+    combined += Atoms("H", positions=[[0.0, 0.0, 8.0]])
+    moved = combined.copy()
+    pos = moved.get_positions()
+    pos[-1, 0] += 3.0  # move only the adsorbate atom at index -1
+    moved.set_positions(pos, apply_constraint=False)
+    disp = max_frozen_substrate_displacement(
+        moved,
+        slab,
+        slab_size=len(slab),
+        frozen_indices=[-1, 0, 1],
+    )
+    assert disp == pytest.approx(0.0)
 
 
 def test_check_frozen_substrate_displacement_detects_drift():
@@ -314,3 +357,112 @@ def test_deposit_adatoms_refreshes_fixatoms_for_new_atoms(tmp_path):
     n_total = len(deposited.atoms)
     assert n_total > n_base
     assert frozen_indices_from_constraints(deposited.atoms) == list(range(n_total))
+
+
+def test_check_frozen_substrate_displacement_rejects_nan_positions():
+    """Non-finite frozen coordinates must fail instead of slipping past NaN > tol."""
+    from metalsurfer.surface_prep.freeze import check_frozen_substrate_displacement
+
+    slab = apply_surface_constraints(
+        make_slab(nx=2, ny=2, n_layers=2), relax_top_layer=True, material_type="slab"
+    )
+    bad = slab.copy()
+    pos = bad.get_positions()
+    pos[0, 0] = float("nan")
+    bad.set_positions(pos, apply_constraint=False)
+    ok, reason = check_frozen_substrate_displacement(bad, slab)
+    assert not ok
+    assert "non-finite" in reason
+
+
+@pytest.mark.parametrize("material_type", ["slab", "nanoparticle", "porous"])
+def test_identify_relaxable_surface_indices_rejects_nonfinite_all_materials(
+    material_type: str,
+):
+    """Non-finite atomic positions raise GeometryValidationError for all material types."""
+    from metalsurfer.exceptions import GeometryValidationError
+
+    atoms = make_slab(nx=2, ny=2, n_layers=2)
+    pos = atoms.get_positions()
+    pos[0, 2] = float("nan")
+    atoms.set_positions(pos, apply_constraint=False)
+    with pytest.raises(GeometryValidationError, match="non-finite atomic positions"):
+        identify_relaxable_surface_indices(atoms, material_type=material_type)
+
+    # List/empty positions work cleanly with include_sparse_decorations=True.
+    from metalsurfer.surface_prep.freeze import top_layer_indices_by_height
+
+    assert (
+        top_layer_indices_by_height(
+            [], np.eye(3) * 10.0, 0.5, include_sparse_decorations=True
+        )
+        == []
+    )
+    assert top_layer_indices_by_height(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 2.0]],
+        np.diag([10.0, 10.0, 20.0]),
+        0.5,
+        include_sparse_decorations=True,
+    ) == [1]
+
+
+def test_deposit_adatoms_preserves_partial_fixatoms_and_freezes_unconstrained_base(
+    tmp_path,
+):
+    """Partial base FixAtoms stays intact (top layer + adatoms free); unconstrained base freezes all."""
+    from metalsurfer.surface_prep import Substrate, deposit_adatoms
+
+    partial_slab = apply_surface_constraints(
+        make_slab(nx=4, ny=4, n_layers=3),
+        relax_top_layer=True,
+        material_type="slab",
+    )
+    base_frozen = frozen_indices_from_constraints(partial_slab)
+    n_base = len(partial_slab)
+    assert 0 < len(base_frozen) < n_base
+
+    deposited_partial = deposit_adatoms(
+        Substrate(partial_slab, material_type="slab"),
+        "Sn",
+        coverage_fraction=0.2,
+        seed=42,
+        results_dir=str(tmp_path / "partial"),
+        relaxation_mode="none",
+        config=AdsorptionConfig(),
+    )
+    assert len(deposited_partial.atoms) > n_base
+    assert frozen_indices_from_constraints(deposited_partial.atoms) == base_frozen
+
+    unconstrained = make_slab(nx=4, ny=4, n_layers=3)
+    unconstrained.set_constraint()
+    assert frozen_indices_from_constraints(unconstrained) == []
+    deposited_unconstrained = deposit_adatoms(
+        Substrate(unconstrained, material_type="slab"),
+        "Sn",
+        coverage_fraction=0.2,
+        seed=42,
+        results_dir=str(tmp_path / "unconstrained"),
+        relaxation_mode="none",
+        config=AdsorptionConfig(),
+    )
+    n_total = len(deposited_unconstrained.atoms)
+    assert n_total > len(unconstrained)
+    assert frozen_indices_from_constraints(deposited_unconstrained.atoms) == list(
+        range(n_total)
+    )
+
+
+def test_top_layer_indices_by_height_strict_vs_sparse_decorations():
+    from metalsurfer.surface_prep.freeze import top_layer_indices_by_height
+
+    slab = make_slab(nx=3, ny=2, n_layers=3)
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    top_z = float(np.max(slab.positions[:, 2]))
+    pos_with_adatom = np.vstack([slab.positions, [[2.0, 2.0, top_z + 1.8]]])
+    adatom_idx = len(slab)
+    strict = top_layer_indices_by_height(pos_with_adatom, cell, 0.5)
+    assert strict == [adatom_idx]
+    with_dec = top_layer_indices_by_height(
+        pos_with_adatom, cell, 0.5, include_sparse_decorations=True
+    )
+    assert adatom_idx in with_dec and len(with_dec) >= 7

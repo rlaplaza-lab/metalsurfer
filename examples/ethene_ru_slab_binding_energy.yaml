@@ -11,4 +11,4 @@ molecules:
     name: ethene
 config:
   num_conformers: 1
-  num_placements: 5
+  num_placements: 12

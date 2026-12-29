@@ -1,19 +1,27 @@
 """Sequential and multi-molecule saturation workflow entry points."""
 
 import logging
+import math
+import numbers
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, NamedTuple
+from typing import Any, NamedTuple
 
+import numpy as np
 from ase import Atoms
 
 from .._logging import log_context, log_prefix_context
-from .._messages import could_not_generate_conformers
+from .._numeric_defaults import SITE_BASE_PREFIX_ATOL_ANG
 from ..config import AdsorptionConfig
 from ..conformers import create_conformers_from_smiles
-from ..filters import adsorbate_connected_components
+from ..exceptions import OptimizationError
+from ..filters import (
+    _ReferenceFingerprint,
+    check_decomposition,
+    compile_reference_fingerprint,
+)
 from ..models import (
     BOStepMemory,
     BOTransferInfo,
@@ -26,17 +34,16 @@ from ..models import (
     merge_bo_step_memories,
     windowed_bo_step_memories,
 )
-from ..optimization import clear_autobatcher_cache
-from ..placement._material import symmetry_mode_for_material
+from ..optimization import TorchSimCalculator
 from ..placement.generators import (
     distribute_placement_budget,
     estimate_conformer_count,
 )
 from ..placement.site_context import SiteContext, site_context_for_sampling
-from ..reporting import ConformerFailure, FailureSummary
-from ..result_paths import SATURATION_SUMMARY_CSV, results_dir_for
-from ..surface_prep import Substrate, apply_material_pbc
-from ..symmetry import SymmetryAnalysisError, SymmetryAnalyzer
+from ..reporting import FailureSummary
+from ..result_paths import SATURATION_SUMMARY_CSV
+from ..surface_prep import Substrate
+from ..surface_prep.freeze import frozen_indices_from_constraints
 from .bayesian import process_molecule_bayesian
 from .core import process_molecule
 from .joint_tuplet import (
@@ -49,32 +56,193 @@ from .joint_tuplet import (
 )
 from .shared import (
     MoleculeScreenOutcome,
+    _adsorbate_unit_count_ok,
     _bootstrap_screening_run,
     _build_surface_reference_slab,
     _compute_slab_energy,
+    _conformer_failure_or_raise,
+    _copy_with_material_pbc,
     _dump_debug_sites_if_enabled,
     _missing_molecule_reference,
     _normalize_molecules_input,
-    adsorption_ranking_energy,
+    _resolve_or_create_conformers,
+    empty_worklist_early_exit,
     joint_config_ranking_energy,
     needs_workload_autotune,
+    omega_sort_key,
     require_num_placements,
-    require_saturation_activity,
     resolve_saturation_activities,
-    resolve_saturation_step_workload_config,
-    warn_empty_molecule_worklist,
+    resolve_saturation_omega_shifts,
+    resolve_workload_from_geometry,
+    result_ranking_energy,
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SaturationSlabRefs:
+    """Growing start, site/occupancy cut, and freeze references for saturation."""
+
+    initial_slab: Atoms
+    site_base: Atoms
+    freeze_ref: Atoms
+
+
+def _require_prefix_len(n: int, n_initial: int, label: str) -> None:
+    if n <= 0 or n > n_initial:
+        raise ValueError(f"{label}={n} must be in [1, {n_initial}] (len(substrate))")
+
+
+def _require_site_base_prefix_match(
+    initial_slab: Atoms,
+    site_atoms: Atoms,
+    *,
+    label: str = "base_slab_for_sites",
+) -> None:
+    """Raise if *site_atoms* is not a chemical+positional prefix of *initial_slab*."""
+    n = len(site_atoms)
+    prefix_nums = np.asarray(initial_slab.get_atomic_numbers()[:n], dtype=int)
+    got_nums = np.asarray(site_atoms.get_atomic_numbers(), dtype=int)
+    if prefix_nums.shape != got_nums.shape or not np.array_equal(prefix_nums, got_nums):
+        raise ValueError(f"{label} atomic numbers must match substrate.atoms[:{n}]")
+    prefix = np.array(initial_slab.get_positions()[:n], dtype=float, copy=True)
+    got = np.array(site_atoms.get_positions(), dtype=float, copy=True)
+    if prefix.shape != got.shape or not np.allclose(
+        prefix, got, atol=SITE_BASE_PREFIX_ATOL_ANG, rtol=0.0
+    ):
+        raise ValueError(
+            f"{label} positions must match substrate.atoms[:{n}] "
+            f"within {SITE_BASE_PREFIX_ATOL_ANG} Å"
+        )
+
+
+def _validate_slab_ref_atoms(
+    initial_slab: Atoms,
+    ref: Any,
+    *,
+    label: str,
+) -> int:
+    """Validate that *ref* is an ``Atoms`` chemical/positional prefix of *initial_slab*."""
+    if not isinstance(ref, Atoms):
+        raise ValueError(f"{label} must be ASE Atoms, got {type(ref)!r}")
+    n_ref = len(ref)
+    _require_prefix_len(n_ref, len(initial_slab), f"len({label})")
+    _require_site_base_prefix_match(initial_slab, ref, label=label)
+    return n_ref
+
+
+def resolve_saturation_slab_refs(
+    initial_slab: Atoms,
+    process_kwargs: dict[str, Any] | None,
+) -> SaturationSlabRefs:
+    """Resolve site-base cut and freeze ref from saturation ``process_kwargs``.
+
+    Recognized keys (index-explicit only):
+
+    - ``base_slab_for_sites_n``: int prefix length ``N``
+    - ``base_slab_for_sites``: ``Atoms`` whose length is the site cut
+    - ``base_slab_for_frozen``: freeze override; dual-use site cut when no
+      site-cut keys are set
+
+    Default (no overrides): site base and freeze ref are copies of *initial_slab*.
+    """
+    kwargs = dict(process_kwargs or {})
+    site_atoms = kwargs.pop("base_slab_for_sites", None)
+    site_n = kwargs.pop("base_slab_for_sites_n", None)
+    freeze_override = kwargs.pop("base_slab_for_frozen", None)
+    if kwargs:
+        logger.warning(
+            "Ignoring unrecognized saturation process_kwargs keys: %s",
+            sorted(kwargs),
+        )
+
+    n_initial = len(initial_slab)
+    has_site_cut = site_atoms is not None or site_n is not None
+
+    if site_n is not None:
+        if isinstance(site_n, bool) or not isinstance(site_n, numbers.Integral):
+            raise ValueError(
+                f"base_slab_for_sites_n must be an int, got {type(site_n)!r}"
+            )
+        site_n = int(site_n)
+        _require_prefix_len(site_n, n_initial, "base_slab_for_sites_n")
+
+    if freeze_override is not None:
+        _validate_slab_ref_atoms(
+            initial_slab, freeze_override, label="base_slab_for_frozen"
+        )
+
+    if site_atoms is not None:
+        n_site = _validate_slab_ref_atoms(
+            initial_slab, site_atoms, label="base_slab_for_sites"
+        )
+        if site_n is not None and site_n != n_site:
+            raise ValueError(
+                f"base_slab_for_sites length ({n_site}) must equal "
+                f"base_slab_for_sites_n ({site_n})"
+            )
+        site_base = site_atoms.copy()
+    elif site_n is not None:
+        site_base = initial_slab[:site_n].copy()
+    elif freeze_override is not None:
+        site_base = freeze_override.copy()
+    else:
+        site_base = initial_slab.copy()
+
+    freeze_ref = (
+        freeze_override.copy() if freeze_override is not None else initial_slab.copy()
+    )
+    frozen = frozen_indices_from_constraints(freeze_ref)
+    if frozen:
+        if min(frozen) < 0:
+            raise ValueError(
+                f"FixAtoms on base_slab_for_frozen includes negative index {min(frozen)}"
+            )
+        if max(frozen) >= len(freeze_ref):
+            raise ValueError(
+                "FixAtoms on base_slab_for_frozen includes index "
+                f"{max(frozen)} >= len(base_slab_for_frozen)={len(freeze_ref)}"
+            )
+        if (
+            len(site_base) < n_initial
+            and len(freeze_ref) == n_initial
+            and max(frozen) < n_initial - 1
+        ):
+            logger.warning(
+                "FixAtoms on freeze reference stop at index %d; atoms in the "
+                "permanent covered slab beyond that index (through %d) will relax",
+                max(frozen),
+                n_initial - 1,
+            )
+
+    if has_site_cut:
+        logger.info(
+            "Saturation site base length=%d (permanent substrate length=%d)",
+            len(site_base),
+            n_initial,
+        )
+
+    return SaturationSlabRefs(
+        initial_slab=initial_slab.copy(),
+        site_base=site_base,
+        freeze_ref=freeze_ref,
+    )
 
 
 def _record_saturation_failure(
     failure_summary_out: dict[str, FailureSummary] | None,
     key: str,
     failure: FailureSummary | None,
+    *,
+    clear_on_none: bool = False,
 ) -> None:
-    if failure_summary_out is not None and failure:
+    if failure_summary_out is None:
+        return
+    if failure:
         failure_summary_out[key] = failure
+    elif clear_on_none:
+        failure_summary_out.pop(key, None)
 
 
 def _require_bo_transfer_info(
@@ -88,36 +256,6 @@ def _require_bo_transfer_info(
     return transfer_info
 
 
-def _omega(
-    result: ScreeningResult,
-    activity_by_molecule: Mapping[str, float],
-    temperature: float,
-    pressure: float,
-) -> float:
-    activity = require_saturation_activity(result.molecule, activity_by_molecule)
-    return adsorption_ranking_energy(
-        result.energy_adsorption,
-        activity,
-        temperature,
-        pressure,
-    )
-
-
-def _omega_sort_key(
-    activity_by_molecule: Mapping[str, float],
-    temperature: float,
-    pressure: float,
-) -> Callable[[ScreeningResult], tuple[float, int, str]]:
-    def key(result: ScreeningResult) -> tuple[float, int, str]:
-        return (
-            _omega(result, activity_by_molecule, temperature, pressure),
-            result.placement_id,
-            result.molecule,
-        )
-
-    return key
-
-
 def _step_ranking_snapshot(
     *,
     committed: Sequence[ScreeningResult],
@@ -126,12 +264,9 @@ def _step_ranking_snapshot(
     temperature: float,
     pressure: float,
     ranked_group: Sequence[ScreeningResult] | None = None,
+    omega_shift_by_molecule: Mapping[str, float] | None = None,
 ) -> tuple[float, float, str]:
-    """Return ``(Ω, E_ads, label)`` matching the stop-condition ranking.
-
-    Prefer *committed*; on an empty commit use *ranked_group* (refused pack)
-    so unbound joint steps still report ``Ω_tuplet``.
-    """
+    """Return ``(Ω, E_ads, label)`` matching the stop-condition ranking."""
     group = committed or ranked_group
     if group:
         omega = joint_config_ranking_energy(
@@ -139,6 +274,7 @@ def _step_ranking_snapshot(
             activity_by_molecule=activity_by_molecule,
             temperature=temperature,
             pressure=pressure,
+            omega_shift_by_molecule=omega_shift_by_molecule,
         )
         return (
             omega,
@@ -146,7 +282,13 @@ def _step_ranking_snapshot(
             "Ω_tuplet" if len(group) > 1 else "Ω",
         )
     return (
-        _omega(pool_best, activity_by_molecule, temperature, pressure),
+        result_ranking_energy(
+            pool_best,
+            activity_by_molecule,
+            temperature,
+            pressure,
+            omega_shift_by_molecule=omega_shift_by_molecule,
+        ),
         float(pool_best.energy_adsorption),
         "Ω",
     )
@@ -154,45 +296,18 @@ def _step_ranking_snapshot(
 
 def _slab_after_saturation_step(atoms: Atoms, material_type: str) -> Substrate:
     """Build the next-step slab from a relaxed placement, restoring prep-time PBC."""
-    slab_atoms = atoms.copy()
-    apply_material_pbc(slab_atoms, material_type)
+    slab_atoms = _copy_with_material_pbc(atoms, material_type)
+    slab_atoms.info.pop("converged", None)
+    if not isinstance(slab_atoms.calc, TorchSimCalculator):
+        slab_atoms.calc = None
     return Substrate(slab_atoms, material_type=material_type)
-
-
-def _saturation_symmetry_broken_vs_reference(
-    current_atoms: Atoms,
-    reference_atoms: Atoms,
-    *,
-    symmetry_tolerance: float,
-    material_type: str,
-    reference_analyzer: SymmetryAnalyzer | None = None,
-) -> bool:
-    """Check whether symmetry vs *reference_atoms* is broken or analysis fails (treat as C1)."""
-    analyzer = SymmetryAnalyzer(
-        current_atoms,
-        symmetry_tolerance=symmetry_tolerance,
-        mode=symmetry_mode_for_material(material_type),
-    )
-    try:
-        broken = analyzer.detect_symmetry_breaking(
-            reference_atoms, reference_analyzer=reference_analyzer
-        )
-    except SymmetryAnalysisError as exc:
-        logger.warning(
-            "Symmetry analysis unavailable (%s); assuming C1",
-            exc,
-        )
-        return True
-    if broken:
-        logger.debug("Symmetry broken; using full site sampling")
-    return broken
 
 
 @dataclass
 class _BoMemoryState:
     """Per-adsorbate BO memory carried across saturation steps."""
 
-    prior_step_memories: list[BOStepMemory] = field(default_factory=list)
+    prior_step_memories: list[BOStepMemory | None] = field(default_factory=list)
     prior_cumulative_memory: BOStepMemory | None = None
 
 
@@ -217,44 +332,25 @@ def _commit_bo_memory_state(
     config: AdsorptionConfig,
 ) -> None:
     """Advance per-adsorbate BO memory after a screening call."""
-    if new_memory is not None:
-        state.prior_step_memories.append(new_memory)
-    if config.bo.transfer.enabled and config.bo.transfer.mode == "cumulative_refit":
+    if not config.bo.transfer.enabled:
+        return
+    if config.bo.transfer.mode == "cumulative_refit":
         state.prior_cumulative_memory = merge_bo_step_memories(
             [state.prior_cumulative_memory, new_memory]
         )
-
-
-def _validate_distinct_bo_memories(
-    bo_memories: dict[str, BOStepMemory | None],
-    *,
-    stage: str,
-) -> None:
-    """Fail fast if competing saturation tries to share BO state across adsorbates."""
-    seen_by_id: dict[int, str] = {}
-    for molecule, memory in bo_memories.items():
-        if memory is None:
-            continue
-        other_molecule = seen_by_id.get(id(memory))
-        if other_molecule is not None:
-            raise RuntimeError(
-                "Competing saturation BO state must remain independent per adsorbate "
-                f"during {stage}; molecules {other_molecule!r} and {molecule!r} "
-                "received the same BOStepMemory object"
-            )
-        seen_by_id[id(memory)] = molecule
+        return
+    state.prior_step_memories.append(new_memory)
+    window = config.bo.transfer.prior_step_window
+    if window is not None:
+        del state.prior_step_memories[
+            : max(0, len(state.prior_step_memories) - max(window, 0))
+        ]
 
 
 def _n_at_saturation_from_steps(
     steps: Sequence[SaturationStepResult | MultiMolSaturationStepResult],
 ) -> int:
-    """Total adsorbates folded onto the slab: sum of per-step ``n_added``.
-
-    Bound steps contribute one placement each in one-molecule-per-step mode
-    (n-tuplet steps contribute several); an unbound final step contributes zero,
-    so the total always equals the number of adsorbates on the returned final
-    slab.
-    """
+    """Return total adsorbates folded onto the slab across *steps*."""
     return sum(step.n_added for step in steps)
 
 
@@ -265,31 +361,7 @@ def _reference_smiles_units_multi_molecule(
     placing_molecule: str = "",
     pending_additions: Mapping[str, int] | None = None,
 ) -> list[str]:
-    """SMILES for every adsorbate unit present in the *screened* structure.
-
-    ``molecule_counts`` is read before ``record_step`` commits the step's
-    winners, so it holds the units already on the slab. By default the
-    candidate being screened contains exactly one pending unit of
-    *placing_molecule*. n-tuplet flows pass ``pending_additions`` (molecule ->
-    count committed this step) instead; the topology guard counts CONNECTED
-    COMPONENTS of the screened structure, so the reference length must equal
-    units-on-slab plus all pending units. ``molecule_counts`` stays the single
-    source of truth.
-
-    Parameters
-    ----------
-    active_molecules
-        Molecule names competing in this run.
-    active_smiles
-        Molecule name -> SMILES mapping.
-    molecule_counts
-        Units already folded onto the slab per molecule.
-    placing_molecule
-        Molecule whose candidates are being screened.
-    pending_additions
-        Explicit pending units for this step; ``None`` means one unit of
-        *placing_molecule* (legacy behavior).
-    """
+    """Build per-unit SMILES list for every adsorbate unit in the screened structure."""
     pending: Mapping[str, int] = (
         {placing_molecule: 1} if pending_additions is None else pending_additions
     )
@@ -300,49 +372,41 @@ def _reference_smiles_units_multi_molecule(
     return units
 
 
-def _scale_budget_for_tuplet(config: AdsorptionConfig) -> AdsorptionConfig:
-    """Divide autotuned workload capacity across tuplet members (conservative).
-
-    The workload probe measures parallel relaxation capacity with a
-    representative ONE-molecule geometry; a composite candidate carries ~n x
-    atoms, so the probed pool size is floor-divided by the tuplet size before
-    budget distribution. Applied once, right after resolution (the scaled
-    config is written back, so repeat calls are never compounded).
-
-    ``num_placements`` counts joint configs; ``bo.initial_random`` and
-    ``bo.batch_size`` are scaled the same way because each eval relaxes *n*
-    adsorbates together.
-    """
+def _scale_budget_for_tuplet(
+    config: AdsorptionConfig,
+    *,
+    scale_num_placements: bool = True,
+    scale_bo_initial: bool = True,
+    scale_bo_batch: bool = True,
+) -> AdsorptionConfig:
+    """Floor-divide autotuned workload capacities across tuplet members."""
     n_per_step = config.saturation_molecules_per_step
-    num_placements = config.num_placements
-    if n_per_step <= 1 or num_placements is None:
+    if n_per_step <= 1:
         return config
-    scaled = max(1, num_placements // n_per_step)
-    initial_random = config.bo.initial_random
-    batch_size = config.bo.batch_size
-    scaled_bo = config.bo
-    if initial_random is not None or batch_size is not None:
-        scaled_bo = replace(
-            config.bo,
-            initial_random=(
-                max(1, initial_random // n_per_step)
-                if initial_random is not None
-                else None
-            ),
-            batch_size=(
-                max(1, batch_size // n_per_step) if batch_size is not None else None
-            ),
-        )
-    if scaled == num_placements and scaled_bo is config.bo:
+
+    def _div(val: int | None, enabled: bool) -> int | None:
+        return max(1, val // n_per_step) if enabled and val is not None else val
+
+    scaled_num = _div(config.num_placements, scale_num_placements)
+    scaled_init = _div(config.bo.initial_random, scale_bo_initial)
+    scaled_batch = _div(config.bo.batch_size, scale_bo_batch)
+    scaled_bo = (
+        replace(config.bo, initial_random=scaled_init, batch_size=scaled_batch)
+        if scaled_init != config.bo.initial_random
+        or scaled_batch != config.bo.batch_size
+        else config.bo
+    )
+    if scaled_num == config.num_placements and scaled_bo is config.bo:
         return config
     logger.info(
-        "n-tuplet mode: dividing probed workload capacity %d by %d -> "
-        "num_placements=%d (joint configs)",
-        num_placements,
+        "n-tuplet mode: dividing probed workload capacity by %d -> "
+        "num_placements=%s, bo_initial=%s, bo_batch=%s",
         n_per_step,
-        scaled,
+        scaled_num,
+        scaled_bo.initial_random,
+        scaled_bo.batch_size,
     )
-    return replace(config, num_placements=scaled, bo=scaled_bo)
+    return replace(config, num_placements=scaled_num, bo=scaled_bo)
 
 
 def _resolve_step_workload_config(
@@ -358,47 +422,60 @@ def _resolve_step_workload_config(
     symmetry_broken: bool,
     material_type: str,
     site_context: SiteContext | None = None,
+    conformer_energies: list[float] | None = None,
 ) -> AdsorptionConfig:
     """Autotune and scale the step workload, or return *config* unchanged."""
     if not needs_workload_autotune(config, bo=bo_enabled):
         return config
     if conformers is None:
         raise ValueError("conformers required to resolve saturation workload config")
+    auto_num = config.num_placements is None
+    auto_init = bo_enabled and config.bo.initial_random is None
+    auto_batch = bo_enabled and config.bo.batch_size is None
+    resolved = resolve_workload_from_geometry(
+        config,
+        ts_model=ts_model,
+        conformers=conformers,
+        slab_atoms=slab_atoms,
+        slab_for_sites=slab_for_sites,
+        smiles=smiles,
+        freeze_ref=base_slab_for_frozen,
+        symmetry_broken=symmetry_broken,
+        bo_enabled=bo_enabled,
+        material_type=material_type,
+        site_context=site_context,
+        conformer_energies=conformer_energies,
+    )
     return _scale_budget_for_tuplet(
-        resolve_saturation_step_workload_config(
-            config,
-            ts_model=ts_model,
-            conformers=conformers,
-            slab_atoms=slab_atoms,
-            slab_for_sites=slab_for_sites,
-            smiles=smiles,
-            base_slab_for_frozen=base_slab_for_frozen,
-            symmetry_broken=symmetry_broken,
-            bo_enabled=bo_enabled,
-            material_type=material_type,
-            site_context=site_context,
-        )
+        resolved,
+        scale_num_placements=auto_num,
+        scale_bo_initial=auto_init,
+        scale_bo_batch=auto_batch,
     )
 
 
-def _commit_joint_step(
-    joint_out: JointTupletScreenOutcome,
-    *,
-    activity_by_molecule: Mapping[str, float],
-    temperature: float,
-    pressure: float,
-) -> tuple[ScreeningResult, list[ScreeningResult], list[ScreeningResult]] | None:
-    """Return ``(pool_best, committed, ranked_group)``, or ``None`` if empty."""
-    if not joint_out.valid_configs:
-        return None
-    best, committed, ranked_group = commit_best_joint_config(
-        joint_out.valid_configs,
-        activity_by_molecule=activity_by_molecule,
-        temperature=temperature,
-        pressure=pressure,
-    )
-    assert best is not None
-    return best, committed, ranked_group
+@dataclass(frozen=True)
+class _SaturationRunContext:
+    """Run-scoped immutable references shared across saturation helpers."""
+
+    initial_slab: Atoms
+    site_base: Atoms
+    freeze_ref: Atoms
+    calculator: object
+    ts_model: object
+    ref: ReferenceEnergies
+    surface_type: str
+    failure_summary_out: dict[str, FailureSummary] | None
+    process_fn: Callable[..., MoleculeScreenOutcome]
+    bo_enabled: bool
+    activity_by_molecule: Mapping[str, float]
+    material_type: str
+    omega_shift_by_molecule: Mapping[str, float] | None = None
+    resolved_config_box: list[AdsorptionConfig] = field(default_factory=list)
+
+    @property
+    def permanent_slab_len(self) -> int:
+        return len(self.initial_slab)
 
 
 def _commit_sequential_step(
@@ -407,19 +484,31 @@ def _commit_sequential_step(
     activity_by_molecule: Mapping[str, float],
     temperature: float,
     pressure: float,
+    omega_shift_by_molecule: Mapping[str, float] | None = None,
 ) -> tuple[ScreeningResult, list[ScreeningResult], list[ScreeningResult]]:
     """Pick the Ω-best sequential row and commit it when it binds."""
     best = min(
         results,
-        key=_omega_sort_key(activity_by_molecule, temperature, pressure),
+        key=omega_sort_key(
+            activity_by_molecule,
+            temperature,
+            pressure,
+            omega_shift_by_molecule=omega_shift_by_molecule,
+        ),
     )
-    pool_best, committed = _resolve_step_commit(
-        pool_best=best,
-        activity_by_molecule=activity_by_molecule,
-        temperature=temperature,
-        pressure=pressure,
+    committed = (
+        [best]
+        if result_ranking_energy(
+            best,
+            activity_by_molecule,
+            temperature,
+            pressure,
+            omega_shift_by_molecule=omega_shift_by_molecule,
+        )
+        < 0
+        else []
     )
-    return pool_best, committed, [pool_best]
+    return best, committed, [best]
 
 
 def _log_step_ranking(
@@ -430,9 +519,9 @@ def _log_step_ranking(
     activity_by_molecule: Mapping[str, float],
     temperature: float,
     pressure: float,
-    style: Literal["single", "multi"],
     winning_molecule: str | None = None,
     ranked_group: Sequence[ScreeningResult] | None = None,
+    omega_shift_by_molecule: Mapping[str, float] | None = None,
 ) -> None:
     """Log the stop-condition Ω / Ω_tuplet snapshot for one saturation step."""
     omega, e_ads, label = _step_ranking_snapshot(
@@ -442,101 +531,24 @@ def _log_step_ranking(
         temperature=temperature,
         pressure=pressure,
         ranked_group=ranked_group,
+        omega_shift_by_molecule=omega_shift_by_molecule,
     )
-    if style == "single":
+    score = f"{label} = {omega:.4f} eV (E_ads = {e_ads:.4f} eV"
+    if winning_molecule is None:
         if len(committed) > 1:
-            logger.info(
-                "Step %d: %s = %.4f eV (E_ads = %.4f eV, %d units)",
-                step,
-                label,
-                omega,
-                e_ads,
-                len(committed),
-            )
+            detail = f"{score}, {len(committed)} units)"
         elif committed:
-            logger.info(
-                "Step %d: %s = %.4f eV (E_ads = %.4f eV, placement %d)",
-                step,
-                label,
-                omega,
-                e_ads,
-                committed[0].placement_id,
-            )
+            detail = f"{score}, placement {committed[0].placement_id})"
         else:
-            logger.info(
-                "Step %d: no commit (%s = %.4f eV, E_ads = %.4f eV, placement %d)",
-                step,
-                label,
-                omega,
-                e_ads,
-                pool_best.placement_id,
-            )
-    elif style == "multi":
-        if winning_molecule is None:
-            raise ValueError("winning_molecule is required for multi ranking logs")
-        if len(committed) > 1:
-            logger.info(
-                "Step %d: winners = %s, %s = %.4f eV (E_ads = %.4f eV, %d units)",
-                step,
-                ",".join(placement.molecule for placement in committed),
-                label,
-                omega,
-                e_ads,
-                len(committed),
-            )
-        elif committed:
-            logger.info(
-                "Step %d: winner = %s, %s = %.4f eV (E_ads = %.4f eV)",
-                step,
-                winning_molecule,
-                label,
-                omega,
-                e_ads,
-            )
-        else:
-            logger.info(
-                "Step %d: no commit (best = %s, %s = %.4f eV, E_ads = %.4f eV)",
-                step,
-                winning_molecule,
-                label,
-                omega,
-                e_ads,
-            )
+            detail = f"no commit ({score}, placement {pool_best.placement_id})"
+    elif len(committed) > 1:
+        winners = ",".join(p.molecule for p in committed)
+        detail = f"winners = {winners}, {score}, {len(committed)} units)"
+    elif committed:
+        detail = f"winner = {winning_molecule}, {score})"
     else:
-        raise ValueError(f"unknown ranking log style: {style!r}")
-
-
-def _saturation_adsorbate_topology_ok(
-    atoms: Atoms,
-    *,
-    base_slab_len: int,
-    reference_unit_smiles: list[str],
-    config: AdsorptionConfig,
-    material_type: str,
-) -> tuple[bool, str]:
-    """Return whether the full adsorbate pool has the expected unit count.
-
-    This guard is intentionally connectivity-only: it blocks adsorbate coupling
-    (merged fragments) or unexpected splits while allowing strong
-    adsorbate-material interactions that do not change adsorbate connectivity.
-    """
-    if config.skip_topology_check:
-        return True, ""
-
-    components = adsorbate_connected_components(
-        atoms,
-        base_slab_len,
-        config.connectivity_multiplier,
-        material_type=material_type,
-    )
-    if len(components) != len(reference_unit_smiles):
-        return (
-            False,
-            f"expected {len(reference_unit_smiles)} adsorbate units, "
-            f"found {len(components)} connected fragments",
-        )
-
-    return True, ""
+        detail = f"no commit (best = {winning_molecule}, {score})"
+    logger.info("Step %d: %s", step, detail)
 
 
 def _joint_topology_check(
@@ -546,67 +558,48 @@ def _joint_topology_check(
     smiles_by_molecule: Mapping[str, str],
     config: AdsorptionConfig,
     material_type: str,
-) -> Callable[[Atoms, list[str]], tuple[bool, str]] | None:
-    """Return a connectivity guard for joint composite validation, or ``None``."""
-    if not config.saturation_discard_topology_rearrangements:
+) -> Callable[[Atoms, list[str], list[tuple[int, int]]], tuple[bool, str]] | None:
+    """Return a per-unit decomposition + cross-adsorbate connectivity guard, or ``None``."""
+    if config.skip_topology_check:
         return None
+    check_rearrange = bool(config.saturation_discard_topology_rearrangements)
 
-    def topology_check(opt_atoms: Atoms, pending_names: list[str]) -> tuple[bool, str]:
-        reference_units = [
-            *reference_unit_smiles,
-            *(smiles_by_molecule[name] for name in pending_names),
-        ]
-        return _saturation_adsorbate_topology_ok(
-            opt_atoms,
-            base_slab_len=len(base_slab),
-            reference_unit_smiles=reference_units,
-            config=config,
-            material_type=material_type,
-        )
+    ref_fps: dict[str, _ReferenceFingerprint | None] = {
+        name: compile_reference_fingerprint(smi)
+        for name, smi in smiles_by_molecule.items()
+    }
+
+    def topology_check(
+        opt_atoms: Atoms,
+        pending_names: list[str],
+        unit_ranges: list[tuple[int, int]],
+    ) -> tuple[bool, str]:
+        for k, (name, (start, end)) in enumerate(
+            zip(pending_names, unit_ranges, strict=True)
+        ):
+            unit_atoms = opt_atoms[start:end]
+            ok, reason = check_decomposition(
+                unit_atoms,
+                reference_smiles=smiles_by_molecule.get(name),
+                surface_symbols=None,
+                connectivity_multiplier=float(config.connectivity_multiplier),
+                adsorbate_prefix_atoms=0,
+                material_type=material_type,
+                reference_fingerprint=ref_fps.get(name),
+            )
+            if not ok:
+                return False, f"unit {k} ({name}): {reason}"
+        if check_rearrange:
+            return _adsorbate_unit_count_ok(
+                opt_atoms,
+                base_slab_len=len(base_slab),
+                expected_units=len(reference_unit_smiles) + len(pending_names),
+                config=config,
+                material_type=material_type,
+            )
+        return True, "ok"
 
     return topology_check
-
-
-def _filter_saturation_topology_results(
-    results: list[ScreeningResult],
-    *,
-    base_slab_len: int,
-    reference_unit_smiles: list[str],
-    config: AdsorptionConfig,
-    material_type: str,
-) -> list[ScreeningResult]:
-    """Drop candidates with adsorbate rearrangement before best-slab selection."""
-    if not config.saturation_discard_topology_rearrangements:
-        return results
-
-    kept: list[ScreeningResult] = []
-    discarded = 0
-    for entry in results:
-        ok, reason = _saturation_adsorbate_topology_ok(
-            entry.atoms,
-            base_slab_len=base_slab_len,
-            reference_unit_smiles=reference_unit_smiles,
-            config=config,
-            material_type=material_type,
-        )
-        if ok:
-            kept.append(entry)
-        else:
-            discarded += 1
-            logger.debug(
-                "Saturation topology guard (pid=%s): %s",
-                entry.placement_id,
-                reason,
-            )
-
-    if discarded:
-        logger.info(
-            "Saturation topology guard: kept %d/%d candidates (%d rearranged)",
-            len(kept),
-            len(results),
-            discarded,
-        )
-    return kept
 
 
 class _SaturationStepPreamble(NamedTuple):
@@ -619,32 +612,12 @@ def _saturation_step_preamble(
     *,
     step: int,
     current_slab: Substrate,
-    reference_slab_for_symmetry: Atoms,
-    symmetry_broken: bool,
     calculator: object,
     ref: ReferenceEnergies,
-    config: AdsorptionConfig,
     log_label: str,
-    reference_analyzer: SymmetryAnalyzer,
 ) -> _SaturationStepPreamble:
-    """Shared per-step setup before molecule screening."""
-    if step > 1 and not config.saturation_autobatcher_reuse:
-        clear_autobatcher_cache()
-
-    if step > 1 and not symmetry_broken:
-        # Substrate only: adsorbates would always flip the space-group fingerprint.
-        substrate_for_symmetry = _build_surface_reference_slab(
-            current_slab.atoms,
-            reference_slab_for_symmetry,
-            material_type=current_slab.material_type,
-        )
-        symmetry_broken = _saturation_symmetry_broken_vs_reference(
-            substrate_for_symmetry,
-            reference_slab_for_symmetry,
-            symmetry_tolerance=config.symmetry_tolerance,
-            material_type=current_slab.material_type,
-            reference_analyzer=reference_analyzer,
-        )
+    """Compute per-step slab energy and reference snapshot before molecule screening."""
+    symmetry_broken = step > 1
 
     E_slab = (
         ref.slab_energy
@@ -655,6 +628,10 @@ def _saturation_step_preamble(
             label=f"{log_label} slab",
         )
     )
+    if not math.isfinite(E_slab):
+        raise OptimizationError(
+            f"Non-finite {log_label} slab energy at step {step}: {E_slab}"
+        )
     ref_step = ReferenceEnergies(
         slab_energy=E_slab,
         molecule_energies=ref.molecule_energies,
@@ -664,217 +641,293 @@ def _saturation_step_preamble(
 
 
 def _screen_saturation_molecule(
+    ctx: _SaturationRunContext,
     *,
     smiles: str,
     molecule_name: str,
     current_slab: Substrate,
-    calculator: object,
-    ref_step: ReferenceEnergies,
-    ts_model: object,
+    preamble: _SaturationStepPreamble,
     config: AdsorptionConfig,
-    surface_type: str,
-    base_slab: Atoms,
-    E_slab: float,
-    failure_summary_out: dict[str, FailureSummary] | None,
-    symmetry_broken: bool,
-    process_fn: Callable[..., MoleculeScreenOutcome],
-    bo_enabled: bool,
     bo_state: _BoMemoryState | None,
     reference_unit_smiles: list[str],
     conformers: list[Atoms] | None = None,
     conformer_energies: list[float] | None = None,
-    skip_workload_autotune: bool = False,
     site_context: object | None = None,
     debug_sites_step: int | None = None,
+    record_failure: bool = True,
 ) -> tuple[list[ScreeningResult], BOTransferInfo | None, BOStepMemory | None]:
     """Run one molecule's place/opt/filter for a saturation step."""
     kwargs: dict[str, Any] = {
-        "ts_model": ts_model,
+        "ts_model": ctx.ts_model,
         "config": config,
-        "surface_type": surface_type,
+        "surface_type": ctx.surface_type,
         "reference_smiles": smiles,
-        "base_slab_for_frozen": base_slab,
-        "slab_energy_override": E_slab,
-        "symmetry_broken": symmetry_broken,
+        "base_slab_for_frozen": ctx.freeze_ref,
+        "base_slab_for_sites": ctx.site_base,
+        "slab_energy_override": preamble.E_slab,
+        "symmetry_broken": preamble.symmetry_broken,
         "conformers": conformers,
         "conformer_energies": conformer_energies,
-        "skip_workload_autotune": skip_workload_autotune,
-        "saturation_reuse": True,
+        "skip_workload_autotune": True,
         "site_context": site_context,
         "debug_sites_step": debug_sites_step,
     }
-    if bo_enabled:
+    if ctx.bo_enabled:
         kwargs["bo_step_memory_in"] = (
             _bo_transfer_memory_in(config, bo_state) if bo_state is not None else None
         )
 
-    outcome = process_fn(
+    if (
+        config.saturation_discard_topology_rearrangements
+        and not config.skip_topology_check
+    ):
+        kwargs["expected_adsorbate_units"] = len(reference_unit_smiles)
+        kwargs["permanent_slab_len"] = ctx.permanent_slab_len
+
+    outcome = ctx.process_fn(
         smiles,
         molecule_name,
         current_slab,
-        calculator,
-        ref_step,
+        ctx.calculator,
+        preamble.ref_step,
         **kwargs,
     )
-    if bo_enabled:
-        transfer_info = _require_bo_transfer_info(outcome.transfer_info, molecule_name)
-        new_memory = outcome.bo_memory
-    else:
-        transfer_info = None
-        new_memory = None
-
-    _record_saturation_failure(
-        failure_summary_out, molecule_name, outcome.failure_summary
+    transfer_info, new_memory = (
+        (
+            _require_bo_transfer_info(outcome.transfer_info, molecule_name),
+            outcome.bo_memory,
+        )
+        if ctx.bo_enabled
+        else (None, None)
     )
 
-    filtered = _filter_saturation_topology_results(
-        list(outcome.results),
-        base_slab_len=len(base_slab),
-        reference_unit_smiles=reference_unit_smiles,
-        config=config,
-        material_type=current_slab.material_type,
-    )
+    filtered = list(outcome.results)
+    if filtered:
+        _record_saturation_failure(
+            ctx.failure_summary_out, molecule_name, None, clear_on_none=True
+        )
+    elif record_failure:
+        _record_saturation_failure(
+            ctx.failure_summary_out,
+            molecule_name,
+            outcome.failure_summary,
+            clear_on_none=False,
+        )
     return filtered, transfer_info, new_memory
 
 
-def _saturation_should_stop(
+def _resolve_conformer_packs_for_molecules(
+    ctx: _SaturationRunContext,
+    smiles_list: Sequence[str],
+    molecules: Sequence[str],
     *,
-    best_energy: float,
-    n_committed: int,
+    config: AdsorptionConfig,
+) -> dict[str, tuple[list[Atoms], list[float]]]:
+    """Resolve conformer packs for each molecule, recording missing refs/conformers."""
+    packs: dict[str, tuple[list[Atoms], list[float]]] = {}
+    for smi, mol in zip(smiles_list, molecules, strict=True):
+        if ctx.ref.get_molecule_energy(mol) is None:
+            _record_saturation_failure(
+                ctx.failure_summary_out, mol, _missing_molecule_reference(mol, config)
+            )
+            continue
+        pack = _resolve_or_create_conformers(
+            ctx.ref,
+            mol,
+            smi,
+            calculator=ctx.calculator,
+            config=config,
+            ts_model=ctx.ts_model,
+            create_fn=create_conformers_from_smiles,
+        )
+        if pack is None:
+            _record_saturation_failure(
+                ctx.failure_summary_out,
+                mol,
+                _conformer_failure_or_raise(mol, config),
+            )
+            continue
+        packs[mol] = pack
+    return packs
+
+
+def _resolve_joint_tuplet_step(
+    ctx: _SaturationRunContext,
+    *,
     step: int,
+    slab: Substrate,
+    preamble: _SaturationStepPreamble,
     config: AdsorptionConfig,
-    log_prefix: str,
-) -> bool:
-    """Stop when the step commits nothing, Ω is non-negative, or max steps.
-
-    Empty commit is always terminal. For bound steps, ``best_energy`` is the
-    committed winner's (or tuplet's) Ω.
-    """
-    with log_prefix_context(log_prefix):
-        if n_committed == 0:
-            logger.info(
-                "slab saturated at step %d (no placements committed)",
-                step,
-            )
-            return True
-        if best_energy >= 0:
-            logger.info(
-                "slab saturated at step %d (Ω >= 0)",
-                step,
-            )
-            return True
-        if (
-            config.saturation_max_steps is not None
-            and step >= config.saturation_max_steps
-        ):
-            logger.info(
-                "reached max steps (%d)",
-                config.saturation_max_steps,
-            )
-            return True
-        return False
-
-
-def _resolve_step_commit(
-    *,
-    pool_best: ScreeningResult,
-    activity_by_molecule: Mapping[str, float],
-    temperature: float,
-    pressure: float,
-) -> tuple[ScreeningResult, list[ScreeningResult]]:
-    """Commit the pool best when it binds (Ω < 0); sequential n=1 only."""
-    committed = (
-        [pool_best]
-        if _omega(pool_best, activity_by_molecule, temperature, pressure) < 0
-        else []
+    step_site_context: SiteContext,
+    active_molecules: Sequence[str],
+    active_smiles: Mapping[str, str],
+    conformer_cache: Mapping[str, tuple[list[Atoms], list[float]]],
+    reference_unit_smiles: list[str],
+    bo_state: _BoMemoryState | None = None,
+    multi: bool = False,
+    succeeded_molecules: set[str] | None = None,
+) -> (
+    tuple[
+        JointTupletScreenOutcome,
+        ScreeningResult,
+        list[ScreeningResult],
+        list[ScreeningResult],
+        BOTransferInfo | None,
+    ]
+    | None
+):
+    """Run one joint n-tuplet screening step, record failures, and commit best."""
+    topology_check = _joint_topology_check(
+        base_slab=ctx.initial_slab,
+        reference_unit_smiles=reference_unit_smiles,
+        smiles_by_molecule=active_smiles,
+        config=config,
+        material_type=slab.material_type,
     )
-    return pool_best, committed
+    omega_shifts = ctx.omega_shift_by_molecule
+    transfer_info: BOTransferInfo | None = None
+    if multi:
+        joint_out = screen_joint_tuplet_multi(
+            active_molecules=active_molecules,
+            active_smiles=active_smiles,
+            conformer_cache=conformer_cache,
+            current_slab=slab,
+            ref_step=preamble.ref_step,
+            ts_model=ctx.ts_model,
+            config=config,
+            base_slab=ctx.freeze_ref,
+            E_slab=preamble.E_slab,
+            site_context=step_site_context,
+            symmetry_broken=preamble.symmetry_broken,
+            topology_check=topology_check,
+            log_prefix=f"Multi-mol saturation | step {step} | ",
+            site_base=ctx.site_base,
+            surface_type=ctx.surface_type,
+            debug_sites_step=step,
+        )
+    else:
+        molecule = active_molecules[0]
+        smiles = active_smiles[molecule]
+        conformers, conformer_energies = conformer_cache[molecule]
+        if ctx.bo_enabled:
+            joint_out = process_joint_tuplet_bayesian(
+                smiles,
+                molecule,
+                slab,
+                ctx.calculator,
+                preamble.ref_step,
+                ts_model=ctx.ts_model,
+                config=config,
+                surface_type=ctx.surface_type,
+                base_slab_for_frozen=ctx.freeze_ref,
+                base_slab_for_sites=ctx.site_base,
+                slab_energy_override=preamble.E_slab,
+                symmetry_broken=preamble.symmetry_broken,
+                bo_step_memory_in=(
+                    _bo_transfer_memory_in(config, bo_state)
+                    if bo_state is not None
+                    else None
+                ),
+                conformers=conformers,
+                conformer_energies=conformer_energies,
+                skip_workload_autotune=True,
+                site_context=step_site_context,
+                debug_sites_step=step,
+                topology_check=topology_check,
+                activity_by_molecule=ctx.activity_by_molecule,
+                omega_shift_by_molecule=omega_shifts,
+            )
+            transfer_info = _require_bo_transfer_info(joint_out.transfer_info, molecule)
+            if bo_state is not None:
+                _commit_bo_memory_state(bo_state, joint_out.bo_memory, config=config)
+        else:
+            joint_out = screen_joint_tuplet_homogeneous(
+                smiles=smiles,
+                molecule_name=molecule,
+                current_slab=slab,
+                ref_step=preamble.ref_step,
+                ts_model=ctx.ts_model,
+                config=config,
+                base_slab=ctx.freeze_ref,
+                E_slab=preamble.E_slab,
+                symmetry_broken=preamble.symmetry_broken,
+                conformers=conformers,
+                conformer_energies=conformer_energies,
+                site_context=step_site_context,
+                topology_check=topology_check,
+                log_prefix=f"Saturation for {molecule} | step {step} | ",
+                site_base=ctx.site_base,
+                surface_type=ctx.surface_type,
+                debug_sites_step=step,
+            )
 
-
-def _resolve_conformer_pack(
-    *,
-    smiles: str,
-    molecule: str,
-    ref: ReferenceEnergies,
-    calculator: object,
-    ts_model: object,
-    config: AdsorptionConfig,
-) -> tuple[list[Atoms], list[float]] | None:
-    """Conformers+energies for *molecule*: reference cache first, else generate."""
-    cached_pack = ref.get_conformer_pack(molecule)
-    if cached_pack is not None:
-        return cached_pack
-    return create_conformers_from_smiles(
-        smiles, calculator=calculator, config=config, ts_model=ts_model
+    succeeded_mols = {
+        row.molecule for group in joint_out.valid_configs for row in group
+    }
+    if succeeded_molecules is not None:
+        succeeded_molecules.update(succeeded_mols)
+    for mol in active_molecules:
+        can_record_failure = (
+            (mol not in succeeded_molecules)
+            if succeeded_molecules is not None
+            else step == 1
+        )
+        if mol in succeeded_mols:
+            _record_saturation_failure(
+                ctx.failure_summary_out, mol, None, clear_on_none=True
+            )
+        elif can_record_failure:
+            failure = joint_out.per_molecule_failures.get(mol)
+            if (
+                failure is None
+                and joint_out.failure_summary is not None
+                and (
+                    not multi
+                    or joint_out.slots_by_molecule is None
+                    or joint_out.slots_by_molecule.get(mol, 0) > 0
+                )
+            ):
+                failure = joint_out.failure_summary
+            if failure is not None:
+                _record_saturation_failure(
+                    ctx.failure_summary_out, mol, failure, clear_on_none=False
+                )
+    if not joint_out.valid_configs:
+        label = "Multi-mol saturation" if multi else f"for {active_molecules[0]}"
+        logger.warning(
+            "Step %d: no valid joint configs (%s); stopping saturation",
+            step,
+            label,
+        )
+        return None
+    best, committed, ranked_group = commit_best_joint_config(
+        joint_out.valid_configs,
+        activity_by_molecule=ctx.activity_by_molecule,
+        temperature=config.saturation_temperature,
+        pressure=config.saturation_pressure,
+        omega_shift_by_molecule=omega_shifts,
     )
+    assert best is not None
+    return joint_out, best, committed, ranked_group, transfer_info
 
 
-@dataclass(frozen=True)
-class _SingleStepPayload:
-    """Per-step bookkeeping for single-molecule saturation."""
-
-    mol_results: list[ScreeningResult]
-    transfer_info: BOTransferInfo | None
-
-
-@dataclass(frozen=True)
-class _MultiStepPayload:
-    """Per-step bookkeeping for competitive multi-molecule saturation."""
-
-    winning_molecule: str
-    per_molecule_results: dict[str, list[ScreeningResult]]
-    budgets: dict[str, int]
-    transfer_by_molecule: dict[str, BOTransferInfo | None]
-
-
-@dataclass(frozen=True)
-class _StepScreenOutcome:
-    """Result of one saturation step's screening phase.
-
-    ``committed`` is folded onto the slab; ``ranked_group`` is the Ω-best pack
-    (or single row) kept for logging when the step does not commit.
-    """
-
-    best: ScreeningResult
-    committed: list[ScreeningResult]
-    ranked_group: list[ScreeningResult]
-    payload: _SingleStepPayload | _MultiStepPayload
-
-
-def _run_saturation_steps(
+def _finalize_saturation_run_steps(
+    ctx: _SaturationRunContext,
     *,
+    steps: Sequence[SaturationStepResult | MultiMolSaturationStepResult],
     config: AdsorptionConfig,
-    current_slab: Substrate,
-    reference_slab_for_symmetry: Atoms,
-    calculator: object,
-    ref: ReferenceEnergies,
     log_prefix: str,
     log_step_start: Callable[[int, int], None],
     make_log_label: Callable[[int], str],
-    screen_step: Callable[
-        [int, _SaturationStepPreamble, Substrate],
-        _StepScreenOutcome | None,
+    run_step: Callable[
+        [int, int, _SaturationStepPreamble, Substrate],
+        list[ScreeningResult] | None,
     ],
-    record_step: Callable[[int, int, _StepScreenOutcome], None],
-    activity_by_molecule: Mapping[str, float],
-) -> Atoms:
-    """Shared coverage loop; single/multi differ only via screen/record callbacks.
-
-    ``record_step`` receives the explicit number of adsorbate units already on
-    the slab (not ``step - 1``), keeping the loop correct for n-tuplet steps
-    that commit several placements at once.
-    """
-    symmetry_broken = False
-    # Clean reference is fixed for the run; build its analyzer once.
-    reference_analyzer = SymmetryAnalyzer(
-        reference_slab_for_symmetry,
-        symmetry_tolerance=config.symmetry_tolerance,
-        mode=symmetry_mode_for_material(current_slab.material_type),
-    )
+) -> tuple[Atoms, int] | None:
+    """Shared coverage loop; returns ``(final_atoms, n_sat)`` or ``None`` if empty."""
+    current_slab = Substrate(ctx.initial_slab.copy(), material_type=ctx.material_type)
     step = 0
     n_on_slab = 0
-    temperature = config.saturation_temperature
-    pressure = config.saturation_pressure
     while True:
         step += 1
         log_step_start(step, n_on_slab)
@@ -882,214 +935,169 @@ def _run_saturation_steps(
         preamble = _saturation_step_preamble(
             step=step,
             current_slab=current_slab,
-            reference_slab_for_symmetry=reference_slab_for_symmetry,
-            symmetry_broken=symmetry_broken,
-            calculator=calculator,
-            ref=ref,
-            config=config,
+            calculator=ctx.calculator,
+            ref=ctx.ref,
             log_label=make_log_label(step),
-            reference_analyzer=reference_analyzer,
         )
-        symmetry_broken = preamble.symmetry_broken
 
-        outcome = screen_step(step, preamble, current_slab)
-        if outcome is None:
+        committed = run_step(step, n_on_slab, preamble, current_slab)
+        if committed is None:
             break
 
-        record_step(step, n_on_slab, outcome)
-
-        # Only fold a bound step's committed placements into the coverage slab.
-        # An unbound final step is recorded for the record but not incorporated,
-        # and this also fixes the max-steps path so the final slab holds exactly
-        # ``n_molecules_at_saturation`` adsorbates. Sequential steps commit at
-        # most one placement; n-tuplet steps may commit several here.
-        for placement in outcome.committed:
+        if committed:
             current_slab = _slab_after_saturation_step(
-                placement.atoms, current_slab.material_type
+                committed[-1].atoms, current_slab.material_type
             )
-        n_on_slab += len(outcome.committed)
+        n_on_slab += len(committed)
 
-        ranking_energy = joint_config_ranking_energy(
-            outcome.committed,
-            activity_by_molecule=activity_by_molecule,
-            temperature=temperature,
-            pressure=pressure,
+        with log_prefix_context(log_prefix):
+            active_config = (
+                ctx.resolved_config_box[-1] if ctx.resolved_config_box else config
+            )
+            if not committed:
+                logger.info("slab saturated at step %d (no placements committed)", step)
+                break
+            if (
+                active_config.saturation_max_steps is not None
+                and step >= active_config.saturation_max_steps
+            ):
+                logger.info(
+                    "reached max steps (%d)", active_config.saturation_max_steps
+                )
+                break
+
+    if not steps:
+        logger.warning(
+            "%s failed at step 1; no row written "
+            "(will retry on skip_existing=True resume)",
+            log_prefix,
         )
-        if _saturation_should_stop(
-            best_energy=ranking_energy,
-            n_committed=len(outcome.committed),
-            step=step,
-            config=config,
-            log_prefix=log_prefix,
-        ):
-            break
+        return None
+    return current_slab.atoms.copy(), _n_at_saturation_from_steps(steps)
 
-    return current_slab.atoms.copy()
+
+def _prepare_saturation_step_context(
+    ctx: _SaturationRunContext,
+    *,
+    step: int,
+    slab: Substrate,
+    config: AdsorptionConfig,
+    conformers: list[Atoms],
+    smiles: str,
+    symmetry_broken: bool,
+    conformer_energies: list[float] | None = None,
+) -> tuple[SiteContext, AdsorptionConfig]:
+    """Resolve site catalog and dump debug sites per step; autotune unset workload fields on step 1."""
+    slab_for_sites = _build_surface_reference_slab(
+        slab.atoms, ctx.site_base, material_type=slab.material_type
+    )
+    step_site_context = site_context_for_sampling(
+        slab_for_sites,
+        config,
+        material_type=slab.material_type,
+        symmetry_broken=symmetry_broken,
+        full_slab=slab.atoms,
+    )
+    step_config = _resolve_step_workload_config(
+        config,
+        bo_enabled=ctx.bo_enabled,
+        ts_model=ctx.ts_model,
+        conformers=conformers,
+        slab_atoms=slab.atoms,
+        slab_for_sites=slab_for_sites,
+        smiles=smiles,
+        base_slab_for_frozen=ctx.freeze_ref,
+        symmetry_broken=symmetry_broken,
+        material_type=slab.material_type,
+        site_context=step_site_context,
+        conformer_energies=conformer_energies,
+    )
+    if step_config is not config:
+        ctx.resolved_config_box[:] = [step_config]
+    _dump_debug_sites_if_enabled(
+        slab_for_sites,
+        step_site_context,
+        step_config,
+        ctx.surface_type,
+        step=step,
+    )
+    return step_site_context, step_config
 
 
 def _run_single_molecule_saturation(
+    ctx: _SaturationRunContext,
     *,
     smiles: str,
     molecule: str,
-    base_slab: Atoms,
-    calculator: object,
-    ts_model: object,
-    ref: ReferenceEnergies,
     config: AdsorptionConfig,
-    surface_type: str,
-    failure_summary_out: dict[str, FailureSummary] | None,
-    process_fn: Callable[..., MoleculeScreenOutcome],
-    bo_enabled: bool,
-    activity_by_molecule: Mapping[str, float],
-    material_type: str,
 ) -> SaturationRunResult | None:
     """Coverage loop for one adsorbate until unbound or max steps."""
     temperature = config.saturation_temperature
     pressure = config.saturation_pressure
-    pack = _resolve_conformer_pack(
-        smiles=smiles,
-        molecule=molecule,
-        ref=ref,
-        calculator=calculator,
-        ts_model=ts_model,
-        config=config,
+    packs = _resolve_conformer_packs_for_molecules(
+        ctx, [smiles], [molecule], config=config
     )
-    if pack is None:
-        logger.warning("Could not generate conformers for %s", molecule)
-        _record_saturation_failure(
-            failure_summary_out,
-            molecule,
-            ConformerFailure(reason=could_not_generate_conformers(molecule)),
-        )
+    if molecule not in packs:
         return None
-    cached_conformers, cached_conformer_energies = pack
+    cached_conformers, cached_conformer_energies = packs[molecule]
 
-    current_slab = Substrate(base_slab.copy(), material_type=material_type)
     steps: list[SaturationStepResult] = []
     bo_state = _BoMemoryState()
-    # SMILES per committed adsorbate unit already on the slab.
     units_on_slab: list[str] = []
 
-    def screen_step(
+    def run_step(
         step: int,
+        n_on_slab: int,
         preamble: _SaturationStepPreamble,
         slab: Substrate,
-    ) -> _StepScreenOutcome | None:
-        """Screen placements for one saturation step."""
+    ) -> list[ScreeningResult] | None:
         nonlocal config
-        symmetry_broken = preamble.symmetry_broken
-        slab_for_sites = _build_surface_reference_slab(
-            slab.atoms, base_slab, material_type=slab.material_type
-        )
-        config = _resolve_step_workload_config(
-            config,
-            bo_enabled=bo_enabled,
-            ts_model=ts_model,
+        step_site_context, config = _prepare_saturation_step_context(
+            ctx,
+            step=step,
+            slab=slab,
+            config=config,
             conformers=cached_conformers,
-            slab_atoms=slab.atoms,
-            slab_for_sites=slab_for_sites,
             smiles=smiles,
-            base_slab_for_frozen=base_slab,
-            symmetry_broken=symmetry_broken,
-            material_type=slab.material_type,
+            symmetry_broken=preamble.symmetry_broken,
+            conformer_energies=cached_conformer_energies,
         )
-        n_tuplet = config.saturation_molecules_per_step > 1
-        transfer_info: BOTransferInfo | None = None
-        ranked_group: list[ScreeningResult]
-        if n_tuplet:
-            ref_units = list(units_on_slab)
-            topology_check = _joint_topology_check(
-                base_slab=base_slab,
-                reference_unit_smiles=ref_units,
-                smiles_by_molecule={molecule: smiles},
+        if config.saturation_molecules_per_step > 1:
+            resolved_joint = _resolve_joint_tuplet_step(
+                ctx,
+                step=step,
+                slab=slab,
+                preamble=preamble,
                 config=config,
-                material_type=slab.material_type,
+                step_site_context=step_site_context,
+                active_molecules=[molecule],
+                active_smiles={molecule: smiles},
+                conformer_cache=packs,
+                reference_unit_smiles=list(units_on_slab),
+                bo_state=bo_state,
+                multi=False,
             )
-            if bo_enabled:
-                joint_out = process_joint_tuplet_bayesian(
-                    smiles,
-                    molecule,
-                    slab,
-                    calculator,
-                    preamble.ref_step,
-                    ts_model=ts_model,
-                    config=config,
-                    surface_type=surface_type,
-                    base_slab_for_frozen=base_slab,
-                    slab_energy_override=preamble.E_slab,
-                    symmetry_broken=symmetry_broken,
-                    bo_step_memory_in=_bo_transfer_memory_in(config, bo_state),
-                    conformers=cached_conformers,
-                    conformer_energies=cached_conformer_energies,
-                    skip_workload_autotune=True,
-                    debug_sites_step=step,
-                    topology_check=topology_check,
-                    activity_by_molecule=activity_by_molecule,
-                )
-                transfer_info = _require_bo_transfer_info(
-                    joint_out.transfer_info, molecule
-                )
-                _commit_bo_memory_state(bo_state, joint_out.bo_memory, config=config)
-            else:
-                joint_out = screen_joint_tuplet_homogeneous(
-                    smiles=smiles,
-                    molecule_name=molecule,
-                    current_slab=slab,
-                    calculator=calculator,
-                    ref_step=preamble.ref_step,
-                    ts_model=ts_model,
-                    config=config,
-                    base_slab=base_slab,
-                    E_slab=preamble.E_slab,
-                    symmetry_broken=symmetry_broken,
-                    conformers=cached_conformers,
-                    conformer_energies=cached_conformer_energies,
-                    site_context=None,
-                    topology_check=topology_check,
-                    log_prefix=f"Saturation for {molecule} | step {step} | ",
-                )
-            _record_saturation_failure(
-                failure_summary_out, molecule, joint_out.failure_summary
-            )
-            committed_pair = _commit_joint_step(
-                joint_out,
-                activity_by_molecule=activity_by_molecule,
-                temperature=temperature,
-                pressure=pressure,
-            )
-            if committed_pair is None:
-                logger.warning(
-                    "Step %d: no valid joint configs for %s; stopping saturation",
-                    step,
-                    molecule,
-                )
+            if resolved_joint is None:
                 return None
-            best, committed, ranked_group = committed_pair
+            joint_out, best, committed, ranked_group, transfer_info = resolved_joint
             mol_results = joint_out.flat_results
         else:
             mol_results, transfer_info, new_memory = _screen_saturation_molecule(
+                ctx,
                 smiles=smiles,
                 molecule_name=molecule,
                 current_slab=slab,
-                calculator=calculator,
-                ref_step=preamble.ref_step,
-                ts_model=ts_model,
+                preamble=preamble,
                 config=config,
-                surface_type=surface_type,
-                base_slab=base_slab,
-                E_slab=preamble.E_slab,
-                failure_summary_out=failure_summary_out,
-                symmetry_broken=symmetry_broken,
-                process_fn=process_fn,
-                bo_enabled=bo_enabled,
-                bo_state=bo_state if bo_enabled else None,
+                bo_state=bo_state if ctx.bo_enabled else None,
                 reference_unit_smiles=[*units_on_slab, smiles],
                 conformers=cached_conformers,
                 conformer_energies=cached_conformer_energies,
-                skip_workload_autotune=True,
+                site_context=step_site_context,
                 debug_sites_step=step,
+                record_failure=step == 1,
             )
-            if bo_enabled:
+            if ctx.bo_enabled:
                 _commit_bo_memory_state(bo_state, new_memory, config=config)
 
             if not mol_results:
@@ -1103,56 +1111,41 @@ def _run_single_molecule_saturation(
 
             best, committed, ranked_group = _commit_sequential_step(
                 mol_results,
-                activity_by_molecule=activity_by_molecule,
+                activity_by_molecule=ctx.activity_by_molecule,
                 temperature=temperature,
                 pressure=pressure,
+                omega_shift_by_molecule=ctx.omega_shift_by_molecule,
             )
-        return _StepScreenOutcome(
-            best=best,
-            committed=committed,
-            ranked_group=ranked_group,
-            payload=_SingleStepPayload(
-                mol_results=mol_results,
-                transfer_info=transfer_info,
-            ),
-        )
-
-    def record_step(step: int, n_on_slab: int, outcome: _StepScreenOutcome) -> None:
-        """Record the results of one saturation step."""
-        payload = outcome.payload
-        assert isinstance(payload, _SingleStepPayload)
         steps.append(
             SaturationStepResult(
                 step=step,
                 molecule=molecule,
                 n_molecules_on_slab=n_on_slab,
-                best_result=outcome.best,
-                all_results=payload.mol_results,
-                bo_transfer_enabled=bool(bo_enabled and config.bo.transfer.enabled),
-                transfer=payload.transfer_info,
-                n_added=len(outcome.committed),
-                committed_results=outcome.committed,
+                best_result=best,
+                all_results=mol_results,
+                bo_transfer_enabled=bool(ctx.bo_enabled and config.bo.transfer.enabled),
+                transfer=transfer_info,
+                n_added=len(committed),
+                committed_results=committed,
             )
         )
-        for _placement in outcome.committed:
-            units_on_slab.append(smiles)
+        units_on_slab.extend([smiles] * len(committed))
         _log_step_ranking(
             step=step,
-            committed=outcome.committed,
-            pool_best=outcome.best,
-            activity_by_molecule=activity_by_molecule,
+            committed=committed,
+            pool_best=best,
+            activity_by_molecule=ctx.activity_by_molecule,
             temperature=temperature,
             pressure=pressure,
-            style="single",
-            ranked_group=outcome.ranked_group,
+            ranked_group=ranked_group,
+            omega_shift_by_molecule=ctx.omega_shift_by_molecule,
         )
+        return committed
 
-    final_atoms = _run_saturation_steps(
+    finalized = _finalize_saturation_run_steps(
+        ctx,
+        steps=steps,
         config=config,
-        current_slab=current_slab,
-        reference_slab_for_symmetry=base_slab.copy(),
-        calculator=calculator,
-        ref=ref,
         log_prefix=f"Saturation for {molecule}",
         log_step_start=lambda step, n_on_slab: logger.info(
             "Saturation step %d for %s (n_molecules on slab: %d)",
@@ -1161,71 +1154,42 @@ def _run_single_molecule_saturation(
             n_on_slab,
         ),
         make_log_label=lambda step: f"Saturation step {step} for {molecule}",
-        screen_step=screen_step,
-        record_step=record_step,
-        activity_by_molecule=activity_by_molecule,
+        run_step=run_step,
     )
-
-    if not steps:
+    if finalized is None:
         return None
+    final_atoms, n_sat = finalized
     return SaturationRunResult(
         molecule=molecule,
         steps=steps,
-        n_molecules_at_saturation=_n_at_saturation_from_steps(steps),
+        n_molecules_at_saturation=n_sat,
         final_slab_atoms=final_atoms,
     )
 
 
-def _run_multi_molecule_saturation(
-    smiles_list: list[str],
-    molecules: list[str],
-    base_slab: Atoms,
-    calculator: object,
-    ts_model: object,
-    ref: ReferenceEnergies,
-    config: AdsorptionConfig,
-    surface_type: str,
-    failure_summary_out: dict[str, FailureSummary] | None,
-    *,
-    process_fn: Callable[..., MoleculeScreenOutcome],
-    bo_enabled: bool,
-    activity_by_molecule: Mapping[str, float],
-    material_type: str,
-) -> MultiMolSaturationRunResult:
-    """Run a competitive multi-molecule saturation loop."""
+def _validate_multi_mol_bo_tuplet(bo_enabled: bool, config: AdsorptionConfig) -> None:
     if bo_enabled and int(config.saturation_molecules_per_step) > 1:
         raise ValueError(
             "Joint n-tuplet Bayesian screening is single-species only; "
             "multi_molecule_saturation with saturation_molecules_per_step > 1 "
             "cannot use bo_enabled=True"
         )
+
+
+def _run_multi_molecule_saturation(
+    ctx: _SaturationRunContext,
+    *,
+    smiles_list: list[str],
+    molecules: list[str],
+    config: AdsorptionConfig,
+) -> MultiMolSaturationRunResult | None:
+    """Run a competitive multi-molecule saturation loop."""
+    _validate_multi_mol_bo_tuplet(ctx.bo_enabled, config)
     temperature = config.saturation_temperature
     pressure = config.saturation_pressure
-    conformer_cache: dict[str, tuple[list[Atoms], list[float]]] = {}
-
-    for smi, mol in zip(smiles_list, molecules, strict=True):
-        pack = _resolve_conformer_pack(
-            smiles=smi,
-            molecule=mol,
-            ref=ref,
-            calculator=calculator,
-            ts_model=ts_model,
-            config=config,
-        )
-        if pack is None:
-            logger.warning(
-                "Multi-mol saturation: could not generate conformers for %s; "
-                "skipping this molecule",
-                mol,
-            )
-            _record_saturation_failure(
-                failure_summary_out,
-                mol,
-                ConformerFailure(reason=could_not_generate_conformers(mol)),
-            )
-            continue
-        conformer_cache[mol] = pack
-
+    conformer_cache = _resolve_conformer_packs_for_molecules(
+        ctx, smiles_list, molecules, config=config
+    )
     active_smiles = {
         mol: smi
         for smi, mol in zip(smiles_list, molecules, strict=True)
@@ -1235,15 +1199,9 @@ def _run_multi_molecule_saturation(
 
     if not active_molecules:
         logger.warning(
-            "Multi-mol saturation: no molecules with valid conformers; aborting"
+            "Multi-mol saturation: no molecules with valid references/conformers; aborting"
         )
-        return MultiMolSaturationRunResult(
-            molecules=molecules,
-            steps=[],
-            n_molecules_at_saturation=0,
-            final_slab_atoms=base_slab.copy(),
-            molecule_counts={},
-        )
+        return None
 
     logger.info(
         "Multi-mol saturation: %d active molecules %s",
@@ -1251,312 +1209,303 @@ def _run_multi_molecule_saturation(
         active_molecules,
     )
 
-    largest_mol = max(
-        active_molecules,
-        key=lambda m: len(conformer_cache[m][0][0]),
-    )
-
-    current_slab = Substrate(base_slab.copy(), material_type=material_type)
+    largest_mol = max(active_molecules, key=lambda m: len(conformer_cache[m][0][0]))
     steps: list[MultiMolSaturationStepResult] = []
-    molecule_counts: dict[str, int] = {mol: 0 for mol in active_molecules}
+    molecule_counts: dict[str, int] = dict.fromkeys(molecules, 0)
+    succeeded_molecules: set[str] = set()
     bo_states: dict[str, _BoMemoryState] = {
         mol: _BoMemoryState() for mol in active_molecules
     }
+    explicit_bo_budgets = (
+        config.bo.initial_random is not None and config.bo.batch_size is not None
+    )
 
-    def screen_step(
+    def run_step(
         step: int,
+        n_on_slab: int,
         preamble: _SaturationStepPreamble,
         slab: Substrate,
-    ) -> _StepScreenOutcome | None:
-        """Screen placements for one multi-molecule saturation step."""
+    ) -> list[ScreeningResult] | None:
         nonlocal config
-        symmetry_broken = preamble.symmetry_broken
-
-        E_slab = preamble.E_slab
-        ref_step = preamble.ref_step
-
-        slab_for_sites = _build_surface_reference_slab(
-            slab.atoms, base_slab, material_type=slab.material_type
-        )
-        largest_conformers, _ = conformer_cache[largest_mol]
-        shared_site_context = site_context_for_sampling(
-            slab_for_sites,
-            config,
-            material_type=slab.material_type,
-            symmetry_broken=symmetry_broken,
-            full_slab=slab.atoms,
-        )
-        step_config = _resolve_step_workload_config(
-            config,
-            bo_enabled=bo_enabled,
-            ts_model=ts_model,
+        largest_conformers, largest_conformer_energies = conformer_cache[largest_mol]
+        shared_site_context, step_config = _prepare_saturation_step_context(
+            ctx,
+            step=step,
+            slab=slab,
+            config=config,
             conformers=largest_conformers,
-            slab_atoms=slab.atoms,
-            slab_for_sites=slab_for_sites,
             smiles=active_smiles[largest_mol],
-            base_slab_for_frozen=base_slab,
-            symmetry_broken=symmetry_broken,
-            material_type=slab.material_type,
-            site_context=shared_site_context,
+            symmetry_broken=preamble.symmetry_broken,
+            conformer_energies=largest_conformer_energies,
         )
         config = step_config
-        shared_site_context = site_context_for_sampling(
-            slab_for_sites,
-            step_config,
-            shared_site_context,
-            material_type=slab.material_type,
-            symmetry_broken=symmetry_broken,
-            full_slab=slab.atoms,
+
+        num_placements: int | None = (
+            step_config.num_placements
+            if ctx.bo_enabled and step_config.saturation_molecules_per_step <= 1
+            else require_num_placements(step_config, "before saturation steps")
         )
-
-        num_placements = require_num_placements(step_config, "before saturation steps")
-
         per_molecule_results: dict[str, list[ScreeningResult]] = {
             mol: [] for mol in active_molecules
         }
-        per_molecule_bo_transfer: dict[str, BOTransferInfo | None] = {
-            mol: None for mol in active_molecules
-        }
-        new_bo_memory_raw: dict[str, BOStepMemory | None] = {
-            mol: None for mol in active_molecules
-        }
-        _dump_debug_sites_if_enabled(
-            slab_for_sites,
-            shared_site_context,
-            step_config,
-            surface_type,
-            step=step,
+        per_molecule_bo_transfer: dict[str, BOTransferInfo | None] = dict.fromkeys(
+            active_molecules
         )
 
         if step_config.saturation_molecules_per_step > 1:
+            assert num_placements is not None
             ref_units = _reference_smiles_units_multi_molecule(
-                active_molecules,
-                active_smiles,
-                molecule_counts,
-                pending_additions={},
+                active_molecules, active_smiles, molecule_counts, pending_additions={}
             )
-            joint_out = screen_joint_tuplet_multi(
+            resolved_joint = _resolve_joint_tuplet_step(
+                ctx,
+                step=step,
+                slab=slab,
+                preamble=preamble,
+                config=step_config,
+                step_site_context=shared_site_context,
                 active_molecules=active_molecules,
                 active_smiles=active_smiles,
                 conformer_cache=conformer_cache,
-                current_slab=slab,
-                calculator=calculator,
-                ref_step=ref_step,
-                ts_model=ts_model,
-                config=step_config,
-                base_slab=base_slab,
-                E_slab=E_slab,
-                site_context=shared_site_context,
-                symmetry_broken=symmetry_broken,
-                topology_check=_joint_topology_check(
-                    base_slab=base_slab,
-                    reference_unit_smiles=ref_units,
-                    smiles_by_molecule=active_smiles,
-                    config=step_config,
-                    material_type=slab.material_type,
-                ),
-                log_prefix=f"Multi-mol saturation | step {step} | ",
+                reference_unit_smiles=ref_units,
+                multi=True,
+                succeeded_molecules=succeeded_molecules,
             )
-            for mol in active_molecules:
-                _record_saturation_failure(
-                    failure_summary_out, mol, joint_out.failure_summary
-                )
+            if resolved_joint is None:
+                return None
+            joint_out, best_overall, committed, ranked_group, _ = resolved_joint
             for row in joint_out.flat_results:
                 per_molecule_results[row.molecule].append(row)
             slots = joint_out.slots_by_molecule or {}
-            slot_budgets = {mol: int(slots.get(mol, 0)) for mol in active_molecules}
+            step_budgets = {mol: int(slots.get(mol, 0)) for mol in active_molecules}
             logger.info(
                 "Step %d joint slot budgets: %s (num_placements=%d joint configs)",
                 step,
-                slot_budgets,
+                step_budgets,
                 num_placements,
             )
-            committed_pair = _commit_joint_step(
-                joint_out,
-                activity_by_molecule=activity_by_molecule,
-                temperature=temperature,
-                pressure=pressure,
+            winning_molecule = joint_winning_molecule_label(committed or ranked_group)
+        else:
+            step_complexities: dict[str, float] = {
+                mol: estimate_conformer_count(conformer_cache[mol][0])
+                for mol in active_molecules
+            }
+            budgets = (
+                distribute_placement_budget(step_complexities, num_placements)
+                if num_placements is not None
+                else {}
             )
-            if committed_pair is None:
+            bo_init_budgets: dict[str, int] = {}
+            bo_batch_budgets: dict[str, int] = {}
+            if ctx.bo_enabled:
+                if (
+                    explicit_bo_budgets
+                    and step_config.bo.initial_random is not None
+                    and step_config.bo.batch_size is not None
+                ):
+                    funding_cap: int | None = max(
+                        step_config.bo.initial_random, step_config.bo.batch_size
+                    )
+                else:
+                    bo_budget_candidates = [
+                        b
+                        for b in (
+                            num_placements,
+                            step_config.bo.initial_random,
+                            step_config.bo.batch_size,
+                        )
+                        if b is not None
+                    ]
+                    funding_cap = (
+                        max(bo_budget_candidates) if bo_budget_candidates else None
+                    )
+                if funding_cap is not None:
+                    bo_funding = distribute_placement_budget(
+                        step_complexities,
+                        funding_cap,
+                    )
+                    funded_mols = [
+                        mol for mol, count in bo_funding.items() if count > 0
+                    ]
+                else:
+                    funded_mols = list(active_molecules)
+                if funded_mols:
+                    funded_complexities = {
+                        mol: step_complexities[mol] for mol in funded_mols
+                    }
+                    if step_config.bo.initial_random is not None:
+                        bo_init_budgets = distribute_placement_budget(
+                            funded_complexities,
+                            step_config.bo.initial_random,
+                        )
+                    if step_config.bo.batch_size is not None:
+                        bo_batch_budgets = distribute_placement_budget(
+                            funded_complexities,
+                            step_config.bo.batch_size,
+                        )
+                mol_bo_by_mol = {
+                    mol: replace(
+                        step_config.bo,
+                        initial_random=(
+                            max(1, bo_init_budgets.get(mol, 1))
+                            if step_config.bo.initial_random is not None
+                            else None
+                        ),
+                        batch_size=(
+                            max(1, bo_batch_budgets.get(mol, 1))
+                            if step_config.bo.batch_size is not None
+                            else None
+                        ),
+                    )
+                    for mol in funded_mols
+                }
+                funded = {
+                    mol: (
+                        mol_bo.initial_random
+                        + step_config.bo.total_batches * mol_bo.batch_size
+                        if (
+                            mol_bo.initial_random is not None
+                            and mol_bo.batch_size is not None
+                        )
+                        else max(1, budgets.get(mol, 0))
+                    )
+                    for mol, mol_bo in mol_bo_by_mol.items()
+                }
+            else:
+                mol_bo_by_mol = {}
+                funded = {mol: count for mol, count in budgets.items() if count > 0}
+            logger.info(
+                "Step %d placement budgets: %s (complexities: %s)",
+                step,
+                funded,
+                {m: round(c) for m, c in step_complexities.items()},
+            )
+
+            new_bo_memory_raw: dict[str, BOStepMemory | None] = {}
+            for mol in active_molecules:
+                if mol not in funded:
+                    logger.warning(
+                        "Step %d | %s: omitted from placement budget "
+                        "(budget smaller than molecule count); skipping",
+                        step,
+                        mol,
+                    )
+                    continue
+                mol_config = replace(
+                    step_config,
+                    num_placements=(
+                        step_config.num_placements if ctx.bo_enabled else funded[mol]
+                    ),
+                    bo=mol_bo_by_mol.get(mol, step_config.bo),
+                )
+                resolved, transfer_info, new_memory = _screen_saturation_molecule(
+                    ctx,
+                    smiles=active_smiles[mol],
+                    molecule_name=mol,
+                    current_slab=slab,
+                    preamble=preamble,
+                    config=mol_config,
+                    bo_state=bo_states[mol] if ctx.bo_enabled else None,
+                    reference_unit_smiles=_reference_smiles_units_multi_molecule(
+                        active_molecules, active_smiles, molecule_counts, mol
+                    ),
+                    conformers=conformer_cache[mol][0],
+                    conformer_energies=conformer_cache[mol][1],
+                    site_context=shared_site_context,
+                    debug_sites_step=step,
+                    record_failure=mol not in succeeded_molecules,
+                )
+                per_molecule_bo_transfer[mol] = transfer_info
+                new_bo_memory_raw[mol] = new_memory
+                per_molecule_results[mol] = resolved
+                if resolved:
+                    succeeded_molecules.add(mol)
+                    best_mol = min(
+                        resolved,
+                        key=omega_sort_key(
+                            ctx.activity_by_molecule,
+                            temperature,
+                            pressure,
+                            omega_shift_by_molecule=ctx.omega_shift_by_molecule,
+                        ),
+                    )
+                    logger.info(
+                        "Step %d | %s: best Ω = %.4f eV (E_ads = %.4f eV, %d results)",
+                        step,
+                        mol,
+                        result_ranking_energy(
+                            best_mol,
+                            ctx.activity_by_molecule,
+                            temperature,
+                            pressure,
+                            omega_shift_by_molecule=ctx.omega_shift_by_molecule,
+                        ),
+                        best_mol.energy_adsorption,
+                        len(resolved),
+                    )
+                else:
+                    logger.warning("Step %d | %s: no valid placements", step, mol)
+
+            if ctx.bo_enabled:
+                for mol in active_molecules:
+                    _commit_bo_memory_state(
+                        bo_states[mol], new_bo_memory_raw.get(mol), config=config
+                    )
+
+            if not any(per_molecule_results.values()):
                 logger.warning(
-                    "Multi-mol saturation step %d: no valid joint configs; stopping",
+                    "Multi-mol saturation step %d: no valid placements for any molecule "
+                    "(including after topology rearrangement guard); stopping",
                     step,
                 )
                 return None
-            best_overall, committed, ranked_group = committed_pair
-            winning_label = joint_winning_molecule_label(committed or ranked_group)
-            return _StepScreenOutcome(
-                best=best_overall,
-                committed=committed,
-                ranked_group=ranked_group,
-                payload=_MultiStepPayload(
-                    winning_molecule=winning_label,
-                    per_molecule_results=per_molecule_results,
-                    budgets=slot_budgets,
-                    transfer_by_molecule=per_molecule_bo_transfer,
-                ),
+
+            all_results_flat = [
+                r for results in per_molecule_results.values() for r in results
+            ]
+            best_overall, committed, ranked_group = _commit_sequential_step(
+                all_results_flat,
+                activity_by_molecule=ctx.activity_by_molecule,
+                temperature=temperature,
+                pressure=pressure,
+                omega_shift_by_molecule=ctx.omega_shift_by_molecule,
             )
-
-        step_complexities: dict[str, float] = {}
-        for mol in active_molecules:
-            confs, _ = conformer_cache[mol]
-            step_complexities[mol] = estimate_conformer_count(confs)
-        budgets = distribute_placement_budget(
-            step_complexities,
-            num_placements,
-        )
-        logger.info(
-            "Step %d placement budgets: %s (complexities: %s)",
-            step,
-            budgets,
-            {m: round(c) for m, c in step_complexities.items()},
-        )
-
-        for mol in active_molecules:
-            if mol not in budgets:
-                per_molecule_results[mol] = []
-                per_molecule_bo_transfer[mol] = None
-                new_bo_memory_raw[mol] = None
-                logger.warning(
-                    "Step %d | %s: omitted from placement budget "
-                    "(budget smaller than molecule count); skipping",
-                    step,
-                    mol,
-                )
-                continue
-            smi = active_smiles[mol]
-            mol_config = replace(step_config, num_placements=budgets[mol])
-
-            resolved, transfer_info, new_memory = _screen_saturation_molecule(
-                smiles=smi,
-                molecule_name=mol,
-                current_slab=slab,
-                calculator=calculator,
-                ref_step=ref_step,
-                ts_model=ts_model,
-                config=mol_config,
-                surface_type=surface_type,
-                base_slab=base_slab,
-                E_slab=E_slab,
-                failure_summary_out=failure_summary_out,
-                symmetry_broken=symmetry_broken,
-                process_fn=process_fn,
-                bo_enabled=bo_enabled,
-                bo_state=bo_states[mol] if bo_enabled else None,
-                reference_unit_smiles=_reference_smiles_units_multi_molecule(
-                    active_molecules,
-                    active_smiles,
-                    molecule_counts,
-                    mol,
-                ),
-                conformers=conformer_cache[mol][0],
-                conformer_energies=conformer_cache[mol][1],
-                skip_workload_autotune=True,
-                site_context=shared_site_context,
-            )
-            per_molecule_bo_transfer[mol] = transfer_info
-            new_bo_memory_raw[mol] = new_memory
-            per_molecule_results[mol] = resolved
-            if resolved:
-                best_mol = min(
-                    resolved,
-                    key=_omega_sort_key(activity_by_molecule, temperature, pressure),
-                )
-                logger.info(
-                    "Step %d | %s: best Ω = %.4f eV (E_ads = %.4f eV, %d results)",
-                    step,
-                    mol,
-                    _omega(best_mol, activity_by_molecule, temperature, pressure),
-                    best_mol.energy_adsorption,
-                    len(resolved),
-                )
-            else:
-                logger.warning("Step %d | %s: no valid placements", step, mol)
-
-        if bo_enabled:
-            _validate_distinct_bo_memories(
-                new_bo_memory_raw,
-                stage=f"step {step} output",
-            )
-            for mol in active_molecules:
-                _commit_bo_memory_state(
-                    bo_states[mol], new_bo_memory_raw.get(mol), config=config
-                )
-
-        if not any(per_molecule_results.values()):
-            logger.warning(
-                "Multi-mol saturation step %d: no valid placements for any molecule "
-                "(including after topology rearrangement guard); stopping",
-                step,
-            )
-            return None
-
-        all_results_flat = [
-            r for results in per_molecule_results.values() for r in results
-        ]
-        best_overall, committed, ranked_group = _commit_sequential_step(
-            all_results_flat,
-            activity_by_molecule=activity_by_molecule,
-            temperature=temperature,
-            pressure=pressure,
-        )
-        return _StepScreenOutcome(
-            best=best_overall,
-            committed=committed,
-            ranked_group=ranked_group,
-            payload=_MultiStepPayload(
-                winning_molecule=best_overall.molecule,
-                per_molecule_results=per_molecule_results,
-                budgets=dict(budgets),
-                transfer_by_molecule=per_molecule_bo_transfer,
-            ),
-        )
-
-    def record_step(step: int, n_on_slab: int, outcome: _StepScreenOutcome) -> None:
-        """Record the results of one multi-molecule saturation step."""
-        payload = outcome.payload
-        assert isinstance(payload, _MultiStepPayload)
-        winning_molecule = payload.winning_molecule
-        committed = outcome.committed
+            step_budgets = dict(funded)
+            winning_molecule = best_overall.molecule
 
         steps.append(
             MultiMolSaturationStepResult(
                 step=step,
                 winning_molecule=winning_molecule,
                 n_molecules_on_slab=n_on_slab,
-                best_result=outcome.best,
-                per_molecule_results=payload.per_molecule_results,
-                per_molecule_budgets=payload.budgets,
-                bo_transfer_enabled=bool(bo_enabled and config.bo.transfer.enabled),
-                transfer_by_molecule=dict(payload.transfer_by_molecule),
+                best_result=best_overall,
+                per_molecule_results=per_molecule_results,
+                per_molecule_budgets=step_budgets,
+                bo_transfer_enabled=bool(ctx.bo_enabled and config.bo.transfer.enabled),
+                transfer_by_molecule=dict(per_molecule_bo_transfer),
                 n_added=len(committed),
                 committed_results=committed,
             )
         )
-
-        for molecule_name, count in Counter(
-            placement.molecule for placement in committed
-        ).items():
+        for molecule_name, count in Counter(p.molecule for p in committed).items():
             molecule_counts[molecule_name] += count
-
         _log_step_ranking(
             step=step,
             committed=committed,
-            pool_best=outcome.best,
-            activity_by_molecule=activity_by_molecule,
+            pool_best=best_overall,
+            activity_by_molecule=ctx.activity_by_molecule,
             temperature=temperature,
             pressure=pressure,
-            style="multi",
             winning_molecule=winning_molecule,
-            ranked_group=outcome.ranked_group,
+            ranked_group=ranked_group,
+            omega_shift_by_molecule=ctx.omega_shift_by_molecule,
         )
+        return committed
 
-    final_atoms = _run_saturation_steps(
+    finalized = _finalize_saturation_run_steps(
+        ctx,
+        steps=steps,
         config=config,
-        current_slab=current_slab,
-        reference_slab_for_symmetry=base_slab.copy(),
-        calculator=calculator,
-        ref=ref,
         log_prefix="Multi-mol saturation",
         log_step_start=lambda step, n_on_slab: logger.info(
             "Multi-mol saturation step %d (molecules on slab: %d)",
@@ -1564,15 +1513,15 @@ def _run_multi_molecule_saturation(
             n_on_slab,
         ),
         make_log_label=lambda step: f"Multi-mol saturation step {step}",
-        screen_step=screen_step,
-        record_step=record_step,
-        activity_by_molecule=activity_by_molecule,
+        run_step=run_step,
     )
-
+    if finalized is None:
+        return None
+    final_atoms, n_sat = finalized
     return MultiMolSaturationRunResult(
         molecules=molecules,
         steps=steps,
-        n_molecules_at_saturation=_n_at_saturation_from_steps(steps),
+        n_molecules_at_saturation=n_sat,
         final_slab_atoms=final_atoms,
         molecule_counts=molecule_counts,
     )
@@ -1588,6 +1537,7 @@ def run_saturation_screening(
     run_metadata_out: dict[str, Any] | None = None,
     *,
     bo_enabled: bool = False,
+    process_kwargs: dict[str, Any] | None = None,
 ) -> list[SaturationRunResult] | list[MultiMolSaturationRunResult]:
     """Sequential saturation until ranking energy Ω ≥ 0 (E_ads at SATP).
 
@@ -1605,6 +1555,10 @@ def run_saturation_screening(
         Surface type label.
     skip_existing
         Whether to skip molecules with existing results.
+    skip_saturation_file
+        Optional path to an existing saturation summary CSV whose completed
+        molecules are skipped (and combined with ``skip_existing`` when both
+        are provided).
     failure_summary_out
         Optional per-molecule failure summaries
         (``{molecule_name: summary_dict}``).
@@ -1613,6 +1567,16 @@ def run_saturation_screening(
     bo_enabled
         When True, each step uses Bayesian placement selection. Prefer
         :func:`~metalsurfer.run_saturation_bo` at the campaign layer.
+    process_kwargs
+        Optional saturation overrides. Recognized keys:
+
+        - ``base_slab_for_sites_n`` (int): site/occupancy prefix length
+        - ``base_slab_for_sites`` (Atoms): site/occupancy prefix
+        - ``base_slab_for_frozen`` (Atoms): freeze override; also sets the
+          site cut when no site-cut key is provided
+
+        Freeze defaults to the prepared covered substrate. Site cut defaults
+        to the full prepared substrate (bare-slab parity).
 
     Notes
     -----
@@ -1623,108 +1587,102 @@ def run_saturation_screening(
     t_run_start = time.perf_counter()
 
     with log_context(surface_type=surface_type, seed=config.seed):
+        all_molecule_names: list[str] = []
         molecule_pairs, load_status, _molecules_source = _normalize_molecules_input(
             molecules,
             skip_existing=skip_existing,
             surface_type=surface_type,
             skip_saturation_file=skip_existing,
+            multi_molecule_saturation=config.multi_molecule_saturation,
+            all_names_out=all_molecule_names,
         )
-        if not molecule_pairs:
-            listed_csv = (
-                results_dir_for(surface_type) / SATURATION_SUMMARY_CSV
-            ).as_posix()
-            warn_empty_molecule_worklist(load_status, listed_csv=listed_csv)
+        all_molecule_names = all_molecule_names or [name for _, name in molecule_pairs]
+        if empty_worklist_early_exit(
+            molecule_pairs,
+            load_status,
+            surface_type=surface_type,
+            listed_csv_name=SATURATION_SUMMARY_CSV,
+        ):
+            if run_metadata_out is not None:
+                run_metadata_out.update(
+                    molecules=[],
+                    n_molecules=0,
+                    total_configs=0,
+                    t_ref_s=0.0,
+                    t_total_s=0.0,
+                )
             return []
 
+        if config.multi_molecule_saturation and len(molecule_pairs) > 1:
+            _validate_multi_mol_bo_tuplet(bo_enabled, config)
+        activity_by_molecule = resolve_saturation_activities(
+            all_molecule_names,
+            config.saturation_activities,
+        )
+        omega_shift_by_molecule = resolve_saturation_omega_shifts(
+            all_molecule_names,
+            config.saturation_omega_shift,
+        )
         bootstrap = _bootstrap_screening_run(substrate, molecule_pairs, config)
-        calculator = bootstrap.calculator
-        ts_model = bootstrap.ts_model
-        ref = bootstrap.ref
-        t_ref_s = bootstrap.t_ref_s
         slab = bootstrap.slab
+        slab_refs = resolve_saturation_slab_refs(slab.atoms, process_kwargs)
+        run_ctx = _SaturationRunContext(
+            initial_slab=slab_refs.initial_slab,
+            site_base=slab_refs.site_base,
+            freeze_ref=slab_refs.freeze_ref,
+            calculator=bootstrap.calculator,
+            ts_model=bootstrap.ts_model,
+            ref=bootstrap.ref,
+            surface_type=surface_type,
+            failure_summary_out=failure_summary_out,
+            process_fn=process_molecule_bayesian if bo_enabled else process_molecule,
+            bo_enabled=bo_enabled,
+            activity_by_molecule=activity_by_molecule,
+            material_type=slab.material_type,
+            omega_shift_by_molecule=omega_shift_by_molecule,
+        )
         smiles_list = [smiles for smiles, _ in molecule_pairs]
         molecule_names = [name for _, name in molecule_pairs]
-        activity_by_molecule = resolve_saturation_activities(
-            molecule_names,
-            config.saturation_activities,
-            omega_shifts=config.saturation_omega_shift,
-            temperature=config.saturation_temperature,
-        )
-        base_slab = slab.atoms.copy()
-        process_fn = process_molecule_bayesian if bo_enabled else process_molecule
 
+        all_saturation_results: (
+            list[SaturationRunResult] | list[MultiMolSaturationRunResult]
+        )
         if config.multi_molecule_saturation and len(molecule_names) > 1:
             logger.info(
                 "Multi-molecule saturation enabled: %d molecules competing per step",
                 len(molecule_names),
             )
             multi_result = _run_multi_molecule_saturation(
+                run_ctx,
                 smiles_list=smiles_list,
                 molecules=molecule_names,
-                base_slab=base_slab,
-                calculator=calculator,
-                ts_model=ts_model,
-                ref=ref,
                 config=config,
-                surface_type=surface_type,
-                failure_summary_out=failure_summary_out,
-                process_fn=process_fn,
-                bo_enabled=bo_enabled,
-                activity_by_molecule=activity_by_molecule,
-                material_type=slab.material_type,
             )
-            t_run_total = time.perf_counter() - t_run_start
-            total_steps = len(multi_result.steps)
-            total_configs = sum(
-                len(r)
-                for s in multi_result.steps
-                for r in s.per_molecule_results.values()
-            )
-            logger.info(
-                "Multi-mol saturation complete: %d molecules, %d steps, %.1fs",
-                len(molecule_names),
-                total_steps,
-                t_run_total,
-            )
-            if run_metadata_out is not None:
-                run_metadata_out.update(
-                    n_molecules=len(molecule_names),
-                    total_configs=total_configs,
-                    t_ref_s=t_ref_s,
-                    t_total_s=t_run_total,
+            all_saturation_results = [multi_result] if multi_result is not None else []
+        else:
+            all_saturation_results = [
+                run_result
+                for smi, mol in zip(smiles_list, molecule_names, strict=True)
+                if (
+                    run_result := _run_single_molecule_saturation(
+                        run_ctx, smiles=smi, molecule=mol, config=config
+                    )
                 )
-            return [multi_result]
-
-        all_saturation_results: list[SaturationRunResult] = []
-        for smi, mol in zip(smiles_list, molecule_names, strict=True):
-            E_mol = ref.get_molecule_energy(mol)
-            if E_mol is None:
-                failure = _missing_molecule_reference(mol, config)
-                _record_saturation_failure(failure_summary_out, mol, failure)
-                continue
-
-            run_result = _run_single_molecule_saturation(
-                smiles=smi,
-                molecule=mol,
-                base_slab=base_slab,
-                calculator=calculator,
-                ts_model=ts_model,
-                ref=ref,
-                config=config,
-                surface_type=surface_type,
-                failure_summary_out=failure_summary_out,
-                process_fn=process_fn,
-                bo_enabled=bo_enabled,
-                activity_by_molecule=activity_by_molecule,
-                material_type=slab.material_type,
-            )
-            if run_result is not None:
-                all_saturation_results.append(run_result)
+                is not None
+            ]
 
     t_run_total = time.perf_counter() - t_run_start
     total_steps = sum(len(sr.steps) for sr in all_saturation_results)
+    per_step_n = max(1, int(config.saturation_molecules_per_step))
     total_configs = sum(
-        len(s.all_results) for sr in all_saturation_results for s in sr.steps
+        (
+            sum(len(r) for r in s.per_molecule_results.values())
+            if isinstance(s, MultiMolSaturationStepResult)
+            else len(s.all_results)
+        )
+        // per_step_n
+        for sr in all_saturation_results
+        for s in sr.steps
     )
     logger.info(
         "Saturation screening complete: %d molecules, %d total steps, %.1fs",
@@ -1734,9 +1692,12 @@ def run_saturation_screening(
     )
     if run_metadata_out is not None:
         run_metadata_out.update(
+            molecules=list(molecule_names),
             n_molecules=len(molecule_names),
             total_configs=total_configs,
-            t_ref_s=t_ref_s,
+            t_ref_s=bootstrap.t_ref_s,
             t_total_s=t_run_total,
         )
+        if run_ctx.resolved_config_box:
+            run_metadata_out["resolved_config"] = run_ctx.resolved_config_box[-1]
     return all_saturation_results

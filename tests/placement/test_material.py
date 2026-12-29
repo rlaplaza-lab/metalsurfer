@@ -1,6 +1,5 @@
 """Material-aware PBC and per-material site generation/typing."""
 
-import logging
 import math
 
 import numpy as np
@@ -8,43 +7,37 @@ import pytest
 from ase import Atoms
 
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.models import PlacementSpec
 from metalsurfer.placement import (
     calculate_min_distance,
     check_initial_placement_distance,
     enumerate_placement_specs,
     generate_placement_from_spec,
-    generate_placement_from_spec_with_reason,
     get_unified_sites,
     material_aware_pbc,
 )
 from metalsurfer.placement._material import (
+    MATERIAL_PBC,
     calculator_pbc_for_atoms,
     material_type_for_placement,
 )
-from metalsurfer.placement.geometry import (
-    detect_vdw_overlaps,
-)
 from metalsurfer.placement.pose import (
     _finalize_placement,
-    _PlacementContext,
-    _recover_distance_failure,
-    _resolve_surface_ref,
     generate_placement_from_pose,
 )
+from metalsurfer.placement.pose.context import _PlacementContext
+from metalsurfer.placement.pose.height import _resolve_surface_ref
+from metalsurfer.placement.pose.recovery import _recover_distance_failure
 from metalsurfer.placement.site_context import (
     SiteContext,
     site_context_for_sampling,
 )
 from metalsurfer.placement.site_enumeration import (
     _cluster_equivalent_sites,
-    _compute_site_z_base,
-    _get_site_surface_radii,
 )
 
 from ..conftest import (
-    adsorption_config_factory,
     make_nanoparticle,
+    make_placement_spec,
     make_porous_framework,
     make_slab,
     make_water,
@@ -59,36 +52,60 @@ from ._helpers import (
 )
 
 
-def test_material_type_for_placement():
-    assert material_type_for_placement(None, when_no_site="slab") == "slab"
-    porous = _make_site([0.0, 0.0, 1.0], site_type="atop", material_type="porous")
-    assert material_type_for_placement(porous, when_no_site="slab") == "porous"
-    nanoparticle = _make_site([0.0, 0.0, 1.0], material_type="nanoparticle")
-    assert (
-        material_type_for_placement(nanoparticle, when_no_site="slab") == "nanoparticle"
+@pytest.mark.parametrize(
+    ("site_material", "expected"),
+    [
+        (None, "slab"),
+        ("porous", "porous"),
+        ("nanoparticle", "nanoparticle"),
+        ("crystal", ValueError),
+    ],
+    ids=["no_site", "porous", "nanoparticle", "invalid"],
+)
+def test_material_type_for_placement(site_material, expected):
+    site = (
+        None
+        if site_material is None
+        else _make_site([0.0, 0.0, 1.0], site_type="atop", material_type=site_material)
     )
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="material_type"):
+            material_type_for_placement(site, when_no_site="slab")
+    else:
+        assert material_type_for_placement(site, when_no_site="slab") == expected
 
 
-def test_material_aware_pbc():
-    assert material_aware_pbc("slab") == [True, True, False]
-    assert material_aware_pbc("nanoparticle") == [False, False, False]
-    assert material_aware_pbc("porous") == [True, True, True]
+@pytest.mark.parametrize(
+    ("material_type", "expected"),
+    [
+        ("slab", [True, True, False]),
+        ("nanoparticle", [False, False, False]),
+        ("porous", [True, True, True]),
+        ("bulk", ValueError),
+        ("crystal", ValueError),
+    ],
+)
+def test_material_aware_pbc(material_type, expected):
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="material_type"):
+            material_aware_pbc(material_type)
+    else:
+        assert isinstance(MATERIAL_PBC[material_type], tuple)
+        assert material_aware_pbc(material_type) == expected
 
 
-def test_material_aware_pbc_unknown_raises():
-    with pytest.raises(ValueError, match="material_type"):
-        material_aware_pbc("bulk")
-
-
-def test_calculator_pbc_for_atoms():
-    slab = Atoms("Cu", positions=[[0, 0, 0]], cell=[5, 5, 20], pbc=[True, True, False])
-    assert calculator_pbc_for_atoms(slab) == [True, True, True]
-
-    porous = Atoms("Cu", positions=[[0, 0, 0]], cell=[5, 5, 20], pbc=True)
-    assert calculator_pbc_for_atoms(porous) == [True, True, True]
-
-    cluster = Atoms("Pt", positions=[[0, 0, 0]], cell=[20, 20, 20], pbc=False)
-    assert calculator_pbc_for_atoms(cluster) == [False, False, False]
+@pytest.mark.parametrize(
+    ("symbol", "cell", "pbc", "expected"),
+    [
+        ("Cu", [5, 5, 20], [True, True, False], [True, True, True]),
+        ("Cu", [5, 5, 20], True, [True, True, True]),
+        ("Pt", [20, 20, 20], False, [False, False, False]),
+    ],
+    ids=["slab", "porous", "cluster"],
+)
+def test_calculator_pbc_for_atoms(symbol, cell, pbc, expected):
+    atoms = Atoms(symbol, positions=[[0, 0, 0]], cell=cell, pbc=pbc)
+    assert calculator_pbc_for_atoms(atoms) == expected
 
 
 def test_prepare_atoms_for_calculator_maps_slab_pbc():
@@ -101,11 +118,15 @@ def test_prepare_atoms_for_calculator_maps_slab_pbc():
 
 def test_slab_placements_are_above_surface_reference():
     slab = make_slab()
-    config = adsorption_config_factory(num_placements=50, placement_z_range=(1.5, 2.0))
+    config = AdsorptionConfig(num_placements=50)
     results = _generate_placements(
         water_conformers(), slab, config, smiles="O", n_desired=50
     )
     assert len(results) >= 50
+    visited_sites = {spec.site_index for spec, _, _ in results}
+    assert len(visited_sites) >= 2, (
+        f"slab: expected multi-site coverage, got {sorted(visited_sites)}"
+    )
     for _, adsorbate, descriptor in results:
         assert descriptor.surface_ref_z_abs is not None
         assert descriptor.z_abs is not None
@@ -122,16 +143,15 @@ def test_slab_placements_are_above_surface_reference():
 
 
 @pytest.mark.parametrize(
-    "material_type,factory,num_placements,z_range,n_desired",
+    "material_type,factory,num_placements,n_desired",
     _LOCAL_SITE_MATERIAL_PARAMS,
 )
 def test_local_site_material_enumeration_generation_and_reproducibility(
-    material_type, factory, num_placements, z_range, n_desired
+    material_type, factory, num_placements, n_desired
 ):
     structure = factory()
-    config = adsorption_config_factory(
+    config = AdsorptionConfig(
         num_placements=num_placements,
-        placement_z_range=z_range,
         reject_vdw_overlaps=True,
     )
     conformers = water_conformers()
@@ -175,10 +195,14 @@ def test_local_site_material_enumeration_generation_and_reproducibility(
                 f"{material_type} adsorbate–surface distance out of band: "
                 f"dist={dist:.3f} z_offset={desc.z_offset:.3f}"
             )
-        overlaps, _ = detect_vdw_overlaps(
-            adsorbate_i, structure, material_type=material_type
+        ok, _, reason = check_initial_placement_distance(
+            adsorbate_i,
+            structure,
+            reject_vdw_overlaps=True,
+            vdw_overlap_scale=1.0,
+            material_type=material_type,
         )
-        assert len(overlaps) == 0, f"{material_type} placement has VDW clashes"
+        assert ok, f"{material_type} placement has VDW clashes: {reason}"
         assert desc.surface_ref_z_abs is not None and np.isfinite(
             desc.surface_ref_z_abs
         )
@@ -209,16 +233,15 @@ def test_local_site_material_enumeration_generation_and_reproducibility(
 
 
 @pytest.mark.parametrize(
-    "material_type,factory,num_placements,z_range,n_desired",
+    "material_type,factory,num_placements,n_desired",
     _LOCAL_SITE_MATERIAL_PARAMS,
 )
 def test_local_site_material_placement_center_matches_site_geometry(
-    material_type, factory, num_placements, z_range, n_desired
+    material_type, factory, num_placements, n_desired
 ):
     structure = factory()
-    config = adsorption_config_factory(
+    config = AdsorptionConfig(
         num_placements=num_placements,
-        placement_z_range=z_range,
         # Recovery can laterally nudge abs coords away from pure site+offset.
         placement_distance_recovery=False,
     )
@@ -297,8 +320,8 @@ def test_porous_clustered_sites_prefer_pores_first():
     pore_indices = [i for i, s in enumerate(sites) if s.site_type == "pore"]
     assert pore_indices, "SiO₂ porous fixture must expose pore-classified sites"
     non_pore_indices = [i for i, s in enumerate(sites) if s.site_type != "pore"]
-    if non_pore_indices:
-        assert max(pore_indices) < min(non_pore_indices)
+    assert non_pore_indices
+    assert max(pore_indices) < min(non_pore_indices)
     # Within pores, larger free-volume (nn_distance) comes first.
     pore_nns = [
         float(s.nn_distance) if s.nn_distance is not None else -1.0
@@ -351,9 +374,7 @@ def test_local_site_distance_recovery_height_direction(
         site=site,
         mat_type=material_type,
         surface_ref=float(surface_ref),
-        is_local_ref=True,
         source="test",
-        canonical_pos=pos,
         use_sites=True,
         rotated_pos=pos,
         z_base_lo=0.5,
@@ -367,25 +388,20 @@ def test_local_site_distance_recovery_height_direction(
     )
 
     # Inject a measured violation so direction is tested without relying on
-    # accidental geometry at the site.
+    # accidental geometry at the site.  Wall-near contacts sit below the
+    # adsorbate along -n_hat (signed_dot = -1.0); pore walls sit ahead along
+    # +n_hat (signed_dot = +1.0).
+    mock_signed_dot = 1.0 if material_type == "porous" else -1.0
     if fail_reason == "too_close":
         monkeypatch.setattr(
-            "metalsurfer.placement.pose.recovery._contact_penetration",
-            lambda *a, **k: (0.5, 1.0),
-        )
-        monkeypatch.setattr(
             "metalsurfer.placement.pose.recovery._contact_penetration_detail",
-            lambda *a, **k: (0.5, 1.0, 1.0),
+            lambda *a, **k: (0.5, 1.0, mock_signed_dot),
         )
         max_initial = None
     else:
         monkeypatch.setattr(
-            "metalsurfer.placement.pose.recovery._contact_penetration",
-            lambda *a, **k: (5.0, 0.0),
-        )
-        monkeypatch.setattr(
             "metalsurfer.placement.pose.recovery._contact_penetration_detail",
-            lambda *a, **k: (5.0, 0.0, 1.0),
+            lambda *a, **k: (5.0, 0.0, mock_signed_dot),
         )
         max_initial = 3.0
     monkeypatch.setattr(
@@ -419,110 +435,51 @@ def test_local_site_distance_recovery_height_direction(
         assert delta_along_n < 0.0
 
 
-def test_resolve_surface_ref_rough_slab():
-    """Surface ref is always the local support-plane height along the site normal."""
-    # Build a stepped slab: two terraces at different z
-    positions = []
-    for ix in range(3):
-        for iy in range(3):
-            positions.append([ix * 2.7, iy * 2.7, 0.0])
-            positions.append([ix * 2.7, iy * 2.7, 2.7])  # terrace 1
-    # Add a step: higher terrace
-    for ix in range(3):
-        positions.append([ix * 2.7, 0.0, 5.4])
-    slab = Atoms(
+def test_resolve_surface_ref_uses_local_supports_not_lifted_vertex():
+    """Local support planes win over lifted site vertices across materials; empty supports fall back."""
+    from metalsurfer.placement.pose.height import _framework_plane_height
+
+    # Stepped slab: lower-terrace support at z=2.7, higher terrace at z=5.4.
+    positions = [
+        [ix * 2.7, iy * 2.7, z]
+        for ix in range(3)
+        for iy in range(3)
+        for z in (0.0, 2.7)
+    ] + [[ix * 2.7, 0.0, 5.4] for ix in range(3)]
+    stepped = Atoms(
         symbols=["Ru"] * len(positions),
         positions=positions,
         cell=[8.1, 8.1, 20.0],
         pbc=[True, True, True],
     )
-
-    # Lower-terrace support (atom at z=2.7); site vertex is artificially lifted.
-    lower_support = 1  # first (ix=0,iy=0) upper of the z=2.7 layer
-    assert float(slab.positions[lower_support][2]) == pytest.approx(2.7)
-    site_low = _make_site(
-        [0.0, 0.0, 3.5],
-        slab_indices=(lower_support,),
-    )
-
-    ref_low, is_local = _resolve_surface_ref(site_low, slab, "slab")
+    assert float(stepped.positions[1][2]) == pytest.approx(2.7)
+    site_low = _make_site([0.0, 0.0, 3.5], slab_indices=(1,))
+    ref_low, is_local = _resolve_surface_ref(site_low, stepped, "slab")
     assert is_local is True
     assert ref_low == pytest.approx(2.7, abs=1e-9)
-    # Must not use the pre-lifted site vertex as the surface reference.
     assert ref_low < float(site_low.xyz[2]) - 0.5
 
-    # Still local support plane, not global max.
-    ref_flag, is_local_g = _resolve_surface_ref(site_low, slab, "slab")
-    assert ref_flag == pytest.approx(2.7, abs=1e-9)
-    assert is_local_g is True
-
-
-def test_resolve_surface_ref_uses_config_planarity_tolerance():
-    """Placement height is always local; planarity no longer switches the frame."""
-    # Flat upper terrace at ~0.9 Å; lower atoms at z=0.
-    positions = [
-        [0.0, 0.0, 0.0],
-        [2.5, 0.0, 0.0],
-        [1.25, 2.2, 0.0],
-        [0.0, 0.0, 0.85],
-        [2.5, 0.0, 0.85],
-        [1.25, 2.2, 1.05],
-    ]
-    slab = Atoms(
-        symbols=["Cu"] * len(positions),
-        positions=positions,
-        cell=[5.0, 5.0, 20.0],
-        pbc=[True, True, False],
-    )
-    # Support on the upper terrace; site vertex lifted above it (plugin-style).
-    site = _make_site([1.25, 1.0, 1.4], slab_indices=(3,))
-
-    ref_a, local_a = _resolve_surface_ref(site, slab, "slab")
-    ref_b, local_b = _resolve_surface_ref(site, slab, "slab")
-    assert local_a is True and local_b is True
-    # Local mode: framework support height, never the lifted site vertex.
-    assert ref_a == pytest.approx(0.85, abs=1e-9)
-    assert ref_b == pytest.approx(0.85, abs=1e-9)
-    assert ref_a < float(site.xyz[2]) - 0.3
-
-
-def test_resolve_surface_ref_ignores_lifted_site_vertex_for_all_materials():
-    """Supports beat site.xyz for NP surface_ref and rough-slab local ref."""
-    from metalsurfer.placement.pose import _framework_plane_height
-
-    # Nanoparticle-like: site vertex already clearance-snapped above metals.
-    positions = np.array(
-        [
-            [0.0, 0.0, 0.0],
-            [2.0, 0.0, 0.0],
-            [1.0, 1.7, 0.0],
-            [1.0, 0.6, 1.5],
-        ],
+    # Nanoparticle with lifted rolling_probe vertex: support max wins over site.xyz.
+    np_pos = np.array(
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.7, 0.0], [1.0, 0.6, 1.5]],
         dtype=float,
     )
-    slab = Atoms(
-        symbols=["Pt"] * len(positions),
-        positions=positions,
-        cell=[8.0, 8.0, 8.0],
-        pbc=False,
-    )
+    cluster = Atoms("Pt4", positions=np_pos, cell=[8.0, 8.0, 8.0], pbc=False)
     n_hat = np.array([0.0, 0.0, 1.0], dtype=float)
-    site = _make_site(
+    np_site = _make_site(
         [1.0, 0.6, 3.0],
-        site_type="hollow",
-        source="adaptive_grid",
+        source="rolling_probe",
         normal=n_hat,
         slab_indices=(0, 1, 2),
         material_type="nanoparticle",
     )
-    fw = _framework_plane_height(site, positions, n_hat, reduce="max")
+    fw = _framework_plane_height(np_site, np_pos, n_hat)
     assert fw == pytest.approx(0.0, abs=1e-9)
-    ref, is_local = _resolve_surface_ref(site, slab, "nanoparticle")
-    assert is_local
-    assert ref == pytest.approx(fw, abs=1e-9)
-    assert ref < float(site.xyz[2]) - 1.0
+    ref_np, is_local_np = _resolve_surface_ref(np_site, cluster, "nanoparticle")
+    assert is_local_np and ref_np == pytest.approx(fw, abs=1e-9)
+    assert ref_np < float(np_site.xyz[2]) - 1.0
 
-    # Empty supports: fall back to site vertex (pores / unknown).
+    # Empty supports (void/pore): fall back to the site vertex projection.
     pore = _make_site(
         [1.0, 0.6, 3.0],
         site_type="pore",
@@ -531,7 +488,7 @@ def test_resolve_surface_ref_ignores_lifted_site_vertex_for_all_materials():
         slab_indices=(),
         material_type="porous",
     )
-    ref_pore, _ = _resolve_surface_ref(pore, slab, "porous")
+    ref_pore, _ = _resolve_surface_ref(pore, cluster, "porous")
     assert ref_pore == pytest.approx(float(np.dot(pore.xyz, n_hat)), abs=1e-9)
 
 
@@ -546,10 +503,7 @@ def test_generate_placement_from_pose_respects_slab_for_sites():
 
     site = _make_site([5.0, 5.0, slab_top], site_type="atop", slab_indices=(0,))
     site_context = SiteContext(sites=[site], use_sites=True, source="test")
-    config = AdsorptionConfig(
-        placement_z_range=(2.0, 3.0),
-        placement_z_scale_by_covalent_radius=False,
-    )
+    config = AdsorptionConfig()
     adsorbate = Atoms("H", positions=[[0.0, 0.0, 0.0]])
     pose = _identity_round_pose(
         x_abs=5.0, y_abs=5.0, z_fraction=0.5, z_abs=slab_top + 2.5
@@ -571,82 +525,8 @@ def test_generate_placement_from_pose_respects_slab_for_sites():
     assert descriptor.surface_ref_z_abs == pytest.approx(support_h)
 
 
-def test_compute_site_z_base_multiplicative_from_covalent_radii():
-    """z_lo/hi scale with placement_z_range × (r_mol + r_surface)."""
-    from ase.data import atomic_numbers, covalent_radii
-
-    slab = make_slab()
-    top_index = int(np.argmax(slab.get_positions()[:, 2]))
-    site = _make_site(
-        slab.get_positions()[top_index],
-        site_type="atop",
-        slab_indices=(top_index,),
-    )
-    config = AdsorptionConfig(placement_z_range=(1.0, 1.5))
-    z_lo, z_hi = _compute_site_z_base(config, slab, site, ["H"])
-    r_h = float(covalent_radii[atomic_numbers["H"]])
-    r_surface = _get_site_surface_radii(slab, site)
-    assert r_surface is not None
-    r_sum = r_h + r_surface
-    assert z_lo == pytest.approx(1.0 * r_sum)
-    assert z_hi == pytest.approx(1.5 * r_sum)
-
-
-def test_compute_site_z_base_literal_when_scaling_disabled():
-    slab = make_slab()
-    config = AdsorptionConfig(
-        placement_z_range=(2.1, 3.4),
-        placement_z_scale_by_covalent_radius=False,
-    )
-    z_lo, z_hi = _compute_site_z_base(config, slab, None, ["H"])
-    assert (z_lo, z_hi) == (2.1, 3.4)
-
-
-def test_compute_site_z_base_same_formula_for_pore_site():
-    from ase.data import atomic_numbers, covalent_radii
-
-    slab = make_porous_framework()
-    sites = get_unified_sites(slab, material_type="porous")
-    pore_sites = [s for s in sites if s.site_type == "pore"]
-    assert pore_sites, "SiO₂ porous fixture must expose pore sites"
-    site = pore_sites[0]
-    config = AdsorptionConfig(placement_z_range=(1.0, 1.5))
-    z_lo, z_hi = _compute_site_z_base(config, slab, site, ["O"])
-    r_o = float(covalent_radii[atomic_numbers["O"]])
-    r_surface = _get_site_surface_radii(slab, site)
-    assert r_surface is not None
-    r_sum = r_o + r_surface
-    assert z_lo == pytest.approx(1.0 * r_sum)
-    assert z_hi == pytest.approx(1.5 * r_sum)
-
-
-def test_get_site_surface_radii_falls_back_when_no_positive_radius(monkeypatch, caplog):
-    """No ASE symbol has radius <= 0, so patch the lookup to exercise the fallback."""
-    from metalsurfer.placement import site_coords
-    from metalsurfer.placement._constants import _SURFACE_COVALENT_RADIUS_FALLBACK
-
-    slab = make_slab()
-    monkeypatch.setattr(site_coords, "_get_covalent_radius", lambda _sym: None)
-    with caplog.at_level(logging.DEBUG, logger="metalsurfer.placement.site_coords"):
-        r_surface = _get_site_surface_radii(
-            slab, None, top_indices=list(range(len(slab)))
-        )
-    assert r_surface == pytest.approx(_SURFACE_COVALENT_RADIUS_FALLBACK)
-    assert "No positive covalent radii" in caplog.text
-
-
-def test_surface_and_adsorbate_fallbacks_are_distinct():
-    """The surface fallback must not silently reuse the adsorbate constant."""
-    from metalsurfer.placement._constants import (
-        _ADSORBATE_COVALENT_RADIUS_FALLBACK,
-        _SURFACE_COVALENT_RADIUS_FALLBACK,
-    )
-
-    assert _SURFACE_COVALENT_RADIUS_FALLBACK != _ADSORBATE_COVALENT_RADIUS_FALLBACK
-
-
 def test_saturation_placement_height_uses_reference_slab():
-    """Saturation placement should not anchor new molecules above old adsorbates."""
+    """Saturation placement anchors on the reference slab with or without explicit site_context."""
     slab = make_slab()
     slab_top = float(np.max(slab.get_positions()[:, 2]))
     top_index = int(np.argmax(slab.get_positions()[:, 2]))
@@ -662,163 +542,46 @@ def test_saturation_placement_height_uses_reference_slab():
         use_sites=True,
         source="test",
     )
-    existing_adsorbate_top = slab_top + 10.0
-    existing_adsorbate = Atoms(
+    existing = Atoms(
         "C",
-        positions=[
-            [slab.cell[0, 0] / 2.0, slab.cell[1, 1] / 2.0, existing_adsorbate_top]
-        ],
+        positions=[[slab.cell[0, 0] / 2.0, slab.cell[1, 1] / 2.0, slab_top + 10.0]],
     )
-    full_slab = slab + existing_adsorbate
+    full_slab = slab + existing
     full_slab.set_cell(slab.get_cell())
     full_slab.set_pbc(slab.get_pbc())
-
-    config = AdsorptionConfig(
-        device="cpu",
-        placement_z_range=(2.0, 3.0),
-        placement_z_scale_by_covalent_radius=False,
-    )
+    config = AdsorptionConfig(device="cpu")
     adsorbate = Atoms("H", positions=[[0.0, 0.0, 0.0]])
-    spec = PlacementSpec(
-        conformer_index=0,
-        orientation_type="round",
-        face_flip=False,
-        en_atom_index=None,
-        site_index=0,
-        site_type="atop",
-        tilt_deg=0.0,
-        azimuth_deg=0.0,
-        azimuth_in_plane_deg=0.0,
-        z_fraction=0.5,
-        placement_index=0,
-    )
+    spec = make_placement_spec()
 
-    reference_result = generate_placement_from_spec(
-        spec,
-        [adsorbate],
-        full_slab,
-        config,
-        site_context=site_context,
-        slab_for_sites=slab,
-        material_type="slab",
-    )
-    assert reference_result is not None
-    _, reference_descriptor = reference_result
-    assert reference_descriptor.surface_ref_z_abs == pytest.approx(slab_top)
-    assert reference_descriptor.z_abs == pytest.approx(
-        slab_top + reference_descriptor.z_offset
-    )
-
-    # Local site frame: support indices still resolve to substrate atoms even
-    # when the covered slab is passed without slab_for_sites (global max z is
-    # no longer used for surface_ref).
-    full_slab_result = generate_placement_from_spec(
-        spec,
-        [adsorbate],
-        full_slab,
-        config,
-        site_context=site_context,
-        material_type="slab",
-    )
-    assert full_slab_result is not None
-    _, full_slab_descriptor = full_slab_result
-    assert full_slab_descriptor.surface_ref_z_abs == pytest.approx(slab_top)
-
-
-def test_saturation_placement_without_site_context_uses_reference_slab():
-    """Without an explicit site_context, sites are enumerated from slab_for_sites."""
-    slab = make_slab()
-    slab_top = float(np.max(slab.get_positions()[:, 2]))
-    top_index = int(np.argmax(slab.get_positions()[:, 2]))
-    site_xy = slab.get_positions()[top_index, :2]
-    site_context = SiteContext(
-        sites=[
-            _make_site(
-                [site_xy[0], site_xy[1], slab_top],
-                site_type="atop",
-                slab_indices=(top_index,),
-            )
-        ],
-        use_sites=True,
-        source="test",
-    )
-    existing_adsorbate_top = slab_top + 10.0
-    existing_adsorbate = Atoms(
-        "C",
-        positions=[
-            [slab.cell[0, 0] / 2.0, slab.cell[1, 1] / 2.0, existing_adsorbate_top]
-        ],
-    )
-    full_slab = slab + existing_adsorbate
-    full_slab.set_cell(slab.get_cell())
-    full_slab.set_pbc(slab.get_pbc())
-
-    config = AdsorptionConfig(
-        device="cpu",
-        placement_z_range=(2.0, 3.0),
-        placement_z_scale_by_covalent_radius=False,
-    )
-    adsorbate = Atoms("H", positions=[[0.0, 0.0, 0.0]])
-    spec = PlacementSpec(
-        conformer_index=0,
-        orientation_type="round",
-        face_flip=False,
-        en_atom_index=None,
-        site_index=0,
-        site_type="atop",
-        tilt_deg=0.0,
-        azimuth_deg=0.0,
-        azimuth_in_plane_deg=0.0,
-        z_fraction=0.5,
-        placement_index=0,
-    )
-
-    result = generate_placement_from_spec(
-        spec,
-        [adsorbate],
-        full_slab,
-        config,
-        site_context=site_context,
-        slab_for_sites=slab,
-        material_type="slab",
-    )
-    if result is None:
-        # Sites really enumerated here; if the probe yields no usable site,
-        # that is a separate concern from the reference-slab fix.
-        _, reason = generate_placement_from_spec_with_reason(
-            spec,
-            [adsorbate],
-            full_slab,
-            config,
-            site_context=site_context,
-            slab_for_sites=slab,
-            material_type="slab",
+    for extra_kw, check_z_abs in (
+        ({"site_context": site_context, "slab_for_sites": slab}, True),
+        ({"site_context": site_context}, False),
+        ({"slab_for_sites": slab}, False),
+    ):
+        res = generate_placement_from_spec(
+            spec, [adsorbate], full_slab, config, material_type="slab", **extra_kw
         )
-        assert reason != "no_sites_found"
-    else:
-        assert result is not None
-        _, descriptor = result
-        assert descriptor.surface_ref_z_abs == pytest.approx(slab_top)
+        assert res is not None
+        _, desc = res
+        assert desc.surface_ref_z_abs == pytest.approx(slab_top)
+        if check_z_abs:
+            assert desc.z_abs == pytest.approx(slab_top + desc.z_offset)
 
 
-def test_distance_recovery_rescues_too_close_placement():
-    """Height recovery should accept a placement that starts too close."""
+def test_distance_recovery_rescues_too_close_and_respects_zero_xy_range():
+    """Height recovery rescues too-close poses and respects zero lateral XY bounds."""
     slab = make_slab()
     water = make_water()
-    pos = water.get_positions().copy()
-    pos -= pos.mean(axis=0)
+    pos = water.get_positions() - water.get_positions().mean(axis=0)
     surface_z = float(np.max(slab.get_positions()[:, 2]))
-    pose = _identity_round_pose(
-        x_abs=5.0, y_abs=5.0, z_fraction=0.0, z_abs=surface_z + 0.35
-    )
     ctx = _PlacementContext(
-        pose=pose,
+        pose=_identity_round_pose(
+            x_abs=5.0, y_abs=5.0, z_fraction=0.0, z_abs=surface_z + 0.35
+        ),
         site=None,
         mat_type="slab",
         surface_ref=surface_z,
-        is_local_ref=False,
         source="test",
-        canonical_pos=pos,
         use_sites=False,
         rotated_pos=pos,
         z_base_lo=0.5,
@@ -833,69 +596,35 @@ def test_distance_recovery_rescues_too_close_placement():
         AdsorptionConfig(placement_distance_recovery=False),
         allow_distance_recovery=True,
     )
-    assert fail is None
-    assert reason == "too_close"
+    assert fail is None and reason == "too_close"
 
-    ok, ok_reason = _finalize_placement(
-        ctx,
-        water.copy(),
-        slab,
-        AdsorptionConfig(placement_distance_recovery=True),
-        allow_distance_recovery=True,
-    )
-    assert ok is not None, ok_reason
-    adsorbate_ok, descriptor = ok
-    # Height nudge raises z_fraction; clash-only rescue may keep z_fraction at 0.
-    assert descriptor.z_abs is not None
-    assert float(descriptor.z_abs) > surface_z + 0.35
-    gate_ok, min_d, gate_reason = check_initial_placement_distance(
-        adsorbate_ok, slab, material_type="slab"
-    )
-    assert gate_ok, (min_d, gate_reason)
-
-
-def test_distance_recovery_height_only_when_xy_disabled():
-    """Zero XY ranges still allow height recovery without lateral drift."""
-    slab = make_slab()
-    water = make_water()
-    pos = water.get_positions().copy()
-    pos -= pos.mean(axis=0)
-    surface_z = float(np.max(slab.get_positions()[:, 2]))
-    pose = _identity_round_pose(
-        x_abs=5.0, y_abs=5.0, z_fraction=0.0, z_abs=surface_z + 0.35
-    )
-    ctx = _PlacementContext(
-        pose=pose,
-        site=None,
-        mat_type="slab",
-        surface_ref=surface_z,
-        is_local_ref=False,
-        source="test",
-        canonical_pos=pos,
-        use_sites=False,
-        rotated_pos=pos,
-        z_base_lo=0.5,
-        z_base_hi=3.5,
-        normal=np.array([0.0, 0.0, 1.0]),
-    )
-    config = AdsorptionConfig(
-        placement_distance_recovery=True,
-        placement_clash_descent=True,
-        placement_x_range=(0.0, 0.0),
-        placement_y_range=(0.0, 0.0),
-    )
-    result, reason = _finalize_placement(
-        ctx, water.copy(), slab, config, allow_distance_recovery=True
-    )
-    assert result is not None, reason
-    adsorbate_ok, descriptor = result
-    assert descriptor.x_abs == pytest.approx(5.0, abs=1e-9)
-    assert descriptor.y_abs == pytest.approx(5.0, abs=1e-9)
-    assert float(descriptor.z_abs) > surface_z + 0.35
-    gate_ok, min_d, gate_reason = check_initial_placement_distance(
-        adsorbate_ok, slab, material_type="slab"
-    )
-    assert gate_ok, (min_d, gate_reason)
+    for cfg, pin_xy in (
+        (AdsorptionConfig(placement_distance_recovery=True), False),
+        (
+            AdsorptionConfig(
+                placement_distance_recovery=True,
+                placement_clash_descent=True,
+                placement_x_range=(0.0, 0.0),
+                placement_y_range=(0.0, 0.0),
+            ),
+            True,
+        ),
+    ):
+        ok, ok_reason = _finalize_placement(
+            ctx, water.copy(), slab, cfg, allow_distance_recovery=True
+        )
+        assert ok is not None, ok_reason
+        adsorbate_ok, descriptor = ok
+        assert (
+            descriptor.z_abs is not None and float(descriptor.z_abs) > surface_z + 0.35
+        )
+        if pin_xy:
+            assert descriptor.x_abs == pytest.approx(5.0, abs=1e-9)
+            assert descriptor.y_abs == pytest.approx(5.0, abs=1e-9)
+        gate_ok, min_d, gate_reason = check_initial_placement_distance(
+            adsorbate_ok, slab, material_type="slab"
+        )
+        assert gate_ok, (min_d, gate_reason)
 
 
 # ---------------------------------------------------------------------------
@@ -924,44 +653,49 @@ def test_material_aware_distance_checks_pbc(material_type, factory):
         # along a and b are MIC-adjacent at exactly sqrt(2) Å.
         assert d == pytest.approx(float(np.sqrt(2.0)), abs=1e-9)
 
-    # A gate-accepted placement exists for the material (free site packed).
-    if material_type == "nanoparticle":
-        ads = make_water().copy()
-        pos = ads.get_positions().copy()
-        pos[:, 2] += float(np.max(structure.get_positions()[:, 2])) + 2.5
-        ads.set_positions(pos)
-        ads.set_cell(structure.get_cell())
-        ads.set_pbc(structure.get_pbc())
-        ok, _, reason = check_initial_placement_distance(
-            ads, structure, material_type=material_type
-        )
-        assert ok, reason
-    else:
-        config = AdsorptionConfig(seed=0)
-        accepted = False
-        for _spec, adsorbate, _desc in _generate_placements(
-            water_conformers(),
-            structure,
-            config,
-            smiles="O",
-            n_desired=8,
-            material_type=material_type,
-        ):
-            ok, _, _ = check_initial_placement_distance(
-                adsorbate, structure, material_type=material_type
-            )
-            if ok:
-                accepted = True
-                break
-        assert accepted
 
+def test_prepare_atoms_for_calculator_no_copy_does_not_mutate_pbc_on_failure():
+    """prepare_atoms_for_calculator(..., copy=False) must leave PBC untouched when validation fails."""
+    from metalsurfer.exceptions import GeometryValidationError
+    from metalsurfer.placement._material import prepare_atoms_for_calculator
 
-def test_porous_site_classification_delaunay():
-    """Porous enumeration succeeds and is non-empty with non-auto (delaunay) method."""
-    porous = make_porous_framework()
-    sites = get_unified_sites(
-        porous,
-        material_type="porous",
-        site_classification_method="delaunay",
+    tight_slab = Atoms(
+        "Cu", positions=[[0.0, 0.0, 0.0]], cell=[4.0, 4.0, 5.0], pbc=[True, True, False]
     )
-    assert len(sites) > 0
+    with pytest.raises(GeometryValidationError, match="perpendicular c-spacing"):
+        prepare_atoms_for_calculator(tight_slab, context="test", copy=False)
+    assert list(tight_slab.get_pbc()) == [True, True, False]
+
+
+def test_prepare_atoms_for_calculator_allows_porous_under_18a_and_rejects_short_slab():
+    """3D porous frameworks (<18 A cubic) pass; slabs (<18 A) still fail."""
+    from metalsurfer.exceptions import GeometryValidationError
+    from metalsurfer.placement._material import prepare_atoms_for_calculator
+
+    porous = Atoms(
+        "Si",
+        positions=[[0.0, 0.0, 0.0]],
+        cell=[14.8, 14.8, 14.8],
+        pbc=[True, True, True],
+    )
+    # Passes both with explicit material_type="porous" and with inferred 3D PBC.
+    out_explicit = prepare_atoms_for_calculator(
+        porous, context="porous_test", material_type="porous"
+    )
+    out_inferred = prepare_atoms_for_calculator(porous, context="porous_test")
+    assert list(out_explicit.get_pbc()) == [True, True, True]
+    assert list(out_inferred.get_pbc()) == [True, True, True]
+
+    # Explicit material_type="slab" rejects < 18 A even if PBC is already [T,T,T].
+    with pytest.raises(GeometryValidationError, match="perpendicular c-spacing"):
+        prepare_atoms_for_calculator(porous, context="slab_test", material_type="slab")
+
+    # 2D slab [T,T,F] with material_type=None rejects < 18 A.
+    short_slab = Atoms(
+        "Cu",
+        positions=[[0.0, 0.0, 0.0]],
+        cell=[10.0, 10.0, 14.8],
+        pbc=[True, True, False],
+    )
+    with pytest.raises(GeometryValidationError, match="perpendicular c-spacing"):
+        prepare_atoms_for_calculator(short_slab, context="slab_test")

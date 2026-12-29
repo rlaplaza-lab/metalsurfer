@@ -83,6 +83,10 @@ def main() -> int:
         slab_relaxation_mode="none",  # keep experimental CIF framework geometry
         num_conformers=1,
         num_placements=5,
+        # MOF pores: UMA often leaves residual forces ~0.06–0.1 eV/Å after
+        # the default 200-step budget; match the e2e MOF gate settings.
+        relaxation_steps=325,
+        max_force_convergence=0.15,
     )
 
     mof_slab = prepare_substrate(

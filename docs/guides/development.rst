@@ -7,8 +7,8 @@ Setup
 Install the library from :doc:`quickstart` (PyPI, editable, and the MLIP extra).
 This page only adds the developer extra.
 
-Developer tooling (ruff, mypy, pytest, coverage), which is what CI's lint and
-quick-test jobs install:
+Developer tooling (ruff, mypy, vulture, pytest, coverage), which is what CI's
+lint and quick-test jobs install:
 
 .. code-block:: bash
 
@@ -34,6 +34,12 @@ code, stale ``noqa`` comments, and similar).
 
 Per-file pydocstyle (``D``) ignores for scripts, examples, and tests are listed
 under ``[tool.ruff.lint.per-file-ignores]`` in ``pyproject.toml``.
+
+Vulture checks for dead code across ``src/metalsurfer`` and ``tests/``:
+
+.. code-block:: bash
+
+   vulture --min-confidence 80 src/metalsurfer tests/
 
 Type checking
 -------------
@@ -74,17 +80,32 @@ Three suites (``quick`` / ``cpu`` / ``gpu`` are applied automatically in
 
    python -m pytest tests/ -m quick --cov=src/metalsurfer --tb=short -v   # CI default
    python -m pytest tests/ -m cpu --tb=short -v                           # full CPU
+   python -m pytest tests/ -m dependency_behavior --tb=short -v           # isolated import guards
    python -m pytest tests/ -m gpu --tb=short -v                           # CUDA + [mlip]
    ./scripts/run_gpu_tests.sh                                             # GPU, VRAM-safe
    METALSURFER_GPU_MODE=smoke ./scripts/run_gpu_tests.sh                  # short GPU subset
-   ./scripts/run_all_tests.sh                                             # all three phases
+   ./scripts/run_all_tests.sh                                             # all phases
 
 Pyridone pair and trimer checks are marked ``slow``. They assemble the joint
 configs a run would screen, so they run in the CPU phase and not in ``quick``.
 
-CPU MLIP tests (``cpu and mlip``) need ``pip install -e ".[mlip]"`` and a
-HuggingFace token for the gated UMA model. CI runs them in ``test-mlip-cpu``
-when ``HF_TOKEN`` is set. GPU tests run locally via ``./scripts/run_gpu_tests.sh``
+Edge-chemistry tests (oleic, pyridone, PMe\ :sub:`3`) pin exact counts read
+from the snapshots in ``tests/data/edge_placements``. Any change to site
+detection, placement policy, or pose heights must refresh them:
+
+.. code-block:: bash
+
+   PYTHONPATH=. python tests/edge_placement_snapshots.py
+
+The ``slow`` test ``test_committed_edge_snapshots_match_current_code`` in
+``tests/test_edge_chemistry_coverage.py`` regenerates every snapshot and fails,
+naming the stale files, when the committed fixtures no longer match the code.
+
+Offline CPU MLIP tests (``cpu and mlip and not hf_model``) need
+``pip install -e ".[mlip]"`` and always run in ``test-mlip-cpu``. Gated UMA
+CPU tests (``cpu and mlip and hf_model``) additionally require a HuggingFace
+token and run in ``test-mlip-cpu`` when ``HF_TOKEN`` is set. GPU tests run
+locally via ``./scripts/run_gpu_tests.sh``
 (or ``METALSURFER_GPU_MODE=smoke`` for the short subset) and on Kaggle via the
 ``kaggle-gpu.yml`` workflow (``KAGGLE_API_TOKEN`` + ``HF_TOKEN`` secrets).
 
@@ -97,13 +118,18 @@ CI parity
 | ``ruff check .``                 | ``lint``                                 |
 | ``ruff format --check .``        | ``lint``                                 |
 | ``mypy src/metalsurfer``         | ``lint``                                 |
-| ``pytest -m quick`` + coverage   | ``test-quick``                           |
+| ``vulture --min-confidence 80``  | ``lint``                                 |
+| ``python -m build`` + ``twine``  | ``lint`` (wheel + ``[mlip]`` resolution) |
+| ``pytest -m quick`` + coverage   | ``test-quick`` (Py 3.12–3.14 + check)    |
+| ``pytest -m slow``               | ``test-slow`` (``slow.yml``, weekly/     |
+|                                  | manual dispatch)                         |
 | ``pytest -m dependency_behavior``| ``test-dependency-behavior``             |
-| ``pytest -m "cpu and mlip"``     | ``test-mlip-cpu`` (skipped if unset)     |
+| ``pytest -m "cpu and mlip"``     | ``test-mlip-cpu`` (offline always;       |
+|                                  | ``hf_model`` gated on ``HF_TOKEN``)      |
 | ``cd docs && make html``         | ``docs`` (Sphinx ``-W --keep-going``,    |
 |                                  | ``sphinx-lint``, linkcheck)              |
-| ``./scripts/run_gpu_tests.sh``   | ``kaggle-gpu`` (Kaggle T4; smoke weekly, |
-| ``METALSURFER_GPU_MODE=smoke``   | full/examples manual dispatch)           |
+| ``./scripts/run_gpu_tests.sh``   | ``kaggle-gpu`` (Kaggle T4; smoke Tue,    |
+| ``METALSURFER_GPU_MODE=smoke``   | full Sat; examples manual dispatch)      |
 | ``./scripts/run_all_examples.sh``| ``kaggle-gpu`` mode=examples (manual)    |
 +----------------------------------+------------------------------------------+
 
@@ -111,8 +137,11 @@ Kaggle GPU CI
 -------------
 
 ``kaggle-gpu.yml`` (needs ``KAGGLE_API_TOKEN`` + ``HF_TOKEN``): weekly
-**smoke**, manual **full** GPU suite, or **examples**
-(``scripts/run_all_examples.sh``).
+**smoke** (Tue 03:17 UTC) and **full** (Sat 03:23 UTC) GPU suites, or manual
+sharded **examples** (``scripts/run_all_examples.sh`` across ``core``,
+``rutile``, and ``camphor`` shards, ``max-parallel: 1``). Runs use ephemeral
+per-run slugs, verify bundle ``RUN_STAMP`` / exit-code markers, and cancel
+active remote kernels on timeout or cancellation.
 
 Documentation
 -------------
@@ -131,8 +160,8 @@ Keep ``docs/requirements.txt`` in lockstep with the ``[docs]`` extra in
 ``pyproject.toml`` (RTD installs the requirements file; a docs test asserts
 they match).
 
-Config / public-API / YAML key drift is gated by ``pytest -m docs`` (part of
-the quick suite).
+Config / public-API / YAML key drift is gated by
+``pytest tests/test_docs_drift.py`` (part of the quick suite).
 
 Fixing failures
 ---------------
@@ -149,8 +178,8 @@ Publishing
 Release builds are uploaded manually via the **Publish to PyPI** GitHub Actions
 workflow (``workflow_dispatch``).
 
-1. Bump ``version`` in ``pyproject.toml`` and ``src/metalsurfer/_version.py``
-   (``docs/conf.py`` reads the installed package version automatically).
+1. Bump ``__version__`` in ``src/metalsurfer/_version.py``
+   (``pyproject.toml`` and ``docs/conf.py`` read it dynamically).
 2. Merge to ``main`` and wait for CI to pass.
 3. On PyPI (and TestPyPI if used), configure a **trusted publisher** for this repo:
    owner ``rlaplaza-lab``, repository ``metalsurfer``, workflow
@@ -159,5 +188,6 @@ workflow (``workflow_dispatch``).
    release approvals.
 5. Actions → **Publish to PyPI** → Run workflow → choose target → type ``publish``.
 
-The workflow builds with ``python -m build``, runs ``twine check``, and uploads via
-OIDC trusted publishing (no long-lived API token required when configured).
+The workflow builds with ``python -m build``, runs ``twine check`` and
+``check_packaging_resolution.py --wheel-dir dist``, and uploads via OIDC
+trusted publishing (no long-lived API token required when configured).

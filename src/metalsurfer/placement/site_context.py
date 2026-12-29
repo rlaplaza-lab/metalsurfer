@@ -2,34 +2,45 @@
 
 import hashlib
 import logging
+import math
 import struct
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 
 import numpy as np
 from ase import Atoms
 
 from .._messages import no_accessible_sites_message
+from .._numeric_defaults import (
+    DEFAULT_SITE_PROBE_RADIUS,
+    DEFAULT_SITE_VOID_MIN_CLEARANCE,
+)
 from ..config import AdsorptionConfig
 from ..symmetry import SymmetryAnalysisError
 from ._cache_key import (
     BoundedFifoCache,
+    _pack_f64_bytes,
     pack_atoms_geometry_bytes,
-    pack_voronoi_site_config_bytes,
+    pack_site_config_bytes,
 )
+from ._constants import _CONTACT_CLEARANCE_PAD_ANGSTROM, _XYZ_HASH_DECIMALS
 from ._material import material_aware_pbc, validate_material_type
+from .cutoffs import tabulated_radii
+from .site_coords import SidePolicy
 from .site_enumeration import (
     _cluster_equivalent_sites,
     _get_unified_sites_with_plugin_vertices,
+    enumeration_options_from_config,
     get_symmetry_aware_sites,
 )
 from .site_ligands import drop_sites_near_catalog, ligand_local_sites
 from .site_plugins import resolved_site_generator_name
-from .site_types import Site
+from .site_types import Site, is_ligand_site
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass
+@dataclass(frozen=True)
 class SiteContext:
     """Cached site catalog for a substrate geometry.
 
@@ -49,6 +60,31 @@ class SiteContext:
     raw_unclustered: list[Site] | None = None
     clustered_sites: list[Site] | None = None
     plugin_vertices: np.ndarray | None = None
+    ligand_geometry_key: bytes | None = None
+    symmetry_broken: bool = False
+
+    def __post_init__(self) -> None:
+        """Freeze ``plugin_vertices`` so callers cannot mutate cached arrays."""
+        if self.plugin_vertices is not None:
+            pv = np.asarray(self.plugin_vertices, dtype=float)
+            if pv.flags.writeable:
+                pv = pv.copy()
+                pv.flags.writeable = False
+            object.__setattr__(self, "plugin_vertices", pv)
+
+
+def _clone_context(ctx: SiteContext) -> SiteContext:
+    """Return a shallow list-cloned copy so callers cannot mutate cached lists."""
+    return replace(
+        ctx,
+        sites=list(ctx.sites),
+        raw_unclustered=(
+            None if ctx.raw_unclustered is None else list(ctx.raw_unclustered)
+        ),
+        clustered_sites=(
+            None if ctx.clustered_sites is None else list(ctx.clustered_sites)
+        ),
+    )
 
 
 # Bounded FIFO cache for unique-sites (pre-symmetry) and resolved site contexts.
@@ -58,20 +94,19 @@ _SITE_CONTEXT_CACHE_MAX_ENTRIES = 64
 _SITE_CONTEXT_CACHE: BoundedFifoCache[SiteContext] = BoundedFifoCache(
     _SITE_CONTEXT_CACHE_MAX_ENTRIES
 )
+_LIGAND_CONTEXT_CACHE: BoundedFifoCache[SiteContext] = BoundedFifoCache(
+    _SITE_CONTEXT_CACHE_MAX_ENTRIES
+)
 
 
 def _no_sites_context(
     *,
-    raw_unclustered: list[Site] | None = None,
-    clustered_sites: list[Site] | None = None,
     plugin_vertices: np.ndarray | None = None,
 ) -> SiteContext:
     return SiteContext(
         sites=[],
         use_sites=False,
         source="no_sites",
-        raw_unclustered=raw_unclustered,
-        clustered_sites=clustered_sites,
         plugin_vertices=plugin_vertices,
     )
 
@@ -82,27 +117,15 @@ def _unique_sites_cache_key(
     *,
     material_type: str,
 ) -> str:
-    """Geometry + chemistry + Voronoi config key (pre-symmetry).
+    """Geometry + chemistry + site config key (pre-symmetry).
 
     Every generator uses the validated atoms PBC mask (must match
-    ``material_type``). Spacing knobs for ``adaptive_grid`` and ``side_policy``
-    for wall-near plugins are part of the key when those generators are selected.
+    ``material_type``) and hashes the site-detection knobs via
+    :func:`~metalsurfer.placement._cache_key.pack_site_config_bytes`.
     """
     geometry_bytes = pack_atoms_geometry_bytes(slab, include_pbc=True)
-    cfg_bytes = pack_voronoi_site_config_bytes(config, material_type)
-    scale_bytes = b""
-    if str(config.site_generator) == "adaptive_grid":
-        scale_bytes = (
-            b"\x00ags\x00"
-            + str(config.side_policy).encode()
-            + b"\x00"
-            + struct.pack("<d", float(config.adaptive_grid_spacing))
-            + struct.pack("<i", int(config.adaptive_grid_refine_levels))
-            + struct.pack("<d", float(config.adaptive_grid_nms_framework_scale))
-        )
-    elif str(config.site_generator) == "rolling_probe":
-        scale_bytes = b"\x00rps\x00" + str(config.side_policy).encode() + b"\x00"
-    return hashlib.sha256(geometry_bytes + cfg_bytes + scale_bytes).hexdigest()
+    cfg_bytes = pack_site_config_bytes(config, material_type)
+    return hashlib.sha256(geometry_bytes + cfg_bytes).hexdigest()
 
 
 def _sampling_symmetry_broken(
@@ -125,17 +148,18 @@ def _site_context_cache_key(
         config, symmetry_broken=symmetry_broken
     )
     base = _unique_sites_cache_key(slab, config, material_type=material_type)
-    return hashlib.sha256(
-        (
-            base
-            + f"|sym={int(effective_broken)}"
-            + f"|symtol={float(config.symmetry_tolerance)!r}"
-        ).encode()
-    ).hexdigest()
+    sym_tol = 0.0 if effective_broken else float(config.symmetry_tolerance) + 0.0
+    sym_bytes = struct.pack(
+        "<?d",
+        effective_broken,
+        sym_tol,
+    )
+    return hashlib.sha256(base.encode("ascii") + sym_bytes).hexdigest()
 
 
 def _store_site_context_cache(cache_key: str, ctx: SiteContext) -> SiteContext:
-    return _SITE_CONTEXT_CACHE.store(cache_key, ctx)
+    stored = _SITE_CONTEXT_CACHE.store(cache_key, _clone_context(ctx))
+    return _clone_context(stored)
 
 
 def resolve_site_context_for_sampling(
@@ -152,8 +176,7 @@ def resolve_site_context_for_sampling(
     ``clustered_sites`` (full lattice), not ``sites`` after symmetry reduction.
 
     Skipped when *symmetry_broken* or when
-    ``config.saturation_molecules_per_step`` > 1. For ``adaptive_grid``, catalog
-    density follows ``config.adaptive_grid_spacing``.
+    ``config.saturation_molecules_per_step`` > 1.
 
     Parameters
     ----------
@@ -167,83 +190,55 @@ def resolve_site_context_for_sampling(
     effective_broken = _sampling_symmetry_broken(
         config, symmetry_broken=symmetry_broken
     )
+    if effective_broken:
+        core_ctx = _get_unique_sites_for_specs(
+            slab_atoms, config, material_type=material_type
+        )
+        if core_ctx.use_sites and core_ctx.sites:
+            logger.debug("Site context: symmetry broken, using clustered site set")
+        # Already cached under the geometry key in _get_unique_sites_for_specs;
+        # avoid occupying a second slot in the bounded cache.
+        return replace(core_ctx, symmetry_broken=True)
+
     cache_key = _site_context_cache_key(
         slab_atoms,
         config,
         material_type=material_type,
-        symmetry_broken=symmetry_broken,
+        symmetry_broken=False,
     )
 
     cached = _SITE_CONTEXT_CACHE.get(cache_key)
     if cached is not None:
-        return cached
+        return _clone_context(cached)
 
-    # Reuses unique-sites entry in the same cache (key without |sym=).
-    _core_ctx = _get_unique_sites_for_specs(
+    core_ctx = _get_unique_sites_for_specs(
         slab_atoms, config, material_type=material_type
     )
-    core_sites = _core_ctx.sites
-    use_sites = _core_ctx.use_sites
-    raw_unclustered = _core_ctx.raw_unclustered
-    clustered_sites = _core_ctx.clustered_sites
-    plugin_vertices = _core_ctx.plugin_vertices
-
-    if not use_sites or not core_sites:
-        result = _core_ctx
-    elif effective_broken:
-        logger.debug("Site context: symmetry broken, using clustered site set")
-        result = SiteContext(
-            sites=core_sites,
-            use_sites=True,
-            source=_core_ctx.source,
-            raw_unclustered=raw_unclustered,
-            clustered_sites=clustered_sites,
-            plugin_vertices=plugin_vertices,
+    if not core_ctx.use_sites or not core_ctx.sites:
+        return core_ctx
+    try:
+        symmetry_aware_sites = get_symmetry_aware_sites(
+            slab_atoms,
+            symmetry_tolerance=config.symmetry_tolerance,
+            material_type=material_type,
+            raw_sites=core_ctx.sites,
+            side_policy=config.side_policy,
         )
-    else:
-        try:
-            symmetry_aware_sites = get_symmetry_aware_sites(
-                slab_atoms,
-                top_layer_tolerance=config.top_layer_tolerance,
-                symmetry_tolerance=config.symmetry_tolerance,
-                material_type=material_type,
-                probe_radius=config.voronoi_probe_radius,
-                max_site_distance=config.voronoi_max_site_distance,
-                enrich=config.voronoi_site_enrichment,
-                site_classification_method=config.site_classification_method,
-                raw_sites=core_sites,
-                planar_z_variance_threshold=config.planar_z_variance_threshold,
-                site_generator=config.site_generator,
-            )
-        except SymmetryAnalysisError as exc:
-            logger.warning(
-                "Symmetry site reduction failed; using clustered sites (%s)",
-                exc,
-            )
-            symmetry_aware_sites = []
+    except SymmetryAnalysisError as exc:
+        logger.warning(
+            "Symmetry site reduction failed; using clustered sites (%s)",
+            exc,
+        )
+        symmetry_aware_sites = []
 
-        if symmetry_aware_sites:
-            logger.debug(
-                "Using symmetry-reduced sites (%d sites)", len(symmetry_aware_sites)
-            )
-            result = SiteContext(
-                sites=symmetry_aware_sites,
-                use_sites=True,
-                source="symmetry_aware",
-                raw_unclustered=raw_unclustered,
-                clustered_sites=clustered_sites,
-                plugin_vertices=plugin_vertices,
-            )
-        else:
-            logger.debug("Using clustered sites (no symmetry-reduced set)")
-            result = SiteContext(
-                sites=core_sites,
-                use_sites=True,
-                source=_core_ctx.source,
-                raw_unclustered=raw_unclustered,
-                clustered_sites=clustered_sites,
-                plugin_vertices=plugin_vertices,
-            )
+    if symmetry_aware_sites:
+        logger.debug(
+            "Using symmetry-reduced sites (%d sites)", len(symmetry_aware_sites)
+        )
+        result = replace(core_ctx, sites=symmetry_aware_sites, source="symmetry_aware")
+    else:
+        logger.debug("Using clustered sites (no symmetry-reduced set)")
+        result = core_ctx
 
     return _store_site_context_cache(cache_key, result)
 
@@ -262,15 +257,113 @@ def skip_symmetry_for_sampling(
     co-adsorption needs distinct translational copies). Occupied vertices are
     dropped later by occupancy pruning.
     """
-    if config is not None and int(config.saturation_molecules_per_step) > 1:
-        return True
-    if symmetry_broken:
-        return True
-    return full_slab is not None and len(full_slab) > len(slab_for_sites)
+    broken = (
+        _sampling_symmetry_broken(config, symmetry_broken=symmetry_broken)
+        if config is not None
+        else bool(symmetry_broken)
+    )
+    return broken or (full_slab is not None and len(full_slab) > len(slab_for_sites))
 
 
-def _indexes_ligand(site: Site, n_substrate: int) -> bool:
-    return any(int(i) >= int(n_substrate) for i in site.slab_indices)
+def _digest_site_list(site_list: Sequence[Site] | None) -> bytes:
+    hasher = hashlib.sha256()
+    if site_list is None:
+        hasher.update(b"\x00")
+        return hasher.digest()
+    hasher.update(b"\x01" + struct.pack("<i", len(site_list)))
+    for s in site_list:
+        for vec in (s.xyz, s.normal):
+            hasher.update(_pack_f64_bytes(vec))
+        if s.tangent_basis is not None:
+            hasher.update(b"\x01" + _pack_f64_bytes(s.tangent_basis))
+        else:
+            hasher.update(b"\x00")
+        hasher.update(
+            f"{s.site_type}\x00{s.material_type}\x00"
+            f"{s.site_source}\x00{s.kind}\x00".encode()
+        )
+        hasher.update(
+            struct.pack(
+                f"<i{len(s.slab_indices)}i",
+                len(s.slab_indices),
+                *s.slab_indices,
+            )
+        )
+        hasher.update(repr(s.env_fingerprint).encode("utf-8") + b"\x00")
+        hasher.update(
+            struct.pack(
+                "<i?d?dii",
+                -1 if s.hollow_order is None else int(s.hollow_order),
+                s.clearance is not None,
+                0.0 if s.clearance is None else float(s.clearance) + 0.0,
+                s.nn_distance is not None,
+                0.0 if s.nn_distance is None else float(s.nn_distance) + 0.0,
+                -1 if s.symmetry_multiplicity is None else int(s.symmetry_multiplicity),
+                -1
+                if s.symmetry_equivalent_sites is None
+                else len(s.symmetry_equivalent_sites),
+            )
+        )
+        if (
+            s.symmetry_equivalent_sites is not None
+            and len(s.symmetry_equivalent_sites) > 0
+        ):
+            hasher.update(
+                _pack_f64_bytes(
+                    np.asarray(s.symmetry_equivalent_sites, dtype=float),
+                    decimals=_XYZ_HASH_DECIMALS,
+                )
+            )
+    return hasher.digest()
+
+
+def _base_context_digest(ctx: SiteContext) -> bytes:
+    hasher = hashlib.sha256()
+    hasher.update(struct.pack("<??", bool(ctx.use_sites), bool(ctx.symmetry_broken)))
+    hasher.update(ctx.source.encode("utf-8") + b"\x00")
+    sites_digest = _digest_site_list(ctx.sites)
+    hasher.update(sites_digest)
+    same_clustered = ctx.clustered_sites is not None and (
+        ctx.clustered_sites is ctx.sites
+        or (
+            len(ctx.clustered_sites) == len(ctx.sites)
+            and all(a is b for a, b in zip(ctx.clustered_sites, ctx.sites, strict=True))
+        )
+    )
+    hasher.update(
+        sites_digest if same_clustered else _digest_site_list(ctx.clustered_sites)
+    )
+    return hasher.digest()
+
+
+def _strip_ligand_sites(ctx: SiteContext, n_substrate: int) -> SiteContext:
+    base_sites = [s for s in ctx.sites if not is_ligand_site(s, n_substrate)]
+    base_clustered = (
+        None
+        if ctx.clustered_sites is None
+        else [s for s in ctx.clustered_sites if not is_ligand_site(s, n_substrate)]
+    )
+    use_sites = bool(base_sites)
+    source = (
+        "no_sites" if not use_sites and ctx.source == "ligand_local" else ctx.source
+    )
+    return replace(
+        ctx,
+        sites=base_sites,
+        use_sites=use_sites,
+        source=source,
+        clustered_sites=base_clustered,
+        ligand_geometry_key=None,
+    )
+
+
+def _has_ligand_sites(ctx: SiteContext, n_sub: int) -> bool:
+    """Return whether *ctx* carries ligand sites or a ligand geometry tag."""
+    return (
+        ctx.ligand_geometry_key is not None
+        or any(is_ligand_site(s, n_sub) for s in ctx.sites)
+        or any(is_ligand_site(s, n_sub) for s in (ctx.clustered_sites or ()))
+    )
 
 
 def attach_ligand_sites(
@@ -279,35 +372,77 @@ def attach_ligand_sites(
     full_slab: Atoms | None,
     *,
     material_type: str,
+    side_policy: SidePolicy = "all",
 ) -> SiteContext:
     """Append exposed-ligand atop and ligand–metal bridge sites.
 
     The substrate catalog is left cached without these sites. Supports on a
     ligand atom use full-slab indices.
     """
-    if full_slab is None or len(full_slab) <= len(slab):
-        return ctx
     n_sub = len(slab)
-    if any(_indexes_ligand(site, n_sub) for site in ctx.sites):
+    if full_slab is None or len(full_slab) <= n_sub:
+        return _strip_ligand_sites(ctx, n_sub) if _has_ligand_sites(ctx, n_sub) else ctx
+    lig_key = hashlib.sha256(
+        pack_atoms_geometry_bytes(full_slab, include_pbc=True)
+        + struct.pack("<i", int(n_sub))
+        + f"{material_type}\x00{side_policy}".encode()
+    ).digest()
+    if ctx.ligand_geometry_key == lig_key:
         return ctx
-    extra = ligand_local_sites(slab, full_slab, material_type=material_type)
-    if not extra:
-        return ctx
-    cell = np.asarray(full_slab.get_cell(), dtype=float)
-    pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
-    extra = drop_sites_near_catalog(extra, list(ctx.sites), cell=cell, pbc=pbc)
-    if not extra:
-        return ctx
-    clustered = list(
-        ctx.clustered_sites if ctx.clustered_sites is not None else ctx.sites
+    base_ctx = _strip_ligand_sites(ctx, n_sub) if _has_ligand_sites(ctx, n_sub) else ctx
+    cache_key = (
+        _base_context_digest(base_ctx),
+        lig_key,
     )
-    return SiteContext(
-        sites=list(ctx.sites) + extra,
-        use_sites=True,
-        source=ctx.source if ctx.use_sites else "ligand_local",
-        raw_unclustered=ctx.raw_unclustered,
-        clustered_sites=clustered + extra,
-        plugin_vertices=ctx.plugin_vertices,
+    cached_lig = _LIGAND_CONTEXT_CACHE.get(cache_key)
+    if cached_lig is not None:
+        return replace(
+            _clone_context(cached_lig),
+            raw_unclustered=(
+                list(base_ctx.raw_unclustered)
+                if base_ctx.raw_unclustered is not None
+                else None
+            ),
+            plugin_vertices=base_ctx.plugin_vertices,
+        )
+
+    def _store_lig(out_ctx: SiteContext) -> SiteContext:
+        cached_entry = replace(
+            _clone_context(out_ctx),
+            raw_unclustered=None,
+            plugin_vertices=None,
+        )
+        _LIGAND_CONTEXT_CACHE.store(cache_key, cached_entry)
+        return _clone_context(out_ctx)
+
+    extra = ligand_local_sites(
+        slab, full_slab, material_type=material_type, side_policy=side_policy
+    )
+    clustered: list[Site] = []
+    if extra:
+        cell = np.asarray(full_slab.get_cell(), dtype=float)
+        pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
+        clustered = list(
+            base_ctx.clustered_sites
+            if base_ctx.clustered_sites is not None
+            else base_ctx.sites
+        )
+        seen_ids = {id(s) for s in base_ctx.sites}
+        existing_catalog = list(base_ctx.sites) + [
+            s for s in clustered if id(s) not in seen_ids
+        ]
+        extra = drop_sites_near_catalog(extra, existing_catalog, cell=cell, pbc=pbc)
+    if not extra:
+        return _store_lig(replace(base_ctx, ligand_geometry_key=lig_key))
+    return _store_lig(
+        replace(
+            base_ctx,
+            sites=list(base_ctx.sites) + extra,
+            use_sites=True,
+            source=base_ctx.source if base_ctx.use_sites else "ligand_local",
+            clustered_sites=clustered + extra,
+            ligand_geometry_key=lig_key,
+        )
     )
 
 
@@ -333,23 +468,130 @@ def site_context_for_sampling(
         full_slab=full_slab,
         config=config,
     )
-    if skip and (site_context is None or site_context.source == "symmetry_aware"):
+    if site_context is None or (skip and site_context.source == "symmetry_aware"):
         ctx = resolve_site_context_for_sampling(
             slab,
             config,
             material_type=material_type,
-            symmetry_broken=True,
+            symmetry_broken=skip,
         )
-    elif site_context is not None:
-        ctx = site_context
     else:
-        ctx = resolve_site_context_for_sampling(
-            slab,
-            config,
-            material_type=material_type,
-            symmetry_broken=False,
+        ctx = site_context
+    return attach_ligand_sites(
+        ctx,
+        slab,
+        full_slab,
+        material_type=material_type,
+        side_policy=config.side_policy,
+    )
+
+
+def _adsorbate_auto_void_clearance_bounds(
+    conformers: Sequence[Atoms],
+    *,
+    min_contact_ratio: float,
+    probe_radius: float = DEFAULT_SITE_PROBE_RADIUS,
+) -> tuple[float, float]:
+    """Return ``(cylindrical_min, slit_min)`` pore clearances (Å) for the smallest conformer."""
+    best_r2 = float("inf")
+    best_r3 = float("inf")
+    for conf in conformers:
+        pos = np.asarray(conf.get_positions(), dtype=float)
+        if len(pos) == 0:
+            continue
+        radii = tabulated_radii(list(conf.get_chemical_symbols()), kind="covalent")
+        if len(pos) == 1:
+            r2 = r3 = float(radii[0])
+        else:
+            centered = pos - np.mean(pos, axis=0)
+            _, vecs = np.linalg.eigh(centered.T @ centered)
+            proj = centered @ vecs
+            ext = sorted(
+                (
+                    0.5
+                    * (
+                        float(np.max(proj[:, k] + radii))
+                        - float(np.min(proj[:, k] - radii))
+                    )
+                    for k in range(3)
+                ),
+                reverse=True,
+            )
+            r2, r3 = ext[1], ext[2]
+        best_r2 = min(best_r2, r2)
+        best_r3 = min(best_r3, r3)
+    if not math.isfinite(best_r2):
+        return (DEFAULT_SITE_VOID_MIN_CLEARANCE, 0.0)
+    scale = float(min_contact_ratio)
+    return (max(float(probe_radius), scale * best_r2), scale * best_r3)
+
+
+def _resolve_site_context_for_conformers(
+    slab: Atoms,
+    conformers: Sequence[Atoms],
+    config: AdsorptionConfig,
+    site_context: SiteContext | None,
+    *,
+    material_type: str,
+    full_slab: Atoms | None = None,
+) -> tuple[SiteContext, tuple[float, float] | None]:
+    """Resolve *site_context* including the narrow-pore auto-void fallback."""
+    auto_porous_void = (
+        material_type == "porous"
+        and config.site_generator == "auto"
+        and config.site_void_min_clearance is None
+        and bool(config.site_include_voids)
+        and bool(conformers)
+    )
+    auto_void_bounds = (
+        _adsorbate_auto_void_clearance_bounds(
+            conformers,
+            min_contact_ratio=float(config.min_contact_ratio),
+            probe_radius=float(config.site_probe_radius),
         )
-    return attach_ligand_sites(ctx, slab, full_slab, material_type=material_type)
+        if auto_porous_void
+        else None
+    )
+    ctx = site_context_for_sampling(
+        slab,
+        config,
+        site_context,
+        material_type=material_type,
+        full_slab=full_slab,
+    )
+    if (
+        auto_void_bounds is not None
+        and auto_void_bounds[0]
+        < DEFAULT_SITE_VOID_MIN_CLEARANCE - _CONTACT_CLEARANCE_PAD_ANGSTROM
+        and not any(s.kind == "void" for s in ctx.sites)
+        and (
+            site_context is None
+            or site_context.source
+            in (
+                resolved_site_generator_name(
+                    config.site_generator,
+                    material_type,
+                    include_voids=bool(config.site_include_voids),
+                ),
+                "symmetry_aware",
+                "no_sites",
+                "ligand_local",
+            )
+        )
+    ):
+        preserve_broken = site_context is not None and (
+            bool(site_context.symmetry_broken)
+            or site_context.source not in ("symmetry_aware", "no_sites", "ligand_local")
+        )
+        ctx = site_context_for_sampling(
+            slab,
+            replace(config, site_void_min_clearance=auto_void_bounds[0]),
+            None,
+            material_type=material_type,
+            full_slab=full_slab,
+            symmetry_broken=preserve_broken,
+        )
+    return ctx, auto_void_bounds
 
 
 def _get_unique_sites_for_specs(
@@ -371,51 +613,29 @@ def _get_unique_sites_for_specs(
     cache_key = _unique_sites_cache_key(slab, config, material_type=material_type)
     cached = _SITE_CONTEXT_CACHE.get(cache_key)
     if cached is not None:
-        return cached
+        return _clone_context(cached)
 
     validate_material_type(material_type)
 
-    mat_type = material_type
-    probe_radius = config.voronoi_probe_radius
-    max_site_dist = config.voronoi_max_site_distance
-
-    if len(slab) < 4:
-        logger.warning(
-            "Slab has fewer than 4 atoms (%d); cannot detect adsorption sites",
-            len(slab),
-        )
+    if len(slab) == 0:
         return _store_site_context_cache(cache_key, _no_sites_context())
 
+    opts = enumeration_options_from_config(config, material_type=material_type)
     raw_sites, plugin_vertices = _get_unified_sites_with_plugin_vertices(
-        slab,
-        probe_radius=probe_radius,
-        max_site_distance=max_site_dist,
-        top_layer_tolerance=config.top_layer_tolerance,
-        material_type=mat_type,
-        enrich=config.voronoi_site_enrichment,
-        site_classification_method=config.site_classification_method,
-        auto_widen=config.voronoi_auto_widen,
-        planar_z_variance_threshold=config.planar_z_variance_threshold,
-        site_generator=config.site_generator,
-        adaptive_grid_spacing=float(config.adaptive_grid_spacing),
-        adaptive_grid_refine_levels=int(config.adaptive_grid_refine_levels),
-        adaptive_grid_nms_framework_scale=float(
-            config.adaptive_grid_nms_framework_scale
-        ),
-        n_jobs=int(config.n_jobs),
-        side_policy=config.side_policy,
+        slab, opts, sort_output=False
     )
     if not raw_sites:
-        logger.warning(
-            "%s",
-            no_accessible_sites_message(
-                len(slab),
-                probe_radius=probe_radius,
-                max_distance=max_site_dist,
-                material_type=mat_type,
-                unified=True,
-            ),
-        )
+        if len(plugin_vertices) > 0:
+            logger.warning(
+                "%s",
+                no_accessible_sites_message(
+                    len(slab),
+                    probe_radius=float(config.site_probe_radius),
+                    void_min_clearance=opts.void_min_clearance,
+                    material_type=material_type,
+                    unified=True,
+                ),
+            )
         return _store_site_context_cache(
             cache_key,
             _no_sites_context(plugin_vertices=plugin_vertices),
@@ -427,24 +647,12 @@ def _get_unique_sites_for_specs(
         cell,
         tolerance=config.site_equivalence_tolerance,
     )
-    if not unique_sites:
-        logger.warning(
-            "Site clustering eliminated all %d raw sites for %d-atom structure "
-            "(tolerance=%.3f, material_type=%r)",
-            len(raw_sites),
-            len(slab),
-            config.site_equivalence_tolerance,
-            mat_type,
-        )
-        return _store_site_context_cache(
-            cache_key,
-            _no_sites_context(
-                raw_unclustered=raw_sites,
-                plugin_vertices=plugin_vertices,
-            ),
-        )
 
-    plugin_source = resolved_site_generator_name(config.site_generator, material_type)
+    plugin_source = resolved_site_generator_name(
+        config.site_generator,
+        material_type,
+        include_voids=bool(config.site_include_voids),
+    )
     return _store_site_context_cache(
         cache_key,
         SiteContext(

@@ -1,6 +1,6 @@
-"""Occupancy-aware packing, recovery and fill strategies."""
+"""Occupancy-aware packing and recovery."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 import numpy as np
 import pytest
@@ -12,7 +12,6 @@ from metalsurfer.filters import (
     adsorbates_mutually_disconnected,
     interadsorbate_clearance,
 )
-from metalsurfer.models import PlacementPose, PlacementSpec
 from metalsurfer.placement import (
     check_initial_placement_distance,
     get_unified_sites,
@@ -29,24 +28,20 @@ from metalsurfer.placement.occupancy import (
     filter_sites_by_occupancy,
     incoming_inplane_radius,
 )
-from metalsurfer.placement.pose import (
-    _finalize_placement,
-    _PlacementContext,
-    _validate_posed_adsorbate,
-)
+from metalsurfer.placement.pose import _finalize_placement
+from metalsurfer.placement.pose.checks import _validate_posed_adsorbate
+from metalsurfer.placement.pose.context import _PlacementContext
 from metalsurfer.placement.site_context import (
-    SiteContext,
     _get_unique_sites_for_specs,
     resolve_site_context_for_sampling,
 )
 from metalsurfer.placement.site_types import Site
-from metalsurfer.workflow import placement_fill as fill_mod
 from metalsurfer.workflow.composite import pack_exact_tuplet
-from metalsurfer.workflow.shared import PlacementFailureEvent
 
 from ..conftest import (
     make_h2,
     make_placement_descriptor,
+    make_placement_spec,
     make_screening_result,
     make_slab,
     make_water,
@@ -55,13 +50,10 @@ from ..conftest import (
 from ._helpers import (
     MATERIAL_CASES,
     _generate_placements,
+    _identity_round_pose,
     _make_site,
-    _round_atop_placement_spec,
     dissoc_placement_spec,
 )
-
-_SpecFilter = Callable[[PlacementSpec], bool] | None
-_SpecFactory = Callable[[int, _SpecFilter], list[PlacementSpec]]
 
 
 def _site_footprint_clearances(
@@ -97,233 +89,8 @@ def _site_footprint_clearances(
     )
 
 
-def _filter_specs(
-    specs: list[PlacementSpec], filter_spec: _SpecFilter
-) -> list[PlacementSpec]:
-    if filter_spec is None:
-        return specs
-    return [s for s in specs if filter_spec(s)]
-
-
-def _atop_specs(n_desired: int, filter_spec: _SpecFilter) -> list[PlacementSpec]:
-    return _filter_specs(
-        [_round_atop_placement_spec(i) for i in range(n_desired)], filter_spec
-    )
-
-
-def _enumerate_from(
-    make_specs: _SpecFactory,
-) -> Callable[..., list[PlacementSpec]]:
-    def fake_enumerate(
-        conformers,
-        slab_for_sites,
-        config,
-        smiles,
-        n_desired,
-        filter_spec=None,
-        site_context=None,
-        seed=None,
-        full_slab=None,
-        conformer_energies=None,
-        grid_info=None,
-        *,
-        material_type="slab",
-    ):
-        del material_type
-        return make_specs(n_desired, filter_spec)
-
-    return fake_enumerate
-
-
-def _patch_fill(
-    monkeypatch: pytest.MonkeyPatch,
-    fill_mod: object,
-    *,
-    enumerate_fn: Callable[..., list[PlacementSpec]] | None = None,
-    materialize_fn: Callable[..., tuple] | None = None,
-) -> None:
-    if enumerate_fn is not None:
-        monkeypatch.setattr(fill_mod, "enumerate_placement_specs", enumerate_fn)
-    if materialize_fn is not None:
-        monkeypatch.setattr(fill_mod, "_materialize_spec_placements", materialize_fn)
-
-
-def _materialize_all_succeed() -> Callable[..., tuple]:
-    def fake_materialize(**kwargs: object) -> tuple:
-        combined, ids, descs = [], [], []
-        for spec in kwargs["specs"]:
-            desc = make_placement_descriptor(placement_id=spec.placement_index)
-            combined.append(Atoms("H"))
-            ids.append(spec.placement_index)
-            descs.append(desc)
-        return combined, ids, descs, []
-
-    return fake_materialize
-
-
-def _test_site(
-    x: float,
-    indices: tuple[int, ...],
-    fingerprint: tuple,
-    *,
-    site_type: str = "atop",
-) -> Site:
-    return Site(
-        xyz=np.array([x, 0.0, 5.0]),
-        normal=np.array([0.0, 0.0, 1.0]),
-        site_type=site_type,
-        slab_indices=indices,
-        material_type="slab",
-        site_source="test",
-        env_fingerprint=fingerprint,
-    )
-
-
-def _run_two_round_fill(
-    monkeypatch: pytest.MonkeyPatch,
-    ctx: SiteContext,
-    rounds: list[list[PlacementSpec]],
-    *,
-    reason: str,
-    n_conformers: int = 1,
-):
-    seen: list[list[PlacementSpec]] = []
-    round_id = {"n": 0}
-
-    def make_specs(n_desired, filter_spec):
-        round_id["n"] += 1
-        filtered = _filter_specs(list(rounds[round_id["n"] - 1]), filter_spec)
-        seen.append(filtered)
-        return filtered[:n_desired]
-
-    def fake_materialize(**kwargs):
-        specs = kwargs["specs"]
-        if round_id["n"] == 1:
-            return _materialize_all_fail(reason)(specs=specs)
-        return _materialize_all_succeed()(specs=specs)
-
-    _patch_fill(
-        monkeypatch,
-        fill_mod,
-        enumerate_fn=_enumerate_from(make_specs),
-        materialize_fn=fake_materialize,
-    )
-    slab = make_slab()
-    result = fill_mod.fill_materialized_placements(
-        conformers=[make_water() for _ in range(n_conformers)],
-        slab_for_sites=slab,
-        config=AdsorptionConfig(
-            num_placements=1,
-            placement_retry_enabled=True,
-            placement_retry_oversample_max=2.0,
-            seed=0,
-            placement_fill_clamp_to_capacity=False,
-        ),
-        smiles="O",
-        site_context=ctx,
-        slab_atoms=slab,
-        calculator=None,
-        material_type="slab",
-    )
-    return result, seen
-
-
-def _materialize_all_fail(reason: str = "too_close") -> Callable[..., tuple]:
-    def fake_materialize(**kwargs: object) -> tuple:
-        return (
-            [],
-            [],
-            [],
-            [
-                PlacementFailureEvent(
-                    placement_id=spec.placement_index,
-                    stage="generation",
-                    reason=reason,
-                    descriptor=None,
-                )
-                for spec in kwargs["specs"]
-            ],
-        )
-
-    return fake_materialize
-
-
-def _materialize_every_other() -> Callable[..., tuple]:
-    """Succeed on even indices within each batch (≈50% yield)."""
-    succeed = _materialize_all_succeed()
-
-    def fake_materialize(**kwargs: object) -> tuple:
-        specs = kwargs["specs"]
-        keep = [s for i, s in enumerate(specs) if i % 2 == 0]
-        fail = [s for i, s in enumerate(specs) if i % 2 == 1]
-        combined, ids, descs, _ = succeed(specs=keep)
-        _, _, _, failures = _materialize_all_fail()(specs=fail)
-        return combined, ids, descs, failures
-
-    return fake_materialize
-
-
-def _run_fill(fill_mod: object, config: AdsorptionConfig, *, slab: Atoms | None = None):
-    slab_atoms = make_slab() if slab is None else slab
-    return fill_mod.fill_materialized_placements(
-        conformers=[make_water()],
-        slab_for_sites=slab_atoms,
-        config=config,
-        smiles="O",
-        site_context=None,
-        slab_atoms=slab_atoms,
-        calculator=None,
-        material_type="slab",
-    )
-
-
-def test_env_fingerprint_present_in_unified_sites():
-    """Sites carry a shared env_fingerprint after classify."""
-    sites = get_unified_sites(make_slab(), material_type="slab")
-    assert len(sites) > 0
-    for s in sites:
-        fp = s.env_fingerprint
-        assert isinstance(fp, tuple) and len(fp) == 3
-        assert isinstance(fp[0], tuple)
-        assert isinstance(fp[1], tuple)
-        assert isinstance(fp[2], int)
-        assert s.tangent_basis is not None
-        assert np.asarray(s.tangent_basis).shape == (2, 3)
-
-
-def test_filter_sites_by_occupancy_drops_near_adsorbate():
-    from metalsurfer.placement._material import material_aware_pbc
-    from metalsurfer.placement.occupancy import filter_sites_by_occupancy
-
-    slab = make_slab()
-    near = _make_site([1.0, 1.0, 6.0])
-    far = _make_site([8.0, 8.0, 6.0])
-    existing = np.array([[1.05, 1.05, 6.1]])
-    kept = filter_sites_by_occupancy(
-        [near, far],
-        existing,
-        cell=np.asarray(slab.get_cell(), dtype=float),
-        pbc=material_aware_pbc("slab"),
-        min_separation=2.0,
-    )
-    assert len(kept) == 1
-    assert np.allclose(kept[0].xyz, far.xyz)
-    unchanged = filter_sites_by_occupancy(
-        [near, far],
-        np.empty((0, 3)),
-        cell=np.asarray(slab.get_cell(), dtype=float),
-        pbc=material_aware_pbc("slab"),
-        min_separation=2.0,
-    )
-    assert len(unchanged) == 2
-
-
 def test_estimate_complexity_shrinks_under_coverage():
-    from metalsurfer.placement.generators import (
-        _spec_grid_info,
-        estimate_placement_spec_capacity,
-    )
-    from metalsurfer.placement.site_context import resolve_site_context_for_sampling
+    from metalsurfer.placement.generators import estimate_placement_spec_capacity
 
     slab = make_slab()
     config = AdsorptionConfig(seed=0)
@@ -333,8 +100,11 @@ def test_estimate_complexity_shrinks_under_coverage():
     clean = estimate_placement_spec_capacity(
         [make_water()], slab, config, "O", site_context=ctx, material_type="slab"
     )
-    # Block nearly all sites by placing a dense adsorbate cloud near every site.
-    ads_pos = np.vstack([s.xyz + np.array([0.0, 0.0, 0.2]) for s in ctx.sites])
+    # Block all substrate sites by placing a dense adsorbate layer over atop and
+    # hollow sites; exposed ligand atoms remain active, so the estimate shrinks
+    # without falling to zero.
+    cover_sites = [s for s in ctx.sites if s.site_type in ("atop", "hollow")]
+    ads_pos = np.vstack([s.xyz + np.array([0.0, 0.0, 1.8]) for s in cover_sites])
     ads = Atoms(["H"] * len(ads_pos), positions=ads_pos)
     full = slab.copy() + ads
     covered = estimate_placement_spec_capacity(
@@ -368,7 +138,6 @@ def test_estimate_complexity_shrinks_under_coverage():
 def test_occupancy_pruning_uses_min_adsorbate_separation_not_min_initial_distance():
     """Site pruning must honour min_adsorbate_separation when defaults diverge."""
     from metalsurfer.placement.generators import estimate_placement_spec_capacity
-    from metalsurfer.placement.site_context import resolve_site_context_for_sampling
 
     slab = make_slab()
     ctx = resolve_site_context_for_sampling(
@@ -411,21 +180,20 @@ def test_occupancy_pruning_uses_min_adsorbate_separation_not_min_initial_distanc
     assert score_strict < score_loose
 
 
+def _atop_site_z(xyz, idx):
+    """Synthetic atop site with outward normal +z for occupancy unit tests."""
+    return _make_site(
+        xyz,
+        site_type="atop",
+        source="topology",
+        slab_indices=(idx,),
+        env_fingerprint=((), (), 0),
+    )
+
+
 def test_footprint_ranks_without_pruning():
     """Vertex gate keeps both sites; footprint clearance ranks the far one higher."""
-
-    def _site(xyz, idx):
-        return Site(
-            xyz=np.array(xyz, dtype=float),
-            normal=np.array([0.0, 0.0, 1.0], dtype=float),
-            site_type="atop",
-            slab_indices=(idx,),
-            material_type="slab",
-            site_source="topology",
-            env_fingerprint=((), (), 0),
-        )
-
-    near, far = _site([0.0, 0.0, 0.0], 0), _site([10.0, 0.0, 0.0], 1)
+    near, far = _atop_site_z([0.0, 0.0, 0.0], 0), _atop_site_z([10.0, 0.0, 0.0], 1)
     existing = np.array([[2.2, 0.0, 0.0]], dtype=float)
     existing_radii = np.array([0.7], dtype=float)
     cell = np.eye(3) * 30.0
@@ -446,106 +214,41 @@ def test_footprint_ranks_without_pruning():
     assert clearances[0] < 0.0
 
 
-def _atop_site_z(xyz, idx):
-    """Synthetic atop site with outward normal +z for occupancy unit tests."""
-    return Site(
-        xyz=np.array(xyz, dtype=float),
-        normal=np.array([0.0, 0.0, 1.0], dtype=float),
-        site_type="atop",
-        slab_indices=(idx,),
-        material_type="slab",
-        site_source="topology",
-        env_fingerprint=((), (), 0),
-    )
-
-
-def test_occupancy_ignores_far_side_adsorbate_behind_site():
-    """Atoms more than 2 Å behind the site must not prune or foul footprint."""
+@pytest.mark.parametrize(
+    ("existing_coords", "expected_avail", "expected_clearance"),
+    [
+        ([[0.0, 0.0, -5.0]], [0], float("inf")),
+        ([[0.0, 0.0, 2.0]], [], -2.0),
+        ([[0.0, 0.0, -5.0], [8.0, 0.0, 2.0]], [0], 6.0),
+        ([[1.0, 0.0, -0.5]], [], -1.0),
+    ],
+    ids=[
+        "far_behind_ignored",
+        "same_face_prunes",
+        "mixed_far_behind_ignored",
+        "slightly_behind_counts",
+    ],
+)
+def test_occupancy_normal_depth_window(
+    existing_coords, expected_avail, expected_clearance
+):
+    """Occupancy ignores atoms >2 Å behind the site while counting front & near-behind."""
     site = _atop_site_z([0.0, 0.0, 0.0], 0)
-    existing = np.array([[0.0, 0.0, -5.0]], dtype=float)
-    existing_radii = np.array([1.0], dtype=float)
-    cell = np.eye(3) * 30.0
-    pbc = [False, False, False]
-    assert available_site_indices(
-        [site], existing, cell=cell, pbc=pbc, min_separation=1.5
-    ) == [0]
-    clearances = _site_footprint_clearances(
-        [site],
-        existing,
-        existing_radii,
-        cell=cell,
-        pbc=pbc,
-        incoming_radius=1.0,
-    )
-    assert np.isposinf(clearances[0])
-
-
-def test_occupancy_same_face_adsorbate_still_prunes():
-    """In-front atoms on the normal line still occupy the site."""
-    site = _atop_site_z([0.0, 0.0, 0.0], 0)
-    existing = np.array([[0.0, 0.0, 2.0]], dtype=float)
-    existing_radii = np.array([1.0], dtype=float)
+    existing = np.array(existing_coords, dtype=float)
+    existing_radii = np.ones(len(existing), dtype=float)
     cell = np.eye(3) * 30.0
     pbc = [False, False, False]
     assert (
         available_site_indices([site], existing, cell=cell, pbc=pbc, min_separation=1.5)
-        == []
+        == expected_avail
     )
     clearances = _site_footprint_clearances(
-        [site],
-        existing,
-        existing_radii,
-        cell=cell,
-        pbc=pbc,
-        incoming_radius=1.0,
+        [site], existing, existing_radii, cell=cell, pbc=pbc, incoming_radius=1.0
     )
-    assert clearances[0] < 0.0
-
-
-def test_occupancy_mixed_cloud_far_side_does_not_drive_min_lateral():
-    """Far-side clash must not override a clear front-side neighbor."""
-    site = _atop_site_z([0.0, 0.0, 0.0], 0)
-    # Antipode on the normal line + a distant front atom (lateral clearance).
-    existing = np.array([[0.0, 0.0, -5.0], [8.0, 0.0, 2.0]], dtype=float)
-    existing_radii = np.array([1.0, 1.0], dtype=float)
-    cell = np.eye(3) * 30.0
-    pbc = [False, False, False]
-    assert available_site_indices(
-        [site], existing, cell=cell, pbc=pbc, min_separation=1.5
-    ) == [0]
-    clearances = _site_footprint_clearances(
-        [site],
-        existing,
-        existing_radii,
-        cell=cell,
-        pbc=pbc,
-        incoming_radius=1.0,
-    )
-    # Front atom at lateral 8 Å, r=1 → clearance 8 - 1 - 1 = 6; far-side ignored.
-    assert clearances[0] == pytest.approx(6.0)
-
-
-def test_occupancy_counts_atom_slightly_behind_tangent_plane():
-    """A neighbor 0.5 Å behind the plane at 1 Å lateral still occupies the site."""
-    site = _atop_site_z([0.0, 0.0, 0.0], 0)
-    existing = np.array([[1.0, 0.0, -0.5]], dtype=float)
-    existing_radii = np.array([1.0], dtype=float)
-    cell = np.eye(3) * 30.0
-    pbc = [False, False, False]
-    assert (
-        available_site_indices([site], existing, cell=cell, pbc=pbc, min_separation=1.5)
-        == []
-    )
-    clearances = _site_footprint_clearances(
-        [site],
-        existing,
-        existing_radii,
-        cell=cell,
-        pbc=pbc,
-        incoming_radius=1.0,
-    )
-    # Lateral 1 Å, r=1, incoming 1 → clearance -1. Depth cutoff is 2 Å.
-    assert clearances[0] == pytest.approx(-1.0)
+    if np.isposinf(expected_clearance):
+        assert np.isposinf(clearances[0])
+    else:
+        assert clearances[0] == pytest.approx(expected_clearance)
 
 
 def test_negative_footprint_clearance_ranks_without_dropping_site():
@@ -614,7 +317,7 @@ def test_negative_footprint_clearance_ranks_without_dropping_site():
 
 
 def test_incoming_inplane_radius_drops_thickness_axis():
-    from metalsurfer.placement.occupancy import incoming_inplane_radius
+    from scipy.spatial.transform import Rotation
 
     # Flat molecule in xy: radius ~1.0 with scale 1.0.
     flat = Atoms(
@@ -623,6 +326,13 @@ def test_incoming_inplane_radius_drops_thickness_axis():
     )
     r = incoming_inplane_radius(flat, footprint_scale=1.0)
     assert 0.9 < r < 1.1
+
+    # Rigidly rotated linear molecule (H2) has exact 0.0 in-plane radius (not ~1e-16 noise).
+    rot = Rotation.from_euler("xyz", [27.0, 53.0, 81.0], degrees=True).as_matrix()
+    linear = Atoms(
+        "H2", positions=np.array([[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]]) @ rot.T
+    )
+    assert incoming_inplane_radius(linear, footprint_scale=1.0) == 0.0
 
 
 def test_overlap_recovery_rescues_lateral_clash():
@@ -639,29 +349,18 @@ def test_overlap_recovery_rescues_lateral_clash():
         placement_y_range=(-2.0, 2.0),
         seed=1,
     )
-    pose = PlacementPose(
-        conformer_index=0,
-        site_index=0,
-        site_type="atop",
-        placement_index=0,
-        quat_w=1.0,
-        quat_x=0.0,
-        quat_y=0.0,
-        quat_z=0.0,
+    pose = _identity_round_pose(
         x_abs=2.0,
         y_abs=2.0,
         z_fraction=0.5,
         z_abs=z_top + 2.2,
-        orientation_type="round",
     )
     ctx = _PlacementContext(
         pose=pose,
         site=None,
         mat_type="slab",
         surface_ref=z_top,
-        is_local_ref=False,
         source="test",
-        canonical_pos=water.get_positions().copy(),
         use_sites=False,
         rotated_pos=water.get_positions().copy(),
         z_base_lo=1.5,
@@ -698,12 +397,7 @@ def test_clearance_aware_height_raises_protruding_pose():
     from metalsurfer.placement.pose import _pose_from_spec
 
     slab = make_slab()
-    config = AdsorptionConfig(
-        num_placements=1,
-        placement_z_range=(2.0, 3.0),
-        placement_z_scale_by_covalent_radius=False,
-        seed=0,
-    )
+    config = AdsorptionConfig(num_placements=1, seed=0)
     # Elongated chain; binder-aligned orientation uses O as contact atom.
     chain = Atoms(
         "OCC",
@@ -712,18 +406,9 @@ def test_clearance_aware_height_raises_protruding_pose():
     chain.center()
     ctx_sites = _get_unique_sites_for_specs(slab, config, material_type="slab")
     assert ctx_sites.use_sites and ctx_sites.sites
-    spec = PlacementSpec(
-        conformer_index=0,
-        orientation_type="round",
-        face_flip=False,
-        en_atom_index=None,
-        site_index=0,
+    spec = make_placement_spec(
         site_type=str(ctx_sites.sites[0].site_type),
         tilt_deg=45.0,
-        azimuth_deg=0.0,
-        azimuth_in_plane_deg=0.0,
-        z_fraction=0.5,
-        placement_index=0,
     )
     ctx, pose_fail = _pose_from_spec(
         chain, spec, slab, config, "OCC", site_context=ctx_sites, material_type="slab"
@@ -763,7 +448,7 @@ def test_clearance_aware_height_raises_protruding_pose():
 def test_place_dissociative_two_sites_matches_spec_path():
     from metalsurfer.placement.dissociative import (
         _generate_dissociative_placement_from_spec,
-        _place_dissociative_two_sites,
+        _place_dissociative_two_sites_with_reason,
     )
 
     slab = make_slab()
@@ -786,25 +471,21 @@ def test_place_dissociative_two_sites_matches_spec_path():
     placed_a, desc_a = via_diss
 
     pair = pairs[0]
-    site_a = Site(
-        xyz=pair.xyz1,
+    site_a = _make_site(
+        pair.xyz1,
         normal=pair.normal1,
-        site_type="hollow",
         slab_indices=(),
-        material_type="slab",
-        site_source="dissociative_hollow_pair",
+        source="dissociative_hollow_pair",
         env_fingerprint=((), (), 0),
     )
-    site_b = Site(
-        xyz=pair.xyz2,
+    site_b = _make_site(
+        pair.xyz2,
         normal=pair.normal2,
-        site_type="hollow",
         slab_indices=(),
-        material_type="slab",
-        site_source="dissociative_hollow_pair",
+        source="dissociative_hollow_pair",
         env_fingerprint=((), (), 0),
     )
-    via_place = _place_dissociative_two_sites(
+    via_place, place_reason = _place_dissociative_two_sites_with_reason(
         h2,
         [site_a, site_b],
         config=config,
@@ -814,7 +495,7 @@ def test_place_dissociative_two_sites_matches_spec_path():
         slab_for_sites=slab,
         material_type="slab",
     )
-    assert via_place is not None
+    assert place_reason is None and via_place is not None
     placed_b, _desc_b = via_place
     # Both code paths must realize the identical placement bit-for-bit.
     assert np.allclose(placed_a.get_positions(), placed_b.get_positions(), atol=1e-10)
@@ -861,11 +542,10 @@ def test_packing_yield_improves_with_occupancy_prune():
 
 @pytest.mark.parametrize(
     "plugin",
-    ["topology", "voronoi", "adaptive_grid", "rolling_probe"],
+    ["auto", "rolling_probe", "topology"],
 )
 def test_inplane_occupancy_rejects_overhead_adsorbate(plugin):
     """Adsorbate above an unlifted anchor along the site normal still occupies it."""
-    from metalsurfer.placement.occupancy import available_site_indices
 
     slab = make_slab()
     sites = get_unified_sites(
@@ -903,589 +583,9 @@ def test_inplane_occupancy_rejects_overhead_adsorbate(plugin):
     assert far_idx in covered
 
 
-def test_fill_oversamples_to_meet_num_placements(monkeypatch):
-    """50% materialization yield still fills n_target via one-shot oversampling."""
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    requested = []
-
-    def make_specs(n_desired, filter_spec):
-        requested.append(n_desired)
-        return _atop_specs(n_desired, filter_spec)
-
-    _patch_fill(
-        monkeypatch,
-        fill_mod,
-        enumerate_fn=_enumerate_from(make_specs),
-        materialize_fn=_materialize_every_other(),
-    )
-    result = _run_fill(
-        fill_mod,
-        AdsorptionConfig(
-            num_placements=4,
-            placement_retry_enabled=False,
-            placement_retry_oversample_max=4.0,
-            seed=0,
-        ),
-    )
-    assert len(result.combined) == 4
-    assert requested[0] >= 4
-    assert result.n_attempts == 1
-
-
-def test_fill_diversity_retry(monkeypatch):
-    """Short first pass triggers one failed-key retry with fresh indices."""
-    from metalsurfer.workflow import placement_fill as fill_mod
-    from metalsurfer.workflow.placement_fill import placement_spec_key
-
-    seen_keys: list[set[tuple]] = []
-    attempt_indices: list[list[int]] = []
-    round_id = {"n": 0}
-
-    def make_specs(n_desired, filter_spec):
-        base = 1000 * round_id["n"]
-        round_id["n"] += 1
-        specs = [
-            _round_atop_placement_spec(i, site_index=base + i) for i in range(n_desired)
-        ]
-        filtered = _filter_specs(specs, filter_spec)
-        seen_keys.append({placement_spec_key(s) for s in filtered})
-        return filtered
-
-    def fake_materialize(**kwargs):
-        specs = kwargs["specs"]
-        attempt_indices.append([s.placement_index for s in specs])
-        # First enumeration uses site_index < 1000; retry uses >= 1000.
-        if any(int(s.site_index) < 1000 for s in specs):
-            return _materialize_all_fail()(specs=specs)
-        return _materialize_all_succeed()(specs=specs)
-
-    _patch_fill(
-        monkeypatch,
-        fill_mod,
-        enumerate_fn=_enumerate_from(make_specs),
-        materialize_fn=fake_materialize,
-    )
-    result = _run_fill(
-        fill_mod,
-        AdsorptionConfig(
-            num_placements=4,
-            placement_retry_enabled=True,
-            placement_retry_oversample_max=2.0,
-            seed=0,
-        ),
-    )
-    assert len(result.combined) == 4
-    assert result.n_attempts == 2
-    assert seen_keys[0].isdisjoint(seen_keys[1])
-    flat = [i for batch in attempt_indices for i in batch]
-    assert len(flat) == len(set(flat))
-
-
-def test_fill_retry_keeps_same_fingerprint_on_too_close(monkeypatch):
-    """too_close bans the exact spec, not sibling sites that share a fingerprint."""
-    shared_fp = (("Ru",), (0,), 1)
-    other_fp = (("Ru", "Ru"), (0, 0), 1)
-    ctx = SiteContext(
-        sites=[
-            _test_site(0.0, (0,), shared_fp),
-            _test_site(1.0, (1,), shared_fp),
-            _test_site(2.0, (0, 1), other_fp, site_type="bridge"),
-        ],
-        use_sites=True,
-        source="test",
-    )
-    result, seen = _run_two_round_fill(
-        monkeypatch,
-        ctx,
-        [
-            [_round_atop_placement_spec(0, site_index=0)],
-            [
-                _round_atop_placement_spec(0, site_index=1),
-                _round_atop_placement_spec(1, site_index=2),
-            ],
-        ],
-        reason="too_close",
-    )
-    assert len(result.combined) == 1
-    assert result.n_attempts == 2
-    seen_sites = [[s.site_index for s in batch] for batch in seen]
-    assert seen_sites[0] == [0]
-    assert 1 in seen_sites[1]
-    assert 2 in seen_sites[1]
-
-
-def test_fill_retry_bans_pose_family_after_too_close(monkeypatch):
-    """too_close bans same-height z fractions; a higher fraction may redraw."""
-    ctx = SiteContext(
-        sites=[
-            _test_site(0.0, (0,), (("Ru",), (0,), 1)),
-            _test_site(2.0, (1,), (("Ru",), (0,), 1)),
-        ],
-        use_sites=True,
-        source="test",
-    )
-    result, seen = _run_two_round_fill(
-        monkeypatch,
-        ctx,
-        [
-            [_round_atop_placement_spec(0, site_index=0, z_fraction=0.3)],
-            [
-                _round_atop_placement_spec(0, site_index=0, z_fraction=0.1),
-                _round_atop_placement_spec(0, site_index=0, z_fraction=0.3),
-                _round_atop_placement_spec(0, site_index=0, z_fraction=0.7),
-                _round_atop_placement_spec(0, site_index=1, z_fraction=0.5),
-            ],
-        ],
-        reason="too_close",
-    )
-    assert len(result.combined) == 1
-    assert result.n_attempts == 2
-    seen_specs = [
-        [
-            (int(s.conformer_index), int(s.site_index), float(s.z_fraction))
-            for s in batch
-        ]
-        for batch in seen
-    ]
-    assert (0, 0, 0.3) in seen_specs[0]
-    assert (0, 0, 0.1) not in seen_specs[1]
-    assert (0, 0, 0.3) not in seen_specs[1]
-    assert (0, 0, 0.7) in seen_specs[1]
-    assert (0, 1, 0.5) in seen_specs[1]
-
-
-def test_fill_retry_bans_azimuth_family_after_insufficient_contact(monkeypatch):
-    """insufficient_contact bans one azimuth; a sibling azimuth may redraw."""
-    ctx = SiteContext(
-        sites=[_test_site(0.0, (0,), (("Ru",), (0,), 1))],
-        use_sites=True,
-        source="test",
-    )
-    result, seen = _run_two_round_fill(
-        monkeypatch,
-        ctx,
-        [
-            [
-                _round_atop_placement_spec(
-                    0, site_index=0, azimuth_deg=0.0, z_fraction=0.5
-                )
-            ],
-            [
-                _round_atop_placement_spec(
-                    0, site_index=0, azimuth_deg=0.0, z_fraction=0.5
-                ),
-                _round_atop_placement_spec(
-                    0, site_index=0, azimuth_deg=90.0, z_fraction=0.5
-                ),
-            ],
-        ],
-        reason="insufficient_contact_atoms",
-    )
-    assert len(result.combined) == 1
-    assert result.n_attempts == 2
-    seen_azimuths = [[float(s.azimuth_deg) for s in batch] for batch in seen]
-    assert seen_azimuths[0] == [0.0]
-    assert 0.0 not in seen_azimuths[1]
-    assert 90.0 in seen_azimuths[1]
-
-
-def test_fill_retry_bans_site_on_adsorbate_overlap(monkeypatch):
-    """adsorbate_overlap bans (conformer, site) on retry, not every conformer."""
-    shared_fp = (("Ru",), (0,), 1)
-    ctx = SiteContext(
-        sites=[
-            _test_site(0.0, (0,), shared_fp),
-            _test_site(1.0, (1,), shared_fp),
-        ],
-        use_sites=True,
-        source="test",
-    )
-    result, seen = _run_two_round_fill(
-        monkeypatch,
-        ctx,
-        [
-            [_round_atop_placement_spec(0, site_index=0)],
-            [
-                _round_atop_placement_spec(0, site_index=0),
-                _round_atop_placement_spec(1, site_index=0),
-                _round_atop_placement_spec(0, site_index=1),
-            ],
-        ],
-        reason="adsorbate_overlap",
-        n_conformers=2,
-    )
-    assert len(result.combined) == 1
-    assert result.n_attempts == 2
-    seen_pairs = [[(s.conformer_index, s.site_index) for s in batch] for batch in seen]
-    assert seen_pairs[0] == [(0, 0)]
-    assert (0, 0) not in seen_pairs[1]
-    assert (1, 0) in seen_pairs[1] or (0, 1) in seen_pairs[1]
-
-
-def test_fill_chunked_stops_early(monkeypatch):
-    """Chunked materialize does not process the oversampled tail once full."""
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    materialized_counts: list[int] = []
-
-    def make_specs(n_desired, filter_spec):
-        specs = [_round_atop_placement_spec(i, site_index=i) for i in range(n_desired)]
-        return _filter_specs(specs, filter_spec)
-
-    def fake_materialize(**kwargs):
-        specs = kwargs["specs"]
-        materialized_counts.append(len(specs))
-        return _materialize_all_succeed()(specs=specs)
-
-    _patch_fill(
-        monkeypatch,
-        fill_mod,
-        enumerate_fn=_enumerate_from(make_specs),
-        materialize_fn=fake_materialize,
-    )
-    result = _run_fill(
-        fill_mod,
-        AdsorptionConfig(
-            num_placements=2,
-            placement_retry_enabled=False,
-            placement_retry_oversample_max=6.0,
-            seed=0,
-            placement_fill_clamp_to_capacity=False,
-        ),
-    )
-    assert len(result.combined) == 2
-    assert result.n_attempts == 1
-    # First chunk of size n_target succeeds fully → no further chunks.
-    assert materialized_counts == [2]
-
-
-def test_fill_failure_sets_are_per_call(monkeypatch):
-    """Two fill calls with a shared catalog do not leak failed-spec bans."""
-    from metalsurfer.placement.site_context import SiteContext
-    from metalsurfer.placement.site_types import Site
-    from metalsurfer.workflow import placement_fill as fill_mod
-    from metalsurfer.workflow.shared import PlacementFailureEvent
-
-    sites = [
-        Site(
-            xyz=np.array([0.0, 0.0, 5.0]),
-            normal=np.array([0.0, 0.0, 1.0]),
-            site_type="atop",
-            slab_indices=(0,),
-            material_type="slab",
-            site_source="test",
-            env_fingerprint=(("Ru",), (0,), 1),
-        ),
-        Site(
-            xyz=np.array([1.0, 0.0, 5.0]),
-            normal=np.array([0.0, 0.0, 1.0]),
-            site_type="atop",
-            slab_indices=(1,),
-            material_type="slab",
-            site_source="test",
-            env_fingerprint=(("Ru",), (0,), 1),
-        ),
-    ]
-    ctx = SiteContext(sites=sites, use_sites=True, source="test")
-    seen: list[list[int]] = []
-    call_n = {"n": 0}
-
-    def make_specs(n_desired, filter_spec):
-        call_n["n"] += 1
-        specs = [
-            _round_atop_placement_spec(0, site_index=0),
-            _round_atop_placement_spec(1, site_index=1),
-        ]
-        filtered = _filter_specs(specs, filter_spec)
-        seen.append([s.site_index for s in filtered])
-        return filtered[:n_desired]
-
-    def fake_materialize(**kwargs):
-        specs = kwargs["specs"]
-        # First fill call fails everything; second call (new fill) succeeds.
-        if call_n["n"] <= 1:
-            return (
-                [],
-                [],
-                [],
-                [
-                    PlacementFailureEvent(
-                        placement_id=spec.placement_index,
-                        stage="generation",
-                        reason="too_close",
-                        descriptor=None,
-                    )
-                    for spec in specs
-                ],
-            )
-        return _materialize_all_succeed()(specs=specs)
-
-    _patch_fill(
-        monkeypatch,
-        fill_mod,
-        enumerate_fn=_enumerate_from(make_specs),
-        materialize_fn=fake_materialize,
-    )
-    slab = make_slab()
-    cfg = AdsorptionConfig(
-        num_placements=1,
-        placement_retry_enabled=False,
-        placement_retry_oversample_max=1.0,
-        seed=0,
-        placement_fill_clamp_to_capacity=False,
-    )
-    first = fill_mod.fill_materialized_placements(
-        conformers=[make_water()],
-        slab_for_sites=slab,
-        config=cfg,
-        smiles="O",
-        site_context=ctx,
-        slab_atoms=slab,
-        calculator=None,
-        material_type="slab",
-    )
-    assert first.combined == []
-    second = fill_mod.fill_materialized_placements(
-        conformers=[make_water()],
-        slab_for_sites=slab,
-        config=cfg,
-        smiles="O",
-        site_context=ctx,
-        slab_atoms=slab,
-        calculator=None,
-        material_type="slab",
-    )
-    assert len(second.combined) == 1
-    # Second call still sees site 0 — failure sets do not persist across fills.
-    assert 0 in seen[1]
-
-
-def test_fill_empty_enumeration(monkeypatch):
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    calls = {"n": 0}
-
-    def make_specs(_n_desired, _filter_spec):
-        calls["n"] += 1
-        return []
-
-    _patch_fill(monkeypatch, fill_mod, enumerate_fn=_enumerate_from(make_specs))
-    result = _run_fill(
-        fill_mod,
-        AdsorptionConfig(num_placements=5, seed=0),
-    )
-    assert result.combined == []
-    assert calls["n"] == 1
-    assert result.n_attempts == 0
-
-
-def test_resolve_materialize_workers_joblib_semantics():
-    from metalsurfer.placement.generators import resolve_materialize_workers
-
-    assert resolve_materialize_workers(1, cpu_count=8) == 1
-    assert resolve_materialize_workers(4, cpu_count=8) == 4
-    assert resolve_materialize_workers(-1, cpu_count=8) == 8
-    assert resolve_materialize_workers(-2, cpu_count=8) == 7
-    assert resolve_materialize_workers(-2, cpu_count=1) == 1
-    assert resolve_materialize_workers(4, n_tasks=2, cpu_count=8) == 2
-    with pytest.raises(ValueError, match="n_jobs"):
-        resolve_materialize_workers(0, cpu_count=8)
-
-
-def test_placement_workers_inherit_global_n_jobs():
-    """placement_materialize_workers=None must inherit the global n_jobs knob."""
-    from metalsurfer.placement.generators import (
-        generate_placements_from_specs,
-        resolve_materialize_workers,
-    )
-
-    config = AdsorptionConfig(n_jobs=3, placement_materialize_workers=None)
-    inherited = (
-        config.n_jobs
-        if config.placement_materialize_workers is None
-        else config.placement_materialize_workers
-    )
-    assert inherited == 3
-    assert resolve_materialize_workers(inherited, n_tasks=10, cpu_count=8) == 3
-    assert (
-        AdsorptionConfig(
-            n_jobs=3, placement_materialize_workers=1
-        ).placement_materialize_workers
-        == 1
-    )
-
-    slab = Atoms("Cu2", positions=[[0, 0, 0], [0, 0, 1.8]])
-    slab.set_cell([8.0, 8.0, 20.0])
-    slab.set_pbc([True, True, False])
-    adsorbate = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
-    specs = [_round_atop_placement_spec(i) for i in range(2)]
-    for i, spec in enumerate(specs):
-        spec.placement_index = i
-    results_a = generate_placements_from_specs(
-        specs,
-        [adsorbate],
-        slab,
-        AdsorptionConfig(n_jobs=1),
-        material_type="slab",
-    )
-    results_b = generate_placements_from_specs(
-        specs,
-        [adsorbate],
-        slab,
-        AdsorptionConfig(n_jobs=-1),
-        material_type="slab",
-    )
-    assert len(results_a) == len(results_b) == 2
-    for (res_a, _), (res_b, _) in zip(results_a, results_b, strict=True):
-        if res_a is None or res_b is None:
-            assert res_a is None and res_b is None
-            continue
-        assert np.allclose(res_a[0].get_positions(), res_b[0].get_positions())
-
-
-def test_materialize_specs_trims_to_target(monkeypatch):
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    monkeypatch.setattr(
-        fill_mod, "_materialize_spec_placements", _materialize_all_succeed()
-    )
-    result = fill_mod.materialize_specs(
-        specs=[_round_atop_placement_spec(i) for i in range(6)],
-        n_target=4,
-        conformers=[make_water()],
-        slab_atoms=make_slab(),
-        calculator=None,
-        config=AdsorptionConfig(
-            placement_fill_clamp_to_capacity=False,
-        ),
-        smiles="O",
-        site_context=None,
-        material_type="slab",
-    )
-    assert len(result.combined) == 4
-    assert result.placement_ids == [0, 1, 2, 3]
-    assert result.n_attempts == 1
-
-
-def test_fill_clamps_target_to_capacity(monkeypatch, caplog):
-    import logging
-
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", lambda *a, **k: 2)
-    _patch_fill(
-        monkeypatch,
-        fill_mod,
-        enumerate_fn=_enumerate_from(_atop_specs),
-        materialize_fn=_materialize_all_succeed(),
-    )
-    with caplog.at_level(logging.WARNING):
-        result = _run_fill(
-            fill_mod,
-            AdsorptionConfig(
-                num_placements=10,
-                placement_retry_enabled=False,
-                seed=0,
-            ),
-        )
-    assert len(result.combined) == 2
-    assert result.n_attempts == 1
-    assert any("clamped from" in r.message for r in caplog.records)
-
-
-def test_fill_logs_site_sample_once(monkeypatch, caplog) -> None:
-    """One INFO line per draw, including when a diversity retry enumerates again."""
-    import logging
-
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    monkeypatch.setattr(
-        fill_mod, "estimate_placement_spec_capacity", lambda *a, **k: 100
-    )
-    calls = {"n": 0}
-
-    def _enumerate_two_waves(
-        conformers,
-        slab_for_sites,
-        config,
-        smiles,
-        n_desired,
-        filter_spec=None,
-        site_context=None,
-        seed=None,
-        full_slab=None,
-        conformer_energies=None,
-        grid_info=None,
-        *,
-        material_type="slab",
-    ):
-        del material_type
-        calls["n"] += 1
-        # Second wave uses fresh site indices so the diversity retry is not
-        # banned by the first wave's too_close keys.
-        origin = 0 if calls["n"] == 1 else 100
-        specs = [
-            _round_atop_placement_spec(i, site_index=origin + i)
-            for i in range(n_desired)
-        ]
-        return _filter_specs(specs, filter_spec)
-
-    _patch_fill(
-        monkeypatch,
-        fill_mod,
-        enumerate_fn=_enumerate_two_waves,
-        materialize_fn=_materialize_all_fail(),
-    )
-    with caplog.at_level(logging.INFO):
-        result = _run_fill(
-            fill_mod,
-            AdsorptionConfig(
-                num_placements=4,
-                placement_retry_enabled=True,
-                placement_fill_clamp_to_capacity=False,
-                seed=0,
-            ),
-        )
-    assert calls["n"] == 2
-    assert result.n_attempts == 2
-    messages = [
-        record.message
-        for record in caplog.records
-        if record.name == "metalsurfer.placement.generators"
-        and record.message.startswith("Site sample:")
-    ]
-    assert len(messages) == 1
-    assert messages[0].startswith("Site sample: 4 placements, ")
-    assert " sites" in messages[0]
-
-
-def test_clamp_flag_false_legacy(monkeypatch):
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", lambda *a, **k: 2)
-    _patch_fill(
-        monkeypatch,
-        fill_mod,
-        enumerate_fn=_enumerate_from(_atop_specs),
-        materialize_fn=_materialize_all_succeed(),
-    )
-    result = _run_fill(
-        fill_mod,
-        AdsorptionConfig(
-            num_placements=10,
-            placement_retry_enabled=False,
-            placement_fill_clamp_to_capacity=False,
-            seed=0,
-        ),
-    )
-    assert len(result.combined) == 10
-
-
 def test_filter_sites_by_occupancy_mic_wrap():
     """Occupancy prune must use MIC so a near-boundary adsorbate blocks the wrapped site."""
     from metalsurfer.placement._material import material_aware_pbc
-    from metalsurfer.placement.occupancy import filter_sites_by_occupancy
 
     slab = make_slab()
     cell = np.asarray(slab.get_cell(), dtype=float)
@@ -1540,6 +640,14 @@ def test_occupancy_filter_excludes_near_adsorbate_each_material(material_type, f
     )
     assert len(kept) == 1
     assert np.allclose(kept[0].xyz, far.xyz)
+    unchanged = filter_sites_by_occupancy(
+        [site, far],
+        np.empty((0, 3)),
+        cell=cell,
+        pbc=pbc,
+        min_separation=2.0,
+    )
+    assert len(unchanged) == 2
 
 
 @pytest.mark.parametrize("material_type, factory", MATERIAL_CASES)
@@ -1576,7 +684,7 @@ def test_initial_placement_distance_packs_free_rejects_blocked_each_material(
         blocked, structure, material_type=material_type
     )
     assert not ok_blocked
-    assert reason_blocked in ("too_close", "empty_geometry")
+    assert reason_blocked == "too_close"
 
 
 # ---------------------------------------------------------------------------
@@ -1593,70 +701,77 @@ def _water_suffix_at(x_shift: float) -> Atoms:
     return mol
 
 
-def test_adsorbates_mutually_disconnected_accepts_separated_fragments():
-    """Fragments several Å apart under the slab MIC are mutually clear."""
-    slab = make_slab()
-    clear = adsorbates_mutually_disconnected(
-        _water_suffix_at(3.0),
-        _water_suffix_at(7.0),
-        1.3,
-        cell=slab.get_cell(),
-        material_type="slab",
-    )
-    assert clear
-
-
-def test_adsorbates_mutually_disconnected_rejects_overlapping_fragments():
-    """Two fragments at the same site share a connected component."""
-    slab = make_slab()
-    clear = adsorbates_mutually_disconnected(
-        _water_suffix_at(5.0),
-        _water_suffix_at(5.2),
-        1.3,
-        cell=slab.get_cell(),
-        material_type="slab",
-    )
-    assert not clear
-
-
-def test_adsorbates_mutually_disconnected_honours_connectivity_boundary():
-    """Just outside the H–H cutoff is clear; just inside is not."""
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("slab_waters_separated", True),
+        ("slab_waters_overlapping", False),
+        ("slab_water_and_far_o", True),
+        ("slab_hh_outside_cutoff", True),
+        ("slab_hh_inside_cutoff", False),
+        ("slab_hh_pbc_wrap_clash", False),
+        ("np_cc_bonded", False),
+        ("np_hh_outside_cutoff", True),
+    ],
+)
+def test_adsorbates_mutually_disconnected(case, expected):
+    """Pairwise adsorbate connectivity gate across slab PBC and nanoparticle geometries."""
     from ase.data import atomic_numbers, covalent_radii
 
     slab = make_slab()
+    slab_cell = np.asarray(slab.get_cell(), dtype=float)
     r_h = float(covalent_radii[atomic_numbers["H"]])
-    cutoff = 1.3 * (2.0 * r_h)
-    a = Atoms("H", positions=[[10.0, 5.4, 5.7]])
-    b_ok = Atoms("H", positions=[[10.0 + cutoff + 0.05, 5.4, 5.7]])
-    b_bad = Atoms("H", positions=[[10.0 + cutoff - 0.05, 5.4, 5.7]])
-    assert adsorbates_mutually_disconnected(
-        a,
-        b_ok,
-        1.3,
-        cell=slab.get_cell(),
-        material_type="slab",
-    )
-    assert not adsorbates_mutually_disconnected(
-        a,
-        b_bad,
-        1.3,
-        cell=slab.get_cell(),
-        material_type="slab",
-    )
+    r_c = float(covalent_radii[atomic_numbers["C"]])
+    hh_cutoff = 1.3 * (2.0 * r_h)
 
+    if case == "slab_waters_separated":
+        a, b, cell, mat = (
+            _water_suffix_at(3.0),
+            _water_suffix_at(7.0),
+            slab_cell,
+            "slab",
+        )
+    elif case == "slab_waters_overlapping":
+        a, b, cell, mat = (
+            _water_suffix_at(5.0),
+            _water_suffix_at(5.2),
+            slab_cell,
+            "slab",
+        )
+    elif case == "slab_water_and_far_o":
+        w = make_water().copy()
+        w.positions += np.array(
+            [5.0, 5.0, float(np.max(slab.get_positions()[:, 2])) + 2.0]
+        )
+        a, b, cell, mat = w, Atoms("O", positions=[[0.0, 0.0, 5.0]]), slab_cell, "slab"
+    elif case == "slab_hh_outside_cutoff":
+        a = Atoms("H", positions=[[10.0, 5.4, 5.7]])
+        b = Atoms("H", positions=[[10.0 + hh_cutoff + 0.05, 5.4, 5.7]])
+        cell, mat = slab_cell, "slab"
+    elif case == "slab_hh_inside_cutoff":
+        a = Atoms("H", positions=[[10.0, 5.4, 5.7]])
+        b = Atoms("H", positions=[[10.0 + hh_cutoff - 0.05, 5.4, 5.7]])
+        cell, mat = slab_cell, "slab"
+    elif case == "slab_hh_pbc_wrap_clash":
+        a = Atoms("H", positions=[[slab_cell[0, 0] - 0.2, 5.4, 5.7]])
+        b = Atoms("H", positions=[[0.2, 5.4, 5.7]])
+        cell, mat = slab_cell, "slab"
+    elif case == "np_cc_bonded":
+        sep = 1.7
+        assert sep < 1.3 * (2.0 * r_c)
+        a = Atoms("C", positions=[[0.0, 0.0, 0.0]])
+        b = Atoms("C", positions=[[sep, 0.0, 0.0]])
+        cell, mat = np.eye(3) * 20.0, "nanoparticle"
+    else:
+        sep = hh_cutoff + 0.05
+        assert sep < 1.5
+        a = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+        b = Atoms("H", positions=[[sep, 0.0, 0.0]])
+        cell, mat = np.eye(3) * 20.0, "nanoparticle"
 
-def test_adsorbates_mutually_disconnected_wraps_periodic_images():
-    """A fragment near +x edge clashes with its -x periodic image."""
-    slab = make_slab()
-    cell = np.asarray(slab.get_cell(), dtype=float)
-    near_edge = Atoms("H", positions=[[cell[0][0] - 0.2, 5.4, 5.7]])
-    other_side = Atoms("H", positions=[[0.2, 5.4, 5.7]])
-    assert not adsorbates_mutually_disconnected(
-        near_edge,
-        other_side,
-        1.3,
-        cell=slab.get_cell(),
-        material_type="slab",
+    assert (
+        adsorbates_mutually_disconnected(a, b, 1.3, cell=cell, material_type=mat)
+        is expected
     )
 
 
@@ -1766,3 +881,110 @@ def test_pose_validation_and_pack_agree_with_clearance_helper():
     )
     assert packed is not None
     assert [w.placement_id for w in packed] == [0, 1]
+
+
+def test_porous_wall_overhead_cone_and_void_3d_distance() -> None:
+    """Opposite pore wall across a 6 Å cavity is not falsely blocked along +normal."""
+    cell = np.diag([20.0, 20.0, 20.0])
+    pbc = [True, True, True]
+    wall_bottom = _make_site(
+        [5.0, 5.0, 2.0],
+        site_type="atop",
+        slab_indices=(0,),
+        material_type="porous",
+        source="test",
+        env_fingerprint=(("Si",), (), 0),
+    )
+    wall_opposite = _make_site(
+        [5.0, 5.0, 10.0],
+        site_type="atop",
+        normal=(0.0, 0.0, -1.0),
+        slab_indices=(1,),
+        material_type="porous",
+        source="test",
+        env_fingerprint=(("Si",), (), 0),
+    )
+    void_center = _make_site(
+        [5.0, 5.0, 6.0],
+        site_type="pore",
+        slab_indices=(),
+        material_type="porous",
+        source="test",
+        env_fingerprint=((), (), 0),
+        kind="void",
+    )
+    # Adsorbate placed near bottom wall at z = 3.5 (1.5 Å above bottom, 6.5 Å from top).
+    cloud = np.array([[5.0, 5.0, 3.5]], dtype=float)
+    sites_test = [wall_bottom, wall_opposite, void_center]
+    mask, dists, lat = _sites_clearance_and_anchor_mask(
+        sites_test,
+        cloud,
+        cell=cell,
+        pbc=pbc,
+        min_separation=2.0,
+        need_mic_vecs=True,
+    )
+    # Bottom wall is blocked (within overhead cone, lateral == 0); opposite wall is open!
+    assert not bool(mask[0])
+    assert bool(mask[1])
+    assert float(dists[2]) == pytest.approx(2.5, abs=1e-9)
+    assert lat.shape == (3, 1)
+    fp = _footprint_clearances_from_mic(
+        sites_test, lat, np.array([0.7], dtype=float), incoming_radius=1.0
+    )
+    assert float(fp[1]) > 1.0
+
+
+def test_bound_adsorbate_cloud_retains_physisorbed_slab_guest():
+    from metalsurfer.placement.occupancy import bound_adsorbate_cloud
+
+    slab = make_slab(nx=2, ny=2)
+    top_idx = int(np.argmax(slab.positions[:, 2]))
+    phys_pos = np.array(
+        [
+            [
+                slab.positions[top_idx, 0],
+                slab.positions[top_idx, 1],
+                float(slab.positions[top_idx, 2]) + 3.2,
+            ]
+        ],
+        dtype=float,
+    )
+    kept_pos, kept_r = bound_adsorbate_cloud(
+        phys_pos,
+        np.array([0.76], dtype=float),
+        slab,
+        cell=np.asarray(slab.cell),
+        pbc=list(slab.pbc),
+        connectivity_multiplier=1.3,
+        material_type="slab",
+    )
+    assert len(kept_pos) == 1 and len(kept_r) == 1
+
+
+def test_bound_adsorbate_cloud_keeps_flat_chemisorbed_aromatic_ring():
+    """Flat-lying aromatic carbons attached to a chemisorbed head stay in the occupancy cloud."""
+    from metalsurfer.placement.occupancy import bound_adsorbate_cloud
+
+    slab = make_slab(nx=3, ny=3)
+    top_idx = int(np.argmax(slab.positions[:, 2]))
+    anchor = slab.positions[top_idx]
+    # Chemisorbed O head (~2.0 A above Cu), covalently bonded to flat-lying ring C
+    # atoms (~3.0 A above Cu, inside phys_cut), plus a far upright tail C (~5.3 A).
+    o_head = anchor + np.array([0.0, 0.0, 2.0])
+    c_ring1 = o_head + np.array([1.2, 0.0, 1.0])
+    c_ring2 = c_ring1 + np.array([1.3, 0.0, 0.0])
+    c_tail = c_ring2 + np.array([0.0, 0.0, 2.3])
+    pos = np.vstack([o_head, c_ring1, c_ring2, c_tail])
+    radii = atom_radii_for_symbols(["O", "C", "C", "C"])
+    kept_pos, kept_r = bound_adsorbate_cloud(
+        pos,
+        radii,
+        slab,
+        cell=np.asarray(slab.cell),
+        pbc=list(slab.pbc),
+        connectivity_multiplier=1.3,
+        material_type="slab",
+    )
+    assert len(kept_pos) == 3 and len(kept_r) == 3
+    np.testing.assert_allclose(kept_pos, np.vstack([o_head, c_ring1, c_ring2]))

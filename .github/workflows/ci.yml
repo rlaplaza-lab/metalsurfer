@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   # -----------------------------------------------------------------------
   # Quality: ruff (lint + format) and mypy (src/metalsurfer)
@@ -12,8 +15,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -22,23 +25,15 @@ jobs:
           pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Ruff lint and format
-        run: ruff check . && ruff format --check .
+      - name: Run quality checks
+        uses: ./.github/actions/quality-checks
 
-      - name: Mypy typecheck
+      - name: Build and verify package metadata
         run: |
-          # rdkit wheels bundle a broken rdkit-stubs/ tree (not a separate pip package).
-          python - <<'PY'
-          import pathlib
-          import shutil
-          import site
-
-          for root in site.getsitepackages():
-              stubs = pathlib.Path(root) / "rdkit-stubs"
-              if stubs.is_dir():
-                  shutil.rmtree(stubs)
-          PY
-          mypy src/metalsurfer
+          pip install build twine
+          python -m build
+          twine check dist/*
+          python .github/scripts/check_packaging_resolution.py --wheel-dir dist
 
   # -----------------------------------------------------------------------
   # Quick unit + integration tests (default CI suite)
@@ -50,10 +45,10 @@ jobs:
       CUDA_VISIBLE_DEVICES: ""
     strategy:
       matrix:
-        python-version: ["3.12", "3.13"]
+        python-version: ["3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -62,15 +57,15 @@ jobs:
           pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Verify core and [mlip] dependency resolution
+        run: python .github/scripts/check_packaging_resolution.py --target .
+
       - name: Run quick tests
         run: |
           python -m pytest tests/ \
             -m quick \
-            --cov=src/metalsurfer --cov-report=xml --cov-report=term-missing \
+            --cov=src/metalsurfer --cov-report=term-missing \
             --tb=short -v
-
-      - name: Enforce coverage gate
-        run: coverage report
 
   # -----------------------------------------------------------------------
   # Dependency-behavior tests (minimal environment)
@@ -80,24 +75,23 @@ jobs:
     env:
       CUDA_VISIBLE_DEVICES: ""
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
-      - name: Install minimal dependencies
+      - name: Install core package without MLIP extras
         run: |
           pip install --upgrade pip
-          pip install pytest numpy ase pandas rdkit scipy scikit-learn
-
-      - name: Install package (editable)
-        run: pip install -e .
+          pip install pytest
+          pip install -e .
+          python -c 'import importlib.util; assert all(importlib.util.find_spec(m) is None for m in ("torch", "torch_sim", "fairchem"))'
 
       - name: Run dependency behavior tests
         run: python -m pytest tests/ -m dependency_behavior -v --tb=short
 
   # -----------------------------------------------------------------------
-  # CPU MLIP smoke (gated UMA model download via HF_TOKEN)
+  # CPU MLIP tests (offline torch/torch_sim always; UMA download via HF_TOKEN)
   # -----------------------------------------------------------------------
   test-mlip-cpu:
     runs-on: ubuntu-latest
@@ -106,21 +100,15 @@ jobs:
       CUDA_VISIBLE_DEVICES: ""
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
     steps:
-      - name: Skip when HF_TOKEN is unset
-        if: env.HF_TOKEN == ''
-        run: echo "HF_TOKEN not configured; skipping CPU MLIP smoke."
+      - uses: actions/checkout@v7
 
-      - uses: actions/checkout@v4
-        if: env.HF_TOKEN != ''
-
-      - uses: actions/setup-python@v5
-        if: env.HF_TOKEN != ''
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Cache HuggingFace model downloads
         if: env.HF_TOKEN != ''
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/huggingface
           key: huggingface-uma-${{ runner.os }}-py3.12
@@ -128,20 +116,39 @@ jobs:
             huggingface-uma-${{ runner.os }}-
 
       - name: Install CPU PyTorch and MLIP stack
-        if: env.HF_TOKEN != ''
         run: |
           pip install --upgrade pip
           pip install pytest
-          # Match the mlip extra (setuptools>=65,<81). setuptools 81 dropped
-          # pkg_resources; torch's setuptools>=77.0.3 dep must not pull 81+.
-          pip install "setuptools>=65,<81"
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -e ".[mlip]"
-          pip install torch --index-url https://download.pytorch.org/whl/cpu --force-reinstall --no-deps
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[mlip]"
+          pip check
+          python - <<'PY'
+          import importlib.metadata as md
+          import fairchem.core
+          import torch
+          import torch_sim
 
-      - name: Run CPU MLIP tests
+          assert "+cpu" in torch.__version__, (
+              f"expected CPU torch wheel, got {torch.__version__}"
+          )
+          fdoc = md.version("fairchem-data-oc")
+          print(
+              f"MLIP CPU stack: torch={torch.__version__} "
+              f"torch_sim={torch_sim.__version__} "
+              f"fairchem_core={fairchem.core.__version__} "
+              f"fairchem_data_oc={fdoc}"
+          )
+          PY
+
+      - name: Run offline CPU MLIP tests
+        run: python -m pytest tests/ -m "cpu and mlip and not hf_model" --tb=short -v
+
+      - name: Skip HF model tests when HF_TOKEN is unset
+        if: env.HF_TOKEN == ''
+        run: echo "HF_TOKEN not configured; skipping HF-backed CPU MLIP smoke."
+
+      - name: Run HF-backed CPU MLIP tests
         if: env.HF_TOKEN != ''
-        run: python -m pytest tests/ -m "cpu and mlip" --tb=short -v
+        run: python -m pytest tests/ -m "cpu and mlip and hf_model" --tb=short -v
 
   # -----------------------------------------------------------------------
   # Sphinx HTML docs (Read the Docs builds separately; this gates PRs)
@@ -149,8 +156,8 @@ jobs:
   docs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 

@@ -21,10 +21,18 @@ def _patch_prepare_substrate(
     captured: dict = {}
     fake_calc = object()
 
-    def _fake_setup(model_name, device, task_name="oc25", *, dispersion="none"):
+    def _fake_setup(
+        model_name,
+        device,
+        task_name="oc25",
+        *,
+        dispersion="none",
+        compute_stress=False,
+    ):
         captured["setup"] = (model_name, device)
         captured["setup_task_name"] = task_name
         captured["setup_dispersion"] = dispersion
+        captured["setup_compute_stress"] = compute_stress
         return fake_calc, None
 
     monkeypatch.setattr(
@@ -99,146 +107,130 @@ def _patch_setup(monkeypatch, return_value=None) -> dict:
     return called
 
 
-def test_prepare_substrate_passes_slab_relaxation_options(monkeypatch):
-    captured, fake_calc = _patch_prepare_substrate(monkeypatch)
-
-    prepare_substrate(
-        bulk_id="mp-33",
-        config=AdsorptionConfig(model_name="uma-s-1p1", device="cpu", task_name="oc20"),
-        slab_relaxation_mode="full",
-        slab_relaxation_optimizer="bfgs",
-        slab_relaxation_fmax=0.03,
-        slab_relaxation_steps=111,
-        material_type="slab",
-    )
-
-    assert captured["setup"] == ("uma-s-1p1", "cpu")
-    assert captured["create_kwargs"]["calculator"] is fake_calc
-    assert captured["create_kwargs"]["relaxation_mode"] == "full"
-    assert captured["create_kwargs"]["relaxation_optimizer"] == "bfgs"
-    assert captured["create_kwargs"]["relaxation_fmax"] == 0.03
-    assert captured["create_kwargs"]["relaxation_steps"] == 111
-
-
-def test_prepare_substrate_passes_adatom_relaxation_options(monkeypatch):
-    captured: dict = {}
-
-    def _fake_deposit(
-        slab,
-        adatom_symbol,
-        coverage_fraction,
-        calculator=None,
-        n_variants=5,
-        adsorption_height=1.8,
-        seed=None,
-        results_dir="results",
-        config=None,
-        relaxation_mode=None,
-        relaxation_optimizer=None,
-        relaxation_fmax=None,
-        relaxation_steps=None,
-    ):
-        captured["kwargs"] = {
-            "calculator": calculator,
-            "relaxation_mode": relaxation_mode,
-            "relaxation_optimizer": relaxation_optimizer,
-            "relaxation_fmax": relaxation_fmax,
-            "relaxation_steps": relaxation_steps,
-        }
-        return slab
-
-    _patch_prepare_substrate(monkeypatch, deposit=_fake_deposit)
-
-    prepare_substrate(
-        bulk_id="mp-33",
-        adatom_symbol="Au",
-        adatom_coverage=0.2,
-        config=AdsorptionConfig(device="cpu"),
-        adatom_relaxation_mode="full",
-        adatom_relaxation_optimizer="fire",
-        adatom_relaxation_fmax=0.04,
-        adatom_relaxation_steps=77,
-        material_type="slab",
-    )
-
-    assert captured["kwargs"]["calculator"] is not None
-    assert captured["kwargs"]["relaxation_mode"] == "full"
-    assert captured["kwargs"]["relaxation_optimizer"] == "fire"
-    assert captured["kwargs"]["relaxation_fmax"] == 0.04
-    assert captured["kwargs"]["relaxation_steps"] == 77
-
-
-def test_prepare_substrate_forwards_relax_kwargs_for_loaded_slab(monkeypatch):
+@pytest.mark.parametrize(
+    ("target", "relax_mode", "expect_stress", "prep_kw", "opt", "fmax", "steps"),
+    [
+        (
+            "create",
+            "full",
+            True,
+            {"bulk_id": "mp-33"},
+            "bfgs",
+            0.03,
+            111,
+        ),
+        (
+            "relax",
+            "ionic_only",
+            False,
+            {"slab": "base"},
+            "bfgs",
+            0.03,
+            99,
+        ),
+        (
+            "deposit",
+            "full",
+            True,
+            {"bulk_id": "mp-33", "adatom_symbol": "Au", "adatom_coverage": 0.2},
+            "fire",
+            0.04,
+            77,
+        ),
+    ],
+    ids=["bulk_create", "loaded_relax", "adatom_deposit"],
+)
+def test_prepare_substrate_forwards_relaxation_options(
+    monkeypatch, target, relax_mode, expect_stress, prep_kw, opt, fmax, steps
+):
     captured: dict = {}
     base = Substrate(make_slab(symbol="Ru"), material_type="slab")
-
-    def _fake_relax(slab, calculator, config=None, **kwargs):
-        captured["relax_kwargs"] = {
-            "calculator": calculator,
-            "config": config,
-            **kwargs,
-        }
-        return slab
-
-    shared, fake_calc = _patch_prepare_substrate(
-        monkeypatch,
-        create=lambda **kwargs: (_ for _ in ()).throw(
+    kwargs = {k: (base if v == "base" else v) for k, v in prep_kw.items()}
+    patch_kw: dict = {}
+    if target == "relax":
+        patch_kw["create"] = lambda **_k: (_ for _ in ()).throw(
             AssertionError("should not load bulk")
-        ),
-        relax=_fake_relax,
-    )
+        )
+        patch_kw["relax"] = lambda slab, calculator, config=None, **kw: (
+            captured.setdefault("fwd", {"calculator": calculator, **kw}),
+            slab,
+        )[1]
+    elif target == "deposit":
+        patch_kw["deposit"] = lambda slab, *_a, **kw: (
+            captured.setdefault("fwd", kw),
+            slab,
+        )[1]
 
+    shared, fake_calc = _patch_prepare_substrate(monkeypatch, **patch_kw)
+    prefix = "adatom_relaxation" if target == "deposit" else "slab_relaxation"
     prepare_substrate(
-        slab=base,
+        **kwargs,
         config=AdsorptionConfig(model_name="uma-s-1p1", device="cpu", task_name="oc20"),
-        slab_relaxation_mode="ionic_only",
-        slab_relaxation_optimizer="bfgs",
-        slab_relaxation_fmax=0.03,
-        slab_relaxation_steps=99,
+        **{
+            f"{prefix}_mode": relax_mode,
+            f"{prefix}_optimizer": opt,
+            f"{prefix}_fmax": fmax,
+            f"{prefix}_steps": steps,
+        },
         material_type="slab",
     )
-
+    fwd = shared["create_kwargs"] if target == "create" else captured["fwd"]
     assert shared["setup"] == ("uma-s-1p1", "cpu")
-    assert captured["relax_kwargs"]["calculator"] is fake_calc
-    assert captured["relax_kwargs"]["relaxation_mode"] == "ionic_only"
-    assert captured["relax_kwargs"]["relaxation_optimizer"] == "bfgs"
-    assert captured["relax_kwargs"]["relaxation_fmax"] == 0.03
-    assert captured["relax_kwargs"]["relaxation_steps"] == 99
+    assert shared["setup_compute_stress"] is expect_stress
+    assert fwd["calculator"] is fake_calc
+    assert fwd["relaxation_mode"] == relax_mode
+    assert fwd["relaxation_optimizer"] == opt
+    assert fwd["relaxation_fmax"] == fmax
+    assert fwd["relaxation_steps"] == steps
 
 
-def test_prepare_substrate_passes_enforce_top_layer_fraction(monkeypatch):
+@pytest.mark.parametrize(
+    ("prep_kw", "expected"),
+    [
+        (
+            {
+                "bulk_id": "mp-33",
+                "alloy_host": "Ru",
+                "alloy_guest": "Cu",
+                "alloy_fraction": 0.5,
+                "enforce_top_layer_fraction": True,
+            },
+            {"enforce_top_layer_fraction": True},
+        ),
+        (
+            {"bulk_id": "mp-33", "alloy_guest": "Cu", "alloy_fraction": 0.25},
+            {"host_symbol": "Ru"},
+        ),
+        (
+            {
+                "slab": "base",
+                "alloy_host": "Ru",
+                "alloy_guest": "Cu",
+                "alloy_fraction": 0.25,
+                "slab_relaxation_mode": "none",
+            },
+            {"relax": False, "relaxation_mode": "none"},
+        ),
+    ],
+    ids=["enforce_top_layer_fraction", "infer_single_host", "forward_none_relax"],
+)
+def test_prepare_substrate_alloy_option_forwarding(monkeypatch, prep_kw, expected):
     captured: dict = {}
 
-    def _fake_alloy(
-        slab,
-        host_symbol,
-        guest_symbol,
-        guest_fraction,
-        calculator=None,
-        n_variants=5,
-        seed=None,
-        relax=True,
-        enforce_top_layer_fraction=False,
-        top_layer_tolerance=None,
-        config=None,
-        results_dir="results",
-    ):
-        captured["enforce_top_layer_fraction"] = enforce_top_layer_fraction
+    def _fake_alloy(slab, host_symbol, guest_symbol, guest_fraction, **kwargs):
+        _ = (guest_symbol, guest_fraction)
+        captured["host_symbol"] = host_symbol
+        captured.update(kwargs)
         return slab
 
     _patch_prepare_substrate(monkeypatch, alloy=_fake_alloy)
-
+    base = Substrate(make_slab(symbol="Ru"), material_type="slab")
+    kwargs = {k: (base if v == "base" else v) for k, v in prep_kw.items()}
     prepare_substrate(
-        bulk_id="mp-33",
-        alloy_host="Ru",
-        alloy_guest="Cu",
-        alloy_fraction=0.5,
-        enforce_top_layer_fraction=True,
-        config=AdsorptionConfig(device="cpu"),
-        material_type="slab",
+        **kwargs, config=AdsorptionConfig(device="cpu"), material_type="slab"
     )
-
-    assert captured["enforce_top_layer_fraction"] is True
+    for k, v in expected.items():
+        assert captured[k] == v
 
 
 def test_prepare_substrate_slab_input_skips_bulk_load(monkeypatch):
@@ -386,33 +378,6 @@ def test_prepare_substrate_uses_config_top_layer_tolerance(monkeypatch):
     assert applied["top_layer_tolerance"] == pytest.approx(2.1)
 
 
-def test_prepare_substrate_single_element_alloy_infers_host(monkeypatch):
-    captured: dict = {}
-
-    def _fake_alloy(
-        slab,
-        host_symbol,
-        guest_symbol,
-        guest_fraction,
-        calculator=None,
-        **kwargs,
-    ):
-        captured["host_symbol"] = host_symbol
-        return slab
-
-    _patch_prepare_substrate(monkeypatch, alloy=_fake_alloy)
-
-    prepare_substrate(
-        bulk_id="mp-33",
-        alloy_guest="Cu",
-        alloy_fraction=0.25,
-        config=AdsorptionConfig(device="cpu"),
-        material_type="slab",
-    )
-
-    assert captured["host_symbol"] == "Ru"
-
-
 def test_prepare_substrate_relaxes_loaded_slab_before_mods(monkeypatch):
     order: list[str] = []
     base = Substrate(make_slab(symbol="Ru"), material_type="slab")
@@ -451,32 +416,15 @@ def test_prepare_substrate_relaxes_loaded_slab_before_mods(monkeypatch):
     assert order == ["relax", "alloy", "deposit"]
 
 
-def test_prepare_substrate_reuses_matching_torchsim_calculator(monkeypatch):
-    config = AdsorptionConfig(model_name="uma-s-1p1", device="cpu", task_name="oc20")
-    base, calc = _slab_with_calc(
-        model_name=config.model_name,
-        device=config.device,
-        task_name=config.task_name,
-    )
-    setup_called = _patch_setup(monkeypatch)
-    monkeypatch.setattr(
-        "metalsurfer.surface_prep.prep.relax_substrate",
-        lambda slab, *args, **kwargs: slab,
-    )
-
-    result = prepare_substrate(
-        slab=base,
-        config=config,
-        slab_relaxation_mode="ionic_only",
-        material_type="slab",
-    )
-
-    assert setup_called["value"] is False
-    assert result.atoms.calc is calc
-
-
-def test_prepare_substrate_reloads_on_calculator_mismatch(monkeypatch):
-    base, _attached = _slab_with_calc(
+@pytest.mark.parametrize(
+    ("config_model", "expect_reload"),
+    [("uma-s-1p1", False), ("uma-s-1p2", True)],
+    ids=["reuse_matching", "reload_mismatch"],
+)
+def test_prepare_substrate_torchsim_calculator_reuse(
+    monkeypatch, config_model, expect_reload
+):
+    base, attached = _slab_with_calc(
         model_name="uma-s-1p1", device="cpu", task_name="oc20"
     )
     fresh_calc = object()
@@ -488,13 +436,15 @@ def test_prepare_substrate_reloads_on_calculator_mismatch(monkeypatch):
 
     result = prepare_substrate(
         slab=base,
-        config=AdsorptionConfig(model_name="uma-s-1p2", device="cpu", task_name="oc20"),
+        config=AdsorptionConfig(
+            model_name=config_model, device="cpu", task_name="oc20"
+        ),
         slab_relaxation_mode="ionic_only",
         material_type="slab",
     )
 
-    assert setup_called["value"] is True
-    assert result.atoms.calc is fresh_calc
+    assert setup_called["value"] is expect_reload
+    assert result.atoms.calc is (fresh_calc if expect_reload else attached)
 
 
 def test_prepare_substrate_preserves_calc_when_relaxation_none(monkeypatch):
@@ -515,3 +465,686 @@ def test_prepare_substrate_preserves_calc_when_relaxation_none(monkeypatch):
 
     assert setup_called["value"] is False
     assert result.atoms.calc is calc
+
+
+def test_prepare_substrate_slab_file_validation_and_at_sign(tmp_path):
+    import ase.io
+
+    missing = tmp_path / "does_not_exist.xyz"
+    with pytest.raises(FileNotFoundError, match="slab_file"):
+        prepare_substrate(
+            slab_file=str(missing),
+            material_type="slab",
+            slab_relaxation_mode="none",
+            config=AdsorptionConfig(device="cpu"),
+        )
+
+    # Filename containing '@' must not be split as ASE '@index' syntax.
+    at_file = tmp_path / "ru_slab@2x2.xyz"
+    ase.io.write(str(at_file), make_slab())
+    loaded = prepare_substrate(
+        slab_file=str(at_file),
+        material_type="slab",
+        slab_relaxation_mode="none",
+        config=AdsorptionConfig(device="cpu"),
+    )
+    assert len(loaded.atoms) == len(make_slab())
+
+    # Multi-frame trajectory must be rejected without reading all frames.
+    multi_file = tmp_path / "traj.xyz"
+    ase.io.write(str(multi_file), [make_slab(), make_slab(), make_slab()])
+    with pytest.raises(ValueError, match="single structure, got multiple frames"):
+        prepare_substrate(
+            slab_file=str(multi_file),
+            material_type="slab",
+            slab_relaxation_mode="none",
+            config=AdsorptionConfig(device="cpu"),
+        )
+
+
+def test_prepare_substrate_nanoparticle_respects_align_false():
+    from .conftest import make_nanoparticle
+
+    np_atoms = make_nanoparticle()
+    z_min_before = float(np_atoms.get_positions()[:, 2].min())
+    assert z_min_before < -0.5
+
+    preserved = prepare_substrate(
+        slab=np_atoms,
+        material_type="nanoparticle",
+        align=False,
+        slab_relaxation_mode="none",
+        config=AdsorptionConfig(device="cpu"),
+    )
+    assert float(preserved.atoms.get_positions()[:, 2].min()) == pytest.approx(
+        z_min_before
+    )
+
+
+def test_resize_substrate_for_molecule_preserves_calc_constraints_and_finalizes_atoms():
+    from ase import Atoms
+    from ase.constraints import FixAtoms
+
+    from metalsurfer.surface_prep import (
+        finalize_substrate,
+        frozen_indices_from_constraints,
+        resize_substrate_for_molecule,
+    )
+
+    from .conftest import StubCalculator, make_water
+
+    # 1) Bare Atoms when was_resized=False: finalized, and TorchSimCalculator
+    # whose check_state matches (ignoring slab [T,T,T] -> [T,T,F]) is preserved.
+    bare = make_slab()
+    bare.set_pbc([True, True, True])
+    model_obj = object()
+    bare_ts_calc = TorchSimCalculator.from_precomputed(
+        model_obj,
+        bare,
+        energy=-42.5,
+        model_name="uma-s-1p1",
+        device="cpu",
+        task_name="oc20",
+        compute_stress=True,
+    )
+    bare.calc = bare_ts_calc
+    not_resized = resize_substrate_for_molecule(
+        bare,
+        [make_water()],
+        AdsorptionConfig(),
+        material_type="slab",
+    )
+    assert not_resized.finalized is True
+    assert list(not_resized.atoms.get_pbc()) == [True, True, False]
+    assert not_resized.atoms.calc is bare_ts_calc
+    assert not_resized.atoms.get_potential_energy() == pytest.approx(-42.5)
+
+    # Non-TorchSim ASE calculator whose check_state matches is preserved;
+    # one whose check_state disagrees (e.g., stale PBC) is not aliased.
+    from ase.calculators.emt import EMT
+
+    bare_match = make_slab(symbol="Cu")
+    emt_match = EMT()
+    bare_match.calc = emt_match
+    _ = bare_match.get_potential_energy()
+    kept_emt = resize_substrate_for_molecule(
+        bare_match,
+        [make_water()],
+        AdsorptionConfig(),
+        material_type="slab",
+    )
+    assert kept_emt.atoms.calc is emt_match
+
+    bare_stale = make_slab(symbol="Cu")
+    bare_stale.set_pbc([True, True, True])
+    emt_stale = EMT()
+    bare_stale.calc = emt_stale
+    _ = bare_stale.get_potential_energy()
+    dropped_emt = resize_substrate_for_molecule(
+        bare_stale,
+        [make_water()],
+        AdsorptionConfig(),
+        material_type="slab",
+    )
+    assert dropped_emt.atoms.calc is None
+
+    # 2) Resized substrate prepared with relax_top_layer=True keeps tiled free
+    # top layer and wraps TorchSimCalculator freshly without aliasing or
+    # corrupting source_calc cached energy on the original Substrate.
+    small = Atoms(
+        "Ru8",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [0.0, 1.5, 0.0],
+            [1.5, 1.5, 0.0],
+            [0.0, 0.0, 2.2],
+            [1.5, 0.0, 2.2],
+            [0.0, 1.5, 2.2],
+            [1.5, 1.5, 2.2],
+        ],
+        cell=[3.0, 3.0, 20.0],
+        pbc=[True, True, False],
+    )
+    small_sub = finalize_substrate(
+        small,
+        AdsorptionConfig(),
+        material_type="slab",
+        relax_top_layer=True,
+    )
+    orig_ts_calc = TorchSimCalculator.from_precomputed(
+        model_obj,
+        small_sub.atoms,
+        energy=-88.0,
+        model_name="uma-s-1p1",
+        device="cpu",
+        task_name="oc20",
+        compute_stress=True,
+    )
+    small_sub.atoms.calc = orig_ts_calc
+    assert len(frozen_indices_from_constraints(small_sub.atoms)) == 4
+    mol = Atoms("C2", positions=[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
+    resized = resize_substrate_for_molecule(small_sub, [mol], AdsorptionConfig())
+    assert resized.finalized is True
+    assert isinstance(resized.atoms.calc, TorchSimCalculator)
+    assert resized.atoms.calc is not orig_ts_calc
+    assert resized.atoms.calc._model is model_obj
+    assert resized.atoms.calc._model_name == "uma-s-1p1"
+    assert resized.atoms.calc._compute_stress is True
+    assert resized.atoms.calc.results == {}
+    # Mutating resized calculator results must not corrupt original cached energy.
+    resized.atoms.calc.results = {"energy": -999.0}
+    assert small_sub.atoms.calc is orig_ts_calc
+    assert small_sub.atoms.get_potential_energy() == pytest.approx(-88.0)
+    assert len(resized.atoms) > len(small)
+    frozen_after = frozen_indices_from_constraints(resized.atoms)
+    # Half of the atoms (bottom layer of every tile) stay frozen; top layer stays free.
+    assert len(frozen_after) == len(resized.atoms) // 2
+    assert any(isinstance(c, FixAtoms) for c in resized.atoms.constraints)
+
+    # Non-TorchSim calculator on a resized supercell must NOT be aliased.
+    small_stub_sub = finalize_substrate(
+        small,
+        AdsorptionConfig(),
+        material_type="slab",
+        relax_top_layer=True,
+    )
+    orig_stub = StubCalculator(energy=-12.0)
+    small_stub_sub.atoms.calc = orig_stub
+    assert small_stub_sub.atoms.get_potential_energy() == pytest.approx(-12.0)
+    resized_stub = resize_substrate_for_molecule(
+        small_stub_sub, [mol], AdsorptionConfig()
+    )
+    assert resized_stub.atoms.calc is None
+    assert small_stub_sub.atoms.calc is orig_stub
+    assert small_stub_sub.atoms.get_potential_energy() == pytest.approx(-12.0)
+
+
+def test_prepare_substrate_slab_normalizes_before_relax_and_validates_mod_params(
+    monkeypatch,
+):
+    """slab= input normalizes PBC/vacuum before relax; alloy/adatom args are validated."""
+    low_vac = make_slab()
+    low_vac.set_pbc([True, True, True])
+    cell = low_vac.get_cell().array.copy()
+    cell[2, 2] = 8.0
+    low_vac.set_cell(cell)
+
+    seen_before_relax: dict = {}
+
+    def _capture_relax(slab_sub, calculator, config=None, **kwargs):
+        seen_before_relax["pbc"] = list(slab_sub.atoms.get_pbc())
+        seen_before_relax["c_len"] = float(slab_sub.atoms.cell.lengths()[2])
+        return slab_sub
+
+    _patch_prepare_substrate(monkeypatch, relax=_capture_relax)
+    prepare_substrate(
+        slab=low_vac,
+        material_type="slab",
+        slab_relaxation_mode="ionic_only",
+        config=AdsorptionConfig(device="cpu"),
+    )
+    assert seen_before_relax["pbc"] == [True, True, False]
+    assert seen_before_relax["c_len"] >= 18.0
+
+    cfg = AdsorptionConfig(device="cpu", slab_relaxation_mode="none")
+    base = make_slab()
+    for bad_frac in (-0.1, 1.5, float("nan"), True):
+        with pytest.raises(ValueError, match="alloy_fraction"):
+            prepare_substrate(
+                slab=base,
+                alloy_guest="Cu",
+                alloy_fraction=bad_frac,  # type: ignore[arg-type]
+                material_type="slab",
+                config=cfg,
+            )
+        with pytest.raises(ValueError, match="adatom_coverage"):
+            prepare_substrate(
+                slab=base,
+                adatom_symbol="Cu",
+                adatom_coverage=bad_frac,  # type: ignore[arg-type]
+                material_type="slab",
+                config=cfg,
+            )
+    with pytest.raises(ValueError, match="alloy_guest"):
+        prepare_substrate(
+            slab=base, alloy_fraction=0.2, material_type="slab", config=cfg
+        )
+    with pytest.raises(ValueError, match="adatom_symbol"):
+        prepare_substrate(
+            slab=base, adatom_coverage=0.2, material_type="slab", config=cfg
+        )
+
+
+def test_compute_frozen_indices_rejects_bare_string_freeze_symbols():
+    from metalsurfer.surface_prep import compute_frozen_indices
+
+    slab = make_slab(symbol="Ru")
+    for bad in ("Ru", "", b"Ru"):
+        with pytest.raises(
+            ValueError,
+            match="freeze_symbols must be a sequence of element symbols, not a bare string",
+        ):
+            compute_frozen_indices(
+                slab,
+                freeze_symbols=bad,  # type: ignore[arg-type]
+                material_type="slab",
+            )
+
+
+def test_prepare_substrate_bulk_id_clears_fairchem_partial_constraints_while_slab_preserves_caller(
+    monkeypatch,
+):
+    from ase.constraints import FixAtoms
+
+    from metalsurfer.surface_prep import frozen_indices_from_constraints
+
+    def _fake_create_with_partial_fix(**_kwargs):
+        atoms = make_slab(symbol="Ru", n_layers=3)
+        atoms.set_constraint(FixAtoms(indices=[0, 1, 2]))
+        return Substrate(atoms, material_type="slab")
+
+    _patch_prepare_substrate(monkeypatch, create=_fake_create_with_partial_fix)
+    cfg = AdsorptionConfig(device="cpu", slab_relaxation_mode="none")
+
+    from_bulk = prepare_substrate(
+        bulk_id="mp-33",
+        material_type="slab",
+        config=cfg,
+    )
+    assert frozen_indices_from_constraints(from_bulk.atoms) == list(
+        range(len(from_bulk.atoms))
+    )
+
+    caller_slab = make_slab(symbol="Ru", n_layers=3)
+    caller_slab.set_constraint(FixAtoms(indices=[0, 1, 2]))
+    from_slab = prepare_substrate(
+        slab=caller_slab,
+        material_type="slab",
+        config=cfg,
+    )
+    assert frozen_indices_from_constraints(from_slab.atoms) == [0, 1, 2]
+
+
+def test_anchor_atoms_bottom_rejects_empty_atoms():
+    from ase import Atoms
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from metalsurfer.exceptions import GeometryValidationError
+    from metalsurfer.surface_prep.prep import (
+        _anchor_atoms_bottom,
+        finalize_substrate,
+        resize_substrate_for_molecule,
+    )
+
+    with pytest.raises(GeometryValidationError, match="Substrate has no atoms"):
+        _anchor_atoms_bottom(Atoms())
+
+    slab = make_slab(symbol="Cu", nx=2, ny=2, n_layers=2)
+    slab.translate((0.0, 0.0, 2.5))
+    anchored_atoms = _anchor_atoms_bottom(slab)
+    assert float(anchored_atoms.get_positions()[:, 2].min()) == pytest.approx(0.0)
+
+    # Already anchored at z=0 preserves attached calculator.
+    sp_calc = SinglePointCalculator(anchored_atoms, energy=-1.0)
+    anchored_atoms.calc = sp_calc
+    kept = _anchor_atoms_bottom(anchored_atoms)
+    assert kept.calc is sp_calc
+
+    # resize_substrate_for_molecule reattaches calculator when unresized, clears when resized.
+    cfg_small_sep = AdsorptionConfig(
+        slab_relaxation_mode="none", min_pbc_image_separation=1.0
+    )
+    anchored = finalize_substrate(
+        anchored_atoms, cfg_small_sep, material_type="slab", align=False
+    )
+    anchored.atoms.calc = SinglePointCalculator(anchored.atoms, energy=-1.0)
+    mol = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    prepared = resize_substrate_for_molecule(
+        anchored,
+        [mol],
+        cfg_small_sep,
+        material_type="slab",
+        relax_top_layer=True,
+    )
+    assert prepared.finalized is True
+    assert prepared.atoms.calc is anchored.atoms.calc
+    # When supercell expansion occurs, stale calculator is intentionally detached.
+    resized = resize_substrate_for_molecule(
+        anchored,
+        [mol],
+        AdsorptionConfig(slab_relaxation_mode="none", min_pbc_image_separation=8.0),
+        material_type="slab",
+    )
+    assert resized.atoms.calc is None
+
+
+def test_prepare_substrate_rejects_miller_or_supercell_without_bulk_id():
+    cfg = AdsorptionConfig(slab_relaxation_mode="none")
+    slab = make_slab(symbol="Ru", n_layers=2)
+    with pytest.raises(ValueError, match="bulk_id"):
+        prepare_substrate(
+            slab=slab, material_type="slab", config=cfg, supercell=(3, 3, 1)
+        )
+    with pytest.raises(ValueError, match="bulk_id"):
+        prepare_substrate(
+            slab=slab, material_type="slab", config=cfg, miller_indices=(1, 1, 1)
+        )
+
+
+def test_step_by_step_apis_normalize_pbc_and_guard_cell_relax(monkeypatch, tmp_path):
+    """relax_substrate, substitute_alloy, and deposit_adatoms normalize PBC & guard cell relax."""
+    from metalsurfer.surface_prep import (
+        deposit_adatoms,
+        relax_substrate,
+        substitute_alloy,
+    )
+    from metalsurfer.surface_prep._surfaces import (
+        _can_relax_with_torchsim,
+        _relax_slab_structure,
+    )
+
+    from .conftest import StubCalculator, make_nanoparticle
+
+    # [T, T, T] slab from POSCAR/CIF must normalize to [T, T, F] in step-by-step APIs.
+    ttt_slab = make_slab(nx=3, ny=3, n_layers=2, symbol="Ru")
+    ttt_slab.set_pbc([True, True, True])
+    cfg = AdsorptionConfig(device="cpu", slab_relaxation_mode="none")
+
+    seen_relax_pbc: list[list[bool]] = []
+
+    def _capture_relax(atoms, *_a, **kw):
+        seen_relax_pbc.append([bool(x) for x in atoms.get_pbc()])
+        assert kw.get("material_type") == "slab"
+        return atoms.copy()
+
+    monkeypatch.setattr(
+        "metalsurfer.surface_prep.prep._relax_slab_structure", _capture_relax
+    )
+    relaxed = relax_substrate(
+        ttt_slab,
+        calculator=StubCalculator(),
+        config=AdsorptionConfig(device="cpu", slab_relaxation_mode="ionic_only"),
+        material_type="slab",
+    )
+    assert seen_relax_pbc == [[True, True, False]]
+    assert list(relaxed.atoms.get_pbc()) == [True, True, False]
+
+    alloyed = substitute_alloy(
+        ttt_slab,
+        "Ru",
+        "Cu",
+        guest_fraction=0.25,
+        calculator=StubCalculator(energy=-1.0),
+        relax=False,
+        material_type="slab",
+        config=cfg,
+        results_dir=str(tmp_path / "alloy"),
+    )
+    assert list(alloyed.atoms.get_pbc()) == [True, True, False]
+
+    deposited = deposit_adatoms(
+        ttt_slab,
+        "Cu",
+        coverage_fraction=0.2,
+        calculator=None,
+        material_type="slab",
+        config=cfg,
+        results_dir=str(tmp_path / "adatom"),
+    )
+    assert list(deposited.atoms.get_pbc()) == [True, True, False]
+
+    # _can_relax_with_torchsim refuses cell_only/full for material_type="slab" even with [T, T, T].
+    ts_calc = TorchSimCalculator(
+        object(),
+        model_name="uma-s-1p1",
+        device="cpu",
+        task_name="oc20",
+        compute_stress=True,
+    )
+    for mode in ("cell_only", "full"):
+        assert (
+            _can_relax_with_torchsim(
+                [ttt_slab], ts_calc, mode=mode, material_type="slab"
+            )
+            is False
+        )
+
+    # Nanoparticle with [T, T, T] PBC still rejects cell_only / full when material_type="nanoparticle".
+    np_ttt = make_nanoparticle()
+    np_ttt.set_pbc([True, True, True])
+    for mode in ("cell_only", "full"):
+        with pytest.raises(ValueError, match="not supported on non-periodic"):
+            _relax_slab_structure(
+                np_ttt,
+                StubCalculator(),
+                mode=mode,
+                optimizer_name="lbfgs",
+                fmax=0.05,
+                steps=2,
+                material_type="nanoparticle",
+            )
+
+
+def test_prepare_substrate_preserves_precomputed_torchsim_energy(monkeypatch):
+    """Precomputed TorchSim slab energy survives align (no-op) + finalize_substrate."""
+    import numpy as np
+
+    from metalsurfer.surface_prep import (
+        apply_surface_constraints,
+        ensure_slab_z_alignment,
+    )
+
+    model = object()
+    base_calc = TorchSimCalculator(
+        model, model_name="uma-s-1p1", device="cpu", task_name="oc20"
+    )
+    slab = make_slab(symbol="Ru")
+    slab = ensure_slab_z_alignment(slab)
+    pre_calc = TorchSimCalculator.from_precomputed(
+        model,
+        slab,
+        energy=-42.5,
+        forces=np.zeros((len(slab), 3)),
+        model_name="uma-s-1p1",
+        device="cpu",
+        task_name="oc20",
+    )
+    slab.calc = pre_calc
+
+    # No-op alignment and constraint application keep precomputed calc.
+    aligned_same = ensure_slab_z_alignment(slab)
+    assert aligned_same.calc is pre_calc
+    constrained = apply_surface_constraints(aligned_same, material_type="slab")
+    assert constrained.calc is pre_calc
+
+    # Translating slab drops precomputed calc so stale energy is not reused.
+    shifted = slab.copy()
+    shifted.translate((0.0, 0.0, 2.0))
+    shifted.calc = pre_calc
+    assert ensure_slab_z_alignment(shifted).calc is None
+
+    # End-to-end prepare_substrate preserves precomputed calc from relaxation.
+    monkeypatch.setattr(
+        "metalsurfer.optimization.setup_single_model",
+        lambda *_a, **_k: (base_calc, model),
+    )
+
+    def _fake_relax(container, _calc, _cfg, **_kw):
+        out_atoms = container.atoms.copy()
+        out_atoms.calc = TorchSimCalculator.from_precomputed(
+            model,
+            out_atoms,
+            energy=-99.25,
+            forces=np.zeros((len(out_atoms), 3)),
+            model_name="uma-s-1p1",
+            device="cpu",
+            task_name="oc20",
+        )
+        return Substrate(out_atoms, material_type=container.material_type)
+
+    monkeypatch.setattr("metalsurfer.surface_prep.prep.relax_substrate", _fake_relax)
+    finalized = prepare_substrate(
+        slab=make_slab(symbol="Ru"),
+        material_type="slab",
+        slab_relaxation_mode="ionic_only",
+        config=AdsorptionConfig(model_name="uma-s-1p1", device="cpu", task_name="oc20"),
+    )
+    assert isinstance(finalized.atoms.calc, TorchSimCalculator)
+    assert finalized.atoms.calc is not base_calc
+    assert finalized.atoms.get_potential_energy() == pytest.approx(-99.25)
+
+
+def test_ensure_stress_calculator_warning_and_rank_variants_guards(
+    monkeypatch, caplog, tmp_path
+):
+    """_ensure_stress_calculator warns on duplicate model; _rank_alloy_variants guards NaN & identity."""
+    import logging
+
+    from metalsurfer.surface_prep import _surfaces as surf_mod
+
+    from .conftest import StubCalculator
+
+    non_stress_calc = TorchSimCalculator(
+        object(),
+        model_name="uma-s-1p1",
+        device="cpu",
+        task_name="oc20",
+        compute_stress=False,
+    )
+    upgraded_calc = TorchSimCalculator(
+        object(),
+        model_name="uma-s-1p1",
+        device="cpu",
+        task_name="oc20",
+        compute_stress=True,
+    )
+    monkeypatch.setattr(
+        "metalsurfer.optimization.setup_single_model",
+        lambda *_a, **_k: (upgraded_calc, upgraded_calc._model),
+    )
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep._surfaces"):
+        caplog.clear()
+        out = surf_mod._ensure_stress_calculator(
+            non_stress_calc, mode="full", config=AdsorptionConfig(device="cpu")
+        )
+    assert out is upgraded_calc
+    assert "duplicate compute_stress=True model" in caplog.text
+
+    # Cached energy from a different calculator/model must NOT be reused.
+    v1 = make_slab(symbol="Ru")
+    other_calc = TorchSimCalculator.from_precomputed(
+        object(), v1, energy=-999.0, forces=None
+    )
+    v1.calc = other_calc
+    assert (
+        surf_mod._has_valid_cached_energy(
+            v1, allow_slab_pbc_flip=True, calculator=non_stress_calc
+        )
+        is False
+    )
+    stub_a = StubCalculator(energy=-1.0)
+    stub_b = StubCalculator(energy=-2.0)
+    v1.calc = stub_a
+    stub_a.results = {"energy": -1.0}
+    assert surf_mod._has_valid_cached_energy(v1, calculator=stub_a) is True
+    assert surf_mod._has_valid_cached_energy(v1, calculator=stub_b) is False
+
+
+def test_pbc_unwrap_frozen_mic_warn_fixatoms_and_minimum_repeats_degeneracy(caplog):
+    import logging
+
+    import numpy as np
+    from ase import Atoms
+    from ase.constraints import FixAtoms
+
+    from metalsurfer.exceptions import GeometryValidationError
+    from metalsurfer.surface_prep import _surfaces as surf_mod
+    from metalsurfer.surface_prep.freeze import max_frozen_substrate_displacement
+
+    # 1. Z-straddling slab unwraps without inflating c.
+    straddled = Atoms(
+        "Cu4",
+        positions=[
+            [0.0, 0.0, 0.5],
+            [2.5, 0.0, 2.5],
+            [0.0, 2.5, 18.5],
+            [2.5, 2.5, 19.5],
+        ],
+        cell=[[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 20.0]],
+        pbc=[True, True, True],
+    )
+    aligned = surf_mod.ensure_slab_z_alignment(straddled, min_top_vacuum=10.0)
+    z = aligned.get_positions()[:, 2]
+    assert float(z.min()) == pytest.approx(0.0, abs=1e-9)
+    assert float(z.max() - z.min()) == pytest.approx(4.0, abs=1e-9)
+    assert float(aligned.get_cell()[2, 2]) == pytest.approx(20.0, abs=1e-9)
+
+    # 2. Frozen displacement uses MIC so periodic boundary wrap is zero displacement.
+    ref = make_slab()
+    ref.set_constraint(FixAtoms(indices=[0, 1]))
+    wrapped = ref.copy()
+    wrapped.set_pbc([True, True, True])
+    wrapped.positions[0] += wrapped.get_cell()[0]
+    wrapped.positions[1] += wrapped.get_cell()[2]
+    assert max_frozen_substrate_displacement(wrapped, ref) == pytest.approx(
+        0.0, abs=1e-9
+    )
+
+    # 3. _warn_missing_fixatoms logs a warning when no FixAtoms constraint is attached.
+    unconstrained = make_slab()
+    unconstrained.set_constraint()
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep._surfaces"):
+        caplog.clear()
+        surf_mod._warn_missing_fixatoms(unconstrained)
+    assert "no FixAtoms constraints" in caplog.text
+
+    # 4. _minimum_repeats rejects degenerate porous and collinear 2D cells.
+    with pytest.raises(GeometryValidationError, match="degenerate"):
+        surf_mod._minimum_repeats(np.zeros((3, 3)), 3.0, 6.0, "porous")
+    collinear = np.array(
+        [[5.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 0.0, 15.0]], dtype=float
+    )
+    with pytest.raises(GeometryValidationError, match="degenerate"):
+        surf_mod._minimum_repeats(collinear, 3.0, 6.0, "slab")
+
+    # 5. log_substrate_freeze_policy reports both min and max for out-of-range FixAtoms.
+    from metalsurfer.surface_prep.freeze import log_substrate_freeze_policy
+
+    bad_freeze = make_slab()
+    bad_freeze.set_constraint(FixAtoms(indices=[-1, 0, 99]))
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep.freeze"):
+        caplog.clear()
+        log_substrate_freeze_policy(bad_freeze)
+    assert "range [-1, 99]" in caplog.text
+
+    # 6. _anchor_atoms_bottom preserves attached calculator even when translating z.
+    from metalsurfer.surface_prep.prep import _anchor_atoms_bottom
+    from tests.conftest import StubCalculator
+
+    shifted_np = Atoms("Pt2", positions=[[0.0, 0.0, 5.0], [2.5, 0.0, 5.0]])
+    stub_calc = StubCalculator(energy=-1.0)
+    shifted_np.calc = stub_calc
+    anchored = _anchor_atoms_bottom(shifted_np)
+    assert anchored.calc is stub_calc
+    assert float(anchored.get_positions()[:, 2].min()) == pytest.approx(0.0)
+
+
+def test_prepare_substrate_validates_inputs_before_loading_mlip(monkeypatch, tmp_path):
+    """Invalid slab or missing slab_file fails before setup_single_model runs."""
+    import metalsurfer.optimization as opt_mod
+
+    monkeypatch.setattr(
+        opt_mod,
+        "setup_single_model",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("setup_single_model must not run before input validation")
+        ),
+    )
+    cfg = AdsorptionConfig(device="cpu", slab_relaxation_mode="ionic_only")
+    with pytest.raises(TypeError):
+        prepare_substrate(slab="not_atoms", material_type="slab", config=cfg)  # type: ignore[arg-type]
+    with pytest.raises(FileNotFoundError):
+        prepare_substrate(
+            slab_file=tmp_path / "missing.xyz", material_type="slab", config=cfg
+        )

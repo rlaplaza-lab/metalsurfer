@@ -134,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
             result.format_completion(
                 label=f"Campaign summary ({document.campaign})",
                 results_dir=document.results_dir,
+                write_vasp_inputs=document.config.write_vasp_inputs,
             )
         )
     else:

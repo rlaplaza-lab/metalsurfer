@@ -4,7 +4,9 @@ import contextlib
 import functools
 import multiprocessing
 import os
+import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -14,10 +16,14 @@ from ase.data import atomic_numbers, covalent_radii
 from ase.io import read
 
 from metalsurfer._geom_pbc import minimum_image_cartesian_delta
-from metalsurfer.config import AdsorptionConfig
-from metalsurfer.models import PlacementDescriptor, ScreeningResult
+from metalsurfer._logging import reset_warned_once
+from metalsurfer.models import PlacementDescriptor, PlacementSpec, ScreeningResult
 from metalsurfer.placement.dissociative import _DISSOCIATIVE_PAIR_CACHE
-from metalsurfer.placement.site_context import _SITE_CONTEXT_CACHE
+from metalsurfer.placement.geometry import _SHELL_GRAPH_CACHE
+from metalsurfer.placement.site_context import (
+    _LIGAND_CONTEXT_CACHE,
+    _SITE_CONTEXT_CACHE,
+)
 from metalsurfer.surface_prep import Substrate, apply_surface_constraints
 
 from . import _session_flags
@@ -27,16 +33,6 @@ if os.environ.get("METALSURFER_MP_SPAWN") == "1":
     with contextlib.suppress(RuntimeError):
         multiprocessing.set_start_method("spawn", force=True)
 
-# These sessions never import the MLIP stack at collection.
-_NO_MLIP_PROBE_MARKEXPRS = frozenset(
-    {
-        "quick",
-        "docs",
-        "integration",
-        "slow",
-    }
-)
-
 # Energy-identity tolerances: stub arithmetic vs MLIP noise.
 # The E_ads identity (e_adslab - e_slab - e_adsorbate) is evaluated by the
 # pipeline from exactly the floats stored on the result, so re-evaluating it
@@ -44,7 +40,6 @@ _NO_MLIP_PROBE_MARKEXPRS = frozenset(
 # if upstream ever recomputes energies before storage.
 E_ADS_IDENTITY_TOL = 1e-9
 E_ADS_MLIP_TOL = 1e-6
-E_ADS_MLIP_CPU_TOL = 1e-9
 
 
 def assert_energy_identity(
@@ -52,8 +47,21 @@ def assert_energy_identity(
     *,
     expected_n: float = 1.0,
     tol: float = E_ADS_IDENTITY_TOL,
+    expected_slab: float | None = None,
+    expected_adsorbate: float | None = None,
+    check_atoms_energy: bool = True,
 ) -> None:
-    """Residual equals ``expected_n`` times the stored per-molecule E_ads."""
+    """Verify stored E_ads identity plus optional external reference & live calculator energies."""
+    if expected_slab is not None:
+        assert result.energy_slab == pytest.approx(expected_slab, abs=tol)
+    if expected_adsorbate is not None:
+        assert result.energy_adsorbate == pytest.approx(expected_adsorbate, abs=tol)
+    if check_atoms_energy and getattr(result, "atoms", None) is not None:
+        calc = getattr(result.atoms, "calc", None)
+        if calc is not None:
+            assert float(result.atoms.get_potential_energy()) == pytest.approx(
+                result.energy_adslab, abs=tol
+            )
     residual = result.energy_adslab - result.energy_slab - result.energy_adsorbate
     assert residual == pytest.approx(result.energy_adsorption * expected_n, abs=tol)
 
@@ -66,44 +74,83 @@ GPU_AUTOBATCH = {
 }
 
 
+def _profile_matches(compiled: Any, profile: frozenset[str]) -> bool:
+    def _matcher(ident: str, **_kw: str | int | bool | None) -> bool:
+        return ident in profile
+
+    return bool(compiled.evaluate(_matcher))
+
+
+def _markexpr_can_select_mlip(expr: str) -> bool:
+    """Return True when pytest ``-m`` *expr* can match an ``mlip``/``gpu`` test."""
+    from _pytest.mark.expression import Expression
+
+    try:
+        compiled = Expression.compile(expr)
+    except Exception:
+        return True
+    mlip_profiles = (
+        frozenset({"mlip", "cpu"}),
+        frozenset({"mlip", "cpu", "hf_model"}),
+        frozenset({"mlip", "gpu"}),
+        frozenset({"mlip", "gpu", "gpu_smoke"}),
+    )
+    return any(_profile_matches(compiled, profile) for profile in mlip_profiles)
+
+
 def pytest_configure(config: pytest.Config) -> None:
+    clear_placement_caches()
     expr = (getattr(config.option, "markexpr", None) or "").strip()
-    _session_flags.mlip_probe_enabled = expr not in _NO_MLIP_PROBE_MARKEXPRS
+    if not expr:
+        _session_flags.mlip_probe_enabled = True
+        return
+    _session_flags.mlip_probe_enabled = _markexpr_can_select_mlip(expr)
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Tag every test with quick or cpu; gpu tests stay gpu-only."""
+    """Tag every test with quick/cpu, gpu, or isolated dependency_behavior."""
     for item in items:
-        if not item.get_closest_marker("gpu"):
+        is_dep = item.get_closest_marker("dependency_behavior") is not None
+        is_gpu = item.get_closest_marker("gpu") is not None
+        if not is_gpu and not is_dep:
             item.add_marker(pytest.mark.cpu)
-            if not (
-                item.get_closest_marker("mlip")
-                or item.get_closest_marker("dependency_behavior")
-                or item.get_closest_marker("slow")
-            ):
+            if not (item.get_closest_marker("mlip") or item.get_closest_marker("slow")):
                 item.add_marker(pytest.mark.quick)
 
         has_cpu = item.get_closest_marker("cpu") is not None
-        has_gpu = item.get_closest_marker("gpu") is not None
-        if has_cpu == has_gpu:
+        tier_count = int(has_cpu) + int(is_gpu) + int(is_dep)
+        if tier_count != 1:
             raise pytest.UsageError(
-                f"{item.nodeid}: must have exactly one of cpu or gpu"
+                f"{item.nodeid}: must have exactly one of cpu, gpu, or "
+                "dependency_behavior"
             )
-        if item.get_closest_marker("quick") and has_gpu:
-            raise pytest.UsageError(f"{item.nodeid}: quick tests cannot be gpu")
-        if has_gpu and not item.get_closest_marker("mlip"):
+        if item.get_closest_marker("quick") and (is_gpu or is_dep):
+            raise pytest.UsageError(
+                f"{item.nodeid}: quick tests cannot be gpu or dependency_behavior"
+            )
+        if is_gpu and not item.get_closest_marker("mlip"):
             raise pytest.UsageError(f"{item.nodeid}: gpu tests must be mlip")
 
 
 def clear_placement_caches() -> None:
     """Caches hand back live objects, so each test starts and ends empty."""
     _SITE_CONTEXT_CACHE.clear()
+    _LIGAND_CONTEXT_CACHE.clear()
     _DISSOCIATIVE_PAIR_CACHE.clear()
+    _SHELL_GRAPH_CACHE.clear()
+    reset_warned_once()
+    opt_mod = sys.modules.get("metalsurfer.optimization._optimize")
+    if opt_mod is not None:
+        with opt_mod._CACHE_LOCK:
+            opt_mod._SCALER_CACHE.clear()
+            opt_mod._BACKOFF_SCALER_CAPS.clear()
+            for fin in opt_mod._MODEL_FINALIZERS.values():
+                fin.detach()
+            opt_mod._MODEL_FINALIZERS.clear()
 
 
 @pytest.fixture(autouse=True)
 def _reset_placement_caches():
-    clear_placement_caches()
     yield
     clear_placement_caches()
 
@@ -113,7 +160,7 @@ def _clear_cuda_for_gpu_test() -> None:
     try:
         from metalsurfer.optimization import clear_autobatcher_cache
 
-        clear_autobatcher_cache(clear_capacity=True)
+        clear_autobatcher_cache(drain_cuda=True)
     except (ImportError, RuntimeError):
         pass
 
@@ -133,28 +180,6 @@ def workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Run a test in an isolated temporary working directory."""
     monkeypatch.chdir(tmp_path)
     return tmp_path
-
-
-def adsorption_config_factory(**overrides: object) -> AdsorptionConfig:
-    """Build AdsorptionConfig with compact test overrides."""
-    return AdsorptionConfig(**overrides)
-
-
-def make_substrate(
-    atoms: Atoms | None = None,
-    *,
-    material_type: str = "slab",
-    finalized: bool = False,
-) -> Substrate:
-    """Wrap atoms as :class:`~metalsurfer.surface_prep.Substrate` for tests."""
-    if atoms is None:
-        if material_type == "nanoparticle":
-            atoms = make_nanoparticle()
-        elif material_type == "porous":
-            atoms = make_porous_framework()
-        else:
-            atoms = make_slab()
-    return Substrate(atoms, material_type=material_type, finalized=finalized)
 
 
 def water_conformers() -> list[Atoms]:
@@ -240,6 +265,48 @@ def make_slab(
     return _slab_template(nx, ny, n_layers, spacing, symbol).copy()
 
 
+def make_substrate(
+    slab: Atoms | None = None,
+    material_type: str = "slab",
+    **kwargs: Any,
+) -> Substrate:
+    """Wrap *slab* (default :func:`make_slab`) in a :class:`Substrate`."""
+    return Substrate(
+        make_slab() if slab is None else slab,
+        material_type=material_type,
+        **kwargs,
+    )
+
+
+def make_slab_with_two_waters(
+    separated: bool = True,
+    *,
+    slab: Atoms | None = None,
+) -> tuple[Atoms, Atoms, Atoms]:
+    """Return ``(bare_slab, slab_plus_one_water, two_water_structure)``."""
+    bare = make_slab() if slab is None else slab
+    first = place_molecule_on_slab(
+        bare, make_water(), z_offset=3.0, x_shift=2.0, y_shift=2.0
+    )
+    if separated:
+        second = place_adsorbate_above_slab(
+            bare, make_water(), z_offset=3.0, x_shift=7.0, y_shift=2.0
+        )
+    else:
+        anchor = np.mean(first.get_positions()[len(bare) :], axis=0)
+        second = place_adsorbate_above_slab(
+            bare,
+            make_water(),
+            z_offset=3.0,
+            x_shift=float(anchor[0]) + 1.2,
+            y_shift=float(anchor[1]),
+        )
+    combined = first + second
+    combined.set_cell(bare.get_cell())
+    combined.set_pbc(bare.get_pbc())
+    return bare, first, combined
+
+
 # ---------------------------------------------------------------------------
 # molecule builders
 # ---------------------------------------------------------------------------
@@ -319,10 +386,10 @@ def make_placement_descriptor(
     y: float = 0.0,
     z_offset: float = 2.5,
     shape: str = "round",
-    **kwargs: object,
+    **kwargs: Any,
 ) -> PlacementDescriptor:
     """Minimal PlacementDescriptor for tests. Override any field via kwargs."""
-    defaults: dict[str, object] = {
+    defaults: dict[str, Any] = {
         "conformer_index": conformer_index,
         "orientation_type": orientation_type,
         "face_flip": False,
@@ -352,6 +419,39 @@ def make_placement_descriptor(
     return PlacementDescriptor(**defaults)
 
 
+def make_placement_spec(
+    placement_index: int = 0,
+    *,
+    site_index: int | None = None,
+    site_type: str = "atop",
+    orientation_type: str = "round",
+    conformer_index: int = 0,
+    **kwargs: Any,
+) -> PlacementSpec:
+    """Build a compact PlacementSpec with sensible defaults."""
+    defaults: dict[str, Any] = {
+        "conformer_index": conformer_index,
+        "orientation_type": orientation_type,
+        "face_flip": False,
+        "en_atom_index": None,
+        "site_index": placement_index if site_index is None else site_index,
+        "site_type": site_type,
+        "tilt_deg": 0.0,
+        "azimuth_deg": 0.0,
+        "azimuth_in_plane_deg": 0.0,
+        "z_fraction": 0.5,
+        "placement_index": placement_index,
+    }
+    defaults.update(kwargs)
+    return PlacementSpec(**defaults)
+
+
+@functools.lru_cache(maxsize=1)
+def _default_screening_atoms_template() -> tuple[Atoms, int]:
+    slab = make_slab()
+    return place_molecule_on_slab(slab, make_water()), len(slab)
+
+
 def make_screening_result(
     molecule: str = "water",
     placement_id: int = 0,
@@ -362,13 +462,13 @@ def make_screening_result(
     slab_size: int | None = None,
     distance: float = 2.5,
     placement_descriptor: PlacementDescriptor | None = None,
-    **kwargs: object,
+    **kwargs: Any,
 ) -> ScreeningResult:
     """Build a compact ScreeningResult. ``slab_size`` is required with ``atoms``."""
     if atoms is None:
-        slab = make_slab()
-        result_atoms = place_molecule_on_slab(slab, make_water())
-        result_slab_size = len(slab) if slab_size is None else slab_size
+        tmpl_atoms, tmpl_slab_len = _default_screening_atoms_template()
+        result_atoms = tmpl_atoms.copy()
+        result_slab_size = tmpl_slab_len if slab_size is None else slab_size
     else:
         if slab_size is None:
             raise ValueError("slab_size is required when atoms is provided")
@@ -379,7 +479,7 @@ def make_screening_result(
         if placement_descriptor is not None
         else make_placement_descriptor(placement_id=placement_id)
     )
-    defaults: dict[str, object] = {
+    defaults: dict[str, Any] = {
         "molecule": molecule,
         "placement_id": placement_id,
         "energy_adslab": energy_slab + energy_adsorbate + energy_adsorption,
@@ -436,6 +536,54 @@ def place_adsorbate_above_slab(
     mol.set_cell(slab.get_cell())
     mol.set_pbc(slab.get_pbc())
     return mol
+
+
+class StubCalculator:
+    """Configurable lightweight ASE calculator stub for unit tests."""
+
+    def __init__(
+        self,
+        *,
+        energy: float = -10.0,
+        energy_fn=None,
+        forces_fn=None,
+        stress: np.ndarray | None = None,
+        fail_exc: Exception | None = None,
+    ) -> None:
+        self.energy = float(energy)
+        self.energy_fn = energy_fn
+        self.forces_fn = forces_fn
+        self.stress = stress
+        self.fail_exc = fail_exc
+        self.calls: int = 0
+        self.results: dict[str, object] = {}
+
+    def get_potential_energy(self, atoms=None, **_kwargs) -> float:
+        self.calls += 1
+        if self.fail_exc is not None:
+            raise self.fail_exc
+        return float(
+            self.energy_fn(atoms) if self.energy_fn is not None else self.energy
+        )
+
+    def get_forces(self, atoms=None, **_kwargs) -> np.ndarray:
+        if self.fail_exc is not None:
+            raise self.fail_exc
+        if self.forces_fn is not None:
+            return np.asarray(self.forces_fn(atoms), dtype=float)
+        n = len(atoms) if atoms is not None else 0
+        return np.zeros((n, 3), dtype=float)
+
+    def check_state(self, _atoms=None) -> list[str]:
+        return []
+
+    def get_stress(self, atoms=None, **_kwargs) -> np.ndarray:
+        _ = atoms
+        return (
+            np.asarray(self.stress, dtype=float)
+            if self.stress is not None
+            else np.zeros(6, dtype=float)
+        )
 
 
 def mock_calculator(*, energy: float, n_atoms: int) -> MagicMock:
@@ -572,7 +720,9 @@ def make_nanoparticle() -> Atoms:
 @functools.lru_cache(maxsize=1)
 def _porous_framework_template() -> Atoms:
     cif_path = Path(__file__).parent / "test_files" / "SiO2.cif"
-    return read(str(cif_path))
+    loaded = read(str(cif_path))
+    assert isinstance(loaded, Atoms)
+    return loaded
 
 
 def make_porous_framework() -> Atoms:

@@ -21,11 +21,14 @@ permissions:
 
 jobs:
   test:
+    if: github.event.inputs.confirm == 'publish'
     runs-on: ubuntu-latest
+    env:
+      CUDA_VISIBLE_DEVICES: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -34,6 +37,9 @@ jobs:
           pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Run quality checks
+        uses: ./.github/actions/quality-checks
+
       - name: Run quick tests
         run: |
           python -m pytest tests/ \
@@ -41,27 +47,25 @@ jobs:
             --cov=src/metalsurfer --cov-report=term-missing \
             --tb=short -q
 
-      - name: Enforce coverage gate
-        run: coverage report
-
   publish:
     needs: test
     if: github.event.inputs.confirm == 'publish'
     runs-on: ubuntu-latest
     environment: ${{ github.event.inputs.target }}
     permissions:
+      contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Read package version
         id: version
         run: |
-          VERSION=$(python -c "import pathlib, re; print(re.search(r'^version = \"([^\"]+)\"', pathlib.Path('pyproject.toml').read_text(), re.M).group(1))")
+          VERSION=$(python -c "import pathlib, re; print(re.search(r'^__version__ = \"([^\"]+)\"', pathlib.Path('src/metalsurfer/_version.py').read_text(), re.M).group(1))")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Publishing metalsurfer $VERSION to ${{ github.event.inputs.target }}"
 
@@ -70,10 +74,11 @@ jobs:
           python -m pip install --upgrade pip build
           python -m build
 
-      - name: Verify distributions
+      - name: Verify distributions and [mlip] resolution
         run: |
-          python -m pip install twine
+          python -m pip install twine packaging
           twine check dist/*
+          python .github/scripts/check_packaging_resolution.py --wheel-dir dist
 
       - name: Publish to PyPI
         if: github.event.inputs.target == 'pypi'

@@ -11,7 +11,6 @@ from metalsurfer.conformers import create_conformers_from_smiles
 from metalsurfer.models import PlacementSpec
 from metalsurfer.placement.clash import atom_radii_for_symbols
 from metalsurfer.placement.generators import (
-    _adsorbate_atoms_on_substrate,
     _enumerate_covered_specs,
     _SpecGridInfo,
     enumerate_placement_specs,
@@ -20,24 +19,23 @@ from metalsurfer.placement.generators import (
     log_site_sample,
 )
 from metalsurfer.placement.geometry import occupied_neighbor_counts
+from metalsurfer.placement.occupancy import bound_adsorbate_cloud
 from metalsurfer.placement.site_context import SiteContext
 from metalsurfer.placement.site_types import Site, with_symmetry
 from metalsurfer.surface_prep import Substrate, deposit_adatoms
 
 from ..conftest import (
     make_placement_descriptor,
+    make_placement_spec,
     make_slab,
     make_water,
 )
-from ._helpers import _make_site, _round_atop_placement_spec, dissoc_placement_spec
+from ._helpers import _make_site, dissoc_placement_spec
 
 
 def test_enumerate_specs_empty_sites_returns_empty():
     """No sites / use_sites=False must not invent site_index=-1 capacity."""
-    from metalsurfer.placement.generators import (
-        enumerate_placement_specs,
-        estimate_placement_spec_capacity,
-    )
+    from metalsurfer.placement.generators import estimate_placement_spec_capacity
 
     slab = make_slab()
     config = AdsorptionConfig(seed=0, num_placements=40)
@@ -64,7 +62,6 @@ def test_enumerate_specs_empty_sites_returns_empty():
 
 
 def test_enumerate_specs_skips_occupied_site_indices():
-    from metalsurfer.placement.generators import enumerate_placement_specs
     from metalsurfer.placement.site_context import resolve_site_context_for_sampling
 
     slab = make_slab()
@@ -103,23 +100,6 @@ def test_generate_placements_from_specs_preserves_order(monkeypatch, workers):
     from metalsurfer.placement import generators as gen_mod
     from metalsurfer.workflow.shared import _materialize_spec_placements
 
-    from ..conftest import make_placement_descriptor
-
-    def _spec(i: int) -> PlacementSpec:
-        return PlacementSpec(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=i,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=i,
-        )
-
     def fake_generate(spec, *args, **kwargs):
         if spec.placement_index % 2 == 1:
             return None, "too_close"
@@ -130,7 +110,7 @@ def test_generate_placements_from_specs_preserves_order(monkeypatch, workers):
         gen_mod, "generate_placement_from_spec_with_reason", fake_generate
     )
 
-    specs = [_spec(i) for i in range(6)]
+    specs = [make_placement_spec(i) for i in range(6)]
     slab = make_slab()
     config = AdsorptionConfig(
         num_placements=6,
@@ -151,42 +131,21 @@ def test_generate_placements_from_specs_preserves_order(monkeypatch, workers):
     assert len(combined) == 3
 
 
-@pytest.mark.parametrize("workers", [1, 4])
-def test_generate_placements_from_specs_all_cached_skips_pose_cache(
-    monkeypatch, workers
-):
+def _patch_materialize_mocks(monkeypatch, *, generate_fn=None, pose_cache=None):
     from metalsurfer.placement import generators as gen_mod
 
-    from ..conftest import make_placement_descriptor
-
-    def _spec(index: int) -> PlacementSpec:
-        return PlacementSpec(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=index,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=index,
-        )
-
-    specs = [_spec(0), _spec(0)]
-    cached_adsorbate = Atoms("H")
-    descriptor = make_placement_descriptor(placement_id=0)
-    cache = {0: (cached_adsorbate, descriptor)}
-    build_calls = []
-    generate_calls = []
+    sentinel = object() if pose_cache is None else pose_cache
+    build_calls: list[tuple] = []
+    generate_calls: list[tuple] = []
 
     def fake_build_pose_cache(*args, **kwargs):
         build_calls.append((args, kwargs))
-        return object()
+        return sentinel
 
     def fake_generate(spec, *args, **kwargs):
-        generate_calls.append(spec.placement_index)
+        generate_calls.append((spec, args, kwargs))
+        if generate_fn is not None:
+            return generate_fn(spec, *args, **kwargs)
         return (
             Atoms("H"),
             make_placement_descriptor(placement_id=spec.placement_index),
@@ -196,6 +155,18 @@ def test_generate_placements_from_specs_all_cached_skips_pose_cache(
     monkeypatch.setattr(
         gen_mod, "generate_placement_from_spec_with_reason", fake_generate
     )
+    return sentinel, build_calls, generate_calls
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_generate_placements_from_specs_all_cached_skips_pose_cache(
+    monkeypatch, workers
+):
+    specs = [make_placement_spec(0), make_placement_spec(0)]
+    cached_adsorbate = Atoms("H")
+    descriptor = make_placement_descriptor(placement_id=0)
+    cache = {0: (cached_adsorbate, descriptor)}
+    _, build_calls, generate_calls = _patch_materialize_mocks(monkeypatch)
 
     config = AdsorptionConfig(placement_materialize_workers=workers)
     results = generate_placements_from_specs(
@@ -221,26 +192,7 @@ def test_generate_placements_from_specs_all_cached_skips_pose_cache(
 def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
     monkeypatch,
 ):
-    from metalsurfer.placement import generators as gen_mod
-
-    from ..conftest import make_placement_descriptor
-
-    def _spec(index: int) -> PlacementSpec:
-        return PlacementSpec(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=index,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=index,
-        )
-
-    specs = [_spec(index) for index in range(4)]
+    specs = [make_placement_spec(index) for index in range(4)]
     slab = make_slab()
     site_slab = make_slab(nx=1, ny=1, n_layers=1)
     conformers = [make_water()]
@@ -252,20 +204,8 @@ def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
         2: None,
         3: (hit_adsorbate.copy(), hit_descriptor),
     }
-    pose_cache = object()
-    build_calls = []
-    generate_calls = {}
 
-    def fake_build_pose_cache(*args, **kwargs):
-        build_calls.append((args, kwargs))
-        return pose_cache
-
-    def fake_generate(spec, _conformers, passed_slab, _passed_config, **kwargs):
-        generate_calls[spec.placement_index] = (
-            passed_slab,
-            kwargs.get("slab_for_sites"),
-            kwargs.get("pose_cache"),
-        )
+    def _custom_generate(spec, *_args, **_kwargs):
         if spec.placement_index == 1:
             return None, "too_close"
         if spec.placement_index == 2:
@@ -275,9 +215,8 @@ def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
             make_placement_descriptor(placement_id=spec.placement_index),
         ), None
 
-    monkeypatch.setattr(gen_mod, "build_pose_batch_cache", fake_build_pose_cache)
-    monkeypatch.setattr(
-        gen_mod, "generate_placement_from_spec_with_reason", fake_generate
+    pose_cache, build_calls, generate_calls = _patch_materialize_mocks(
+        monkeypatch, generate_fn=_custom_generate
     )
 
     results = generate_placements_from_specs(
@@ -293,11 +232,11 @@ def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
     assert len(build_calls) == 1
     assert build_calls[0][0][0] is site_slab
     assert build_calls[0][0][1] is conformers
-    assert set(generate_calls) == {1, 2}
-    for passed_slab, passed_site_slab, passed_pose_cache in generate_calls.values():
-        assert passed_slab is slab
-        assert passed_site_slab is site_slab
-        assert passed_pose_cache is pose_cache
+    assert {spec.placement_index for spec, _, _ in generate_calls} == {1, 2}
+    for _spec, args, kwargs in generate_calls:
+        assert args[1] is slab
+        assert kwargs.get("slab_for_sites") is site_slab
+        assert kwargs.get("pose_cache") is pose_cache
     assert [reason for _result, reason in results] == [
         None,
         "too_close",
@@ -310,58 +249,13 @@ def test_generate_placements_from_specs_builds_pose_cache_once_for_misses(
 
 
 def test_generate_placements_from_specs_without_cache_builds_pose_cache(monkeypatch):
-    from metalsurfer.placement import generators as gen_mod
-
-    def _spec(index: int) -> PlacementSpec:
-        return PlacementSpec(
-            conformer_index=0,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=index,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=index,
-        )
-
-    specs = [_spec(0)]
+    specs = [make_placement_spec(0)]
     slab = make_slab()
     conformers = [make_water()]
     config = AdsorptionConfig()
 
     for materialization_cache in (None, {}):
-        pose_cache = object()
-        build_calls = []
-        generate_calls = []
-
-        def fake_build_pose_cache(
-            *args,
-            _build_calls=build_calls,
-            _pose_cache=pose_cache,
-            **kwargs,
-        ):
-            _build_calls.append((args, kwargs))
-            return _pose_cache
-
-        def fake_generate(
-            spec,
-            *_args,
-            _generate_calls=generate_calls,
-            **kwargs,
-        ):
-            _generate_calls.append(kwargs)
-            return (
-                Atoms("H"),
-                make_placement_descriptor(placement_id=spec.placement_index),
-            ), None
-
-        monkeypatch.setattr(gen_mod, "build_pose_batch_cache", fake_build_pose_cache)
-        monkeypatch.setattr(
-            gen_mod, "generate_placement_from_spec_with_reason", fake_generate
-        )
+        pose_cache, build_calls, generate_calls = _patch_materialize_mocks(monkeypatch)
 
         results = generate_placements_from_specs(
             specs,
@@ -375,7 +269,7 @@ def test_generate_placements_from_specs_without_cache_builds_pose_cache(monkeypa
         assert len(build_calls) == 1
         assert build_calls[0][0][0] is slab
         assert build_calls[0][0][1] is conformers
-        assert generate_calls[0]["pose_cache"] is pose_cache
+        assert generate_calls[0][2]["pose_cache"] is pose_cache
         assert results[0][0] is not None
         assert results[0][1] is None
 
@@ -406,7 +300,7 @@ def test_generate_placements_from_specs_empty_skips_cache_and_pose_cache(
     )
 
 
-def test_deposit_adatoms_then_generate_placement_from_spec():
+def test_deposit_adatoms_then_generate_placement_from_spec(tmp_path):
     slab = Substrate(make_slab(nx=4, ny=4, n_layers=3), material_type="slab")
     decorated = deposit_adatoms(
         slab,
@@ -414,12 +308,10 @@ def test_deposit_adatoms_then_generate_placement_from_spec():
         coverage_fraction=0.15,
         seed=7,
         relaxation_mode="none",
+        results_dir=str(tmp_path),
         config=AdsorptionConfig(),
     )
-    config = AdsorptionConfig(
-        num_placements=8,
-        placement_z_range=(2.0, 3.0),
-    )
+    config = AdsorptionConfig(num_placements=8)
     result = create_conformers_from_smiles(
         "O", config=AdsorptionConfig(num_conformers=1)
     )
@@ -444,85 +336,65 @@ def test_deposit_adatoms_then_generate_placement_from_spec():
     assert len(decorated.atoms) > len(slab.atoms)
 
 
-def test_boltzmann_weighting_is_deterministic_and_proportional():
-    """conformer_weighting='boltzmann' skews the spec mix toward low-E conformers.
-
-    Uses synthetic conformers (no RDKit needed) so the test is hermetic. The
-    Boltzmann prior must (a) be deterministic for fixed seed/energies, and (b)
-    produce a conformer_index histogram skewed toward the lowest-energy
-    conformer relative to the uniform draw.
-    """
+def test_boltzmann_weighting_proportional_deterministic_and_uniform_fallback():
+    """Boltzmann conformer weighting is deterministic, favors low-E, and falls back to uniform without energies."""
     from collections import Counter
 
-    from metalsurfer.placement.generators import enumerate_placement_specs
+    from metalsurfer.placement.policy import resolve_conformer_weights
 
-    slab = make_slab()
-    n_conformers = 4
-    conformers = [make_water() for _ in range(n_conformers)]
-    energies = [0.0, 0.01, 0.02, 0.03]  # eV, gentle finite spread
-
-    base = dict(
-        seed=0,
-        num_conformers=n_conformers,
-        num_placements=200,
+    assert (
+        resolve_conformer_weights(
+            n_conformers=3,
+            conformer_energies=None,
+            conformer_weighting="boltzmann",
+            boltzmann_temperature=300.0,
+        )
+        is None
     )
+    slab = make_slab()
+    conformers = [make_water() for _ in range(4)]
+    energies = [0.0, 0.01, 0.02, 0.03]
 
-    def hist(**kw):
-        cfg = AdsorptionConfig(**{**{**base, **kw}})
-        specs = enumerate_placement_specs(
+    def _specs(n: int, *, conformer_energies, **kw):
+        cfg = AdsorptionConfig(seed=0, num_conformers=4, num_placements=n, **kw)
+        return enumerate_placement_specs(
             conformers,
             slab,
             cfg,
             "O",
-            n_desired=120,
-            conformer_energies=energies,
+            n_desired=n,
+            conformer_energies=conformer_energies,
             material_type="slab",
         )
-        return Counter(s.conformer_index for s in specs)
 
-    uni = hist(conformer_weighting="uniform")
-    boltz = hist(conformer_weighting="boltzmann", boltzmann_temperature=300.0)
-    boltz_again = hist(conformer_weighting="boltzmann", boltzmann_temperature=300.0)
-
-    # Determinism: identical inputs -> identical output.
-    assert boltz == boltz_again
-
-    # Boltzmann skews the mix toward the lowest-energy conformer: with a modest
-    # spread every conformer still keeps slots, and conformer 0 dominates.
-    assert boltz[0] >= uni[0]
-    assert boltz[0] > boltz[3], f"Boltzmann should favor low-E conformer: {dict(boltz)}"
-    assert all(boltz[c] >= 1 for c in range(n_conformers))
-
-
-def test_boltzmann_weighting_falls_back_to_uniform_without_energies():
-    """Without conformer_energies the per-conformer allocation is the uniform one."""
-    from collections import Counter
-
-    from metalsurfer.placement.policy import _weighted_conformer_order
-
-    # No energies => resolve_conformer_weights returns None => the parent
-    # stratified draw is used unchanged, i.e. the conformer mix is whatever the
-    # seeded prior produces (deterministic, not energy-skewed).
-    specs = [
-        PlacementSpec(
-            conformer_index=ci,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=0,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=0,
+    uni = Counter(
+        s.conformer_index
+        for s in _specs(120, conformer_energies=energies, conformer_weighting="uniform")
+    )
+    boltz = Counter(
+        s.conformer_index
+        for s in _specs(
+            120,
+            conformer_energies=energies,
+            conformer_weighting="boltzmann",
+            boltzmann_temperature=300.0,
         )
-        for ci in (list(range(3)) * 40)
-    ]
-    # Explicit uniform interleave (the weighting applied when weights are equal).
-    ordered = _weighted_conformer_order(specs, [1.0, 1.0, 1.0], 120)
-    hist = Counter(s.conformer_index for s in ordered)
-    assert hist == {0: 40, 1: 40, 2: 40}
+    )
+    boltz_again = Counter(
+        s.conformer_index
+        for s in _specs(
+            120,
+            conformer_energies=energies,
+            conformer_weighting="boltzmann",
+            boltzmann_temperature=300.0,
+        )
+    )
+    assert boltz == boltz_again
+    assert boltz[0] >= uni[0] and boltz[0] > boltz[3]
+    assert all(boltz[c] >= 1 for c in range(4))
+    assert _specs(
+        36, conformer_energies=None, conformer_weighting="boltzmann"
+    ) == _specs(36, conformer_energies=None, conformer_weighting="uniform")
 
 
 def test_boltzmann_weights_helper():
@@ -548,22 +420,7 @@ def test_boltzmann_weights_helper():
     assert w2 is not None and w2[0] == 0.0 and w2[1] > w2[2] > 0.0
 
     # Largest-remainder interleave: prefix histograms stay proportional.
-    specs = [
-        PlacementSpec(
-            conformer_index=ci,
-            orientation_type="round",
-            face_flip=False,
-            en_atom_index=None,
-            site_index=0,
-            site_type="atop",
-            tilt_deg=0.0,
-            azimuth_deg=0.0,
-            azimuth_in_plane_deg=0.0,
-            z_fraction=0.5,
-            placement_index=0,
-        )
-        for ci in (list(range(3)) * 10)
-    ]
+    specs = [make_placement_spec(0, conformer_index=ci) for ci in (list(range(3)) * 10)]
     from collections import Counter
 
     ordered = _weighted_conformer_order(specs, [1.0, 0.5, 0.0], 13)
@@ -669,7 +526,7 @@ def test_floating_chain_does_not_occupy_the_surface():
             [1.2, 0.0, top + 10.0],
         ]
     )
-    kept_pos, kept_radii = _adsorbate_atoms_on_substrate(
+    kept_pos, kept_radii = bound_adsorbate_cloud(
         positions,
         radii,
         slab,
@@ -694,7 +551,7 @@ def test_upright_tail_does_not_thicken_the_footprint():
     )
     oxygen = anchor + np.array([0.0, 0.0, 1.05 * (oxygen_radius + metal_radius)])
     carbon = anchor + np.array([0.4, 0.0, 2.5 * (carbon_radius + metal_radius)])
-    kept_pos, _kept_radii = _adsorbate_atoms_on_substrate(
+    kept_pos, _kept_radii = bound_adsorbate_cloud(
         np.vstack([oxygen, carbon]),
         np.array([oxygen_radius, carbon_radius]),
         slab,
@@ -831,9 +688,9 @@ def test_log_site_sample_symmetry_reduced_breakdown(caplog) -> None:
         *[_orbit("atop", 2) for _ in range(3)],
     ]
     specs = [
-        *[_round_atop_placement_spec(i, site_type="hollow") for i in range(6)],
-        *[_round_atop_placement_spec(i, site_type="bridge") for i in range(6, 12)],
-        *[_round_atop_placement_spec(i, site_type="atop") for i in range(12, 16)],
+        *[make_placement_spec(i, site_type="hollow") for i in range(6)],
+        *[make_placement_spec(i, site_type="bridge") for i in range(6, 12)],
+        *[make_placement_spec(i, site_type="atop") for i in range(12, 16)],
     ]
     info = _sample_grid(
         unique_sites=sites,
@@ -876,3 +733,367 @@ def test_log_site_sample_open_subset_and_catalog_only(caplog) -> None:
         "Site catalog (clustered_under_coverage): 31 open, 48 catalog, "
         "hollow 20, bridge 11"
     ]
+
+
+def test_enumerate_placement_specs_non_positive_and_void_contact_z_fraction():
+    """n_desired <= 0 returns [] and opening void contact poses use z_fraction=0.5."""
+    from metalsurfer.placement.generators import _upright_contact_spec
+
+    slab = make_slab()
+    water = make_water()
+    cfg = AdsorptionConfig(seed=0)
+    assert (
+        enumerate_placement_specs([water], slab, cfg, "O", 0, material_type="slab")
+        == []
+    )
+    assert (
+        enumerate_placement_specs([water], slab, cfg, "O", -3, material_type="slab")
+        == []
+    )
+
+    pore_site = _make_site((1.0, 1.0, 5.0), site_type="pore")
+    info = _sample_grid(
+        unique_sites=[pore_site],
+        use_sites=True,
+        site_indices=[0],
+        site_source="voronoi",
+        n_clustered=1,
+    )
+    spec = _upright_contact_spec(info, 0, 0)
+    assert spec.z_fraction == pytest.approx(0.5)
+
+
+def test_resolve_materialize_workers_joblib_semantics():
+    from metalsurfer.placement.generators import resolve_materialize_workers
+
+    assert resolve_materialize_workers(1, cpu_count=8) == 1
+    assert resolve_materialize_workers(4, cpu_count=8) == 4
+    assert resolve_materialize_workers(-1, cpu_count=8) == 8
+    assert resolve_materialize_workers(-2, cpu_count=8) == 7
+    assert resolve_materialize_workers(-2, cpu_count=1) == 1
+    assert resolve_materialize_workers(4, n_tasks=2, cpu_count=8) == 2
+    with pytest.raises(ValueError, match="n_jobs"):
+        resolve_materialize_workers(0, cpu_count=8)
+
+
+def test_placement_workers_inherit_global_n_jobs(monkeypatch):
+    """placement_materialize_workers=None must inherit the global n_jobs knob."""
+    from metalsurfer.placement import generators as gen_mod
+
+    seen_n_jobs: list[int] = []
+    orig_parallel_map = gen_mod.parallel_map
+
+    def _spy_parallel_map(fn, items, *, n_jobs, **kwargs):
+        seen_n_jobs.append(int(n_jobs))
+        return orig_parallel_map(fn, items, n_jobs=n_jobs, **kwargs)
+
+    monkeypatch.setattr(gen_mod, "parallel_map", _spy_parallel_map)
+
+    slab = Atoms("Cu2", positions=[[0, 0, 0], [0, 0, 1.8]])
+    slab.set_cell([8.0, 8.0, 20.0])
+    slab.set_pbc([True, True, False])
+    adsorbate = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+    specs = [make_placement_spec(i) for i in range(2)]
+    for i, spec in enumerate(specs):
+        spec.placement_index = i
+    results_a = gen_mod.generate_placements_from_specs(
+        specs,
+        [adsorbate],
+        slab,
+        AdsorptionConfig(n_jobs=3, placement_materialize_workers=None),
+        material_type="slab",
+    )
+    results_b = gen_mod.generate_placements_from_specs(
+        specs,
+        [adsorbate],
+        slab,
+        AdsorptionConfig(n_jobs=3, placement_materialize_workers=1),
+        material_type="slab",
+    )
+    assert seen_n_jobs == [3, 1]
+    assert len(results_a) == len(results_b) == 2
+    for (res_a, _), (res_b, _) in zip(results_a, results_b, strict=True):
+        assert res_a is not None and res_b is not None
+        assert np.allclose(res_a[0].get_positions(), res_b[0].get_positions())
+
+
+def test_cap_ranked_site_indices_reallocates_unused_wall_reserve():
+    """When fewer wall sites exist than the wall reserve, unused slots go to void sites."""
+    from metalsurfer.placement.generators import _cap_ranked_site_indices
+
+    # 1 wall site + 15 void sites, cap=10 -> must return all 10 sites (1 wall + 9 void).
+    sites = [_make_site((0.0, 0.0, 0.0), site_type="atop", kind="wall")] + [
+        _make_site((float(i + 1), 0.0, 0.0), site_type="pore", kind="void")
+        for i in range(15)
+    ]
+    capped = _cap_ranked_site_indices(sites, list(range(len(sites))), cap=10)
+    assert len(capped) == 10
+    assert capped[0] == 0
+    assert len([i for i in capped if sites[i].kind == "void"]) == 9
+
+
+def test_generate_placements_from_specs_empty_conformers_skips_site_enumeration(
+    monkeypatch,
+):
+    """Empty conformers return early without triggering site enumeration."""
+    from metalsurfer.placement import generators as gen_mod
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("site enumeration must not run when conformers is empty")
+
+    monkeypatch.setattr(gen_mod, "_resolve_site_context_for_conformers", _boom)
+    slab = make_slab()
+    specs = [make_placement_spec(i, site_index=0) for i in range(3)]
+    out = gen_mod.generate_placements_from_specs(
+        specs, [], slab, AdsorptionConfig(), material_type="slab"
+    )
+    assert out == [(None, "no_conformers")] * 3
+
+
+def test_spec_grid_info_disables_use_sites_when_void_filter_empties_catalog(caplog):
+    """When adsorbate-size void filtering empties site_indices, use_sites flips to False."""
+    import logging
+
+    from metalsurfer.placement.generators import _spec_grid_info
+    from metalsurfer.placement.site_context import SiteContext
+
+    framework = Atoms(
+        "Cu2",
+        positions=[[0.0, 0.0, 0.0], [5.0, 5.0, 5.0]],
+        cell=np.diag([10.0, 10.0, 10.0]),
+        pbc=True,
+    )
+    narrow_voids = [
+        _make_site(
+            (2.5, 2.5, 2.5),
+            site_type="pore",
+            kind="void",
+            clearance=0.5,
+            material_type="porous",
+            source="test",
+        )
+    ]
+    ctx = SiteContext(sites=narrow_voids, use_sites=True, source="test")
+    # Bulky 3D adsorbate whose cylindrical and slit minima both exceed 0.5 A.
+    bulky = Atoms(
+        "C6",
+        positions=[
+            [2.0, 0.0, 0.0],
+            [-2.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [0.0, -2.0, 0.0],
+            [0.0, 0.0, 2.0],
+            [0.0, 0.0, -2.0],
+        ],
+    )
+    with caplog.at_level(logging.WARNING):
+        info = _spec_grid_info(
+            [bulky],
+            framework,
+            AdsorptionConfig(seed=0),
+            None,
+            site_context=ctx,
+            material_type="porous",
+        )
+    assert not info.use_sites
+    assert info.site_indices == []
+    assert any(
+        "Adsorbate size filtering removed all" in r.getMessage() for r in caplog.records
+    )
+
+
+def test_rank_site_indices_coordination_clearance_and_void_before_wall():
+    """_rank_site_indices ranks void before wall, hollow < bridge < atop, then higher clearance."""
+    from metalsurfer.placement.generators import _rank_site_indices
+
+    sites = [
+        _make_site((0.0, 0.0, 0.0), site_type="atop", kind="wall"),
+        _make_site((1.0, 0.0, 0.0), site_type="bridge", kind="wall"),
+        _make_site((2.0, 0.0, 0.0), site_type="hollow", kind="wall"),
+        _make_site((3.0, 0.0, 0.0), site_type="hollow", kind="wall"),
+        _make_site((4.0, 0.0, 0.0), site_type="pore", kind="void", nn_distance=2.0),
+        _make_site((5.0, 0.0, 0.0), site_type="pore", kind="void", nn_distance=3.5),
+    ]
+    clearances = np.array([5.0, 4.0, 1.0, 3.0, np.nan, np.nan], dtype=float)
+    ranked = _rank_site_indices(sites, list(range(len(sites))), clearances=clearances)
+    # Voids first (wider nn_distance 5 before 4), then hollow (3 before 2), bridge (1), atop (0).
+    assert ranked == [5, 4, 3, 2, 1, 0]
+
+
+def test_span_ranked_clearances_extremes_front_negative_and_ties():
+    """_span_ranked_clearances interleaves contact extremes, handles negatives, and preserves ties."""
+    from metalsurfer.placement.generators import _span_ranked_clearances
+
+    hollows = [
+        _make_site((float(i), 0.0, 0.0), site_type="hollow", kind="wall")
+        for i in range(5)
+    ]
+    # Mixed contacts + clash: closest contact (0.2) and farthest (4.0) lead; negative follows last.
+    clearances = np.array([4.0, 2.0, 0.2, -0.3, -1.2], dtype=float)
+    spanned = _span_ranked_clearances(hollows, [0, 1, 2, 3, 4], clearances)
+    assert spanned[:2] == [2, 0]
+    assert spanned[2] == 1
+    assert spanned[3:] == [3, 4]
+
+    # All-negative clearances: mildest clash (-0.2) and deepest (-2.0) lead.
+    neg_clr = np.array([-0.2, -0.8, -2.0], dtype=float)
+    assert _span_ranked_clearances(hollows[:3], [0, 1, 2], neg_clr) == [0, 2, 1]
+
+    # Tied clearances keep input ranked order stably.
+    tied = np.array([np.inf, np.inf, np.inf], dtype=float)
+    assert _span_ranked_clearances(hollows[:3], [2, 0, 1], tied) == [2, 0, 1]
+
+
+def test_resolve_materialize_workers_rejects_numpy_bool():
+    """resolve_materialize_workers rejects numpy booleans just like Python bool."""
+    from metalsurfer.placement._parallel import resolve_materialize_workers
+
+    for bad in (True, False, np.bool_(True), np.bool_(False)):
+        with pytest.raises(ValueError, match="n_jobs"):
+            resolve_materialize_workers(bad, cpu_count=4)  # type: ignore[arg-type]
+
+
+def test_spec_grid_info_excludes_active_ligand_sites_from_occupied_ids():
+    """Active ligand sites must not enter occupied_ids or inflate substrate neighbor counts."""
+    from metalsurfer.placement.generators import _spec_grid_info
+
+    bare = Atoms(
+        "Cu3",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [5.0, 0.0, 0.0]],
+        cell=np.diag([12.0, 12.0, 15.0]),
+        pbc=[True, True, False],
+    )
+    # Pre-adsorbate O bound to Cu1 (d = 2.1 A <= 1.25 * (1.32 + 0.66) = 2.475 A).
+    full = bare.copy() + Atoms("O", positions=[[2.5, 0.0, 2.1]])
+
+    # Case 1: Only open substrate sites (Cu0, Cu2 at 2.5 A in-plane from O) + active ligand site.
+    # Active ligand site sits at 0 A from O, so anchor_mask=False, yet it must NOT enter occupied_ids.
+    sites_open = [
+        _make_site((0.0, 0.0, 0.0), site_type="atop", slab_indices=(0,)),
+        _make_site((5.0, 0.0, 0.0), site_type="atop", slab_indices=(2,)),
+        _make_site((2.5, 0.0, 2.1), site_type="atop", slab_indices=(3,)),
+    ]
+    ctx_open = SiteContext(
+        sites=sites_open,
+        use_sites=True,
+        source="test",
+        raw_unclustered=sites_open,
+        clustered_sites=sites_open,
+    )
+    info_open = _spec_grid_info(
+        [make_water()],
+        bare,
+        AdsorptionConfig(seed=0, min_adsorbate_separation=1.8),
+        "O",
+        site_context=ctx_open,
+        full_slab=full,
+        material_type="slab",
+    )
+    assert set(info_open.site_indices) == {0, 1, 2}
+    assert info_open.occupied_neighbor_counts == {0: 0, 1: 0, 2: 0}
+
+    # Case 2: Include genuinely occupied substrate site Cu1 alongside the active ligand site.
+    # Cu1 enters occupied_ids, while the active ligand site does not double-count on Cu0.
+    sites_occ = [
+        _make_site((0.0, 0.0, 0.0), site_type="atop", slab_indices=(0,)),
+        _make_site((2.5, 0.0, 0.0), site_type="atop", slab_indices=(1,)),
+        _make_site((2.5, 0.0, 2.1), site_type="atop", slab_indices=(3,)),
+    ]
+    ctx_occ = SiteContext(
+        sites=sites_occ,
+        use_sites=True,
+        source="test",
+        raw_unclustered=sites_occ,
+        clustered_sites=sites_occ,
+    )
+    info_occ = _spec_grid_info(
+        [make_water()],
+        bare,
+        AdsorptionConfig(seed=0, min_adsorbate_separation=1.8),
+        "O",
+        site_context=ctx_occ,
+        full_slab=full,
+        material_type="slab",
+    )
+    assert set(info_occ.site_indices) == {0, 2}
+    assert info_occ.occupied_neighbor_counts is not None
+    assert info_occ.occupied_neighbor_counts[0] == 1
+    assert info_occ.occupied_neighbor_counts[2] == 1
+
+
+def test_negative_site_index_fast_path_skips_sampling_site_context(monkeypatch):
+    """Negative site_index on non-dissociative specs returns cleanly without site enumeration."""
+    from metalsurfer.placement import generators as gen_mod
+    from metalsurfer.placement.pose import build as pose_build_mod
+
+    def _fail_sampling(*_args, **_kwargs):
+        raise AssertionError("_sampling_site_context must not be called")
+
+    def _fail_resolve(*_args, **_kwargs):
+        raise AssertionError("_resolve_site_context_for_conformers must not be called")
+
+    def _fail_pose_cache(*_args, **_kwargs):
+        raise AssertionError("build_pose_batch_cache must not be called")
+
+    monkeypatch.setattr(pose_build_mod, "_sampling_site_context", _fail_sampling)
+    monkeypatch.setattr(gen_mod, "_resolve_site_context_for_conformers", _fail_resolve)
+    monkeypatch.setattr(gen_mod, "build_pose_batch_cache", _fail_pose_cache)
+
+    slab = make_slab()
+    conformers = [make_water()]
+    config = AdsorptionConfig()
+    neg_spec = make_placement_spec(0, site_index=-1)
+
+    res, reason = gen_mod.generate_placement_from_spec_with_reason(
+        neg_spec, conformers, slab, config, material_type="slab"
+    )
+    assert res is None and reason == "invalid_site_index"
+
+    batch = generate_placements_from_specs(
+        [neg_spec], conformers, slab, config, material_type="slab"
+    )
+    assert batch == [(None, "invalid_site_index")]
+
+    # Explicit empty SiteContext preserves "no_sites_found" without triggering enumeration.
+    empty_ctx = SiteContext(
+        sites=[], use_sites=False, source="no_sites", raw_unclustered=[]
+    )
+    res_empty, reason_empty = gen_mod.generate_placement_from_spec_with_reason(
+        neg_spec,
+        conformers,
+        slab,
+        config,
+        site_context=empty_ctx,
+        material_type="slab",
+    )
+    assert res_empty is None and reason_empty == "no_sites_found"
+
+
+def test_cap_ranked_site_indices_non_positive_cap_returns_empty():
+    from metalsurfer.placement.generators import _cap_ranked_site_indices
+    from metalsurfer.placement.site_types import Site
+
+    sites = [
+        Site(
+            xyz=np.array([0.0, 0.0, 1.0]),
+            normal=np.array([0.0, 0.0, 1.0]),
+            site_type="atop",
+            slab_indices=(0,),
+            material_type="porous",
+            site_source="rolling_probe",
+            env_fingerprint=(("Cu",), (1.0,), 1),
+            kind="wall",
+        ),
+        Site(
+            xyz=np.array([1.0, 1.0, 1.0]),
+            normal=np.array([0.0, 0.0, 1.0]),
+            site_type="pore",
+            slab_indices=(),
+            material_type="porous",
+            site_source="voronoi_void",
+            env_fingerprint=((), (), 1),
+            kind="void",
+        ),
+    ]
+    assert _cap_ranked_site_indices(sites, [0, 1], cap=0) == []
+    assert _cap_ranked_site_indices(sites, [0, 1], cap=-2) == []

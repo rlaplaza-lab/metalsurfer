@@ -2,34 +2,46 @@
 """Kaggle kernel entry point for metalsurfer GPU CI (rendered by kaggle-gpu.yml).
 
 Modes (__GPU_MODE__):
-  smoke   -- gpu_smoke test subset (~7 min)
-  full    -- full GPU test suite via run_gpu_tests.sh (~90 min)
-  examples -- run_all_examples.sh (~60 min on T4)
+  smoke    -- gpu_smoke test subset (~15 min on T4)
+  full     -- full GPU test suite via run_gpu_tests.sh (~50-85 min on T4)
+  examples -- run_all_examples.sh, optionally sharded via __EXAMPLE_SHARD__
 """
 
 from __future__ import annotations
 
+import contextlib
+import functools
+import json
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
+import threading
 import tomllib
 import traceback
 from pathlib import Path
+from typing import Any
 
 GPU_MODE = "__GPU_MODE__"
+RUN_STAMP = "__RUN_STAMP__"
+EXAMPLE_SHARD = "__EXAMPLE_SHARD__"
 PYTEST_MARKER = "__PYTEST_MARKER__"
+TIMEOUT_SECONDS = "__TIMEOUT_SECONDS__"
 HF_TOKEN = "__HF_TOKEN__"
 CONDA_ENV = "metalsurfer-gpu"
 # Use /tmp so pytest/pip artifacts are not saved as Kaggle kernel output.
 WORKDIR = Path("/tmp/metalsurfer")
 DATASET_OWNER = "rlaplaza"
 DATASET_SLUG = "metalsurfercisrc"
-DATASET_INPUT = Path("/kaggle/input") / DATASET_SLUG
 SOURCE_ARCHIVE = "metalsurfer-src.tar.gz"
-PYTORCH_CUDA_INDEX = "https://download.pytorch.org/whl/cu124"
-PYPI_INDEX = "https://pypi.org/simple"
+SOURCE_ARCHIVE_STEM = SOURCE_ARCHIVE.removesuffix(".tar.gz")
+_MIN_CUDA_SM_MAJOR = 7
+_MAX_COLLECTED_OOM_LINES = 20
+_TIMEOUT_CLEANUP_MARGIN_SECONDS = 120
+_TERM_GRACE_SECONDS = 10.0
 
 
 def log(message: str) -> None:
@@ -59,17 +71,19 @@ def _conda_exe() -> str | None:
     for candidate in (
         os.environ.get("CONDA_EXE", ""),
         "/opt/conda/bin/conda",
-        shutil.which("conda") or "",
+        "conda",
     ):
-        if candidate and (candidate == "conda" or os.path.isfile(candidate)):
+        if not candidate:
+            continue
+        if os.path.isfile(candidate):
             return candidate
+        resolved = shutil.which(candidate)
+        if resolved:
+            return resolved
     return None
 
 
-def _conda_python() -> list[str]:
-    conda = _conda_exe()
-    if conda is None:
-        raise RuntimeError("conda required for conda Python path but not found")
+def _conda_python(conda: str) -> list[str]:
     conda_env = os.environ.copy()
     conda_env["CONDA_PLUGINS_AUTO_ACCEPT_TOS"] = "yes"
     for tos_cmd in (
@@ -97,8 +111,9 @@ def _conda_python() -> list[str]:
 
 def _resolve_python() -> list[str]:
     """Prefer the conda env interpreter; fall back to system Python when absent."""
-    if _conda_exe() is not None:
-        return _conda_python()
+    conda = _conda_exe()
+    if conda is not None:
+        return _conda_python(conda)
     log(f"conda not found; using system interpreter {sys.executable}")
     return [sys.executable]
 
@@ -116,60 +131,47 @@ def _extract_dataset_archive(archive: Path) -> None:
         _safe_extractall(tar, WORKDIR)
 
 
-def _resolve_dataset_dir() -> Path | None:
+def _resolve_dataset_dir(
+    *, require_archive: bool = True, input_root: Path = Path("/kaggle/input")
+) -> Path | None:
     """Locate the mounted CI source dataset regardless of Kaggle's mount layout."""
-    candidates = [
-        DATASET_INPUT,
-        Path("/kaggle/input/datasets") / DATASET_OWNER / DATASET_SLUG,
+    marker = SOURCE_ARCHIVE if require_archive else "pyproject.toml"
+    roots = [
+        input_root / DATASET_SLUG,
+        input_root / "datasets" / DATASET_OWNER / DATASET_SLUG,
     ]
-    for cand in candidates:
-        if cand.is_dir() and (cand / "pyproject.toml").is_file():
-            return cand
-    root = Path("/kaggle/input")
-    if root.is_dir():
-        for match in sorted(root.rglob(DATASET_SLUG)):
-            if match.is_dir() and (match / "pyproject.toml").is_file():
-                return match
+    if input_root.is_dir():
+        roots.extend(
+            match
+            for match in sorted(input_root.rglob(DATASET_SLUG))
+            if match not in roots
+        )
+    for base in roots:
+        if not base.is_dir():
+            continue
+        candidates = (base,) if require_archive else (base, base / SOURCE_ARCHIVE_STEM)
+        for cand in candidates:
+            if cand.is_dir() and (cand / marker).is_file():
+                return cand
     return None
 
 
-def _find_dataset_archive() -> Path | None:
-    dataset_dir = _resolve_dataset_dir()
-    if dataset_dir is None:
-        return None
-    direct = dataset_dir / SOURCE_ARCHIVE
-    if direct.is_file():
-        return direct
-    matches = sorted(dataset_dir.rglob(SOURCE_ARCHIVE))
-    return matches[0] if matches else None
-
-
-def _dataset_tree_ready() -> bool:
-    dataset_dir = _resolve_dataset_dir()
-    return dataset_dir is not None and (dataset_dir / "pyproject.toml").is_file()
-
-
-def _copy_dataset_tree() -> None:
-    dataset_dir = _resolve_dataset_dir()
-    assert dataset_dir is not None
-    if WORKDIR.exists():
-        shutil.rmtree(WORKDIR)
-    log(f"Copying bundled source tree from {dataset_dir}")
-    shutil.copytree(
-        dataset_dir,
-        WORKDIR,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"),
-        dirs_exist_ok=True,
-    )
-
-
 def _fetch_repo_from_dataset() -> bool:
-    archive = _find_dataset_archive()
-    if archive is not None:
-        _extract_dataset_archive(archive)
+    archive_dir = _resolve_dataset_dir(require_archive=True)
+    if archive_dir is not None:
+        _extract_dataset_archive(archive_dir / SOURCE_ARCHIVE)
         return True
-    if _dataset_tree_ready():
-        _copy_dataset_tree()
+    tree_dir = _resolve_dataset_dir(require_archive=False)
+    if tree_dir is not None:
+        if WORKDIR.exists():
+            shutil.rmtree(WORKDIR)
+        log(f"Copying bundled source tree from {tree_dir}")
+        shutil.copytree(
+            tree_dir,
+            WORKDIR,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"),
+            dirs_exist_ok=True,
+        )
         return True
     return False
 
@@ -184,168 +186,71 @@ def _fetch_repo() -> None:
     log("Using CI source bundle from Kaggle dataset input")
 
 
-def _numpy_requirement() -> str:
-    """Match pyproject.toml so Kaggle uses the same NumPy pin as CI tests."""
-    data = tomllib.loads((WORKDIR / "pyproject.toml").read_text(encoding="utf-8"))
-    for dep in data["project"]["dependencies"]:
-        if dep.startswith("numpy"):
-            return dep
-    raise RuntimeError("numpy requirement missing from pyproject.toml")
+def _verify_bundle_stamp() -> None:
+    expected = RUN_STAMP.strip()
+    if not expected or expected.startswith("__"):
+        return
+    stamp_file = WORKDIR / ".ci_bundle_stamp.json"
+    if not stamp_file.is_file():
+        raise RuntimeError(
+            f"CI source bundle missing {stamp_file}; dataset version may be stale "
+            f"(expected {expected!r})"
+        )
+    payload = json.loads(stamp_file.read_text(encoding="utf-8"))
+    actual = str(payload.get("run_stamp", ""))
+    if actual != expected:
+        raise RuntimeError(
+            f"Stale Kaggle dataset bundle: expected run_stamp={expected!r}, "
+            f"found {actual!r}"
+        )
+    log(f"Verified CI source bundle stamp: {actual}")
 
 
-def _install_numpy(py: list[str], pip: list[str]) -> None:
-    """Install project NumPy before torch (Kaggle base image ships 2.0.x)."""
-    del py
-    spec = _numpy_requirement()
-    run([*pip, "install", "--no-cache-dir", spec])
+@functools.lru_cache(maxsize=4)
+def _load_project_metadata(pyproject_path: Path) -> dict[str, Any]:
+    return tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
 
 
-def _install_torch_stack(py: list[str], pip: list[str]) -> None:
-    """Install CUDA torch on Kaggle where cu124 wheels may be 2.4--2.6 only."""
-    del py
-    attempts = (
-        [
-            *pip,
-            "install",
-            "--no-cache-dir",
-            "torch>=2.12.0,<2.13",
-            "torchvision",
-            "--index-url",
-            PYTORCH_CUDA_INDEX,
-            "--extra-index-url",
-            PYPI_INDEX,
-        ],
-        [
-            *pip,
-            "install",
-            "--no-cache-dir",
-            "torch",
-            "torchvision",
-            "--index-url",
-            PYTORCH_CUDA_INDEX,
-        ],
-    )
-    for cmd in attempts:
-        log("+ " + " ".join(cmd))
-        completed = subprocess.run(cmd)
-        if completed.returncode == 0:
-            return
-        log(f"Torch install failed (exit {completed.returncode}); trying fallback")
-    raise subprocess.CalledProcessError(1, attempts[-1])
+def _project_metadata() -> dict[str, Any]:
+    return _load_project_metadata(WORKDIR / "pyproject.toml")
 
 
-def _install_metalsurfer_mlip(py: list[str], pip: list[str]) -> None:
-    """Install metalsurfer[mlip,dev]; torch is already installed from the CUDA index.
+def _install_metalsurfer_mlip(pip: list[str]) -> None:
+    """Install ``metalsurfer[mlip]`` + ``pytest`` coherently from PyPI.
 
-    IMPORTANT: pip install -e .[mlip,dev] --no-deps only installs the package
-    entry point; all dependencies (including torch-sim-atomistic, fairchem-core,
-    e3nn, etc.) must be installed explicitly from the combined dependency list.
-    The filter must only strip bare torch (the package itself), never
-    torch-sim-atomistic or other torch-* packages.
+    PyPI Linux x86_64 ``torch`` wheels bundle the CUDA runtime compatible with
+    ``fairchem-core`` and ``torch-sim-atomistic``, so a single resolver pass
+    keeps the full MLIP dependency graph consistent.
     """
-    del py
-    data = tomllib.loads((WORKDIR / "pyproject.toml").read_text(encoding="utf-8"))
-    deps = list(data["project"]["dependencies"])
-    deps.extend(data["project"]["optional-dependencies"]["mlip"])
-    deps.extend(data["project"]["optional-dependencies"]["dev"])
-    skip_prefixes = ("ruff", "pre-commit", "mypy", "types-", "coverage")
-    install_deps = [
-        dep
-        for dep in deps
-        if not any(dep.startswith(prefix) for prefix in skip_prefixes)
-        # Drop bare 'torch' but keep torch-sim-atomistic, torch>=..., torch== ...
-        and dep.strip().rstrip(",;") != "torch"
-    ]
-
-    run([*pip, "install", "--no-cache-dir", "-e", ".[mlip,dev]", "--no-deps"])
-    run([*pip, "install", "--no-cache-dir", *install_deps])
-    # FairChem, e3nn, metatensor may pull CPU torch from PyPI as a transitive
-    # dep; force-reinstall from the CUDA index so the GPU build wins.
-    # Pin <2.13 to match _install_torch_stack: torch 2.13 breaks FairChem's
-    # UMA lazy init (model weights stay on CPU while indices land on cuda:0).
     run(
         [
             *pip,
             "install",
-            "--force-reinstall",
             "--no-cache-dir",
-            "torch<2.13",
-            "--index-url",
-            PYTORCH_CUDA_INDEX,
-            "--extra-index-url",
-            PYPI_INDEX,
-        ]
-    )
-
-
-def _assert_numpy_version(py: list[str]) -> None:
-    spec = _numpy_requirement()
-    run(
-        [
-            *py,
-            "-c",
-            (
-                "import re\n"
-                "import numpy as np\n"
-                f"spec = {spec!r}\n"
-                "match = re.fullmatch(r'numpy>=(\\d+)\\.(\\d+)(?:,<(\\d+)\\.(\\d+))?', spec)\n"
-                "if match is None:\n"
-                "    raise SystemExit(f'Unsupported numpy spec: {spec!r}')\n"
-                "lo_major, lo_minor, hi_major, hi_minor = match.groups()\n"
-                "lo = (int(lo_major), int(lo_minor))\n"
-                "hi = (int(hi_major), int(hi_minor)) if hi_major else None\n"
-                "parts = [int(part) for part in np.__version__.split('.')[:2]]\n"
-                "version = (parts[0], parts[1])\n"
-                "if version < lo or (hi is not None and version >= hi):\n"
-                "    raise SystemExit(\n"
-                "        f'NumPy {np.__version__} does not satisfy {spec!r}'\n"
-                "    )\n"
-                "print(f'NumPy {np.__version__} satisfies {spec!r}')\n"
-            ),
+            "--upgrade",
+            "--upgrade-strategy",
+            "only-if-needed",
+            "-e",
+            ".[mlip]",
+            "pytest",
         ]
     )
 
 
 def _shadow_broken_system_pkg_resources(py: list[str], pip: list[str]) -> None:
-    """Shadow the Ubuntu system pkg_resources with a working pip-installed one.
-
-    The system pkg_resources at /usr/lib/python3/dist-packages/ predates
-    Python 3.12: it references ``pkgutil.ImpImporter`` (removed in 3.12)
-    and ``FileFinder.find_module`` (removed in 3.12), so importing it
-    crashes torchtnt and every other transitive pkg_resources consumer.
-
-    setuptools >= 81 no longer ships pkg_resources, so after all installs
-    we force-reinstall ``setuptools<81`` into /usr/local/.../dist-packages,
-    which precedes /usr/lib/python3/dist-packages in sys.path.  The healthy
-    pkg_resources then shadows the broken system copy for every process,
-    with no import-order tricks.
-    """
-    result = subprocess.run(
-        [*py, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+    """Reinstall ``setuptools<81`` only if ``import pkg_resources`` fails in *py*."""
+    probe = subprocess.run(
+        [*py, "-c", "import pkg_resources"],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
-    pip_site = Path(result.stdout.strip())
-    if not pip_site.is_dir():
-        log(f"WARNING: pip site-packages not found at {pip_site}")
+    if probe.returncode == 0:
+        log("pkg_resources imports cleanly; no shadowing needed")
         return
-    log(f"pip site-packages: {pip_site}")
-
-    system_pkg_resources = Path("/usr/lib/python3/dist-packages/pkg_resources")
-    if not system_pkg_resources.is_dir():
-        log("System pkg_resources not found; no shadowing needed")
-        return
-
     # setuptools 80.9.0 is the last release shipping pkg_resources.
     run([*pip, "install", "--no-cache-dir", "--force-reinstall", "setuptools<81"])
-    # Drop the .pth stub from earlier iterations if present.
-    for legacy in (
-        pip_site / "_0_impimporter_patch.pth",
-        pip_site / "sitecustomize.py",
-    ):
-        legacy.unlink(missing_ok=True)
-    log(f"Shadowed {system_pkg_resources} with pkg_resources from setuptools<81")
+    log("Installed setuptools<81 to provide a working pkg_resources")
 
 
 def _assert_cuda_usable(py: list[str]) -> None:
@@ -360,13 +265,48 @@ def _assert_cuda_usable(py: list[str]) -> None:
                 "name = torch.cuda.get_device_name()\n"
                 "cap = torch.cuda.get_device_capability()\n"
                 "print(f'GPU: {name}, capability sm_{cap[0]}{cap[1]}')\n"
-                "if cap[0] < 7:\n"
+                f"if cap[0] < {_MIN_CUDA_SM_MAJOR}:\n"
                 "    raise SystemExit(\n"
                 "        f'GPU {name} (sm_{cap[0]}{cap[1]}) is incompatible with the '\n"
                 "        'installed PyTorch CUDA build; use machine_shape NvidiaTeslaT4'\n"
                 "    )\n"
                 "torch.ones(1, device='cuda')\n"
                 "print('CUDA smoke test passed')\n"
+            ),
+        ]
+    )
+
+
+def _assert_mlip_stack(py: list[str]) -> None:
+    data = _project_metadata()
+    reqs = list(data["project"]["dependencies"]) + list(
+        data["project"]["optional-dependencies"]["mlip"]
+    )
+    run(
+        [
+            *py,
+            "-c",
+            (
+                "import fairchem.core, numpy as np, torch, torch_sim\n"
+                "import importlib.metadata as md\n"
+                "from packaging.requirements import Requirement\n"
+                "from packaging.version import Version\n"
+                f"for raw in {reqs!r}:\n"
+                "    req = Requirement(raw)\n"
+                "    if req.marker is not None and not req.marker.evaluate():\n"
+                "        continue\n"
+                "    ver = Version(md.version(req.name))\n"
+                "    if not req.specifier.contains(ver, prereleases=True):\n"
+                "        raise SystemExit(f'{req.name}=={ver} does not satisfy {raw!r}')\n"
+                "nv_ver = md.version('nvalchemi-toolkit-ops')\n"
+                "fdoc_ver = md.version('fairchem-data-oc')\n"
+                "print(\n"
+                "    f'MLIP stack: numpy={np.__version__} torch={torch.__version__} '\n"
+                "    f'torch_sim={torch_sim.__version__} '\n"
+                "    f'fairchem_core={fairchem.core.__version__} '\n"
+                "    f'fairchem_data_oc={fdoc_ver} '\n"
+                "    f'nvalchemi_toolkit_ops={nv_ver}'\n"
+                ")\n"
             ),
         ]
     )
@@ -398,14 +338,78 @@ def _resolve_python_bin(py: list[str]) -> str:
     return path
 
 
+_PYTEST_OK_TAIL_RE = re.compile(r"\b(?:PASSED|SKIPPED|XFAIL|XPASS)(?:\s+\[\s*\d+%\])?$")
+_PYTEST_OK_HEAD_RE = re.compile(r"^(?:PASSED|SKIPPED|XFAIL|XPASS)\s+tests/")
+
+
 def _is_unexpected_oom_line(line: str) -> bool:
-    lowered = line.lower()
-    return "out of memory" in lowered or "outofmemory" in lowered
+    stripped = line.strip()
+    if stripped.startswith("tests/") and _PYTEST_OK_TAIL_RE.search(stripped):
+        return False
+    if _PYTEST_OK_HEAD_RE.match(stripped):
+        return False
+    lowered = stripped.lower()
+    if "gpu capacity failure during" in lowered and "retrying with scaler=" in lowered:
+        return False
+    if "parallel capacity probe failed" in lowered and "using capacity=" in lowered:
+        return False
+    return (
+        "cuda out of memory" in lowered
+        or "hip out of memory" in lowered
+        or "torch.outofmemoryerror" in lowered
+        or "torch.cuda.outofmemoryerror" in lowered
+        or "outofmemoryerror:" in lowered
+    )
 
 
-def _run_streaming(cmd: list[str], env: dict[str, str]) -> tuple[int, list[str]]:
-    """Run a command, tee output, and collect CUDA OOM lines."""
+def _resolve_timeout_seconds() -> int | None:
+    """Return internal runner deadline (leaving margin before Kaggle hard kill)."""
+    raw = str(TIMEOUT_SECONDS).strip()
+    if not raw or raw.startswith("__TIMEOUT_"):
+        return None
+    total = int(raw)
+    if total <= 0:
+        return None
+    if total > _TIMEOUT_CLEANUP_MARGIN_SECONDS + 60:
+        return total - _TIMEOUT_CLEANUP_MARGIN_SECONDS
+    return total
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen[str], *, grace_seconds: float = _TERM_GRACE_SECONDS
+) -> None:
+    """Terminate *proc* and its entire process group (SIGTERM then SIGKILL)."""
+    if proc.poll() is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=max(0.0, float(grace_seconds)))
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pgid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5.0)
+
+
+def _run_streaming(
+    cmd: list[str],
+    env: dict[str, str],
+    *,
+    timeout_seconds: float | None = None,
+) -> tuple[int, list[str]]:
+    """Run *cmd* in its own process group, tee output, and cancel on timeout/signal."""
     oom_lines: list[str] = []
+    timed_out = threading.Event()
+    received_signal: list[int] = []
+    term_lock = threading.Lock()
+
     with subprocess.Popen(
         cmd,
         env=env,
@@ -413,37 +417,85 @@ def _run_streaming(cmd: list[str], env: dict[str, str]) -> tuple[int, list[str]]
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        start_new_session=True,
     ) as proc:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            if len(oom_lines) < 20 and _is_unexpected_oom_line(line):
-                oom_lines.append(line.rstrip())
-        returncode = proc.wait()
+
+        def _cancel_proc() -> None:
+            with term_lock:
+                _terminate_process_group(proc)
+
+        def _on_timeout() -> None:
+            timed_out.set()
+            log(
+                f"ERROR: Kaggle runner hit internal timeout ({timeout_seconds}s); "
+                "terminating subprocess group"
+            )
+            _cancel_proc()
+
+        def _on_signal(signum: int, _frame: Any) -> None:
+            # Keep signal handler async-signal-safe: no buffered stdout I/O or
+            # non-reentrant lock acquisition; ``finally`` performs full teardown.
+            received_signal.append(signum)
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+
+        timer: threading.Timer | None = None
+        if timeout_seconds is not None and timeout_seconds > 0:
+            timer = threading.Timer(float(timeout_seconds), _on_timeout)
+            timer.daemon = True
+            timer.start()
+
+        prev_handlers: dict[int, Any] = {}
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_signal)
+
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                if len(
+                    oom_lines
+                ) < _MAX_COLLECTED_OOM_LINES and _is_unexpected_oom_line(line):
+                    oom_lines.append(line.rstrip())
+            returncode = proc.wait()
+        finally:
+            if timer is not None:
+                timer.cancel()
+            for sig, handler in prev_handlers.items():
+                signal.signal(sig, handler)
+            _cancel_proc()
+
+    if timed_out.is_set():
+        return 124, oom_lines
+    if received_signal:
+        return 128 + received_signal[0], oom_lines
     return returncode, oom_lines
 
 
 def main() -> int:
+    rc = 1
     try:
+        if RUN_STAMP and not RUN_STAMP.startswith("__"):
+            log(f"KAGGLE_CI_RUN_STAMP={RUN_STAMP}")
         _log_kaggle_inputs()
         _fetch_repo()
+        _verify_bundle_stamp()
         os.chdir(WORKDIR)
 
         py = _resolve_python()
         pip = [*py, "-m", "pip"]
         run([*pip, "install", "--upgrade", "pip"])
-        run([*pip, "install", "--upgrade", "setuptools>=65,<81"])
-        _install_numpy(py, pip)
-        _install_torch_stack(py, pip)
-        log("Installing metalsurfer[mlip,dev] for GPU suite")
-        _install_metalsurfer_mlip(py, pip)
-        # After all installs (torch can pull setuptools>=81, which no longer
-        # ships pkg_resources): shadow the Python-3.12-incompatible system
-        # pkg_resources with a healthy pip-installed one.
+        log("Installing metalsurfer[mlip] + pytest for GPU suite")
+        _install_metalsurfer_mlip(pip)
+        # After all installs: shadow any Python-3.12-incompatible system
+        # pkg_resources if import pkg_resources fails.
         _shadow_broken_system_pkg_resources(py, pip)
-        _assert_numpy_version(py)
         _assert_cuda_usable(py)
+        _assert_mlip_stack(py)
 
         env = os.environ.copy()
         env.setdefault("PYTHONUNBUFFERED", "1")
@@ -452,13 +504,22 @@ def main() -> int:
         _configure_hf_auth(env)
 
         mode = (GPU_MODE or "smoke").strip().lower()
+        if mode.startswith("__gpu_"):
+            mode = "smoke"
         if mode not in ("smoke", "full", "examples"):
             raise SystemExit(
                 f"Unsupported GPU_MODE={mode!r}; expected smoke, full, or examples"
             )
 
+        runner_timeout = _resolve_timeout_seconds()
+        if runner_timeout is not None:
+            log(f"Internal subprocess timeout budget: {runner_timeout}s")
+
         marker_override = (PYTEST_MARKER or "").strip()
+        if marker_override.startswith("__PYTEST_"):
+            marker_override = ""
         if marker_override:
+            env["METALSURFER_MP_SPAWN"] = "1"
             pytest_cmd = [
                 *py,
                 "-m",
@@ -474,15 +535,23 @@ def main() -> int:
                 "--durations=25",
             ]
             log("+ " + " ".join(pytest_cmd))
-            returncode, oom_lines = _run_streaming(pytest_cmd, env)
+            returncode, oom_lines = _run_streaming(
+                pytest_cmd, env, timeout_seconds=runner_timeout
+            )
         elif mode == "examples":
             script = WORKDIR / "scripts" / "run_all_examples.sh"
             if not script.is_file():
                 raise FileNotFoundError(f"Missing examples runner: {script}")
+            shard = (EXAMPLE_SHARD or "all").strip().lower()
+            if shard.startswith("__example_"):
+                shard = "all"
+            env["METALSURFER_EXAMPLE_SHARD"] = shard
             python_bin = _resolve_python_bin(py)
             cmd = ["bash", str(script), python_bin]
             log("+ " + " ".join(cmd))
-            returncode, oom_lines = _run_streaming(cmd, env)
+            returncode, oom_lines = _run_streaming(
+                cmd, env, timeout_seconds=runner_timeout
+            )
         else:
             env["METALSURFER_GPU_MODE"] = mode
             script = WORKDIR / "scripts" / "run_gpu_tests.sh"
@@ -491,7 +560,9 @@ def main() -> int:
             python_bin = _resolve_python_bin(py)
             cmd = ["bash", str(script), python_bin]
             log("+ " + " ".join(cmd))
-            returncode, oom_lines = _run_streaming(cmd, env)
+            returncode, oom_lines = _run_streaming(
+                cmd, env, timeout_seconds=runner_timeout
+            )
 
         if oom_lines:
             log("")
@@ -501,12 +572,17 @@ def main() -> int:
             )
             for line in oom_lines:
                 log(f"  OOM> {line}")
-            return returncode or 1
-        return int(returncode)
+            rc = returncode or 1
+            return rc
+        rc = int(returncode)
+        return rc
     except Exception:
         log("metalsurfer Kaggle runner failed:")
         log(traceback.format_exc())
+        rc = 1
         return 1
+    finally:
+        log(f"KAGGLE_CI_EXIT_CODE={rc}")
 
 
 if __name__ == "__main__":

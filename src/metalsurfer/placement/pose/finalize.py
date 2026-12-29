@@ -5,6 +5,7 @@ import logging
 import numpy as np
 from ase import Atoms
 
+from ..._utils import cell_has_volume
 from ..._utils import is_finite_number as _is_finite_number
 from ...config import AdsorptionConfig
 from ...models import PlacementDescriptor, PlacementPose
@@ -14,15 +15,16 @@ from ..site_context import SiteContext
 from ..site_coords import _wrapped_slab_fractional
 from .build import _context_from_pose
 from .checks import (
-    _build_slab_distance_scratch,
-    _saturation_exclude_count,
+    _ensure_slab_distance_scratch,
     _validate_posed_adsorbate,
 )
 from .context import (
     _PlacementContext,
     _PoseBatchCache,
     _require_pose_z_abs,
+    canonical_frame_for_conformer,
     pose_cache_cell,
+    resolve_pose_cache_mol_radii,
 )
 from .recovery import (
     _recover_distance_failure,
@@ -31,6 +33,17 @@ from .recovery import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _optional_slab_xy_frac(
+    xyz: np.ndarray,
+    cell: np.ndarray,
+) -> tuple[float | None, float | None]:
+    """Return wrapped slab fractional ``(a, b)``, or ``(None, None)`` for degenerate cells."""
+    if not cell_has_volume(cell):
+        return None, None
+    xy_frac = _wrapped_slab_fractional(xyz, cell)[..., :2]
+    return float(xy_frac[0]), float(xy_frac[1])
 
 
 def _descriptor_from_placement(
@@ -42,8 +55,8 @@ def _descriptor_from_placement(
     slab_indices: tuple[int, ...] | None,
     site_source: str,
     site_reference_frame: str,
-    site_xy_frac_a: float,
-    site_xy_frac_b: float,
+    site_xy_frac_a: float | None,
+    site_xy_frac_b: float | None,
     z_abs: float,
     placement_mode_resolved: str = "no_sites",
     fragment_positions: tuple[tuple[float, float, float], ...] | None = None,
@@ -96,6 +109,7 @@ def _finalize_placement(
     slab_for_sites: Atoms | None = None,
     allow_distance_recovery: bool = False,
     pose_cache: _PoseBatchCache | None = None,
+    slab_scratch: geom._SlabDistanceScratch | None = None,
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
     """Translate the pre-rotated positions, validate, and build a descriptor."""
     pose = ctx.pose
@@ -110,10 +124,31 @@ def _finalize_placement(
         np.array([pose.x_abs, pose.y_abs, z_abs], dtype=float),
     )
 
-    # Share slab scratch across first validation and any recovery attempts.
-    exclude_n = _saturation_exclude_count(slab, slab_for_sites)
-    slab_scratch = _build_slab_distance_scratch(slab, exclude_n, ctx.mat_type)
+    # Share slab scratch and adsorbate radii across first validation and recovery.
+    _, slab_scratch = _ensure_slab_distance_scratch(
+        slab,
+        slab_for_sites,
+        ctx.mat_type,
+        slab_scratch,
+        include_vdw=bool(config.reject_vdw_overlaps),
+    )
+    mol_syms = adsorbate.get_chemical_symbols()
+    mol_cov_r = (
+        resolve_pose_cache_mol_radii(
+            mol_syms, pose_cache, int(pose.conformer_index), "covalent"
+        )
+        if mol_syms
+        else None
+    )
+    mol_vdw_r = (
+        resolve_pose_cache_mol_radii(
+            mol_syms, pose_cache, int(pose.conformer_index), "vdw", store=True
+        )
+        if config.reject_vdw_overlaps and mol_syms
+        else None
+    )
 
+    initial_dists: list[np.ndarray] = []
     fail_reason = _validate_posed_adsorbate(
         adsorbate,
         slab,
@@ -121,12 +156,15 @@ def _finalize_placement(
         slab_for_sites=slab_for_sites,
         material_type=ctx.mat_type,
         slab_scratch=slab_scratch,
+        mol_cov_r=mol_cov_r,
+        mol_vdw_r=mol_vdw_r,
+        dists_out=initial_dists,
+        _scratch_verified=True,
     )
     if fail_reason is not None:
         if (
             allow_distance_recovery
             and config.placement_distance_recovery
-            and fail_reason
             and fail_reason in RECOVERABLE_DISTANCE_REASONS
         ):
             ctx, fail_reason = _recover_distance_failure(
@@ -138,6 +176,10 @@ def _finalize_placement(
                 slab_for_sites=slab_for_sites,
                 pose_cache=pose_cache,
                 slab_scratch=slab_scratch,
+                mol_cov_r=mol_cov_r,
+                mol_vdw_r=mol_vdw_r,
+                initial_dists=initial_dists[0] if initial_dists else None,
+                _scratch_verified=True,
             )
             pose = ctx.pose
             if fail_reason is not None:
@@ -153,7 +195,7 @@ def _finalize_placement(
         slab_indices = ctx.site.slab_indices
     cell = pose_cache_cell(pose_cache, slab)
     placement_xyz = np.array([pose.x_abs, pose.y_abs, z_abs], dtype=float)
-    xy_frac = _wrapped_slab_fractional(placement_xyz, cell)[..., :2]
+    xy_frac_a, xy_frac_b = _optional_slab_xy_frac(placement_xyz, cell)
 
     site_source = ctx.source if ctx.use_sites else "no_sites"
     descriptor = _descriptor_from_placement(
@@ -166,8 +208,8 @@ def _finalize_placement(
         site_reference_frame=(
             "local_site" if ctx.site is not None else "global_top_layer"
         ),
-        site_xy_frac_a=float(xy_frac[0]),
-        site_xy_frac_b=float(xy_frac[1]),
+        site_xy_frac_a=xy_frac_a,
+        site_xy_frac_b=xy_frac_b,
         z_abs=z_abs,
         placement_mode_resolved="sites" if ctx.use_sites else "no_sites",
     )
@@ -218,23 +260,14 @@ def generate_placement_from_pose(
     if not _is_finite_number(pose.x_abs) or not _is_finite_number(pose.y_abs):
         logger.warning("Pose must provide finite x_abs and y_abs")
         return None
-    if pose.z_abs is not None and not _is_finite_number(pose.z_abs):
-        logger.warning("Pose z_abs must be finite when provided")
+    if pose.z_abs is None or not _is_finite_number(pose.z_abs):
+        logger.warning("Pose must provide a finite z_abs")
         return None
 
     adsorbate = conformers[pose.conformer_index].copy()
-    symbols = adsorbate.get_chemical_symbols()
-    cached_frame = (
-        pose_cache.frames.get(int(pose.conformer_index))
-        if pose_cache is not None
-        else None
+    canonical_pos, shape = canonical_frame_for_conformer(
+        adsorbate, int(pose.conformer_index), pose_cache
     )
-    if cached_frame is not None:
-        canonical_pos, _shape = cached_frame
-    else:
-        canonical_pos = geom.compute_canonical_molecular_frame(
-            adsorbate.get_positions(), symbols=symbols
-        )
 
     ctx = _context_from_pose(
         pose,
@@ -245,6 +278,8 @@ def generate_placement_from_pose(
         slab_for_sites=slab_for_sites,
         pose_cache=pose_cache,
         material_type=material_type,
+        shape=shape,
+        conformers=conformers,
     )
     if ctx is None:
         return None

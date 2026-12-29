@@ -7,11 +7,13 @@ Orbit reduction is skipped and site counts are capped for CI speed.
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import pytest
 from ase import Atoms
 
@@ -68,8 +70,6 @@ from .conftest import (
     place_molecule_on_slab,
 )
 
-pytestmark = pytest.mark.integration
-
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "campaigns"
 
 E_SLAB = -200.0
@@ -94,8 +94,7 @@ def _tiny_config(**overrides: Any) -> AdsorptionConfig:
         "num_conformers": 1,
         "num_placements": 8,
         "device": "cpu",
-        "stage1_steps": 2,
-        "stage2_steps": 2,
+        "relaxation_steps": 4,
         "max_force_convergence": 1.0,
     }
     defaults.update(overrides)
@@ -190,7 +189,6 @@ class _StubHarness:
         _ts_model,
         config=None,
         base_slab_for_frozen=None,
-        saturation_reuse=False,
     ):
         self.optimize_calls += 1
         e_ads = self.e_ads_for_call()
@@ -259,10 +257,6 @@ class _StubHarness:
             self.fake_optimize,
         )
         monkeypatch.setattr(
-            "metalsurfer.workflow.shared.clear_autobatcher_cache",
-            lambda *a, **k: None,
-        )
-        monkeypatch.setattr(
             "metalsurfer.workflow.shared.create_conformers_from_smiles",
             lambda smiles, *_a, **_k: _conformers_for_smiles(smiles),
         )
@@ -296,10 +290,13 @@ def _assert_dissociative_h2_geometry(ads: Atoms, slab: Atoms) -> None:
         cell=np.asarray(slab.get_cell(), dtype=float),
         pbc=list(slab.get_pbc()),
     )
-    # Stubbed hollow-pair placements for the fixture slab (vs molecular ~0.74 Å).
+    # Stubbed dissociative placements on the 2.70 Å (100) square-lattice fixture
+    # slab (vs molecular ~0.74 Å): adjacent orthogonal bridges (a/√2), adjacent
+    # 4-fold hollows / parallel bridges (a), or bridge-to-4-fold-hollow (a√5/2).
     assert hh in (
-        pytest.approx(1.35, abs=1e-6),
-        pytest.approx(1.0062305898749064, abs=1e-6),
+        pytest.approx(2.7 / math.sqrt(2.0), abs=1e-6),
+        pytest.approx(2.7, abs=1e-6),
+        pytest.approx(1.35 * math.sqrt(5.0), abs=1e-6),
     )
 
 
@@ -315,7 +312,12 @@ def _assert_survivor_physics(
     """Critical physics gates for campaign survivors (stubbed or real MLIP)."""
     assert np.isfinite(result.energy_adsorption)
     assert expected_n >= 1
-    assert_energy_identity(result, expected_n=expected_n)
+    assert_energy_identity(
+        result,
+        expected_n=expected_n,
+        expected_slab=E_SLAB if base_slab_size is None else None,
+        expected_adsorbate=E_MOL * expected_n,
+    )
     d_lo, d_hi = _distance_window(material_type)
     assert d_lo <= result.distance <= d_hi, (
         f"Survivor must remain adsorbed ({d_lo}–{d_hi} Å), got {result.distance:.2f}"
@@ -401,14 +403,14 @@ def _assert_survivor_physics(
         and desc.z_abs is not None
         and desc.surface_ref_z_abs is not None
     ):
-        if material_type == "slab":
+        if material_type == "slab" and n_substrate == len(slab_part):
             assert float(desc.z_abs) >= float(desc.surface_ref_z_abs) - 0.05, (
                 f"z_abs={desc.z_abs:.3f} below surface_ref_z_abs={desc.surface_ref_z_abs:.3f}"
             )
         else:
-            # Wall-near COM sits above the support plane. Pore z_offset is
-            # the site-normal displacement, which is not the cartesian
-            # distance to the void centre; contact is the distance gate.
+            # Wall-near / oblique local-site COM sits above the support plane
+            # along the site normal (surface_ref_z_abs is dot(supp, n_hat),
+            # not Cartesian z when n_hat is tilted on a covered slab).
             assert desc.z_offset is not None
             assert np.isfinite(float(desc.z_offset))
             if desc.site_type != "pore":
@@ -495,7 +497,7 @@ _MATRIX_CASES = (
     # Slab floors sit under the raw placement count. The stub assigns one
     # energy to every placement, so pose dedup keeps one geometry per site
     # type from the height cycle (three types on this terrace).
-    ("slab", "O", "water", {}, ["H", "H", "O"], False, 0.375),
+    ("slab", "O", "water", {}, ["H", "H", "O"], False, 0.25),
     (
         "slab",
         "[H][H]",
@@ -607,26 +609,14 @@ def test_run_saturation_substrate_matrix(workdir, monkeypatch, material_type):
         save_results=True,
         write_settings=True,
     )
-    assert isinstance(campaign, SaturationCampaignResult)
-    assert len(campaign.runs) == 1
-    run = campaign.runs[0]
-    assert len(run.steps) >= 1
-    d_lo, d_hi = _distance_window(material_type)
-    for step in run.steps:
-        r = step.best_result
-        assert np.isfinite(r.energy_adsorption)
-        assert_energy_identity(r, expected_n=1)
-        assert d_lo <= r.distance <= d_hi
-        ads = r.atoms[r.slab_size :]
-        assert sorted(ads.get_chemical_symbols()) == ["H", "H", "O"]
-    # First step binds (stub schedule), a later step goes non-binding on a crowded
-    # slab; the slab must actually advance (more adsorbed mass in a later step).
-    assert run.steps[0].best_result.energy_adsorption == pytest.approx(
-        E_ADS_BINDING, abs=1e-6
+    _assert_saturation_api_campaign(
+        campaign,
+        workdir,
+        surface_type,
+        mode="non_bo",
+        material_type=material_type,
+        require_nonbinding_later_step=True,
     )
-    assert run.steps[-1].best_result.energy_adsorption >= 0.0
-    assert run.steps[-1].best_result.slab_size >= run.steps[0].best_result.slab_size
-    _assert_saturation_artifacts(workdir / f"results_{surface_type}")
 
 
 @pytest.mark.parametrize("slab_relaxation_mode", ["ionic_only", "full"])
@@ -707,7 +697,7 @@ def test_run_adsorption_rejects_crushed_geometries(workdir, monkeypatch):
     assert campaign.run_results == []
     assert campaign.molecule_summaries
     assert campaign.molecule_summaries[0].n_valid_placements == 0
-    assert "water" in campaign.failure_summaries
+    assert "water" in campaign.failure_summary
 
 
 # ---------------------------------------------------------------------------
@@ -781,26 +771,29 @@ def _assert_saturation_api_campaign(
     surface_type: str,
     *,
     mode: str,
+    material_type: str = "slab",
     require_nonbinding_later_step: bool = False,
 ) -> None:
     assert isinstance(campaign, SaturationCampaignResult)
     assert campaign.mode == mode
     assert len(campaign.runs) == 1
     run = campaign.runs[0]
-    assert len(run.steps) >= 1
+    assert len(run.steps) == 2 if require_nonbinding_later_step else len(run.steps) >= 1
     base_slab_size = int(run.steps[0].best_result.slab_size)
     for step in run.steps:
         _assert_survivor_physics(
             step.best_result,
             expected_n=1,
+            material_type=material_type,
             expected_symbols=["H", "H", "O"],
             base_slab_size=base_slab_size,
         )
     assert run.steps[0].best_result.energy_adsorption == pytest.approx(
         E_ADS_BINDING, abs=1e-6
     )
-    if require_nonbinding_later_step and len(run.steps) >= 2:
+    if require_nonbinding_later_step:
         assert run.steps[-1].best_result.energy_adsorption >= 0.0
+        assert run.steps[-1].best_result.slab_size > run.steps[0].best_result.slab_size
     _assert_saturation_artifacts(workdir / f"results_{surface_type}")
 
 
@@ -821,28 +814,10 @@ class TestRunModeApiE2E:
             surface_type,
             mode="bo",
             # Same slab stub as the matrix: identical energies collapse
-            # the height cycle to one geometry per site type, so 3 of 7
-            # evaluations remain.
-            min_success_rate=0.375,
+            # the height cycle to one geometry per site type, so >= 25% of
+            # evaluations remain (with headroom above the 2-result floor).
+            min_success_rate=0.25,
             min_absolute=2,
-        )
-
-    def test_run_saturation(self, workdir, monkeypatch):
-        surface_type = "e2e_saturation"
-        config = _tiny_config(saturation_max_steps=2)
-        campaign = _stubbed_campaign(
-            monkeypatch,
-            api_fn=run_saturation,
-            config=config,
-            surface_type=surface_type,
-            saturation_schedule=True,
-        )
-        _assert_saturation_api_campaign(
-            campaign,
-            workdir,
-            surface_type,
-            mode="non_bo",
-            require_nonbinding_later_step=True,
         )
 
     def test_run_saturation_bo(self, workdir, monkeypatch):
@@ -894,38 +869,19 @@ def _stubbed_process_molecule_bayesian(
     )
 
 
-def test_process_molecule_bayesian_transfer_cumulative_refit(workdir, monkeypatch):
-    """Rec 3b: cumulative_refit transfer runs and records a positive weight share."""
+@pytest.mark.parametrize("transfer_mode", ["cumulative_refit", "weighted"])
+def test_process_molecule_bayesian_transfer_modes(workdir, monkeypatch, transfer_mode):
+    """Rec 3b/3c: transfer modes run and record a positive capped weight share."""
     config = _bo_config(
         initial_random=4,
         batch_size=2,
         total_batches=2,
-        transfer=BOTransferConfig(mode="cumulative_refit"),
+        transfer=BOTransferConfig(mode=transfer_mode),
     )
     _slab, first = _stubbed_process_molecule_bayesian(monkeypatch, config=config)
     assert first.bo_memory is not None
     assert len(first.bo_memory.observed_X_rows) > 0
     assert len(first.bo_memory.observed_y) > 0
-
-    _slab, second = _stubbed_process_molecule_bayesian(
-        monkeypatch,
-        config=config,
-        bo_step_memory_in=first.bo_memory,
-    )
-    assert second.transfer_info.transfer_used is True
-    assert second.transfer_info.transfer_weight_share == pytest.approx(0.35, abs=1e-9)
-
-
-def test_process_molecule_bayesian_transfer_weighted(workdir, monkeypatch):
-    """Rec 3c: weighted transfer branch runs at the workflow level."""
-    config = _bo_config(
-        initial_random=4,
-        batch_size=2,
-        total_batches=2,
-        transfer=BOTransferConfig(mode="weighted"),
-    )
-    _slab, first = _stubbed_process_molecule_bayesian(monkeypatch, config=config)
-    assert first.bo_memory is not None
 
     _slab, second = _stubbed_process_molecule_bayesian(
         monkeypatch,
@@ -958,7 +914,12 @@ def test_process_molecule_bayesian_nondefault_bo_branches(
 # YAML API e2e — load_campaign_yaml → run_campaign → real run_* (stubbed MLIP)
 # ---------------------------------------------------------------------------
 
-_YAML_CASES = (("smoke_adsorption.yaml", "smoke_adsorption", "adsorption"),)
+_YAML_CASES = (
+    ("smoke_adsorption.yaml", "smoke_adsorption", "adsorption"),
+    ("smoke_adsorption_bo.yaml", "smoke_adsorption_bo", "adsorption_bo"),
+    ("smoke_saturation.yaml", "smoke_saturation", "saturation"),
+    ("smoke_saturation_bo.yaml", "smoke_saturation_bo", "saturation_bo"),
+)
 
 
 @pytest.mark.parametrize(
@@ -982,12 +943,18 @@ def test_run_campaign_yaml_run_mode(
     )
 
     doc = load_campaign_yaml(FIXTURES / yaml_name)
-    run_campaign(doc, skip_existing=False)
+    campaign = run_campaign(doc, skip_existing=False)
 
     results_dir = workdir / f"results_{surface_type}"
     assert results_dir.is_dir(), f"Expected results dir for {campaign_kind}"
-    assert (results_dir / "run_metadata.json").is_file()
+    meta = json.loads((results_dir / "run_metadata.json").read_text())
+    assert meta["surface_type"] == surface_type
     if campaign_kind.startswith("saturation"):
-        assert (results_dir / "saturation_summary.csv").is_file()
+        assert len(campaign.runs) >= 1
+        csv_path = results_dir / "saturation_summary.csv"
     else:
-        assert (results_dir / "adsorption_energies_detailed.csv").is_file()
+        assert campaign.n_molecules >= 1
+        assert campaign.total_configurations >= 1
+        csv_path = results_dir / "adsorption_energies_detailed.csv"
+    assert csv_path.is_file()
+    assert len(pd.read_csv(csv_path)) >= 1

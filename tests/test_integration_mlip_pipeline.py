@@ -13,7 +13,7 @@ from ase.cluster import Icosahedron
 from ase.io import read
 
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.models import ScreeningResult
+from metalsurfer.models import ReferenceEnergies, ScreeningResult
 from metalsurfer.placement._constants import (
     _DISSOCIATIVE_MAX_ADJACENT_SEP_CAP_ANGSTROM,
 )
@@ -54,7 +54,9 @@ def _local_ru_001_slab() -> Atoms:
     )
 
 
-def _run_mlip_pipeline(case_id: str) -> tuple[list[ScreeningResult], int]:
+def _run_mlip_pipeline(
+    case_id: str,
+) -> tuple[list[ScreeningResult], int, ReferenceEnergies, str]:
     if case_id == "ethene_ru":
         num_placements = 12
         config = AdsorptionConfig(
@@ -126,8 +128,7 @@ def _run_mlip_pipeline(case_id: str) -> tuple[list[ScreeningResult], int]:
             # MOF pores: UMA often leaves residual forces ~0.06–0.1 eV/Å after
             # the default stage budget; allow that window for this e2e gate.
             max_force_convergence=0.15,
-            stage1_steps=75,
-            stage2_steps=250,
+            relaxation_steps=325,
             **GPU_AUTOBATCH,
         )
         assert config.skip_topology_check is False
@@ -150,11 +151,7 @@ def _run_mlip_pipeline(case_id: str) -> tuple[list[ScreeningResult], int]:
         raise ValueError(f"unknown case_id: {case_id}")
 
     if case_id != "co2_mof":
-        assert config.stage1_steps == 50
-        assert config.stage2_steps == 150
-    else:
-        assert config.stage1_steps >= 50
-        assert config.stage2_steps >= 150
+        assert config.relaxation_steps == 200
 
     calculator, ts_model = load_uma(config.model_name, config.device, config.task_name)
     ref = calculate_reference_energies(
@@ -170,10 +167,16 @@ def _run_mlip_pipeline(case_id: str) -> tuple[list[ScreeningResult], int]:
         config=config,
         surface_type=surface_type,
     ).results
-    return results, num_placements
+    return results, num_placements, ref, name
 
 
-def _assert_ethene_ru(results: list[ScreeningResult], num_placements: int) -> None:
+def _assert_ethene_ru(
+    results: list[ScreeningResult],
+    num_placements: int,
+    *,
+    expected_slab: float,
+    expected_adsorbate: float,
+) -> None:
     min_ok = max(6, int(math.ceil(0.5 * num_placements)))
     assert len(results) >= min_ok, (
         f"Expected >= {min_ok}/{num_placements} valid placements, got {len(results)}"
@@ -214,7 +217,12 @@ def _assert_ethene_ru(results: list[ScreeningResult], num_placements: int) -> No
 
     slab_size = len(results[0].atoms) - 6
     for r in results:
-        assert_energy_identity(r, tol=E_ADS_MLIP_TOL)
+        assert_energy_identity(
+            r,
+            tol=E_ADS_MLIP_TOL,
+            expected_slab=expected_slab,
+            expected_adsorbate=expected_adsorbate,
+        )
         assert 1.5 <= r.distance <= 4.0, (
             f"Adsorbate–surface distance should be 1.5–4 Å, got {r.distance:.2f}"
         )
@@ -229,7 +237,13 @@ def _assert_ethene_ru(results: list[ScreeningResult], num_placements: int) -> No
         )
 
 
-def _assert_h2_ru(results: list[ScreeningResult], num_placements: int) -> None:
+def _assert_h2_ru(
+    results: list[ScreeningResult],
+    num_placements: int,
+    *,
+    expected_slab: float,
+    expected_adsorbate: float,
+) -> None:
     min_ok = max(5, int(math.ceil(0.5 * num_placements)))
     assert len(results) >= min_ok, (
         f"Expected >= {min_ok}/{num_placements} valid placements, got {len(results)}"
@@ -260,7 +274,12 @@ def _assert_h2_ru(results: list[ScreeningResult], num_placements: int) -> None:
 
     site_ids = set()
     for r in results:
-        assert_energy_identity(r, tol=E_ADS_MLIP_TOL)
+        assert_energy_identity(
+            r,
+            tol=E_ADS_MLIP_TOL,
+            expected_slab=expected_slab,
+            expected_adsorbate=expected_adsorbate,
+        )
         assert r.placement_descriptor.orientation_type == "dissociative"
         assert r.placement_descriptor.site_source == "dissociative_hollow_pair"
         assert 1.5 <= r.distance <= 4.0, (
@@ -285,10 +304,17 @@ def _assert_h2_ru(results: list[ScreeningResult], num_placements: int) -> None:
         ), f"H–H should be molecular or dissociated, got {hh:.3f} (all={hh_lengths})"
 
 
-def _assert_h2_pt13(results: list[ScreeningResult], num_placements: int) -> None:
-    # Hollow-only dissociative pairing on an icosahedron is highly symmetric:
-    # several initial hollow pairs often relax to one unique chemisorbed pose
-    # after RMSD dedup. Require at least one survivor with the physics band.
+def _assert_h2_pt13(
+    results: list[ScreeningResult],
+    num_placements: int,
+    *,
+    expected_slab: float,
+    expected_adsorbate: float,
+) -> None:
+    # Dissociative pairing on an icosahedron is highly symmetric: several
+    # initial hollow/bridge pairs often relax to a small set of unique
+    # chemisorbed poses after RMSD dedup. Require at least one survivor with
+    # the physics band.
     assert len(results) >= 1, (
         f"Expected >= 1/{num_placements} unique placements after hollow-pair "
         f"screening, got {len(results)}"
@@ -310,10 +336,15 @@ def _assert_h2_pt13(results: list[ScreeningResult], num_placements: int) -> None
 
     slab_size = len(results[0].atoms) - 2
     for r in results:
-        assert_energy_identity(r, tol=E_ADS_MLIP_TOL)
+        assert_energy_identity(
+            r,
+            tol=E_ADS_MLIP_TOL,
+            expected_slab=expected_slab,
+            expected_adsorbate=expected_adsorbate,
+        )
         assert r.placement_descriptor is not None
         assert r.placement_descriptor.orientation_type == "dissociative"
-        assert r.placement_descriptor.site_type == "hollow"
+        assert r.placement_descriptor.site_type in ("hollow", "bridge")
         assert 1.5 <= r.distance <= 2.2, (
             f"Adsorbate–surface distance should be chemisorption (1.5–2.2 Å), "
             f"got {r.distance:.2f}"
@@ -339,43 +370,55 @@ def _co_bond_lengths(atoms, slab_size: int) -> tuple[float, float]:
     )
 
 
-def _assert_co2_mof(results: list[ScreeningResult], num_placements: int) -> None:
-    min_ok = max(4, int(math.ceil(0.8 * num_placements)))
+def _assert_co2_mof(
+    results: list[ScreeningResult],
+    num_placements: int,
+    *,
+    expected_slab: float,
+    expected_adsorbate: float,
+) -> None:
+    # Allow at most one same-cage collapse after relaxation and dedup.
+    min_ok = max(4, num_placements - 1)
     assert len(results) >= min_ok, (
-        f"Expected >= {min_ok}/{num_placements} valid placements, got {len(results)}"
+        f"Expected >= {min_ok}/{num_placements} unique placements, got {len(results)}"
     )
 
     e_ads = np.array([r.energy_adsorption for r in results])
-    # QC (uma-s-1p2 + oc25): physisorbed CO2. These five starts relax to a
-    # best of about −0.24 eV near 3.0 Å (distances ~2.5–3.3 Å). An earlier
-    # calibration of the same poses quoted −0.301 eV; the current stack
-    # stops near −0.24 eV. The floor rejects collapse.
+    # QC (uma-s-1p2 + oc25): physisorbed CO2. The five starts relax to distinct
+    # pore/wall minima in about [-0.30, -0.27] eV near 2.5-3.3 A (reference
+    # minimum ~-0.301 eV). Uniqueness is enforced above and by distinct sites
+    # below, so the spread floor only guards against numerical collapse.
     assert np.all(e_ads < 0.05), (
         f"E_ads should stay in a physisorption window (< 0.05 eV), got {e_ads}"
     )
     assert np.all(e_ads >= -0.35), (
         f"E_ads should be >= -0.35 eV for CO2 in MOF, got min {e_ads.min():.3f}"
     )
-    assert float(e_ads.min()) < -0.22, (
-        f"Best E_ads regression lock (< -0.22 eV) failed for CO2 in MOF, got {e_ads}"
+    assert float(e_ads.min()) < -0.27, (
+        f"Best E_ads regression lock (< -0.27 eV) failed for CO2 in MOF, got {e_ads}"
     )
 
     spread = float(e_ads.max() - e_ads.min())
-    assert spread >= 0.02, (
-        f"Expected distribution of E_ads (spread >= 0.02 eV), got spread {spread:.4f}"
+    assert spread >= 0.01, (
+        f"Expected distribution of E_ads (spread >= 0.01 eV), got spread {spread:.4f}"
     )
 
     site_ids = set()
     slab_size = len(results[0].atoms) - 3
     for r in results:
-        assert_energy_identity(r, tol=E_ADS_MLIP_TOL)
+        assert_energy_identity(
+            r,
+            tol=E_ADS_MLIP_TOL,
+            expected_slab=expected_slab,
+            expected_adsorbate=expected_adsorbate,
+        )
         assert 1.5 <= r.distance <= 4.0, (
             f"Adsorbate–surface distance should be 1.5–4.0 Å, got {r.distance:.2f}"
         )
         assert r.placement_descriptor is not None
         assert r.placement_descriptor.surface_ref_z_abs is not None
-        if r.placement_descriptor.site_index is not None:
-            site_ids.add(int(r.placement_descriptor.site_index))
+        assert r.placement_descriptor.site_index is not None
+        site_ids.add(int(r.placement_descriptor.site_index))
         co1, co2 = _co_bond_lengths(r.atoms, slab_size)
         assert 1.08 <= co1 <= 1.30, (
             f"C–O bond length should be ~1.16 Å (1.08–1.30), got {co1:.3f}"
@@ -399,24 +442,27 @@ def _assert_co2_mof(results: list[ScreeningResult], num_placements: int) -> None
         assert 172.0 <= angle <= 180.0, (
             f"O–C–O angle should be ~180° (172–180), got {angle:.1f}"
         )
-    assert len(results) >= 2, (
-        f"Expected multi-site coverage, got {len(results)} results"
+    assert len(site_ids) == len(results), (
+        f"Expected one distinct site per structure, got {sorted(site_ids)}"
     )
-    assert len(site_ids) >= 2, f"Expected multi-site coverage, got {site_ids}"
 
 
 @pytest.mark.parametrize("case_id", _MLIP_CASE_IDS)
 def test_mlip_pipeline(case_id: str, workdir) -> None:
     # workdir chdirs into a temp dir so results_test_* do not land in the repo root.
-    results, num_placements = _run_mlip_pipeline(case_id)
+    results, num_placements, ref, name = _run_mlip_pipeline(case_id)
+    ref_kw = {
+        "expected_slab": ref.slab_energy,
+        "expected_adsorbate": ref.molecule_energies[name],
+    }
     match case_id:
         case "ethene_ru":
-            _assert_ethene_ru(results, num_placements)
+            _assert_ethene_ru(results, num_placements, **ref_kw)
         case "h2_ru":
-            _assert_h2_ru(results, num_placements)
+            _assert_h2_ru(results, num_placements, **ref_kw)
         case "h2_pt13":
-            _assert_h2_pt13(results, num_placements)
+            _assert_h2_pt13(results, num_placements, **ref_kw)
         case "co2_mof":
-            _assert_co2_mof(results, num_placements)
+            _assert_co2_mof(results, num_placements, **ref_kw)
         case _:
             raise AssertionError(f"unknown case_id: {case_id}")

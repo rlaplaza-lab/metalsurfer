@@ -13,213 +13,30 @@ import pytest
 from ase import Atoms
 
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.filters import filter_results
-from metalsurfer.models import PlacementSpec, ReferenceEnergies
-from metalsurfer.placement import (
-    check_initial_placement_distance,
-    generate_placement_from_spec_with_reason,
-)
-from metalsurfer.placement.geometry import detect_vdw_overlaps
-from metalsurfer.placement.site_context import SiteContext, _get_unique_sites_for_specs
+from metalsurfer.models import ReferenceEnergies
+from metalsurfer.placement import check_initial_placement_distance
+from metalsurfer.placement.site_context import SiteContext
 from metalsurfer.placement.site_types import Site
 from metalsurfer.surface_prep import Substrate
 from metalsurfer.workflow import process_molecule
-from metalsurfer.workflow.shared import (
-    _evaluate_optimized_candidate,
-    _validate_adsorption,
-)
+from metalsurfer.workflow.shared import _evaluate_optimized_candidate
 
 from .conftest import (
     E_ADS_IDENTITY_TOL,
     assert_energy_identity,
     assert_water_oh_hh_geometry,
     make_placement_descriptor,
-    make_screening_result,
     make_slab,
     make_water,
     mock_calculator,
     place_molecule_on_slab,
 )
 
-pytestmark = pytest.mark.integration
-
 
 def _attach_calc(atoms: Atoms, energy: float) -> Atoms:
     atoms = atoms.copy()
     atoms.calc = mock_calculator(energy=energy, n_atoms=len(atoms))
     return atoms
-
-
-# ---------------------------------------------------------------------------
-# Placement physics
-# ---------------------------------------------------------------------------
-
-
-class TestPlacementPhysicsGates:
-    def test_overlap_into_surface_is_rejected(self):
-        """Adsorbate driven into the surface must fail contact / VDW gates."""
-        slab = make_slab()
-        water = make_water().copy()
-        pos = water.get_positions().copy()
-        pos -= np.mean(pos, axis=0)
-        surface_z = float(np.max(slab.get_positions()[:, 2]))
-        pos[:, 2] += surface_z + 0.35
-        pos[:, 0] += 5.0
-        pos[:, 1] += 5.0
-        water.set_positions(pos)
-        water.set_cell(slab.get_cell())
-        water.set_pbc(slab.get_pbc())
-
-        ok, _dist, reason = check_initial_placement_distance(
-            water,
-            slab,
-            reject_vdw_overlaps=True,
-            vdw_overlap_scale=1.0,
-            material_type="slab",
-        )
-        assert not ok, "Physics gate must reject an adsorbate embedded in the surface"
-        assert reason in {"too_close", "vdw_overlap"}
-
-        overlaps, min_dist = detect_vdw_overlaps(water, slab, material_type="slab")
-        assert len(overlaps) > 0
-        assert min_dist < 1.5
-
-    def test_site_type_label_does_not_shift_contact_height(self):
-        """The same site uses one contact height for every site-type label."""
-        slab = make_slab()
-        config = AdsorptionConfig(
-            seed=42,
-            num_conformers=1,
-            num_placements=4,
-            placement_z_range=(2.0, 3.0),
-            placement_distance_recovery=False,
-        )
-        ctx = _get_unique_sites_for_specs(slab, config, material_type="slab")
-        assert ctx.use_sites and ctx.sites, "Need site discovery for height physics"
-        site_index = 0
-        water = make_water()
-
-        def _place(site_type: str):
-            spec = PlacementSpec(
-                conformer_index=0,
-                orientation_type="round",
-                face_flip=False,
-                en_atom_index=None,
-                site_index=site_index,
-                site_type=site_type,
-                tilt_deg=0.0,
-                azimuth_deg=0.0,
-                azimuth_in_plane_deg=0.0,
-                z_fraction=0.5,
-                placement_index=0 if site_type == "atop" else 1,
-            )
-            return generate_placement_from_spec_with_reason(
-                spec,
-                [water],
-                slab,
-                config,
-                smiles="O",
-                site_context=ctx,
-                material_type="slab",
-            )
-
-        atop_result, atop_reason = _place("atop")
-        hollow_result, hollow_reason = _place("hollow")
-        assert atop_result is not None, f"atop placement failed: {atop_reason}"
-        assert hollow_result is not None, f"hollow placement failed: {hollow_reason}"
-
-        _, atop_desc = atop_result
-        _, hollow_desc = hollow_result
-        assert atop_desc.z_abs is not None and hollow_desc.z_abs is not None
-
-        # The same site geometry uses one pair-clearance height. The site-type
-        # label does not add a further hollow or atop shift.
-        assert float(hollow_desc.z_abs) == pytest.approx(
-            float(atop_desc.z_abs), abs=1e-6
-        )
-
-
-# ---------------------------------------------------------------------------
-# Validation / filter physics
-# ---------------------------------------------------------------------------
-
-
-class TestValidationAndFilterPhysics:
-    def test_desorption_gate_rejects_far_molecule(self):
-        slab = make_slab()
-        desorbed = place_molecule_on_slab(slab, make_water(), z_offset=10.0)
-        config = AdsorptionConfig(binding_distance_threshold=4.0)
-        ok, reason, _ = _validate_adsorption(
-            desorbed, slab, config, material_type="slab"
-        )
-        assert not ok
-        assert "desorb" in reason.lower()
-
-        results = [
-            make_screening_result(
-                molecule="water",
-                placement_id=0,
-                energy_adsorption=-0.5,
-                atoms=desorbed,
-                slab_size=len(slab),
-                distance=10.0,
-            )
-        ]
-        filtered = filter_results(
-            results,
-            slab=slab,
-            reference_smiles="O",
-            config=config,
-            material_type="slab",
-        )
-        assert filtered == []
-
-    def test_decomposition_gate_rejects_split_water(self):
-        slab = make_slab(n_layers=1)
-        slab_z = float(np.max(slab.get_positions()[:, 2]))
-        decomposed_mol = Atoms(
-            "OH2",
-            positions=[
-                [5.0, 5.0, slab_z + 3.0],
-                [0.0, 0.0, slab_z + 11.0],
-                [9.0, 9.0, slab_z + 11.0],
-            ],
-        )
-        decomposed = slab + decomposed_mol
-        decomposed.set_cell(slab.get_cell())
-        decomposed.set_pbc(slab.get_pbc())
-        good = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
-
-        results = [
-            make_screening_result(
-                molecule="water",
-                placement_id=0,
-                energy_adsorption=-1.0,
-                atoms=good,
-                slab_size=len(slab),
-            ),
-            make_screening_result(
-                molecule="water",
-                placement_id=1,
-                energy_adsorption=-2.0,
-                atoms=decomposed,
-                slab_size=len(slab),
-            ),
-        ]
-        config = AdsorptionConfig(
-            connectivity_multiplier=1.3,
-            skip_topology_check=False,
-            skip_desorption_check=False,
-        )
-        filtered = filter_results(
-            results,
-            slab=slab,
-            reference_smiles="O",
-            config=config,
-            material_type="slab",
-        )
-        assert len(filtered) == 1
-        assert filtered[0].placement_id == 0
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +75,7 @@ class TestAdsorptionEnergyPhysics:
         assert result.energy_adsorption == pytest.approx(
             e_ads_ok, abs=E_ADS_IDENTITY_TOL
         )
-        assert_energy_identity(result)
+        assert_energy_identity(result, expected_slab=e_slab, expected_adsorbate=e_mol)
 
         capped = _attach_calc(good, energy=e_slab + e_mol + e_ads_cap)
         result_cap, failure_cap = _evaluate_optimized_candidate(
@@ -339,7 +156,6 @@ class TestProcessMoleculePhysicsSurvival:
             _ts_model,
             config=None,
             base_slab_for_frozen=None,
-            saturation_reuse=False,
         ):
             slab_size = len(slab.atoms)
             out: list[Atoms | None] = []
@@ -374,10 +190,6 @@ class TestProcessMoleculePhysicsSurvival:
             _fake_optimize,
         )
         monkeypatch.setattr(
-            "metalsurfer.workflow.shared.clear_autobatcher_cache",
-            lambda *a, **k: None,
-        )
-        monkeypatch.setattr(
             "metalsurfer.workflow.shared.create_conformers_from_smiles",
             lambda *_a, **_k: ([make_water()], [e_mol]),
         )
@@ -407,16 +219,26 @@ class TestProcessMoleculePhysicsSurvival:
             assert r.energy_adsorption == pytest.approx(
                 e_ads_good, abs=E_ADS_IDENTITY_TOL
             )
-            assert_energy_identity(r)
+            assert_energy_identity(
+                r,
+                expected_slab=refs.slab_energy,
+                expected_adsorbate=refs.molecule_energies["water"],
+            )
             assert 1.5 <= r.distance <= 4.0, (
                 f"Survivor must remain adsorbed (1.5–4 Å), got {r.distance:.2f}"
             )
             ads = r.atoms[r.slab_size :]
             slab_part = r.atoms[: r.slab_size]
-            overlaps, _ = detect_vdw_overlaps(
-                ads, slab_part, material_type="slab", vdw_scale=0.7
+            ok, _, reason = check_initial_placement_distance(
+                ads,
+                slab_part,
+                min_distance=0.0,
+                min_contact_ratio=0.1,
+                reject_vdw_overlaps=True,
+                vdw_overlap_scale=0.7,
+                material_type="slab",
             )
-            assert len(overlaps) == 0, "Survivors must not have hard VDW clashes"
+            assert ok, f"Survivors must not have hard VDW clashes: {reason}"
 
             # Topology filter still on: water connectivity preserved
             assert len(ads) == 3

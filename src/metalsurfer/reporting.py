@@ -26,6 +26,34 @@ BO_FAILURE_PENALTY_STAGES: tuple[FailureStage, ...] = (
     "filter",
 )
 
+BO_FAILURE_PENALTY_REASONS: tuple[str, ...] = (
+    "adsorbate_overlap",
+    "contact_distance_too_large",
+    "contact_distance_variance_too_high",
+    "empty_adsorbate",
+    "empty_geometry",
+    "fragments_too_close",
+    "infeasible_pose",
+    "insufficient_contact_atoms",
+    "invalid_conformer_index",
+    "invalid_dissociative_input",
+    "invalid_site_index",
+    "missing_z_abs",
+    "no_conformers",
+    "no_hollow_site_pairs",
+    "no_sites_found",
+    "not_dissociable_diatomic",
+    "optimizer_returned_none",
+    "too_close",
+    "too_far",
+    "vdw_overlap",
+)
+
+BO_FAILURE_PENALTY_KEYS: tuple[str, ...] = (
+    *BO_FAILURE_PENALTY_STAGES,
+    *BO_FAILURE_PENALTY_REASONS,
+)
+
 
 @dataclass(frozen=True)
 class ReferenceFailure:
@@ -155,7 +183,9 @@ def format_failure_summary_text(failure_summary: FailureSummary) -> str:
                 f"  Optimized: {failure_summary.n_optimized} "
                 f"({failure_summary.n_optimization_failed} failed)"
             )
-        _append_validation_failure_lines(lines, failure_summary.validation_failures)
+        _append_count_lines(
+            lines, "  Validation failures:", failure_summary.validation_failures
+        )
     elif isinstance(failure_summary, ValidationFailure):
         lines.append(f"  Initial placements: {failure_summary.n_initial_placements}")
         lines.append(
@@ -163,7 +193,9 @@ def format_failure_summary_text(failure_summary: FailureSummary) -> str:
             f"({failure_summary.n_optimization_failed} failed)"
         )
         lines.append("  Passed validation: 0")
-        _append_validation_failure_lines(lines, failure_summary.validation_failures)
+        _append_count_lines(
+            lines, "  Validation failures:", failure_summary.validation_failures
+        )
     elif isinstance(failure_summary, BOValidationFailure):
         lines.append(f"  Candidate specs: {failure_summary.n_candidate_specs}")
         lines.append(f"  Valid pool: {failure_summary.n_valid_pool}")
@@ -195,25 +227,8 @@ def _append_count_lines(lines: list[str], header: str, counts: dict[str, int]) -
     if not counts:
         return
     lines.append(header)
-    for reason, count in sorted(counts.items(), key=lambda x: -x[1]):
+    for reason, count in sorted(counts.items(), key=lambda x: (-x[1], x[0])):
         lines.append(f"    {reason}: {count}")
-
-
-def _append_validation_failure_lines(
-    lines: list[str], validation_failures: dict[str, int]
-) -> None:
-    _append_count_lines(lines, "  Validation failures:", validation_failures)
-
-
-def results_output_suffix(*, write_vasp_inputs: bool) -> str:
-    """Return a human-readable suffix listing output formats.
-
-    Parameters
-    ----------
-    write_vasp_inputs
-        Whether POSCAR outputs are included.
-    """
-    return "(XYZ, POSCAR, CSV)" if write_vasp_inputs else "(XYZ, CSV)"
 
 
 def format_results_saved_line(
@@ -230,8 +245,8 @@ def format_results_saved_line(
     write_vasp_inputs
         Whether POSCAR outputs are included.
     """
-    suffix = results_output_suffix(write_vasp_inputs=write_vasp_inputs)
-    return f"Results saved to {Path(results_dir).as_posix()}/{suffix}"
+    suffix = "(XYZ, POSCAR, CSV)" if write_vasp_inputs else "(XYZ, CSV)"
+    return f"Results saved to {Path(results_dir).as_posix()}/ {suffix}"
 
 
 def format_saturation_completion(

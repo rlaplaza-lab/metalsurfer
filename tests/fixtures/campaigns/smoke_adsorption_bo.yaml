@@ -16,8 +16,7 @@ config:
   num_conformers: 1
   num_placements: 4
   device: cpu
-  stage1_steps: 2
-  stage2_steps: 2
+  relaxation_steps: 4
   bo:
     initial_random: 2
     batch_size: 2

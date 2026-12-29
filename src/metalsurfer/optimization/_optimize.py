@@ -1,199 +1,367 @@
-"""Batched TorchSim relaxations, single-point batching, and capacity probing.
+"""Batched TorchSim 0.8+ relaxations, single-point batching, and scaler caching."""
 
-The heavy call paths here (``ts.optimize`` / ``ts.static`` / ``ts.initialize_state``)
-require the MLIP stack and a GPU to be meaningful, so they are marked
-``# pragma: no cover``; the surrounding pure logic lives in :mod:`._validation`
-and :mod:`._cache` and is unit-tested on CPU.
-"""
-
+import contextlib
+import copy
 import gc
 import logging
+import math
+import numbers
+import re
+import threading
+import warnings
+import weakref
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixAtoms
 
 from .._logging import log_prefix_context, torchsim_output_capture
 from .._numeric_defaults import (
-    DEFAULT_DEVICE,
-    DEFAULT_DISPERSION,
+    AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT,
     DEFAULT_FMAX,
-    DEFAULT_MODEL_NAME,
-    DEFAULT_TASK_NAME,
+    DEFAULT_REFERENCE_OPTIMIZATION_STEPS,
+    DEFAULT_SLAB_RELAXATION_STEPS,
+    OOM_BACKOFF_FACTOR,
+    OOM_BACKOFF_STEPS,
 )
-from ..config import AdsorptionConfig
+from ..config import (
+    SLAB_RELAXATION_MODE,
+    SLAB_RELAXATION_MODE_OPTIONS,
+    TS_OPTIMIZER_OPTIONS,
+    AdsorptionConfig,
+)
 from ..exceptions import DependencyMissingError, OptimizationError
 from ..surface_prep.freeze import frozen_indices_from_constraints
 from . import _deps
-from ._cache import (
-    ParallelCapacity,
-    _get_inflight_autobatcher,
-    _maybe_clear_cuda_cache,
-    capacity_cache_get,
-    capacity_cache_set,
-    clear_autobatcher_cache,
-    pop_autobatcher,
-)
 from ._model import (
     TorchSimCalculator,
-    _unpack_static_energy_forces,
-    setup_torchsim_model,
-)
-from ._validation import (
-    _DYNAMIC_AUTOBATCHER_CAP_BUCKET,
-    _DYNAMIC_AUTOBATCHER_CAP_MULTIPLIER,
+    _atoms_to_sim_state,
     _device_is_cuda,
-    _is_batcher_capacity_error,
-    _is_cuda_oom_error,
-    _parallel_capacity_cache_key,
-    _positions_cell_hash,
-    _resolve_autobatcher_max_atoms_to_try,
-    _resolve_device,
+    _device_key,
     _resolve_model_device,
-    _resolve_ts_optimizer,
+    _to_numpy,
+    _unpack_static_energy_forces,
     _validate_model_pbc,
 )
 
 logger = logging.getLogger(__name__)
 
+# Dynamic policy for TorchSim ``max_atoms_to_try`` memory probing.
+_DYNAMIC_AUTOBATCHER_CAP_MULTIPLIER = 2.0
+_DYNAMIC_AUTOBATCHER_CAP_MIN = 5_000
+_DYNAMIC_AUTOBATCHER_CAP_MAX = 200_000
+_DYNAMIC_AUTOBATCHER_CAP_BUCKET = 5_000
+_OOM_ERROR_LOG_MAX_CHARS = 500
+# Memory/capacity probe errors caught when probing parallel batch width.
+_CAPACITY_PROBE_ERRORS: tuple[type[BaseException], ...] = (
+    RuntimeError,
+    MemoryError,
+    OSError,
+    ValueError,
+)
 
-def _warn_dropped_systems(reason: str, idxs: list[int]) -> None:
-    """Log a warning when batched optimisation drops systems for *reason*."""
-    if not idxs:
-        return
-    logger.warning(
-        "Batched optimisation dropped %d system(s) with %s (indices: %s)",
-        len(idxs),
-        reason,
-        idxs,
-    )
+_MAX_CACHE_ENTRIES = 128
+_CACHE_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
-class _AutobatcherSetup:
-    autobatcher: Any
-    cache_key: tuple | None
-    max_n_atoms: int
-    resolved_max_atoms_to_try: int
-    cap_source: str
+class ParallelCapacity:
+    """GPU parallel width from a memory probe, plus the matching TorchSim scaler.
 
-
-def _setup_inflight_autobatcher(
-    systems: Sequence[Atoms],
-    ts_model,
-    config: AdsorptionConfig,
-    *,
-    log_prefix: str,
-    fetch: bool,
-    saturation_reuse: bool = False,
-) -> _AutobatcherSetup:
-    """Resolve probe cap, log it, and optionally fetch an InFlightAutoBatcher."""
-    max_n_atoms = max(len(a) for a in systems)
-    resolved_max_atoms_to_try, cap_source = _resolve_autobatcher_max_atoms_to_try(
-        max_n_atoms=max_n_atoms,
-        n_systems=len(systems),
-        config=config,
-    )
-    with log_prefix_context(log_prefix):
-        logger.info(
-            "cap=%d (source=%s, max_n_atoms=%d, n_systems=%d, multiplier=%.2f, bucket=%d)",
-            resolved_max_atoms_to_try,
-            cap_source,
-            max_n_atoms,
-            len(systems),
-            _DYNAMIC_AUTOBATCHER_CAP_MULTIPLIER,
-            _DYNAMIC_AUTOBATCHER_CAP_BUCKET,
-        )
-    ab: Any = None
-    cache_key: tuple | None = None
-    if fetch:
-        ab, cache_key = _get_inflight_autobatcher(
-            ts_model,
-            max_n_atoms,
-            config=config,
-            saturation_reuse=saturation_reuse,
-            max_atoms_to_try=resolved_max_atoms_to_try,
-        )
-    return _AutobatcherSetup(
-        autobatcher=ab,
-        cache_key=cache_key,
-        max_n_atoms=max_n_atoms,
-        resolved_max_atoms_to_try=resolved_max_atoms_to_try,
-        cap_source=cap_source,
-    )
-
-
-def _prepare_relaxation(
-    *,
-    ts_model,
-    config: AdsorptionConfig,
-    fmax: float,
-    context: str,
-    require_inflight: bool = False,
-) -> tuple[Any, Any, Any]:
-    """Resolve dependencies, optimizer, and convergence function for a relax.
-
-    Also clears CUDA caches; *require_inflight* additionally requires the
-    autobatcher and constraint modules.
+    ``max_memory_scaler`` is ``None`` when TorchSim is unavailable or probing
+    fell back without a metric.
     """
-    ts = _deps.ts
-    if ts is None or (
-        require_inflight
-        and (_deps.InFlightAutoBatcher is None or _deps.ts_constraints is None)
-    ):
-        raise _deps.missing_torch_sim(context)
-    if ts_model is None:
-        raise ValueError("ts_model must not be None")
-    optimizer = _resolve_ts_optimizer(config.ts_optimizer)
-    with torchsim_output_capture():
-        conv = ts.generate_force_convergence_fn(
-            force_tol=fmax, include_cell_forces=False
-        )
-    _maybe_clear_cuda_cache(ts_model)
-    return ts, optimizer, conv
+
+    n_systems: int
+    max_memory_scaler: float | None = None
 
 
-def setup_single_model(  # pragma: no cover - requires MLIP stack / GPU
-    model_name: str = DEFAULT_MODEL_NAME,
-    device: str = DEFAULT_DEVICE,
-    task_name: str = DEFAULT_TASK_NAME,
+@dataclass(frozen=True)
+class _BatchOptimizeResult:
+    atoms_list: list[Atoms]
+    energy_arr: np.ndarray
+    forces_list: list[np.ndarray | None]
+    model_device: str
+    converged: list[bool]
+    cell_forces_list: list[np.ndarray | None] | None = None
+
+
+@dataclass(frozen=True)
+class _ScalerKey:
+    model_id: int
+    device: str
+    padding: float
+    mode: str = "optimize"
+    periodic_3d: bool = True
+    include_cell_forces: bool = False
+    optimizer_name: str = "fire"
+
+
+_SCALER_CACHE: dict[_ScalerKey, float] = {}
+_BACKOFF_SCALER_CAPS: dict[_ScalerKey, float] = {}
+_MODEL_FINALIZERS: dict[int, weakref.finalize] = {}
+
+
+def _valid_positive_scaler(value: Any) -> float | None:
+    """Return ``float(value)`` when *value* is a positive finite non-bool number."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) and fval > 0.0 else None
+
+
+def _scaler_key(
+    ts_model: Any,
     *,
-    dispersion: str = DEFAULT_DISPERSION,
-):
-    """Create a single FairChemModel shared by calculator and TorchSim.
+    device: Any,
+    padding: float,
+    mode: str = "optimize",
+    periodic_3d: bool = True,
+    include_cell_forces: bool = False,
+    optimizer_name: str = "fire",
+) -> _ScalerKey:
+    return _ScalerKey(
+        model_id=id(ts_model),
+        device=_device_key(device),
+        padding=float(padding),
+        mode=str(mode),
+        periodic_3d=bool(periodic_3d),
+        include_cell_forces=bool(include_cell_forces),
+        optimizer_name=str(optimizer_name),
+    )
 
-    Returns (calculator, ts_model) where calculator wraps ts_model.
-    Prefer this over separate calculator and TorchSim model setup to reduce GPU memory.
+
+def _evict_for_model_id(model_id: int) -> None:
+    with _CACHE_LOCK:
+        _MODEL_FINALIZERS.pop(model_id, None)
+        for cache in (_SCALER_CACHE, _BACKOFF_SCALER_CAPS):
+            stale = [k for k in cache if k.model_id == model_id]
+            for k in stale:
+                del cache[k]
+
+
+def _register_model_finalizer(ts_model: Any) -> None:
+    if ts_model is None:
+        return
+    model_id = id(ts_model)
+    with _CACHE_LOCK:
+        existing = _MODEL_FINALIZERS.get(model_id)
+        if existing is not None and existing.alive:
+            return
+        try:
+            fin = weakref.finalize(ts_model, _evict_for_model_id, model_id)
+        except TypeError:
+            return
+        _MODEL_FINALIZERS[model_id] = fin
+
+
+def _put_bounded_cache(
+    cache: dict[_ScalerKey, float],
+    key: _ScalerKey | None,
+    value: Any,
+    *,
+    ts_model: Any = None,
+    keep_min: bool = False,
+) -> None:
+    scaler = _valid_positive_scaler(value)
+    if key is None or scaler is None:
+        return
+    with _CACHE_LOCK:
+        if keep_min and (prev := cache.get(key)) is not None:
+            scaler = min(prev, scaler)
+        cache.pop(key, None)
+        while len(cache) >= _MAX_CACHE_ENTRIES:
+            evicted_key = next(iter(cache))
+            del cache[evicted_key]
+            evicted_id = evicted_key.model_id
+            if (
+                not any(
+                    k.model_id == evicted_id
+                    for c in (_SCALER_CACHE, _BACKOFF_SCALER_CAPS)
+                    for k in c
+                )
+                and (fin := _MODEL_FINALIZERS.pop(evicted_id, None)) is not None
+            ):
+                fin.detach()
+        cache[key] = scaler
+        _register_model_finalizer(ts_model)
+
+
+def _record_scaler(
+    key: _ScalerKey | None,
+    value: Any,
+    *,
+    ts_model: Any = None,
+) -> None:
+    _put_bounded_cache(_SCALER_CACHE, key, value, ts_model=ts_model, keep_min=False)
+
+
+def _record_backoff_cap(
+    key: _ScalerKey | None,
+    value: Any,
+    *,
+    ts_model: Any = None,
+) -> None:
+    _put_bounded_cache(
+        _BACKOFF_SCALER_CAPS, key, value, ts_model=ts_model, keep_min=True
+    )
+
+
+def _resolve_effective_scaler(
+    key: _ScalerKey,
+    configured_scaler: float | None,
+    max_n_atoms: int,
+) -> float | None:
+    """Resolve effective scaler from config/cache clamped by any recorded OOM cap."""
+    with _CACHE_LOCK:
+        cached = _SCALER_CACHE.get(key)
+        backoff_cap = _BACKOFF_SCALER_CAPS.get(key)
+    raw = configured_scaler or cached
+    if backoff_cap is not None:
+        raw = min(raw, backoff_cap) if raw is not None else backoff_cap
+    return None if raw is None else max(raw, float(max(1, max_n_atoms)))
+
+
+def _pop_scaler(key: _ScalerKey | None) -> float | None:
+    if key is None:
+        return None
+    with _CACHE_LOCK:
+        return _SCALER_CACHE.pop(key, None)
+
+
+def _drain_cuda() -> None:
+    """Run ``gc.collect`` and drain the CUDA caching allocator."""
+    gc.collect()
+    torch = _deps.torch
+    if torch is not None and torch.cuda.is_available():  # pragma: no cover - needs GPU
+        with contextlib.suppress(RuntimeError):
+            torch.cuda.synchronize()
+        with contextlib.suppress(RuntimeError):
+            torch.cuda.empty_cache()
+        ipc = getattr(torch.cuda, "ipc_collect", None)
+        if callable(ipc):
+            with contextlib.suppress(RuntimeError):
+                ipc()
+
+
+def clear_autobatcher_cache(drain_cuda: bool = False) -> None:
+    """Clear cached TorchSim memory scalers and optionally drain CUDA memory.
+
+    Call with ``drain_cuda=True`` at stage or model boundaries (for example,
+    after isolated gas-phase conformer relaxations before dense periodic slab
+    relaxations) so memory scalers are re-probed on the new regime and CUDA
+    allocator blocks are released.
 
     Parameters
     ----------
-    model_name
-        FairChem model name.
-    device
-        Device string (e.g. "cuda" or "cpu").
-    task_name
-        UMA/FairChem task head used for energy/force evaluation.
-        ``"oc25"`` targets (electro)catalysis and is only available on
-        ``*-1p2`` checkpoints; use ``"oc20"`` with ``uma-s-1p1`` /
-        ``uma-m-1p1`` models.
-    dispersion
-        ``"none"`` (default) or ``"d3"`` for the PBE / r²SCAN presets.
+    drain_cuda
+        Synchronize and empty the CUDA caching allocator after clearing.
     """
-    ts_model = setup_torchsim_model(
-        model_name, device, task_name=task_name, dispersion=dispersion
+    with _CACHE_LOCK:
+        _SCALER_CACHE.clear()
+        _BACKOFF_SCALER_CAPS.clear()
+        for fin in _MODEL_FINALIZERS.values():
+            fin.detach()
+        _MODEL_FINALIZERS.clear()
+    logger.debug("Cleared memory-scaler cache (drain_cuda=%s)", drain_cuda)
+    if drain_cuda:
+        _drain_cuda()
+
+
+_ACTIVE_SLAB_RELAXATION_MODES: tuple[str, ...] = tuple(
+    m for m in SLAB_RELAXATION_MODE_OPTIONS if m != "none"
+)
+
+
+def _validate_ts_optimizer(name: str) -> str:
+    """Validate *name* against :data:`TS_OPTIMIZER_OPTIONS`."""
+    if name not in TS_OPTIMIZER_OPTIONS:
+        raise ValueError(
+            f"Unknown ts_optimizer {name!r}; expected one of {list(TS_OPTIMIZER_OPTIONS)}"
+        )
+    return name
+
+
+def _resolve_ts_optimizer(name: str) -> Any:
+    """Map optimizer name (``'fire'``, ``'lbfgs'``, ``'bfgs'``) to ``ts.Optimizer``."""
+    ts = _deps.ts
+    if ts is None:
+        raise _deps.missing_torch_sim("_resolve_ts_optimizer")
+    return getattr(ts.Optimizer, _validate_ts_optimizer(name))
+
+
+def _is_cuda_oom_error(exc: BaseException) -> bool:
+    """Return True when *exc* represents a CUDA / Warp / cuEquivariance OOM error."""
+    oom_type = getattr(getattr(_deps.torch, "cuda", None), "OutOfMemoryError", None)
+    if oom_type is not None and isinstance(exc, oom_type):
+        return True
+    message = str(exc).lower()
+    return any(
+        tok in message for tok in ("out of memory", "cuda oom", "failed to allocate")
     )
-    resolved_device = _resolve_device(device)
-    assert resolved_device is not None
-    calculator = TorchSimCalculator(
-        ts_model,
-        model_name=model_name,
-        device=resolved_device,
-        task_name=task_name,
-        dispersion=dispersion,
+
+
+def _is_batcher_capacity_error(exc: BaseException) -> bool:
+    """Return True when TorchSim's batcher refused a system larger than ``max_metric``."""
+    return "greater than max_metric" in str(exc)
+
+
+def _is_autobatcher_oom_or_capacity(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, MemoryError)
+        or _is_cuda_oom_error(exc)
+        or _is_batcher_capacity_error(exc)
     )
-    return calculator, ts_model
+
+
+def _is_capacity_probe_error(exc: BaseException) -> bool:
+    """Return True when *exc* is a memory/capacity failure during batch-size probing."""
+    if isinstance(exc, (MemoryError, OSError)) or _is_autobatcher_oom_or_capacity(exc):
+        return True
+    return isinstance(exc, RuntimeError) and (
+        re.search(r"\boom\b|memory|alloc", str(exc).lower()) is not None
+    )
+
+
+def _dynamic_max_atoms_to_try(max_n_atoms: int, n_systems: int) -> int:
+    """Compute a bucketed ``max_atoms_to_try`` cap from batch size."""
+    estimated = _DYNAMIC_AUTOBATCHER_CAP_MULTIPLIER * max_n_atoms * n_systems
+    bucketed = int(
+        math.ceil(estimated / _DYNAMIC_AUTOBATCHER_CAP_BUCKET)
+        * _DYNAMIC_AUTOBATCHER_CAP_BUCKET
+    )
+    return max(
+        _DYNAMIC_AUTOBATCHER_CAP_MIN, min(_DYNAMIC_AUTOBATCHER_CAP_MAX, bucketed)
+    )
+
+
+def _resolve_autobatcher_max_atoms_to_try(
+    *,
+    max_n_atoms: int,
+    n_systems: int,
+    config: AdsorptionConfig,
+    default_cap: int | None = None,
+) -> tuple[int, str]:
+    """Resolve ``(max_atoms_to_try, source)`` for TorchSim memory probing."""
+    override = config.autobatcher_max_atoms_to_try
+    if override is not None:
+        if isinstance(override, bool) or not isinstance(override, (int, np.integer)):
+            raise ValueError(
+                "autobatcher_max_atoms_to_try must be a positive integer, "
+                f"got {override!r}"
+            )
+        val = int(override)
+        if val <= 0:
+            raise ValueError(
+                f"autobatcher_max_atoms_to_try must be positive, got {override!r}"
+            )
+        return val, "config_override"
+    if default_cap is not None:
+        return int(default_cap), "dynamic"
+    return _dynamic_max_atoms_to_try(max_n_atoms, n_systems), "dynamic"
 
 
 def _clip_frozen_indices_to_slab(
@@ -208,174 +376,167 @@ def _clip_frozen_indices_to_slab(
     dropped = len(frozen_indices) - len(kept)
     if dropped:
         logger.warning(
-            "Dropped %d frozen index(es) >= slab_size=%d (max was %d)",
+            "Dropped %d out-of-range frozen index(es) outside [0, %d) (min=%d, max=%d)",
             dropped,
             slab_size,
+            min(frozen_indices),
             max(frozen_indices),
         )
     return kept
 
 
-def _make_state_with_frozen_constraint(  # pragma: no cover - requires MLIP stack / GPU
-    atoms: Atoms,
-    frozen_indices: list[int],
-    ts_model,
-    device,
-):
-    """Build a TorchSim state for one system with FixAtoms constraint applied."""
+def _validate_systems_pbc(systems: Sequence[Atoms], label: str) -> None:
+    for i, atoms in enumerate(systems):
+        _validate_model_pbc(atoms, context=f"{label}[{i}]")
+
+
+def _warn_dropped_systems(reason: str, idxs: list[int]) -> None:
+    if not idxs:
+        return
+    logger.warning(
+        "Batched optimisation dropped %d system(s) with %s (indices: %s)",
+        len(idxs),
+        reason,
+        idxs,
+    )
+
+
+def _filter_finite_batch(
+    atoms_list: Sequence[Atoms],
+    energy_arr: np.ndarray,
+    forces_list: Sequence[np.ndarray | None],
+    *,
+    require_forces: bool = False,
+    cell_forces_list: Sequence[np.ndarray | None] | None = None,
+    label_prefix: str = "",
+) -> list[tuple[Atoms, float, np.ndarray | None] | None]:
+    """Filter a batched optimization result to finite entries, warning on drops."""
+    bad_energy_idxs: list[int] = []
+    bad_force_idxs: list[int] = []
+    bad_cell_force_idxs: list[int] = []
+    bad_geom_idxs: list[int] = []
+    cf_iter: Sequence[np.ndarray | None] = (
+        cell_forces_list if cell_forces_list is not None else [None] * len(atoms_list)
+    )
+    filtered: list[tuple[Atoms, float, np.ndarray | None] | None] = []
+    for i, (atoms, raw_e, forces_i, cf_i) in enumerate(
+        zip(atoms_list, energy_arr, forces_list, cf_iter, strict=True)
+    ):
+        e_val = float(raw_e)
+        if not np.isfinite(e_val):
+            bad_energy_idxs.append(i)
+            filtered.append(None)
+            continue
+        if (require_forces and forces_i is None) or (
+            forces_i is not None and not bool(np.all(np.isfinite(forces_i)))
+        ):
+            bad_force_idxs.append(i)
+            filtered.append(None)
+            continue
+        if cf_i is not None and not bool(np.all(np.isfinite(cf_i))):
+            bad_cell_force_idxs.append(i)
+            filtered.append(None)
+            continue
+        if not (
+            bool(np.all(np.isfinite(atoms.get_positions())))
+            and bool(np.all(np.isfinite(np.asarray(atoms.get_cell(), dtype=float))))
+        ):
+            bad_geom_idxs.append(i)
+            filtered.append(None)
+            continue
+        filtered.append((atoms, e_val, forces_i))
+    prefix = f"{label_prefix} " if label_prefix else ""
+    _warn_dropped_systems(f"non-finite {prefix}energy", bad_energy_idxs)
+    force_kind = "missing/non-finite" if require_forces else "non-finite"
+    _warn_dropped_systems(f"{force_kind} {prefix}forces", bad_force_idxs)
+    _warn_dropped_systems(f"non-finite {prefix}cell forces", bad_cell_force_idxs)
+    _warn_dropped_systems(f"non-finite {prefix}positions/cell", bad_geom_idxs)
+    return filtered
+
+
+def _validate_frozen_indices(
+    items: Sequence[Atoms],
+    frozen_indices_per_system: Sequence[Sequence[int]] | None,
+) -> list[int]:
+    """Validate per-system freeze lists and return merged global atom indices."""
+    if not frozen_indices_per_system:
+        return []
+    if len(frozen_indices_per_system) != len(items):
+        raise ValueError(
+            f"frozen_indices_per_system length ({len(frozen_indices_per_system)}) "
+            f"!= systems length ({len(items)})"
+        )
+    offset = 0
+    global_frozen: list[int] = []
+    for sys_i, (atoms_i, frozen_i) in enumerate(
+        zip(items, frozen_indices_per_system, strict=True)
+    ):
+        n_atoms_i = len(atoms_i)
+        seen_i: set[int] = set()
+        for idx in frozen_i:
+            idx_int = int(idx)
+            if not (0 <= idx_int < n_atoms_i):
+                raise ValueError(
+                    f"Frozen index {idx_int} out of range [0, {n_atoms_i}) "
+                    f"for system {sys_i}"
+                )
+            seen_i.add(idx_int)
+        global_frozen.extend(offset + idx_int for idx_int in sorted(seen_i))
+        offset += n_atoms_i
+    return global_frozen
+
+
+def _build_constrained_sim_state(
+    systems: Sequence[Atoms],
+    *,
+    ts_model: Any,
+    device: Any,
+    frozen_indices_per_system: Sequence[Sequence[int]] | None = None,
+    global_frozen: Sequence[int] | None = None,
+) -> Any:
+    """Convert *systems* into one batched ``SimState`` with merged ``FixAtoms``."""
+    items = list(systems)
+    arg: Atoms | list[Atoms] = items[0] if len(items) == 1 else items
+    state = _atoms_to_sim_state(
+        arg,
+        device=device,
+        dtype=getattr(ts_model, "dtype", None),
+    )
+    if not hasattr(state, "positions"):
+        return state
+    if global_frozen is None:
+        if not frozen_indices_per_system:
+            return state
+        resolved_frozen = _validate_frozen_indices(items, frozen_indices_per_system)
+    else:
+        resolved_frozen = list(global_frozen)
+        if not resolved_frozen and not frozen_indices_per_system:
+            return state
+    if not resolved_frozen:
+        state.constraints = []
+        return state
     torch = _deps.torch
-    state = _deps.ts.initialize_state(atoms, device=device, dtype=ts_model.dtype)
-    target_dev = state.positions.device
-    idx_tensor = torch.tensor(frozen_indices, dtype=torch.long, device=target_dev)
-
-    # Align atom_idx device before TorchSim select_sub_constraint (CPU/CUDA mix).
-    base_cls = _deps.ts_constraints.FixAtoms
-
-    class _DeviceAlignedFixAtoms(base_cls):  # type: ignore[misc,valid-type]
-        def select_sub_constraint(self, atom_idx, sys_idx):
-            if hasattr(atom_idx, "device") and atom_idx.device != self.atom_idx.device:
-                atom_idx = atom_idx.to(device=self.atom_idx.device)
-            return super().select_sub_constraint(atom_idx, sys_idx)
-
-    state.constraints = [_DeviceAlignedFixAtoms(atom_idx=idx_tensor)]
+    if torch is None or _deps.ts_constraints is None:
+        raise _deps.missing_torch_sim("_build_constrained_sim_state")
+    idx_t = torch.tensor(
+        resolved_frozen, dtype=torch.long, device=state.positions.device
+    )
+    state.constraints = [_deps.ts_constraints.FixAtoms(atom_idx=idx_t)]
     return state
 
 
-def _run_optimize_with_oom_retry(
-    run_optimize: Callable[[Any, Any], Any],
-    *,
-    build_systems: Callable[[], Any],
-    initial_autobatcher: Any,
-    ts_model,
-    max_n_atoms: int,
-    config: AdsorptionConfig,
-    cache_key: tuple | None,
-    resolved_max_atoms_to_try: int,
-    context: str,
-) -> Any:
-    """Run *run_optimize* once; on a GPU-capacity failure rebuild and retry once.
-
-    Retryable failures are CUDA OOM and TorchSim's batcher capacity refusal
-    (``ValueError`` "...greater than max_metric..."), raised when incoming
-    systems outgrow the capacity probed by the current — often cached/reused —
-    autobatcher. The retry rebuilds with an explicit ``autobatcher_max_memory_scaler``
-    of ``max_n_atoms`` so single-system batches are always admissible (see the
-    comment at the retry site for why the probe alone cannot be trusted).
-
-    The retried attempt gets freshly built systems: a failed CUDA attempt may
-    leave mutated / NaN state behind, and holding the originals would also keep
-    the failed attempt's device tensors alive across
-    :func:`_maybe_clear_cuda_cache`.
-    """
-    systems = build_systems()
-    retry_exc: Exception | None = None
-    retry_exc_msg = ""
-    try:
-        return run_optimize(initial_autobatcher, systems)
-    except RuntimeError as exc:
-        if not _is_cuda_oom_error(exc):
-            raise
-        retry_exc_msg = str(exc)
-        retry_exc = exc.with_traceback(None)
-    except ValueError as exc:
-        if not _is_batcher_capacity_error(exc):
-            raise
-        # Drop the traceback: its frames reference the states handed to
-        # the optimizer and would otherwise pin them for the whole retry.
-        retry_exc_msg = str(exc)
-        retry_exc = exc.with_traceback(None)
-    del systems
-    gc.collect()
-    if cache_key is not None:
-        pop_autobatcher(cache_key)
-    _maybe_clear_cuda_cache(ts_model)
-    logger.warning(
-        "GPU capacity failure during %s (%s: %s); dropped autobatcher cache "
-        "entry, cleared memory scaler, rebuilding systems and retrying once",
-        context,
-        type(retry_exc).__name__,
-        retry_exc_msg[:500],
-    )
-    # TorchSim's auto-probe sets max_memory_scaler = n_systems * metric * 0.8,
-    # which is BELOW the metric of a single system when only one system fits
-    # (e.g. 1 * 866 * 0.8 = 692.8 < 866): the probe's safety margin excludes
-    # the very batch it just proved fits, and _get_next_states then hard-fails
-    # with "greater than max_metric". A scaler-free re-probe reproduces the
-    # same value, so the retry pins an explicit scaler of max_n_atoms: with
-    # the n_atoms metric every state (<= max_n_atoms) then fits into a
-    # one-system batch, which the probe demonstrated is within VRAM.
-    retry_config = replace(
-        config, autobatcher_max_memory_scaler=float(max(1, max_n_atoms))
-    )
-    ab, _ = _get_inflight_autobatcher(
-        ts_model,
-        max_n_atoms,
-        config=retry_config,
-        saturation_reuse=False,
-        max_atoms_to_try=resolved_max_atoms_to_try,
-    )
-    if ab is None:
-        raise OptimizationError("Could not create autobatcher after OOM") from retry_exc
-    return run_optimize(ab, build_systems())
-
-
-def _optimize_inflight_from_iterator(  # pragma: no cover - requires MLIP stack / GPU
-    *,
-    autobatcher: Any,
-    systems_iter: Any,
-    ts_model,
-    step_fn: Callable[..., Any],
-    convergence_fn: Callable[..., Any],
-    max_steps: int,
-    steps_between_swaps: int,
-) -> Any:
-    """Drive ``InFlightAutoBatcher`` from a lazy OptimState iterator.
-
-    Same hot-swap loop as ``ts.optimize``, but waiting systems stay on CPU
-    until the batcher pulls them. Each yielded state must already be
-    optimizer-inited (FIRE/LBFGS/…).
-    """
-    ts = _deps.ts
-    autobatcher.max_iterations = max_steps // steps_between_swaps
-
-    with torchsim_output_capture():
-        autobatcher.load_states(systems_iter)
-
-        all_converged_states: list[Any] = []
-        convergence_tensor = None
-        state = None
-        while True:
-            result = autobatcher.next_batch(state, convergence_tensor)
-            if result[0] is None:
-                all_converged_states.extend(result[1])
-                break
-            state, converged_states = result
-            all_converged_states.extend(converged_states)
-
-            last_energy = None
-            for _ in range(steps_between_swaps):
-                if hasattr(state, "energy"):
-                    last_energy = state.energy
-                state = step_fn(state=state, model=ts_model)
-
-            convergence_tensor = convergence_fn(state, last_energy)
-
-        final_states = autobatcher.restore_original_order(all_converged_states)
-        return ts.concatenate_states(final_states)
-
-
 def estimate_parallel_relaxation_capacity(
-    ts_model,
+    ts_model: Any,
     representative_atoms: Atoms,
     config: AdsorptionConfig,
     *,
     frozen_indices: list[int],
 ) -> ParallelCapacity:
-    """Estimate how many slab+adsorbate relaxations can run in parallel on GPU.
+    """Estimate how many slab+adsorbate relaxations fit in parallel on GPU.
 
-    Mirrors TorchSim ``InFlightAutoBatcher`` memory probing. ``n_systems`` is
-    at least 1. ``max_memory_scaler`` is set when a metric is available so
-    later autobatcher construction can skip a second GPU probe.
+    Reuses the cached ``(model_id, device, padding)`` memory scaler when
+    available so repeated BO rounds or multi-molecule screenings do not re-probe
+    VRAM.
 
     Parameters
     ----------
@@ -389,21 +550,14 @@ def estimate_parallel_relaxation_capacity(
         Atom indices that are frozen during relaxation.
     """
     max_n_atoms = len(representative_atoms)
-    cache_key = _parallel_capacity_cache_key(
-        ts_model, max_n_atoms, config, frozen_indices=frozen_indices
-    )
-    cached_capacity = capacity_cache_get(cache_key)
-    if cached_capacity is not None:
-        return cached_capacity
-
     fallback = ParallelCapacity(n_systems=1)
-    uses_explicit_scaler = config.autobatcher_max_memory_scaler is not None
+    configured_scaler = _valid_positive_scaler(config.autobatcher_max_memory_scaler)
     if (
         _deps.ts is None
         or _deps.ts_constraints is None
         or _deps.calculate_memory_scalers is None
+        or (frozen_indices and _deps.torch is None)
         or ts_model is None
-        or (not uses_explicit_scaler and _deps.determine_max_batch_size is None)
     ):
         logger.warning(
             "TorchSim unavailable; using parallel relaxation capacity=%d",
@@ -417,86 +571,97 @@ def estimate_parallel_relaxation_capacity(
             context="estimate_parallel_relaxation_capacity",
         )
         model_device = _resolve_model_device(ts_model, config)
-
-        with torchsim_output_capture():
-            state = _make_state_with_frozen_constraint(
-                representative_atoms,
-                frozen_indices,
-                ts_model,
+        if not _device_is_cuda(model_device) and configured_scaler is None:
+            logger.debug(
+                "Skipping parallel relaxation capacity probe on non-CUDA device %r; "
+                "using capacity=1",
                 model_device,
             )
-
-        memory_scales_with = "n_atoms"
-        first_metric = float(
-            _deps.calculate_memory_scalers(state, memory_scales_with)[0]
+            return ParallelCapacity(n_systems=1, max_memory_scaler=None)
+        padding = float(config.autobatcher_max_memory_padding)
+        key = _scaler_key(
+            ts_model,
+            device=model_device,
+            padding=padding,
+            mode="optimize",
+            periodic_3d=bool(np.any(representative_atoms.get_pbc())),
+            include_cell_forces=False,
+            optimizer_name=config.ts_optimizer,
         )
-        padding = config.autobatcher_max_memory_padding
 
+        with torchsim_output_capture():
+            state = _build_constrained_sim_state(
+                [representative_atoms],
+                ts_model=ts_model,
+                device=model_device,
+                frozen_indices_per_system=[frozen_indices],
+            )
+
+        first_metric = float(_deps.calculate_memory_scalers(state, "n_atoms")[0])
         if first_metric <= 0 or not np.isfinite(first_metric):
             raise OptimizationError(
                 f"Invalid memory scaler metric from probe: {first_metric!r}"
             )
 
-        if config.autobatcher_max_memory_scaler is not None:
-            n_systems = max(
-                1,
-                int(config.autobatcher_max_memory_scaler * padding // first_metric),
-            )
-            scaler = float(config.autobatcher_max_memory_scaler)
+        resolved_scaler = _resolve_effective_scaler(key, configured_scaler, max_n_atoms)
+        if resolved_scaler is not None:
+            scaler = resolved_scaler
+            n_systems = max(1, int(scaler // first_metric))
         else:
+            if _deps.determine_max_batch_size is None:
+                logger.warning(
+                    "TorchSim determine_max_batch_size unavailable; using capacity=1"
+                )
+                return fallback
             resolved_max_atoms_to_try, _ = _resolve_autobatcher_max_atoms_to_try(
                 max_n_atoms=max_n_atoms,
                 n_systems=1,
                 config=config,
+                default_cap=_DYNAMIC_AUTOBATCHER_CAP_MAX,
             )
             try:
-                probed = _deps.determine_max_batch_size(
-                    state,
-                    ts_model,
-                    max_atoms=resolved_max_atoms_to_try,
-                )
-            except _deps._CAPACITY_PROBE_ERRORS as probe_exc:
+                with torchsim_output_capture():
+                    probed = _deps.determine_max_batch_size(
+                        state,
+                        ts_model,
+                        max_atoms=resolved_max_atoms_to_try,
+                    )
+            finally:
+                _drain_cuda()
+            probed_val = _valid_positive_scaler(probed)
+            if probed_val is None:
                 logger.warning(
-                    "determine_max_batch_size failed (%s); using single-system "
-                    "capacity with scaler=max_n_atoms=%d (not cached)",
-                    probe_exc,
-                    max_n_atoms,
+                    "TorchSim determine_max_batch_size returned invalid value %r; "
+                    "using capacity=1 (not cached)",
+                    probed,
                 )
                 return ParallelCapacity(
-                    n_systems=1,
-                    max_memory_scaler=float(max(1, max_n_atoms)),
+                    n_systems=1, max_memory_scaler=float(max(1, max_n_atoms))
                 )
-            n_systems = max(1, int(probed * padding))
-            scaler = float(n_systems) * first_metric
+            scaler = max(float(probed_val) * padding * first_metric, first_metric)
+            n_systems = max(1, int(scaler // first_metric))
+            _record_scaler(key, scaler, ts_model=ts_model)
 
-        capacity = ParallelCapacity(n_systems=n_systems, max_memory_scaler=scaler)
-        capacity_cache_set(cache_key, capacity)
         logger.info(
-            "Probed parallel relaxation capacity=%d (max_n_atoms=%d, "
-            "padding=%.2f, scaler=%.3g)",
+            "Parallel relaxation capacity=%d (max_n_atoms=%d, padding=%.2f, scaler=%.3g)",
             n_systems,
             max_n_atoms,
             padding,
             scaler,
         )
-        return capacity
-    except OptimizationError:
+        return ParallelCapacity(n_systems=n_systems, max_memory_scaler=scaler)
+    except (OptimizationError, DependencyMissingError):
         raise
-    except DependencyMissingError:
-        raise
-    except _deps._CAPACITY_PROBE_ERRORS as exc:
-        # Soft-fallback for state/setup RuntimeError/MemoryError/OSError so
-        # autotune can serialize; PBC failures raise ValueError and propagate.
-        # Seed scaler=max_n_atoms (same heuristic as the inner probe-fail path).
+    except _CAPACITY_PROBE_ERRORS as exc:
+        if not _is_capacity_probe_error(exc):
+            raise
         serial = ParallelCapacity(
             n_systems=1,
             max_memory_scaler=float(max(1, max_n_atoms)),
         )
         logger.warning(
             "Parallel capacity probe failed (%s); using capacity=%d with "
-            "scaler=max_n_atoms=%d (not cached). Autotune will serialize "
-            "relaxations; set autobatcher_max_memory_scaler or fix the probe "
-            "environment if throughput matters.",
+            "scaler=max_n_atoms=%d (not cached)",
             exc,
             serial.n_systems,
             max_n_atoms,
@@ -504,24 +669,177 @@ def estimate_parallel_relaxation_capacity(
         return serial
 
 
+def _invoke_with_autobatcher_backoff(
+    invoke_fn: Callable[[Any], Any],
+    *,
+    initial_batcher: Any,
+    make_retry_batcher: Callable[[float], Any],
+    key: _ScalerKey | None,
+    seeded_scaler: float | None,
+    max_n_atoms: int,
+    ts_model: Any,
+    record_cache: bool,
+    context: str,
+) -> Any:
+    """Invoke *invoke_fn* with progressive ``0.5 * failed -> max_n_atoms`` OOM backoff."""
+    if initial_batcher is None:
+        return invoke_fn(None)
+    try:
+        out = invoke_fn(initial_batcher)
+        if record_cache:
+            _record_scaler(
+                key,
+                getattr(initial_batcher, "max_memory_scaler", None),
+                ts_model=ts_model,
+            )
+        return out
+    except (RuntimeError, ValueError, MemoryError) as exc:
+        if not _is_autobatcher_oom_or_capacity(exc):
+            raise
+        last_exc: Exception = exc.with_traceback(None)
+
+    failed = (
+        _valid_positive_scaler(getattr(initial_batcher, "max_memory_scaler", None))
+        or seeded_scaler
+    )
+    initial_batcher = None
+    floor = float(max(1, max_n_atoms))
+    retry_targets: list[float] = []
+    if failed is None or failed > floor:
+        if failed is not None:
+            target = failed
+            for _ in range(OOM_BACKOFF_STEPS):
+                target = max(floor, OOM_BACKOFF_FACTOR * target)
+                if target <= floor:
+                    break
+                retry_targets.append(target)
+        retry_targets.append(floor)
+    elif failed < floor and _is_batcher_capacity_error(last_exc):
+        retry_targets.append(floor)
+    _pop_scaler(key)
+    for idx, attempt_scaler in enumerate(retry_targets):
+        _drain_cuda()
+        logger.warning(
+            "GPU capacity failure during %s (%s: %s); retrying with scaler=%.3g",
+            context,
+            type(last_exc).__name__,
+            str(last_exc)[:_OOM_ERROR_LOG_MAX_CHARS],
+            attempt_scaler,
+        )
+        retry_ab = make_retry_batcher(attempt_scaler)
+        try:
+            out = invoke_fn(retry_ab)
+        except (RuntimeError, ValueError, MemoryError) as exc2:
+            retry_ab = None
+            if not _is_autobatcher_oom_or_capacity(exc2) or idx + 1 >= len(
+                retry_targets
+            ):
+                raise
+            last_exc = exc2.with_traceback(None)
+            continue
+        backed_off = (
+            _valid_positive_scaler(getattr(retry_ab, "max_memory_scaler", None))
+            or attempt_scaler
+        )
+        _record_backoff_cap(key, backed_off, ts_model=ts_model)
+        if record_cache:
+            _record_scaler(key, backed_off, ts_model=ts_model)
+        return out
+    raise last_exc
+
+
+def _prepare_autobatcher(
+    batcher_cls: Any,
+    *,
+    ts_model: Any,
+    items: Sequence[Atoms],
+    device: Any,
+    padding: float,
+    mode: str,
+    context: str,
+    include_cell_forces: bool = False,
+    optimizer_name: str = "none",
+    config: AdsorptionConfig | None = None,
+    require_batcher_cls: bool = False,
+    log_prefix: str | None = None,
+) -> tuple[Any, Callable[[float | None], Any], _ScalerKey | None, float | None, int]:
+    """Prepare a CUDA autobatcher, retry factory, cache key, and seeded scaler."""
+    max_n_atoms = max(len(a) for a in items)
+    if len(items) <= 1 or not _device_is_cuda(device):
+        return None, (lambda _s: None), None, None, max_n_atoms
+    if batcher_cls is None:
+        if require_batcher_cls:
+            raise _deps.missing_torch_sim(context)
+        return None, (lambda _s: None), None, None, max_n_atoms
+
+    periodic_3d = any(bool(np.any(a.get_pbc())) for a in items)
+    if config is not None:
+        max_atoms_to_try, cap_source = _resolve_autobatcher_max_atoms_to_try(
+            max_n_atoms=max_n_atoms,
+            n_systems=len(items),
+            config=config,
+        )
+        if log_prefix is not None:
+            with log_prefix_context(log_prefix):
+                logger.info(
+                    "cap=%d (source=%s, max_n_atoms=%d, n_systems=%d)",
+                    max_atoms_to_try,
+                    cap_source,
+                    max_n_atoms,
+                    len(items),
+                )
+        configured_scaler = _valid_positive_scaler(config.autobatcher_max_memory_scaler)
+    else:
+        max_atoms_to_try = _dynamic_max_atoms_to_try(max_n_atoms, len(items))
+        configured_scaler = None
+
+    key = _scaler_key(
+        ts_model,
+        device=device,
+        padding=padding,
+        mode=mode,
+        periodic_3d=periodic_3d,
+        include_cell_forces=include_cell_forces,
+        optimizer_name=optimizer_name,
+    )
+    seeded_scaler = _resolve_effective_scaler(key, configured_scaler, max_n_atoms)
+    cls_name = getattr(batcher_cls, "__name__", type(batcher_cls).__name__)
+
+    def _make_batcher(scaler: float | None) -> Any:
+        kwargs: dict[str, Any] = {
+            "memory_scales_with": "n_atoms",
+            "max_memory_padding": float(padding),
+            "max_atoms_to_try": max_atoms_to_try,
+        }
+        if scaler is not None:
+            kwargs["max_memory_scaler"] = scaler
+        try:
+            return batcher_cls(ts_model, **kwargs)
+        except DependencyMissingError:
+            raise
+        except RuntimeError as exc:
+            raise OptimizationError(
+                f"Failed to create {cls_name} on CUDA device {device!r}: {exc}"
+            ) from exc
+
+    return _make_batcher(seeded_scaler), _make_batcher, key, seeded_scaler, max_n_atoms
+
+
 def batch_static(
     atoms_list: list[Atoms],
-    ts_model,
+    ts_model: Any,
     *,
     validate_pbc: bool = True,
     require_energy: bool = True,
+    require_finite_energy: bool = True,
+    max_memory_padding: float | None = None,
+    config: AdsorptionConfig | None = None,
 ) -> list[tuple[float, np.ndarray | None]]:
-    """Batched single-point via ``ts.static(system=atoms_list, model=...)``.
+    """Evaluate a batch of single points via ``ts.static()``.
 
-    Returns a list of ``(energy, forces)`` tuples, one per input Atoms.
-    Much faster than calling ``ts.static`` once per system because the model
-    forward pass is fused across all systems.
-
-    Missing forces yield ``None``. When *validate_pbc* is False, the per-system
-    PBC check is skipped (callers that already validated the inputs can pass
-    False for a hot path). When *require_energy* is False, a missing energy is
-    tolerated (substituted with ``NaN``) — used by force-recovery paths that
-    only need forces.
+    Forwards ``charge`` and ``spin`` from ``Atoms.info`` and uses TorchSim's
+    ``BinningAutoBatcher`` on CUDA when evaluating multiple structures so large
+    conformer or variant batches cannot exceed VRAM.
 
     Parameters
     ----------
@@ -532,202 +850,519 @@ def batch_static(
     validate_pbc
         Validate per-system PBC before running the model.
     require_energy
-        Raise if a system returns no energy when True, else substitute ``NaN``.
+        Raise if a system returns no energy when ``True``, else substitute ``NaN``.
+    require_finite_energy
+        Raise if a system returns non-finite energy when ``True`` (and
+        *require_energy* is ``True``).
+    max_memory_padding
+        Optional safety factor applied to ``BinningAutoBatcher`` GPU memory
+        scaling; defaults to ``config.autobatcher_max_memory_padding`` when
+        *config* is provided, else :data:`AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT`.
+    config
+        Optional configuration forwarding explicit memory-scaler / atom-try caps.
     """
     ts = _deps.ts
     if ts is None:
         raise _deps.missing_torch_sim("batch_static")
+    if ts_model is None:
+        raise ValueError("ts_model must not be None")
+    if max_memory_padding is not None:
+        validated_padding = _valid_positive_scaler(max_memory_padding)
+        if validated_padding is None:
+            raise ValueError(
+                "max_memory_padding must be a positive finite number, "
+                f"got {max_memory_padding!r}"
+            )
+        padding = validated_padding
+    elif config is not None:
+        padding = float(config.autobatcher_max_memory_padding)
+    else:
+        padding = float(AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT)
     if not atoms_list:
         return []
-    for i, atoms in enumerate(atoms_list):
-        if validate_pbc:
-            _validate_model_pbc(atoms, context=f"batch_static system[{i}]")
-    with torchsim_output_capture():
-        result_list = ts.static(system=atoms_list, model=ts_model)
+    if validate_pbc:
+        _validate_systems_pbc(atoms_list, "batch_static system")
+
+    model_dev = _resolve_model_device(ts_model, config)
+    dtype = getattr(ts_model, "dtype", None)
+    binning_ab, make_binning, key, seeded_scaler, max_n_atoms = _prepare_autobatcher(
+        _deps.BinningAutoBatcher,
+        ts_model=ts_model,
+        items=atoms_list,
+        device=model_dev,
+        padding=padding,
+        mode="static",
+        context="batch_static",
+        config=config,
+    )
+
+    def _invoke_static(batcher: Any) -> Any:
+        state = _atoms_to_sim_state(atoms_list, device=model_dev, dtype=dtype)
+        with torchsim_output_capture():
+            if batcher is not None:
+                return ts.static(system=state, model=ts_model, autobatcher=batcher)
+            return ts.static(system=state, model=ts_model)
+
+    result_list = _invoke_with_autobatcher_backoff(
+        _invoke_static,
+        initial_batcher=binning_ab,
+        make_retry_batcher=make_binning,
+        key=key,
+        seeded_scaler=seeded_scaler,
+        max_n_atoms=max_n_atoms,
+        ts_model=ts_model,
+        record_cache=config is None or config.autobatcher_max_memory_scaler is None,
+        context="batch_static",
+    )
+
     if len(result_list) != len(atoms_list):
         raise OptimizationError(
             "ML model returned mismatched batch size in ts.static: "
             f"expected {len(atoms_list)}, got {len(result_list)}."
         )
-    out: list[tuple[float, np.ndarray | None]] = []
-    for _atoms, res in zip(atoms_list, result_list, strict=True):
-        out.append(_unpack_static_energy_forces(res, require_energy=require_energy))
+    enforce_finite = bool(require_energy and require_finite_energy)
+    out = [
+        _unpack_static_energy_forces(
+            res,
+            require_energy=require_energy,
+            require_finite_energy=enforce_finite,
+        )
+        for res in result_list
+    ]
+    if key is not None and not any(np.isfinite(e) for e, _ in out):
+        _pop_scaler(key)
     return out
 
 
-def _split_forces_by_system(
-    batch, n_systems: int, atom_counts: list[int]
-) -> list[np.ndarray] | None:
-    """Split a torch-sim batch's per-atom force tensor into per-system arrays.
+def _or_bad(out: Any, mask: Any) -> Any:
+    """Align *mask* onto ``out.device`` and OR it into *out*."""
+    target_device = getattr(out, "device", None)
+    if target_device is not None and mask.device != target_device:
+        mask = mask.to(target_device)
+    return out | mask
 
-    ``forces`` is an *atom* attribute on torch-sim ``OptimState`` (unlike
-    ``energy``/``stress``, which are *system* attributes), so it is a single
-    ``(n_atoms_total, 3)`` tensor for the whole concatenated batch. Indexing it
-    with a system index silently yields the force vector of one atom, which
-    makes downstream per-adsorbate force-convergence checks operate on a
-    ``(3,)`` array and never fire. Prefer ``system_idx`` when present; a single
-    system without ``system_idx`` is an unambiguous contiguous split, but a
-    multi-system batch without ``system_idx`` now raises because the contiguous
-    per-atom-count split cannot be verified.
 
-    Returns ``None`` when forces are unavailable or cannot be aligned, and
-    raises ``OptimizationError`` if a ``system_idx`` split does not reproduce
-    *atom_counts*.
-    """
-    forces = getattr(batch, "forces", None)
+def _make_convergence_fn(
+    ts: Any,
+    *,
+    fmax: float,
+    include_cell_forces: bool = False,
+) -> Callable[..., Any]:
+    """Build a force convergence predicate that also retires non-finite states early."""
+    with torchsim_output_capture():
+        force_conv = ts.generate_force_convergence_fn(
+            force_tol=fmax, include_cell_forces=include_cell_forces
+        )
+    torch = _deps.torch
+    if torch is None:
+        return force_conv
+
+    def _conv(state: Any, last_energy: Any = None) -> Any:
+        converged = force_conv(state, last_energy)
+        out = converged
+        energy = getattr(state, "energy", None)
+        if energy is not None and hasattr(energy, "device"):
+            out = _or_bad(out, (~torch.isfinite(energy)).reshape(converged.shape))
+        forces = getattr(state, "forces", None)
+        if forces is not None and hasattr(forces, "device"):
+            atom_bad = ~torch.isfinite(forces).all(dim=-1)
+            system_idx = getattr(state, "system_idx", None)
+            if system_idx is not None:
+                counts = torch.zeros(
+                    int(converged.numel()), dtype=torch.int32, device=forces.device
+                )
+                counts.index_add_(0, system_idx, atom_bad.to(torch.int32))
+                bad_force = (counts > 0).reshape(converged.shape)
+            else:
+                bad_force = atom_bad.any().expand_as(converged)
+            out = _or_bad(out, bad_force)
+        if (
+            include_cell_forces
+            and (cell_forces := getattr(state, "cell_forces", None)) is not None
+            and hasattr(cell_forces, "device")
+            and (n_sys := int(converged.numel())) > 0
+        ):
+            bad_cell = (
+                ~torch.isfinite(cell_forces).reshape(n_sys, -1).all(dim=-1)
+            ).reshape(converged.shape)
+            out = _or_bad(out, bad_cell)
+        return out
+
+    return _conv
+
+
+def _batch_energies_to_numpy(energies: Any) -> np.ndarray | None:
+    """Convert batched or per-system energies to a 1-D float64 NumPy array."""
+    if energies is None:
+        return None
+    try:
+        if callable(getattr(energies, "detach", None)):
+            return _to_numpy(energies, dtype=float).reshape(-1)
+        if isinstance(energies, np.ndarray) and energies.dtype != object:
+            return np.asarray(energies, dtype=float).reshape(-1)
+        out: list[float] = [
+            float("nan") if e is None else float(_to_numpy(e).squeeze())
+            for e in energies
+        ]
+        return np.asarray(out, dtype=float)
+    except (TypeError, ValueError, AttributeError, RuntimeError) as exc:
+        raise OptimizationError(
+            f"Failed to convert TorchSim batch energies to NumPy: {exc}"
+        ) from exc
+
+
+def _unpack_per_system_forces(
+    state: Any,
+    atom_counts: list[int],
+) -> list[np.ndarray | None]:
+    """Split a batched TorchSim ``(n_atoms_total, 3)`` force tensor per system."""
+    n_systems = len(atom_counts)
+    forces = getattr(state, "forces", None)
     if forces is None:
-        return None
-    forces_np = np.asarray(forces.detach().cpu().numpy(), dtype=float)
-    if forces_np.ndim != 2 or forces_np.shape[1] != 3:
-        return None
+        return [None] * n_systems
+    forces_np = _to_numpy(forces, dtype=float)
     expected_atoms = int(sum(atom_counts))
-    if forces_np.shape[0] != expected_atoms:
-        return None
+    if forces_np.shape != (expected_atoms, 3):
+        logger.warning(
+            "Unexpected batched forces shape %s (expected (%d, 3)); discarding forces",
+            forces_np.shape,
+            expected_atoms,
+        )
+        return [None] * n_systems
 
-    system_idx = getattr(batch, "system_idx", None)
+    system_idx = getattr(state, "system_idx", None)
     if system_idx is None:
         if n_systems > 1:
             raise OptimizationError(
-                "Batched forces cannot be split per system: the returned batch has "
-                f"{n_systems} systems but no per-atom system_idx, and a contiguous "
-                "split by atom count cannot be verified."
+                "Batched forces cannot be split per system: multi-system batch "
+                f"({n_systems}) has no system_idx."
             )
-        per_system = [forces_np]
+        return [forces_np]
+
+    idx_np = _to_numpy(system_idx).reshape(-1)
+    if idx_np.shape[0] != expected_atoms:
+        raise OptimizationError(
+            "Batched forces do not align with system_idx: "
+            f"forces shape {forces_np.shape}, system_idx length {idx_np.shape[0]}."
+        )
+    idx_int = idx_np.astype(np.intp, copy=False)
+    if idx_int.size and (int(idx_int.min()) < 0 or int(idx_int.max()) >= n_systems):
+        raise OptimizationError(
+            f"Batched forces system_idx out of range [0, {n_systems})."
+        )
+    counts = np.bincount(idx_int, minlength=n_systems)
+    if [int(c) for c in counts] != atom_counts:
+        raise OptimizationError(
+            "Batched forces system_idx counts do not match output atom counts: "
+            f"{counts.tolist()} vs {atom_counts}."
+        )
+    if idx_int.size <= 1 or bool(np.all(idx_int[:-1] <= idx_int[1:])):
+        ordered = forces_np
     else:
-        idx_np = np.asarray(system_idx.detach().cpu().numpy()).reshape(-1)
-        if forces_np.shape[0] != idx_np.shape[0]:
-            raise OptimizationError(
-                "Batched forces do not align with the per-atom system index: "
-                f"forces shape {forces_np.shape}, system_idx length {idx_np.shape[0]}."
-            )
-        idx_int = idx_np.astype(np.intp, copy=False)
-        if idx_int.size and (int(idx_int.min()) < 0 or int(idx_int.max()) >= n_systems):
-            raise OptimizationError(
-                "Batched forces system_idx out of range: "
-                f"expected ids in [0, {n_systems}), got "
-                f"[{int(idx_int.min())}, {int(idx_int.max())}]."
-            )
-        counts = np.bincount(idx_int, minlength=n_systems)
-        order = np.argsort(idx_int, kind="mergesort")
-        per_system = list(np.split(forces_np[order], np.cumsum(counts)[:-1]))
-
-    for k, (got, expected) in enumerate(zip(per_system, atom_counts, strict=True)):
-        if got.shape != (expected, 3):
-            raise OptimizationError(
-                "Batched forces could not be split per system: system "
-                f"{k} has {got.shape[0]} force rows but {expected} atoms."
-            )
-    return per_system
+        ordered = forces_np[np.argsort(idx_int, kind="mergesort")]
+    splits = np.cumsum(atom_counts)[:-1]
+    return list(np.split(ordered, splits))
 
 
-def _batch_energies_to_numpy(energies) -> np.ndarray | None:
-    """Pull batched or per-system energies to a 1-D float64 array.
-
-    Accepts a single tensor (one device→CPU transfer) or a sequence of
-    per-system tensors/scalars (as used by some TorchSim fakes/backends).
-    """
-    if energies is None:
-        return None
-    detach = getattr(energies, "detach", None)
-    if callable(detach):
-        try:
-            return np.asarray(energies.detach().cpu().numpy(), dtype=float).reshape(-1)
-        except (TypeError, ValueError, AttributeError, RuntimeError):
-            return None
-    try:
-        out: list[float] = []
-        for e in energies:
-            if e is None:
-                out.append(float("nan"))
-                continue
-            detach_e = getattr(e, "detach", None)
-            if callable(detach_e):
-                out.append(float(e.detach().cpu().numpy().squeeze()))
-            else:
-                out.append(float(np.asarray(e).squeeze()))
-        return np.asarray(out, dtype=float)
-    except (TypeError, ValueError, AttributeError, RuntimeError):
-        return None
-
-
-def _forces_for_optimized_systems(
-    batch,
-    energies,
-    result: list[Atoms],
-    ts_model,
-    *,
-    energy_arr: np.ndarray | None = None,
-) -> Sequence[np.ndarray | None]:
-    """Return per-system force arrays, recovering them when the batched run hid them.
-
-    Tries :func:`_split_forces_by_system` first (the fast path). If that returns
-    ``None`` (forces unavailable or unaligned with atom counts), runs **one**
-    ``ts.static`` over the finite-energy survivors and extracts per-system
-    forces — the same fused path as :func:`batch_static`, but without its
-    zero-force fallback. Systems whose forces are still missing yield ``None``
-    (never zeros) so downstream force-convergence checks never see a spurious
-    ``|F| == 0``. The optimised energies are kept as-is.
-    """
-    n_systems = len(result)
-    atom_counts = [len(a) for a in result]
-    forces_list = _split_forces_by_system(batch, n_systems, atom_counts)
-    if forces_list is not None:
-        return forces_list
-
+def _unpack_per_system_cell_forces(
+    state: Any,
+    n_systems: int,
+) -> list[np.ndarray | None]:
+    """Split a batched TorchSim ``(n_systems, 3, 3)`` cell_forces tensor per system."""
+    cell_forces = getattr(state, "cell_forces", None)
+    if cell_forces is None:
+        return [None] * n_systems
+    cf_np = _to_numpy(cell_forces, dtype=float)
+    if cf_np.shape == (n_systems, 3, 3):
+        return [cf_np[i] for i in range(n_systems)]
+    if n_systems == 1 and cf_np.shape == (3, 3):
+        return [cf_np]
     logger.warning(
-        "Batched optimisation returned no splitable per-system forces; "
-        "recovering via a single ts.static over %d survivors",
+        "Unexpected batched cell_forces shape %s (expected (%d, 3, 3)); "
+        "skipping cell-force convergence check",
+        cf_np.shape,
         n_systems,
     )
-    survivor_idx: list[int] = []
-    if energy_arr is None:
-        energy_arr = _batch_energies_to_numpy(energies)
-    if energy_arr is not None:
-        for i in range(n_systems):
-            if i < len(energy_arr) and np.isfinite(energy_arr[i]):
-                survivor_idx.append(i)
-    else:
-        survivor_idx = list(range(n_systems))
-    if not survivor_idx:
-        return [None] * n_systems
+    return [None] * n_systems
 
-    survivor_atoms = [result[i] for i in survivor_idx]
+
+def _copy_atoms_info(src_info: dict[str, Any]) -> dict[str, Any]:
+    """Deep-copy ``Atoms.info`` entries, falling back to shallow copy per key."""
     try:
-        recovered = batch_static(
-            survivor_atoms,
+        return copy.deepcopy(src_info)
+    except (TypeError, copy.Error):
+        copied: dict[str, Any] = {}
+        for k, v in src_info.items():
+            try:
+                copied[k] = copy.deepcopy(v)
+            except (TypeError, copy.Error):
+                copied[k] = v
+        return copied
+
+
+def _max_force_norm(
+    forces: np.ndarray | None,
+    frozen: Sequence[int] | None = None,
+) -> float | None:
+    """Return max free-atom force norm, ``0.0`` when all frozen, or ``None`` if absent."""
+    if forces is None:
+        return None
+    arr = np.asarray(forces, dtype=float)
+    if not bool(np.all(np.isfinite(arr))):
+        return float("nan")
+    if frozen:
+        mask = np.ones(len(arr), dtype=bool)
+        mask[list(frozen)] = False
+        arr = arr[mask]
+    return float(np.max(np.linalg.norm(arr, axis=-1))) if len(arr) else 0.0
+
+
+def _forces_within_fmax(
+    forces: np.ndarray | None,
+    fmax: float,
+    frozen: Sequence[int] | None = None,
+) -> bool:
+    """Return True when *forces* are all finite and max free-atom norm <= *fmax*."""
+    max_f = _max_force_norm(forces, frozen=frozen)
+    return max_f is not None and math.isfinite(max_f) and max_f <= fmax
+
+
+def _compute_batch_converged(
+    energy_arr: np.ndarray,
+    forces_list: Sequence[np.ndarray | None],
+    *,
+    fmax: float,
+    frozen_indices_per_system: Sequence[Sequence[int]] | None = None,
+    cell_forces_list: Sequence[np.ndarray | None] | None = None,
+    include_cell_forces: bool = False,
+) -> list[bool]:
+    """Evaluate per-system force (and optional cell-force) convergence against *fmax*."""
+    n = len(forces_list)
+    frozen_seq: Sequence[Sequence[int] | None] = (
+        frozen_indices_per_system
+        if frozen_indices_per_system is not None
+        else [None] * n
+    )
+    cf_seq: Sequence[np.ndarray | None] = (
+        cell_forces_list if cell_forces_list is not None else [None] * n
+    )
+    return [
+        math.isfinite(float(e_val))
+        and _forces_within_fmax(forces_i, fmax, frozen=frozen_i)
+        and (not include_cell_forces or _forces_within_fmax(cf_i, fmax))
+        for e_val, forces_i, frozen_i, cf_i in zip(
+            energy_arr, forces_list, frozen_seq, cf_seq, strict=True
+        )
+    ]
+
+
+def _stamp_batch_convergence(
+    filtered: Sequence[tuple[Atoms, float, np.ndarray | None] | None],
+    converged: Sequence[bool],
+    *,
+    label: str,
+    fmax: float,
+    steps: int,
+    warn: bool = True,
+) -> int:
+    """Stamp ``atoms.info['converged']`` on finite entries and optionally warn."""
+    n_ok = 0
+    n_unconverged = 0
+    for item, is_conv in zip(filtered, converged, strict=True):
+        if item is None:
+            continue
+        n_ok += 1
+        item[0].info["converged"] = bool(is_conv)
+        if not is_conv:
+            n_unconverged += 1
+    if warn and n_unconverged:
+        logger.warning(
+            "%s: %d/%d finite systems did not reach fmax=%.4g eV/A within %d steps",
+            label,
+            n_unconverged,
+            n_ok,
+            fmax,
+            steps,
+        )
+    return n_unconverged
+
+
+def _run_batched_optimize(
+    systems: Sequence[Atoms],
+    *,
+    ts_model: Any,
+    config: AdsorptionConfig,
+    fmax: float,
+    max_steps: int,
+    context: str,
+    optimizer_name: str | None = None,
+    frozen_indices_per_system: Sequence[Sequence[int]] | None = None,
+    include_cell_forces: bool = False,
+    init_kwargs: dict[str, Any] | None = None,
+    require_constraints: bool = False,
+    log_prefix: str = "Autobatcher probe",
+) -> _BatchOptimizeResult:
+    """Run ``ts.optimize`` across *systems* with unified caching and progressive OOM backoff."""
+    if not systems:
+        return _BatchOptimizeResult(
+            [],
+            np.empty(0, dtype=float),
+            [],
+            _resolve_model_device(ts_model, config),
+            converged=[],
+        )
+    items = list(systems)
+    resolved_opt_name = _validate_ts_optimizer(
+        str(optimizer_name or config.ts_optimizer)
+    )
+    global_frozen = _validate_frozen_indices(items, frozen_indices_per_system)
+    ts = _deps.ts
+    if ts is None or (
+        (require_constraints or bool(global_frozen))
+        and (_deps.ts_constraints is None or _deps.torch is None)
+    ):
+        raise _deps.missing_torch_sim(context)
+    if ts_model is None:
+        raise ValueError("ts_model must not be None")
+
+    model_device = _resolve_model_device(ts_model, config)
+    if max_steps <= 0:
+        static_res = batch_static(
+            items,
             ts_model,
             validate_pbc=False,
             require_energy=False,
+            require_finite_energy=False,
+            config=config,
         )
-    except (RuntimeError, MemoryError, OSError):
-        logger.warning("ts.static force recovery failed")
-        logger.debug("ts.static force recovery traceback", exc_info=True)
-        return [None] * n_systems
+        e_arr = np.asarray([e for e, _ in static_res], dtype=float)
+        f_list = [f for _, f in static_res]
+        return _BatchOptimizeResult(
+            [a.copy() for a in items],
+            e_arr,
+            f_list,
+            model_device,
+            converged=_compute_batch_converged(
+                e_arr,
+                f_list,
+                fmax=fmax,
+                frozen_indices_per_system=frozen_indices_per_system,
+                include_cell_forces=include_cell_forces,
+            ),
+        )
 
-    per_system = [forces for _energy, forces in recovered]
-    if len(per_system) != len(survivor_idx):
-        return [None] * n_systems
+    optimizer = _resolve_ts_optimizer(resolved_opt_name)
+    conv = _make_convergence_fn(ts, fmax=fmax, include_cell_forces=include_cell_forces)
 
-    out: list[np.ndarray | None] = [None] * n_systems
-    for k, i in enumerate(survivor_idx):
-        out[i] = per_system[k]
-    return out
+    effective_swaps = max(1, min(int(config.steps_between_swaps), int(max_steps)))
+    ab, make_inflight, key, seeded_scaler, max_n_atoms = _prepare_autobatcher(
+        _deps.InFlightAutoBatcher,
+        ts_model=ts_model,
+        items=items,
+        device=model_device,
+        padding=float(config.autobatcher_max_memory_padding),
+        mode="optimize",
+        context=context,
+        include_cell_forces=bool(include_cell_forces),
+        optimizer_name=resolved_opt_name,
+        config=config,
+        require_batcher_cls=True,
+        log_prefix=log_prefix,
+    )
+
+    def _invoke(batcher: Any) -> Any:
+        sim_state = _build_constrained_sim_state(
+            items,
+            ts_model=ts_model,
+            device=model_device,
+            frozen_indices_per_system=frozen_indices_per_system,
+            global_frozen=global_frozen,
+        )
+        opt_kwargs: dict[str, Any] = {
+            "system": sim_state,
+            "model": ts_model,
+            "optimizer": optimizer,
+            "convergence_fn": conv,
+            "max_steps": max_steps,
+            "steps_between_swaps": effective_swaps,
+            "autobatcher": batcher if batcher is not None else False,
+        }
+        if init_kwargs:
+            opt_kwargs["init_kwargs"] = init_kwargs
+        with torchsim_output_capture(), warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r".*reached the maximum number of steps.*",
+                category=UserWarning,
+            )
+            return ts.optimize(**opt_kwargs)
+
+    final_state = _invoke_with_autobatcher_backoff(
+        _invoke,
+        initial_batcher=ab,
+        make_retry_batcher=make_inflight,
+        key=key,
+        seeded_scaler=seeded_scaler,
+        max_n_atoms=max_n_atoms,
+        ts_model=ts_model,
+        record_cache=config.autobatcher_max_memory_scaler is None,
+        context=context,
+    )
+
+    atoms_list = final_state.to_atoms()
+    if len(atoms_list) != len(items):
+        raise OptimizationError(
+            f"TorchSim optimize returned mismatched batch size in {context}: "
+            f"expected {len(items)}, got {len(atoms_list)}."
+        )
+    for src, dst in zip(items, atoms_list, strict=True):
+        if src.info:
+            dst.info.update(_copy_atoms_info(src.info))
+    energy_arr = _batch_energies_to_numpy(getattr(final_state, "energy", None))
+    if energy_arr is None or len(energy_arr) != len(atoms_list):
+        got_e = 0 if energy_arr is None else len(energy_arr)
+        raise OptimizationError(
+            "TorchSim optimize returned mismatched lengths for atoms/energies: "
+            f"{len(atoms_list)} vs {got_e}."
+        )
+    if key is not None and not bool(np.any(np.isfinite(energy_arr))):
+        _pop_scaler(key)
+    forces_list = _unpack_per_system_forces(final_state, [len(a) for a in atoms_list])
+    cell_forces_list = (
+        _unpack_per_system_cell_forces(final_state, len(atoms_list))
+        if include_cell_forces
+        else None
+    )
+    converged_list = _compute_batch_converged(
+        energy_arr,
+        forces_list,
+        fmax=fmax,
+        frozen_indices_per_system=frozen_indices_per_system,
+        cell_forces_list=cell_forces_list,
+        include_cell_forces=include_cell_forces,
+    )
+    return _BatchOptimizeResult(
+        atoms_list,
+        energy_arr,
+        forces_list,
+        model_device,
+        converged=converged_list,
+        cell_forces_list=cell_forces_list,
+    )
 
 
-# ---------------------------------------------------------------------------
-# isolated molecule optimisation
-# ---------------------------------------------------------------------------
-
-
-def optimize_isolated_molecules_batched(  # pragma: no cover - requires MLIP stack / GPU
+def optimize_isolated_molecules_batched(
     conformers: list[Atoms],
-    ts_model,
+    ts_model: Any,
     fmax: float = DEFAULT_FMAX,
-    steps: int = 100,
+    steps: int = DEFAULT_REFERENCE_OPTIMIZATION_STEPS,
     *,
     config: AdsorptionConfig,
-) -> list[tuple[Atoms, float]]:
-    """Batch-optimise isolated molecule conformers (no constraints).
+) -> list[tuple[Atoms, float] | None]:
+    """Batch-optimise isolated molecule conformers without constraints.
+
+    Returned entries align 1-to-1 with *conformers*; non-finite systems map to
+    ``None`` at their input index.
 
     Parameters
     ----------
@@ -744,111 +1379,50 @@ def optimize_isolated_molecules_batched(  # pragma: no cover - requires MLIP sta
     """
     if not conformers:
         return []
-    ts, optimizer, conv = _prepare_relaxation(
+    _validate_systems_pbc(conformers, "optimize_isolated_molecules_batched conformer")
+    logger.info("Batched optimisation of %d isolated conformers", len(conformers))
+    opt_res = _run_batched_optimize(
+        conformers,
         ts_model=ts_model,
         config=config,
         fmax=fmax,
+        max_steps=steps,
         context="optimize_isolated_molecules_batched",
+        log_prefix="Isolated autobatcher probe",
     )
-    swaps = config.steps_between_swaps
-    logger.info("Batched optimisation of %d isolated conformers", len(conformers))
-    try:
-        ab = None
-        cache_key: tuple | None = None
-        max_n_atoms = 0
-        resolved_max_atoms_to_try = 0
-        if not config.optimize_isolated_sequentially and _device_is_cuda(
-            getattr(ts_model, "device", None) or "cpu"
-        ):
-            setup = _setup_inflight_autobatcher(
-                conformers,
-                ts_model,
-                config,
-                log_prefix="Isolated autobatcher probe",
-                fetch=True,
-            )
-            ab = setup.autobatcher
-            cache_key = setup.cache_key
-            max_n_atoms = setup.max_n_atoms
-            resolved_max_atoms_to_try = setup.resolved_max_atoms_to_try
-
-        def _run_optimize(autobatcher, systems):
-            with torchsim_output_capture():
-                return ts.optimize(
-                    system=systems,
-                    model=ts_model,
-                    optimizer=optimizer,
-                    convergence_fn=conv,
-                    max_steps=steps,
-                    steps_between_swaps=swaps,
-                    autobatcher=autobatcher if autobatcher is not None else False,
-                )
-
-        if ab is not None:
-            state = _run_optimize_with_oom_retry(
-                _run_optimize,
-                build_systems=lambda: conformers,
-                initial_autobatcher=ab,
-                ts_model=ts_model,
-                max_n_atoms=max_n_atoms,
-                config=config,
-                cache_key=cache_key,
-                resolved_max_atoms_to_try=resolved_max_atoms_to_try,
-                context="isolated-molecule",
-            )
-        else:
-            state = _run_optimize(None, conformers)
-        atoms_list = state.to_atoms()
-        energies = state.energy
-        if len(atoms_list) != len(energies):
-            raise OptimizationError(
-                "TorchSim optimize returned mismatched lengths for atoms/energies: "
-                f"{len(atoms_list)} vs {len(energies)}."
-            )
-        results = []
-        for a, e in zip(atoms_list, energies, strict=True):
-            results.append((a, e.item()))
-        logger.info("Isolated optimisation complete: %d conformers", len(results))
-        return results
-    finally:
-        clear_autobatcher_cache()
+    filtered = _filter_finite_batch(
+        opt_res.atoms_list,
+        opt_res.energy_arr,
+        opt_res.forces_list,
+        label_prefix="isolated",
+    )
+    _stamp_batch_convergence(
+        filtered,
+        opt_res.converged,
+        label="Isolated optimisation",
+        fmax=fmax,
+        steps=steps,
+    )
+    results: list[tuple[Atoms, float] | None] = [
+        None if item is None else (item[0], item[1]) for item in filtered
+    ]
+    n_ok = sum(item is not None for item in results)
+    logger.info("Isolated optimisation complete: %d/%d conformers", n_ok, len(results))
+    return results
 
 
-# ---------------------------------------------------------------------------
-# slab+adsorbate batched optimisation
-# ---------------------------------------------------------------------------
-
-
-def optimize_adsorbate_slab_batched(  # pragma: no cover - requires MLIP stack / GPU
+def optimize_adsorbate_slab_batched(
     combined_atoms_list: list[Atoms],
     slab: Atoms,
-    ts_model,
+    ts_model: Any,
     config: AdsorptionConfig,
     base_slab_for_frozen: Atoms | None = None,
-    saturation_reuse: bool = False,
 ) -> list[Atoms | None]:
-    """Batch-optimise slab+adsorbate systems, selectively freezing sub-surface.
+    """Batch-optimise slab+adsorbate systems with frozen substrate constraints.
 
-    Uses TorchSim's ``InFlightAutoBatcher`` for GPU-efficient batching.
-
-    Frozen indices are read from ASE ``FixAtoms`` on the freeze reference
-    (:func:`frozen_indices_from_constraints`). When *base_slab_for_frozen* is
-    provided (e.g. for sequential saturation or adatom workflows), it supplies
-    the constraint-bearing substrate reference instead of *slab*.
-
-    On CUDA, constrained OptimStates are streamed into
-    ``InFlightAutoBatcher.load_states`` so waiting placements stay on CPU. On
-    CPU, ``ts.optimize`` builds the full state list up front.
-
-    Ordering guarantee: both paths end with
-    ``autobatcher.restore_original_order(...)``, which pairs completed states
-    with their original input indices and raises on any count mismatch. The
-    returned list is therefore in the original input order and has the same
-    length as *combined_atoms_list*, which is what lets callers (e.g.
-    :func:`metalsurfer.workflow.shared._optimize_and_evaluate_placements`) zip
-    the results positionally against their placement descriptors. A violation
-    of that invariant raises :class:`RuntimeError` rather than silently
-    returning misaligned or all-``None`` results.
+    Frozen indices are extracted from ASE ``FixAtoms`` on *base_slab_for_frozen*
+    (or *slab* when omitted). Returned results preserve input ordering and have
+    the same length as *combined_atoms_list*; non-finite systems map to ``None``.
 
     Parameters
     ----------
@@ -861,24 +1435,11 @@ def optimize_adsorbate_slab_batched(  # pragma: no cover - requires MLIP stack /
     config
         Adsorption configuration.
     base_slab_for_frozen
-        Substrate reference used to read freeze constraints.
-    saturation_reuse
-        Whether to reuse autobatcher estimates across saturation steps.
+        Optional substrate reference used to read freeze constraints.
     """
     if not combined_atoms_list:
         return []
-
-    ts, optimizer, conv = _prepare_relaxation(
-        ts_model=ts_model,
-        config=config,
-        fmax=config.fmax,
-        context="optimize_adsorbate_slab_batched",
-        require_inflight=True,
-    )
-    for i, atoms in enumerate(combined_atoms_list):
-        _validate_model_pbc(
-            atoms, context=f"optimize_adsorbate_slab_batched system[{i}]"
-        )
+    _validate_systems_pbc(combined_atoms_list, "optimize_adsorbate_slab_batched system")
 
     slab_for_frozen = base_slab_for_frozen if base_slab_for_frozen is not None else slab
     slab_size = len(slab)
@@ -894,7 +1455,6 @@ def optimize_adsorbate_slab_batched(  # pragma: no cover - requires MLIP stack /
         frozen_indices_from_constraints(slab_for_frozen),
         slab_size=slab_size,
     )
-
     logger.info(
         "Batched optimisation of %d systems (slab=%d atoms, freeze_ref=%d, frozen=%d)",
         len(combined_atoms_list),
@@ -903,163 +1463,246 @@ def optimize_adsorbate_slab_batched(  # pragma: no cover - requires MLIP stack /
         len(frozen_indices),
     )
 
-    max_steps = config.stage1_steps + config.stage2_steps
-    swaps = config.steps_between_swaps
+    opt_res = _run_batched_optimize(
+        combined_atoms_list,
+        ts_model=ts_model,
+        config=config,
+        fmax=config.fmax,
+        max_steps=config.relaxation_steps,
+        context="optimize_adsorbate_slab_batched",
+        frozen_indices_per_system=[frozen_indices] * len(combined_atoms_list),
+        require_constraints=True,
+    )
 
-    model_device = _resolve_model_device(ts_model, config)
-
-    max_n_atoms = 0
-    try:
-        use_saturation_reuse = saturation_reuse and config.saturation_autobatcher_reuse
-        # TorchSim memory probing is CUDA-only; CPU uses a single sequential batch.
-        use_autobatcher = _device_is_cuda(model_device)
-        setup = _setup_inflight_autobatcher(
-            combined_atoms_list,
+    filtered = _filter_finite_batch(
+        opt_res.atoms_list,
+        opt_res.energy_arr,
+        opt_res.forces_list,
+        require_forces=True,
+    )
+    _stamp_batch_convergence(
+        filtered,
+        opt_res.converged,
+        label="Autobatcher optimisation",
+        fmax=config.fmax,
+        steps=config.relaxation_steps,
+    )
+    out: list[Atoms | None] = []
+    for item in filtered:
+        if item is None:
+            out.append(None)
+            continue
+        atoms, e_val, forces_i = item
+        atoms.set_constraint(
+            FixAtoms(indices=list(frozen_indices)) if frozen_indices else None
+        )
+        atoms.calc = TorchSimCalculator.from_precomputed(
             ts_model,
-            config,
-            log_prefix="Autobatcher probe",
-            fetch=use_autobatcher,
-            saturation_reuse=use_saturation_reuse,
+            atoms,
+            energy=e_val,
+            forces=forces_i,
+            model_name=config.model_name,
+            device=opt_res.model_device,
+            task_name=config.task_name,
+            dispersion=config.dispersion,
+            compute_stress=bool(getattr(ts_model, "compute_stress", False)),
         )
-        max_n_atoms = setup.max_n_atoms
-        resolved_max_atoms_to_try = setup.resolved_max_atoms_to_try
-        ab = setup.autobatcher
-        cache_key = setup.cache_key
-        if use_autobatcher:
-            if ab is None:
-                raise OptimizationError(
-                    "Could not create autobatcher "
-                    f"(n_systems={len(combined_atoms_list)}, "
-                    f"max_n_atoms={max_n_atoms}, "
-                    f"optimizer={optimizer!r}, device={model_device!r})"
+        out.append(atoms)
+
+    n_ok = sum(a is not None for a in out)
+    logger.info(
+        "Autobatcher optimisation succeeded: %d/%d systems",
+        n_ok,
+        len(opt_res.atoms_list),
+    )
+    return out
+
+
+def _warn_unconverged_relaxed_structures(
+    filtered: Sequence[tuple[Atoms, float, np.ndarray | None] | None],
+    cell_forces_res: Sequence[np.ndarray | None],
+    *,
+    converged: Sequence[bool],
+    mode: SLAB_RELAXATION_MODE,
+    frozen_indices_per_system: Sequence[Sequence[int]] | None,
+    fmax: float,
+    steps: int,
+    context: str,
+) -> None:
+    """Log one per-structure warning naming every unconverged ionic/cell force term."""
+    frozen_iter: Sequence[Sequence[int] | None] = (
+        [None] * len(filtered)
+        if frozen_indices_per_system is None
+        else frozen_indices_per_system
+    )
+    for res, cf_i, frozen_i, is_conv in zip(
+        filtered, cell_forces_res, frozen_iter, converged, strict=True
+    ):
+        if res is None:
+            continue
+        _atoms_i, _energy_i, forces_i = res
+        unconv_terms: list[str] = []
+        if mode in ("ionic_only", "full"):
+            max_f = _max_force_norm(forces_i, frozen=frozen_i)
+            if max_f is not None and (not math.isfinite(max_f) or max_f > fmax):
+                unconv_terms.append(f"max force {max_f:.4f}")
+        if mode in ("cell_only", "full"):
+            max_cf = _max_force_norm(cf_i)
+            if max_cf is not None and (not math.isfinite(max_cf) or max_cf > fmax):
+                unconv_terms.append(f"max cell force {max_cf:.4f}")
+        if unconv_terms:
+            logger.warning(
+                "%s TorchSim relaxation did not converge within %d steps "
+                "(%s > fmax %.4f eV/A)",
+                context,
+                steps,
+                ", ".join(unconv_terms),
+                fmax,
+            )
+        elif not is_conv:
+            logger.warning(
+                "%s TorchSim relaxation did not converge within %d steps "
+                "(fmax %.4f eV/A)",
+                context,
+                steps,
+                fmax,
+            )
+
+
+def relax_structures_batched(
+    structures: Sequence[Atoms],
+    ts_model: Any,
+    *,
+    config: AdsorptionConfig,
+    mode: SLAB_RELAXATION_MODE = "ionic_only",
+    optimizer_name: str = "lbfgs",
+    fmax: float = DEFAULT_FMAX,
+    steps: int = DEFAULT_SLAB_RELAXATION_STEPS,
+    frozen_indices_per_system: Sequence[Sequence[int]] | None = None,
+    context: str = "slab",
+) -> list[tuple[Atoms, float, np.ndarray | None] | None]:
+    """Batch-relax substrate or adatom variants via native ``ts.optimize()``.
+
+    Supports ``ionic_only``, ``cell_only``, and ``full`` (unmasked 3D
+    ``CellFilter.unit``). Individual structures whose energy, forces, or cell
+    forces become non-finite return ``None`` at their slot so multi-variant
+    callers can skip failed variants while single-structure callers raise
+    :class:`OptimizationError`.
+
+    Parameters
+    ----------
+    structures
+        Calculator-PBC-ready ASE Atoms structures to relax.
+    ts_model
+        TorchSim model instance.
+    config
+        Adsorption configuration.
+    mode
+        ``"ionic_only"``, ``"cell_only"``, or ``"full"``.
+    optimizer_name
+        Optimizer preset (``"lbfgs"``, ``"bfgs"``, or ``"fire"``).
+    fmax
+        Force convergence threshold in eV/Å.
+    steps
+        Maximum optimization steps.
+    frozen_indices_per_system
+        Per-structure frozen atom indices.
+    context
+        Diagnostic label for logs and error messages.
+    """
+    if mode not in _ACTIVE_SLAB_RELAXATION_MODES:
+        raise ValueError(
+            f"Unknown relaxation mode {mode!r}; expected one of "
+            f"{list(_ACTIVE_SLAB_RELAXATION_MODES)}"
+        )
+    items = list(structures)
+    if not items:
+        return []
+    _validate_systems_pbc(items, context)
+    _validate_ts_optimizer(str(optimizer_name))
+    if ts_model is None:
+        raise ValueError("ts_model must not be None")
+    include_cell = mode in ("cell_only", "full")
+    init_kwargs: dict[str, Any] | None = None
+    if include_cell:
+        if getattr(ts_model, "compute_stress", None) is False:
+            raise ValueError(
+                f"{context}: mode={mode!r} requires stress computation, but "
+                "ts_model has compute_stress=False"
+            )
+        for i, atoms in enumerate(items):
+            if not any(atoms.get_pbc()):
+                raise ValueError(
+                    f"{context}[{i}]: mode={mode!r} requires a periodic structure "
+                    "(got pbc=[False, False, False])"
                 )
-            if _deps.OPTIM_REGISTRY is None:
-                raise _deps.missing_torch_sim("optimize_adsorbate_slab_batched")
-            init_fn, step_fn = _deps.OPTIM_REGISTRY[optimizer]
-
-            def _build_optim_state_iter():
-                # Outer capture in _optimize_inflight_from_iterator already
-                # wraps load_states; avoid nested per-system stream swaps.
-                for atoms in combined_atoms_list:
-                    sim = _make_state_with_frozen_constraint(
-                        atoms, frozen_indices, ts_model, model_device
-                    )
-                    yield init_fn(model=ts_model, state=sim)
-
-            def _run_optimize(autobatcher, systems_iter):
-                return _optimize_inflight_from_iterator(
-                    autobatcher=autobatcher,
-                    systems_iter=systems_iter,
-                    ts_model=ts_model,
-                    step_fn=step_fn,
-                    convergence_fn=conv,
-                    max_steps=max_steps,
-                    steps_between_swaps=swaps,
-                )
-
-            batch = _run_optimize_with_oom_retry(
-                _run_optimize,
-                build_systems=_build_optim_state_iter,
-                initial_autobatcher=ab,
-                ts_model=ts_model,
-                max_n_atoms=max_n_atoms,
-                config=config,
-                cache_key=cache_key,
-                resolved_max_atoms_to_try=resolved_max_atoms_to_try,
-                context="slab+adsorbate",
+        ts = _deps.ts
+        if ts is None:
+            raise _deps.missing_torch_sim(context)
+        init_kwargs = {"cell_filter": ts.CellFilter.unit}
+    if mode == "cell_only":
+        if frozen_indices_per_system is not None:
+            logger.warning(
+                "%s: mode='cell_only' freezes all atoms; ignoring explicit "
+                "frozen_indices_per_system",
+                context,
             )
-        else:
+        frozen_indices_per_system = [list(range(len(a))) for a in items]
 
-            def _build_sim_states():
-                with torchsim_output_capture():
-                    return [
-                        _make_state_with_frozen_constraint(
-                            atoms, frozen_indices, ts_model, model_device
-                        )
-                        for atoms in combined_atoms_list
-                    ]
+    try:
+        opt_res = _run_batched_optimize(
+            items,
+            ts_model=ts_model,
+            config=config,
+            fmax=fmax,
+            max_steps=steps,
+            context=context,
+            optimizer_name=optimizer_name,
+            frozen_indices_per_system=frozen_indices_per_system,
+            include_cell_forces=include_cell,
+            init_kwargs=init_kwargs,
+            log_prefix=f"{context} autobatcher probe",
+        )
+    except (OptimizationError, DependencyMissingError):
+        raise
+    except RuntimeError as exc:
+        raise OptimizationError(
+            f"{context} relaxation failed in mode={mode!r}: {exc}"
+        ) from exc
 
-            def _run_optimize(_autobatcher, systems):
-                with torchsim_output_capture():
-                    return ts.optimize(
-                        system=systems,
-                        model=ts_model,
-                        optimizer=optimizer,
-                        convergence_fn=conv,
-                        max_steps=max_steps,
-                        steps_between_swaps=swaps,
-                        autobatcher=False,
-                    )
-
-            batch = _run_optimize_with_oom_retry(
-                _run_optimize,
-                build_systems=_build_sim_states,
-                initial_autobatcher=None,
-                ts_model=ts_model,
-                max_n_atoms=max_n_atoms,
-                config=config,
-                cache_key=None,
-                resolved_max_atoms_to_try=resolved_max_atoms_to_try,
-                context="slab+adsorbate",
-            )
-        result = batch.to_atoms()
-        energies = batch.energy
-        n_input = len(combined_atoms_list)
-        n_returned = len(result)
-        if n_returned != n_input:
-            # Autobatcher output is ordered positionally; a count mismatch cannot
-            # be realigned without per-system ids.
-            raise OptimizationError(
-                "Autobatcher returned mismatched batch size: "
-                f"expected {n_input}, got {n_returned}. Results are mapped to "
-                "inputs positionally and cannot be realigned."
-            )
-        energy_arr = _batch_energies_to_numpy(energies)
-        forces_list = _forces_for_optimized_systems(
-            batch, energies, result, ts_model, energy_arr=energy_arr
-        )
-        out: list[Atoms | None] = []
-        bad_energy_idxs: list[int] = []
-        bad_force_idxs: list[int] = []
-        for i, atoms in enumerate(result):
-            energy_val: float | None = None
-            if energy_arr is not None and i < len(energy_arr):
-                energy_val = float(energy_arr[i])
-            if energy_val is None or not np.isfinite(energy_val):
-                bad_energy_idxs.append(i)
-                out.append(None)
-                continue
-            forces_i = forces_list[i] if forces_list is not None else None
-            if forces_i is None or not np.all(np.isfinite(forces_i)):
-                bad_force_idxs.append(i)
-                out.append(None)
-                continue
-            calc = TorchSimCalculator(
-                ts_model,
-                model_name=config.model_name,
-                device=model_device,
-                task_name=config.task_name,
-                dispersion=config.dispersion,
-            )
-            calc.results["energy"] = energy_val
-            calc.results["forces"] = forces_i
-            calc._last_positions_hash = _positions_cell_hash(atoms)
-            atoms.calc = calc
-            out.append(atoms)
-        _warn_dropped_systems(
-            "non-finite energy",
-            bad_energy_idxs,
-        )
-        _warn_dropped_systems(
-            "missing/non-finite forces",
-            bad_force_idxs,
-        )
-        n_ok = sum(1 for a in out if a is not None)
-        logger.info(
-            "Autobatcher optimisation succeeded: %d/%d systems",
-            n_ok,
-            n_returned,
-        )
-        return out
-    finally:
-        clear_autobatcher_cache(max_n_atoms_threshold=max_n_atoms)
+    cf_buf = opt_res.cell_forces_list or []
+    has_cf = include_cell and len(cf_buf) == len(opt_res.atoms_list)
+    filtered = _filter_finite_batch(
+        opt_res.atoms_list,
+        opt_res.energy_arr,
+        opt_res.forces_list,
+        cell_forces_list=cf_buf if has_cf else None,
+        label_prefix=context,
+    )
+    _stamp_batch_convergence(
+        filtered,
+        opt_res.converged,
+        label=f"{context} TorchSim relaxation",
+        fmax=fmax,
+        steps=steps,
+        warn=False,
+    )
+    cell_forces_res: list[np.ndarray | None] = (
+        [
+            None if res is None else cf_i
+            for res, cf_i in zip(filtered, cf_buf, strict=True)
+        ]
+        if has_cf
+        else [None] * len(filtered)
+    )
+    _warn_unconverged_relaxed_structures(
+        filtered,
+        cell_forces_res,
+        converged=opt_res.converged,
+        mode=mode,
+        frozen_indices_per_system=frozen_indices_per_system,
+        fmax=fmax,
+        steps=steps,
+        context=context,
+    )
+    return filtered

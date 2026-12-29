@@ -1,12 +1,13 @@
 """Aromatic heuristics, parallel fraction, and adsorbate orientation."""
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
 
-from .._rdkit import require_rdkit_chem
+from .._rdkit import parse_smiles_preserving_mapped_hs
 from ..models import PlacementSpec
 from . import geometry as geom
 from ._constants import (
@@ -20,66 +21,93 @@ from ._constants import (
     _PARALLEL_FRACTION_SINGLE_BINDER,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def _is_flat_aromatic(
     shape: str,
     smiles: str | None,
     symbols: list[str],
 ) -> bool:
-    """Check whether the adsorbate is flat with aromatic EN atoms (parallel-placement candidate).
+    """Check whether the adsorbate is a non-linear aromatic with EN/marked binders.
 
     With SMILES, requires RDKit aromatic rings plus binders (electronegative
-    elements, formal charges, or exclusive ``[atom:map]`` tags). Without
-    SMILES, any flat molecule that has binder candidates qualifies
-    (no aromatic-ring check is possible from symbols alone).
+    elements, formal charges, or exclusive ``[atom:map]`` tags) so substituted
+    aromatics (phenol, hydroxybenzyl, tagged ethylbenzene) still mix parallel
+    π-stacking with binder-down poses. Without SMILES, any flat molecule with
+    binder candidates qualifies.
     """
+    if smiles is not None:
+        return shape not in ("atomic", "linear") and _is_flat_aromatic_with_en(smiles)
     if shape != "flat":
         return False
-    if smiles is not None:
-        return _is_flat_aromatic_with_en(smiles)
     binders = geom._binding_atom_candidates(symbols)
     return bool(binders)
 
 
-@lru_cache(maxsize=256)
-def _smiles_aromatic_binder_info(smiles: str) -> tuple[bool, int] | None:
-    """Parse *smiles* once: ``(flat_aromatic_with_en, n_aromatic_atoms)`` or None."""
-    Chem = require_rdkit_chem("placement aromatic and ring heuristics")
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return None
-    symbols = [a.GetSymbol() for a in mol.GetAtoms()]
-    n_aromatic = sum(1 for a in mol.GetAtoms() if a.GetIsAromatic())
-    has_en = bool(_adsorbate_binder_indices(symbols, smiles))
-    return bool(n_aromatic > 0 and has_en), n_aromatic
-
-
-@lru_cache(maxsize=256)
-def _smiles_tag_charge_indices(
+@lru_cache(maxsize=512)
+def _parse_smiles_metadata(
     smiles: str,
-) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
-    """Return ``(tagged_indices, charged_indices)`` for the heavy-atom SMILES.
+) -> tuple[tuple[str, ...], int, tuple[int, ...], tuple[int, ...]] | None:
+    """Parse *smiles* in one pass, preserving explicit atom-mapped ``[H:1]`` hydrogens.
 
-    *tagged* atoms have a nonzero RDKit atom-map number (``[C:1]``);
-    *charged* atoms have a nonzero formal charge (``[CH2+]``, ``[C-]``).
-    An atom can appear in both. Parsed without ``Chem.AddHs``; RDKit
-    preserves heavy-atom order, charges, and map numbers through ``AddHs``,
-    so these indices address conformers from
-    ``create_conformers_from_smiles``. ``None`` marks a failed parse.
+    Returns ``(symbols, n_aromatic, tagged_indices, charged_indices)``, or
+    ``None`` when RDKit rejects *smiles*.
     """
-    Chem = require_rdkit_chem("placement aromatic and ring heuristics")
-    mol = Chem.MolFromSmiles(smiles)
+    mol = parse_smiles_preserving_mapped_hs(
+        smiles, feature="placement aromatic and ring heuristics"
+    )
     if mol is None:
         return None
+    symbols: list[str] = []
+    n_aromatic = 0
     tagged: list[int] = []
     charged: list[int] = []
     for a in mol.GetAtoms():
-        idx = a.GetIdx()
+        symbols.append(a.GetSymbol())
+        if a.GetIsAromatic():
+            n_aromatic += 1
+        idx = int(a.GetIdx())
         if a.GetAtomMapNum() != 0:
             tagged.append(idx)
         if a.GetFormalCharge() != 0:
             charged.append(idx)
-    return tuple(tagged), tuple(charged)
+    return tuple(symbols), n_aromatic, tuple(tagged), tuple(charged)
+
+
+def _marked_binders(
+    smiles: str | None,
+    symbols: Sequence[str] | None = None,
+) -> tuple[tuple[int, ...], bool]:
+    """Return ``(marked_indices, exclusive_marked)`` in a single cached lookup.
+
+    When *symbols* is provided, validates that every marked index is in bounds
+    and agrees with the SMILES element; mismatches warn and fall back to
+    ``((), False)`` so electronegative-element binders still apply.
+    """
+    if smiles is None:
+        return (), False
+    meta = _parse_smiles_metadata(smiles)
+    if meta is None:
+        return (), False
+    smiles_symbols, _n_aromatic, tagged, charged = meta
+    marked, exclusive = (tagged, True) if tagged else (charged, False)
+    if not marked or symbols is None:
+        return marked, exclusive
+    n_sym = len(symbols)
+    if n_sym < len(smiles_symbols) or any(
+        i >= n_sym or symbols[i] != smiles_symbols[i] for i in marked
+    ):
+        logger.warning(
+            "SMILES binder indices %s do not match conformer symbols "
+            "(conformer len=%d vs SMILES len=%d); ignoring SMILES binder tags for %r",
+            marked,
+            n_sym,
+            len(smiles_symbols),
+            smiles,
+        )
+        return (), False
+    return marked, exclusive
 
 
 def _adsorbate_binder_indices(
@@ -95,39 +123,8 @@ def _adsorbate_binder_indices(
     electronegative elements (O, N, S, halogens) union formally charged
     atoms. Without SMILES, only element-based binders are used.
     """
-    if smiles is None:
-        return geom._binding_atom_candidates(symbols)
-    info = _smiles_tag_charge_indices(smiles)
-    if info is None:
-        return geom._binding_atom_candidates(symbols)
-    tagged, charged = info
-    if tagged:
-        return geom._binding_atom_candidates(symbols, tagged, exclusive=True)
-    return geom._binding_atom_candidates(symbols, charged)
-
-
-def _marked_binder_indices(smiles: str | None) -> tuple[int, ...]:
-    """SMILES indices passed into geometry for EN-down (tags or charges).
-
-    When tags are present they are returned alone (exclusive mode); otherwise
-    charged-atom indices. Empty when there is no SMILES or parse fails.
-    Prefer :func:`_adsorbate_binder_indices` for the full resolved binder list.
-    """
-    if smiles is None:
-        return ()
-    info = _smiles_tag_charge_indices(smiles)
-    if info is None:
-        return ()
-    tagged, charged = info
-    return tagged if tagged else charged
-
-
-def _exclusive_marked_binders(smiles: str | None) -> bool:
-    """Return whether EN-down should use tagged atoms exclusively."""
-    if smiles is None:
-        return False
-    info = _smiles_tag_charge_indices(smiles)
-    return bool(info is not None and info[0])
+    marked, exclusive = _marked_binders(smiles, symbols)
+    return geom._binding_atom_candidates(symbols, marked, exclusive=exclusive)
 
 
 def _is_flat_aromatic_with_en(smiles: str) -> bool:
@@ -136,14 +133,10 @@ def _is_flat_aromatic_with_en(smiles: str) -> bool:
     Uses the heavy-atom SMILES graph only (no explicit H addition); aromaticity
     and binder identity are defined on heavy atoms.
     """
-    info = _smiles_aromatic_binder_info(smiles)
-    return bool(info is not None and info[0])
-
-
-def _aromatic_ring_atom_count(smiles: str) -> int | None:
-    """Return aromatic heavy-atom count for *smiles*, or None if parse fails."""
-    info = _smiles_aromatic_binder_info(smiles)
-    return None if info is None else info[1]
+    meta = _parse_smiles_metadata(smiles)
+    if meta is None or meta[1] <= 0:
+        return False
+    return bool(_adsorbate_binder_indices(list(meta[0]), smiles))
 
 
 def _estimate_parallel_fraction(
@@ -172,9 +165,9 @@ def _estimate_parallel_fraction(
 
     n_ring = 0
     if smiles is not None:
-        counted = _aromatic_ring_atom_count(smiles)
-        if counted is not None:
-            n_ring = counted
+        meta = _parse_smiles_metadata(smiles)
+        if meta is not None:
+            n_ring = meta[1]
     if n_ring == 0:
         n_ring = sum(1 for s in symbols if s == "C")
 
@@ -219,47 +212,6 @@ def _finish_orientation(
     )
 
 
-def _orient_parallel(
-    canonical_pos: np.ndarray,
-    *,
-    normal: np.ndarray,
-    spec: PlacementSpec,
-    tangent_basis: np.ndarray | None = None,
-) -> OrientedAdsorbate:
-    base_pos, R_base = geom._flat_orientation_from_principal_axis(
-        canonical_pos,
-        normal,
-        azimuth_in_plane_deg=spec.azimuth_in_plane_deg,
-        face_flip=spec.face_flip,
-    )
-    return _finish_orientation(
-        base_pos, normal, spec, R_base=R_base, tangent_basis=tangent_basis
-    )
-
-
-def _orient_binder_aligned(
-    canonical_pos: np.ndarray,
-    *,
-    normal: np.ndarray,
-    symbols: list[str],
-    spec: PlacementSpec,
-    marked_indices: Sequence[int] = (),
-    exclusive_marked: bool = False,
-    tangent_basis: np.ndarray | None = None,
-) -> OrientedAdsorbate:
-    base_pos, R_base = geom._surface_aligned_rotation(
-        canonical_pos,
-        normal,
-        symbols,
-        en_binder_index=spec.en_atom_index,
-        marked_indices=marked_indices,
-        exclusive_marked=exclusive_marked,
-    )
-    return _finish_orientation(
-        base_pos, normal, spec, R_base=R_base, tangent_basis=tangent_basis
-    )
-
-
 def orient_from_spec(
     canonical_pos: np.ndarray,
     *,
@@ -270,7 +222,7 @@ def orient_from_spec(
     exclusive_marked: bool = False,
     tangent_basis: np.ndarray | None = None,
 ) -> OrientedAdsorbate:
-    """Select parallel vs binder-aligned orientation from *spec.orientation_type*.
+    """Select parallel, vertical, or binder-aligned orientation from *spec.orientation_type*.
 
     Parameters
     ----------
@@ -284,27 +236,45 @@ def orient_from_spec(
         :class:`~metalsurfer.models.PlacementSpec` defining the orientation.
     marked_indices
         Conformer indices of tagged (or, without tags, charged) atoms from
-        the heavy-atom SMILES graph.
+        the SMILES graph.
     exclusive_marked
         When True, only *marked_indices* are EN-down binders (``[atom:map]``
         tags present). When False, they merge with electronegative elements.
     tangent_basis
         Optional site ``(2, 3)`` tangent frame for azimuth zero.
     """
-    marked = tuple(marked_indices) if marked_indices is not None else ()
+    marked = tuple(marked_indices)
     if spec.orientation_type == "parallel":
-        return _orient_parallel(
+        base_pos, R_base = geom._flat_orientation_from_principal_axis(
             canonical_pos,
-            normal=normal,
-            spec=spec,
-            tangent_basis=tangent_basis,
+            normal,
+            azimuth_in_plane_deg=spec.azimuth_in_plane_deg,
+            face_flip=spec.face_flip,
         )
-    return _orient_binder_aligned(
-        canonical_pos,
-        normal=normal,
-        symbols=symbols,
-        spec=spec,
-        marked_indices=marked,
-        exclusive_marked=exclusive_marked,
-        tangent_basis=tangent_basis,
+    elif spec.orientation_type == "vertical":
+        base_pos, R_base = geom._vertical_orientation_from_principal_axis(
+            canonical_pos,
+            normal,
+            symbols,
+            en_binder_index=spec.en_atom_index,
+            marked_indices=marked,
+            exclusive_marked=exclusive_marked,
+            face_flip=spec.face_flip,
+        )
+    elif spec.orientation_type in ("EN-down", "round"):
+        base_pos, R_base = geom._surface_aligned_rotation(
+            canonical_pos,
+            normal,
+            symbols,
+            en_binder_index=spec.en_atom_index,
+            marked_indices=marked,
+            exclusive_marked=exclusive_marked,
+        )
+    else:
+        raise ValueError(
+            f"Unknown orientation_type {spec.orientation_type!r}; "
+            "expected one of 'parallel', 'vertical', 'EN-down', 'round'"
+        )
+    return _finish_orientation(
+        base_pos, normal, spec, R_base=R_base, tangent_basis=tangent_basis
     )

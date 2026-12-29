@@ -6,7 +6,7 @@ from ase.build import fcc111
 
 from metalsurfer.campaigns import run_adsorption
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.placement.geometry import detect_vdw_overlaps
+from metalsurfer.placement import check_initial_placement_distance
 from metalsurfer.surface_prep import apply_surface_constraints, prepare_substrate
 from metalsurfer.workflow import calculate_reference_energies, process_molecule
 from tests.conftest import (
@@ -36,8 +36,7 @@ def test_run_adsorption_water_on_cu111(workdir):
         slab_relaxation_mode="none",
         **GPU_AUTOBATCH,
     )
-    assert config.stage1_steps == 50
-    assert config.stage2_steps == 150
+    assert config.relaxation_steps == 200
     assert config.skip_topology_check is False
     assert config.skip_desorption_check is False
     assert config.max_force_convergence == 0.05
@@ -88,8 +87,15 @@ def test_run_adsorption_water_on_cu111(workdir):
     )
 
     site_ids = set()
+    ref_slab = results[0].energy_slab
+    ref_mol = results[0].energy_adsorbate
     for r in results:
-        assert_energy_identity(r, tol=E_ADS_MLIP_TOL)
+        assert_energy_identity(
+            r,
+            tol=E_ADS_MLIP_TOL,
+            expected_slab=ref_slab,
+            expected_adsorbate=ref_mol,
+        )
         assert 1.5 <= r.distance <= 4.0, (
             f"Adsorbate–surface distance should be 1.5–4 Å, got {r.distance:.2f}"
         )
@@ -97,10 +103,16 @@ def test_run_adsorption_water_on_cu111(workdir):
         slab_part = r.atoms[: r.slab_size]
         assert len(ads) == 3
         assert sorted(ads.get_chemical_symbols()) == ["H", "H", "O"]
-        overlaps, _ = detect_vdw_overlaps(
-            ads, slab_part, material_type="slab", vdw_scale=0.5
+        ok, _, reason = check_initial_placement_distance(
+            ads,
+            slab_part,
+            min_distance=0.0,
+            min_contact_ratio=0.1,
+            reject_vdw_overlaps=True,
+            vdw_overlap_scale=0.5,
+            material_type="slab",
         )
-        assert len(overlaps) == 0, f"hard VDW clash after relaxation: {overlaps[:3]}"
+        assert ok, f"hard VDW clash after relaxation: {reason}"
         desc = r.placement_descriptor
         assert desc is not None
         assert desc.orientation_type == "round"

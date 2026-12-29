@@ -5,26 +5,31 @@ Units: Å, degrees, eV, eV/Å (forces).
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, field
-from dataclasses import fields as dataclass_fields
-from typing import Any, Literal, cast
+from dataclasses import asdict, dataclass, field, replace
+from typing import Any, Literal, cast, get_args
 
 import numpy as np
 
 from .._csv_coerce import (
-    is_missing as _is_missing,
+    _normalized_cell_text,
 )
 from .._csv_coerce import (
-    parse_bool as _parse_bool,
+    is_missing as _is_missing,
 )
 from .._csv_coerce import (
     parse_bool_strict as _parse_bool_strict,
 )
 from .._csv_coerce import (
-    parse_float_pair_strict as _parse_float_pair_strict,
+    parse_float_strict as _parse_float_strict,
+)
+from .._csv_coerce import (
+    parse_int_strict as _parse_int_strict,
 )
 from .._csv_coerce import (
     require_key as _require_row_key,
+)
+from .._csv_coerce import (
+    require_row_value as _require_row_value,
 )
 from .._messages import missing_required_column
 from .._numeric_defaults import (
@@ -33,37 +38,128 @@ from .._numeric_defaults import (
     DEFAULT_DISPERSION,
     DEFAULT_FMAX,
     DEFAULT_MODEL_NAME,
-    DEFAULT_PLACEMENT_Z_RANGE,
-    DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD,
+    DEFAULT_RELAXATION_STEPS,
     DEFAULT_SEED,
     DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
-    DEFAULT_STAGE1_STEPS,
-    DEFAULT_STAGE2_STEPS,
     DEFAULT_SYMMETRY_TOLERANCE,
     DEFAULT_TASK_NAME,
     DEFAULT_TOP_LAYER_TOLERANCE,
     MIN_CONTACT_RATIO_DEFAULT,
     MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
+    XYZ_HASH_DECIMALS,
 )
-from .._utils import is_finite_number as _is_finite_number
+from .._utils import (
+    require_finite_float as _require_finite_float,
+)
 from ..config import AdsorptionConfig
 from ..models import (
-    INITIAL_PROVENANCE_COLUMN_MAP,
+    _INITIAL_PROVENANCE_COLUMN_SET as _INITIAL_COLUMN_NAMES,
+)
+from ..models import (
     PlacementDescriptor,
     PlacementSpec,
     ScreeningResult,
-    _require_row_value,
 )
-from ..placement.geometry import normalize_quaternion
+from ..placement._material import MATERIAL_PBC
+from ..placement.geometry import (
+    normalize_quaternions,
+)
+from ..placement.geometry import (
+    valid_quaternion_norms_mask as valid_quaternion_norms_mask,
+)
 from ..reporting import FailureStage
 
-SCHEMA_VERSION = "3.2"
+SCHEMA_VERSION = "4.0"
+_SCHEMA_VERSION_INT_ALIAS = (
+    SCHEMA_VERSION[:-2] if SCHEMA_VERSION.endswith(".0") else SCHEMA_VERSION
+)
+
+
+def validate_schema_version(schema_version: Any) -> None:
+    """Validate an optional ``schema_version`` token against :data:`SCHEMA_VERSION`."""
+    if _is_missing(schema_version):
+        return
+    if isinstance(schema_version, (bool, np.bool_)):
+        sv_norm = str(schema_version)
+    elif isinstance(schema_version, (int, np.integer)):
+        sv_norm = f"{int(schema_version)}.0"
+    elif isinstance(schema_version, (float, np.floating)):
+        sv_norm = str(float(schema_version))
+    else:
+        sv_text = str(schema_version).strip()
+        sv_norm = SCHEMA_VERSION if sv_text == _SCHEMA_VERSION_INT_ALIAS else sv_text
+    if sv_norm != SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported schema_version {schema_version!r}; "
+            f"expected {SCHEMA_VERSION!r}"
+        )
+
+
+_ALLOWED_FAILURE_STAGES: frozenset[str] = frozenset(get_args(FailureStage))
+_SPEC_PLACEHOLDER_TAG = "spec_placeholder"
+
+
+def require_unit_quaternion(w: Any, x: Any, y: Any, z: Any) -> np.ndarray:
+    """Validate four finite quaternion components and return a canonical unit array.
+
+    Parameters
+    ----------
+    w, x, y, z
+        Scalar quaternion components.
+
+    Returns
+    -------
+    np.ndarray
+        Canonicalized unit quaternion ``[w, x, y, z]``.
+    """
+    arr = np.array(
+        [
+            _require_finite_float(w, "quat_w"),
+            _require_finite_float(x, "quat_x"),
+            _require_finite_float(y, "quat_y"),
+            _require_finite_float(z, "quat_z"),
+        ],
+        dtype=float,
+    )
+    return normalize_quaternions(arr.reshape(1, 4), require_nonzero=True)[0]
+
+
+def _round6(value: float) -> float:
+    """Round *value* to ``XYZ_HASH_DECIMALS`` places and collapse ``-0.0`` to ``0.0``."""
+    return round(float(value), XYZ_HASH_DECIMALS) + 0.0
+
+
+def _require_conformer_index(value: Any) -> int:
+    """Validate that *value* is a non-negative integer conformer index."""
+    idx = _parse_int_strict(value)
+    if idx < 0:
+        raise ValueError(f"conformer_index must be >= 0, got {value!r}")
+    return idx
+
+
+def _is_spec_placeholder(descriptor: PlacementDescriptor) -> bool:
+    """Return True when *descriptor* carries an unmaterialized spec placeholder tag."""
+    return descriptor.site_source == _SPEC_PLACEHOLDER_TAG
+
+
+def _optional_str_cell(row: dict[str, Any], key: str) -> str:
+    """Read a required string identity cell, mapping null/NaN/pd.NA to ``""``."""
+    value = _require_row_key(row, key)
+    if isinstance(value, str):
+        return value
+    if value is None or _is_missing(value):
+        return ""
+    return str(value)
+
+
+_SETTINGS_HASH_HEX_LEN: int = 12
+_RECORD_HASH_HEX_LEN: int = 16
 
 
 @dataclass(frozen=True)
 class _ContextField:
     name: str
-    kind: Literal["str", "int", "float", "bool", "float_pair"]
+    kind: Literal["str", "int", "float"]
 
 
 # Order matches ComputationContext fields; settings_hash depends on it.
@@ -73,19 +169,18 @@ _CONTEXT_FIELDS: tuple[_ContextField, ...] = (
     _ContextField("dispersion", "str"),
     _ContextField("material_type", "str"),
     _ContextField("fmax", "float"),
-    _ContextField("stage1_steps", "int"),
-    _ContextField("stage2_steps", "int"),
+    _ContextField("relaxation_steps", "int"),
     _ContextField("device", "str"),
     _ContextField("seed", "int"),
-    _ContextField("placement_z_range", "float_pair"),
-    _ContextField("placement_z_scale_by_covalent_radius", "bool"),
     _ContextField("min_initial_distance", "float"),
     _ContextField("min_contact_ratio", "float"),
     _ContextField("contact_covalent_scale", "float"),
     _ContextField("top_layer_tolerance", "float"),
     _ContextField("symmetry_tolerance", "float"),
     _ContextField("site_equivalence_tolerance", "float"),
-    _ContextField("planar_z_variance_threshold", "float"),
+)
+_CTX_COLUMN_NAMES: frozenset[str] = frozenset(
+    f"ctx_{spec.name}" for spec in _CONTEXT_FIELDS
 )
 
 
@@ -100,7 +195,9 @@ def _context_cell(row: dict[str, Any], spec: _ContextField) -> Any:
         if key not in row:
             raise ValueError(missing_required_column(key))
         value = row[key]
-        if value is None or str(value).strip() == "":
+        if value is not None and _normalized_cell_text(value) == "none":
+            return "none"
+        if _is_missing(value):
             raise ValueError(missing_required_column(key))
         return value
     return _require_row_value(row, key)
@@ -109,14 +206,14 @@ def _context_cell(row: dict[str, Any], spec: _ContextField) -> Any:
 def _parse_context_field(spec: _ContextField, value: Any) -> Any:
     """Coerce a required CSV ``ctx_*`` cell into a ComputationContext field value."""
     if spec.kind == "str":
+        if value is None or not str(value).strip():
+            raise ValueError(
+                f"ctx_{spec.name} must be a non-empty string, got {value!r}"
+            )
         return str(value)
     if spec.kind == "int":
-        return int(value)
-    if spec.kind == "float":
-        return float(value)
-    if spec.kind == "bool":
-        return _parse_bool_strict(value)
-    return _parse_float_pair_strict(value)
+        return _parse_int_strict(value)
+    return _parse_float_strict(value)
 
 
 def _require_descriptor_pose(
@@ -124,7 +221,8 @@ def _require_descriptor_pose(
 ) -> tuple[float, float, float, float, float, float, float, float]:
     """Return (quat_w/x/y/z, x_abs, y_abs, surface_ref_z_abs, z_abs).
 
-    Missing pose fields raise — never invent identity or zeros.
+    Missing, non-finite, or zero-norm pose fields raise — never invent identity
+    or zeros.
     """
     if (
         descriptor.quat_w is None
@@ -147,15 +245,27 @@ def _require_descriptor_pose(
         )
     if descriptor.z_abs is None:
         raise ValueError("PlacementDescriptor.z_abs is required; no zero fallback")
+    q = require_unit_quaternion(
+        descriptor.quat_w,
+        descriptor.quat_x,
+        descriptor.quat_y,
+        descriptor.quat_z,
+    )
+    x_abs = _require_finite_float(descriptor.x_abs, "x_abs")
+    y_abs = _require_finite_float(descriptor.y_abs, "y_abs")
+    surface_ref_z_abs = _require_finite_float(
+        descriptor.surface_ref_z_abs, "surface_ref_z_abs"
+    )
+    z_abs = _require_finite_float(descriptor.z_abs, "z_abs")
     return (
-        float(descriptor.quat_w),
-        float(descriptor.quat_x),
-        float(descriptor.quat_y),
-        float(descriptor.quat_z),
-        float(descriptor.x_abs),
-        float(descriptor.y_abs),
-        float(descriptor.surface_ref_z_abs),
-        float(descriptor.z_abs),
+        float(q[0]),
+        float(q[1]),
+        float(q[2]),
+        float(q[3]),
+        x_abs,
+        y_abs,
+        surface_ref_z_abs,
+        z_abs,
     )
 
 
@@ -178,48 +288,62 @@ def _normalized_descriptor(
         surface_ref_z_abs,
         z_abs,
     ) = _require_descriptor_pose(descriptor)
-    z_offset = float(descriptor.z_offset)
-    return PlacementDescriptor(
-        conformer_index=descriptor.conformer_index,
-        orientation_type=descriptor.orientation_type,
-        face_flip=descriptor.face_flip,
-        en_atom_index=descriptor.en_atom_index,
-        site_index=descriptor.site_index,
-        site_type=descriptor.site_type,
-        tilt_deg=descriptor.tilt_deg,
-        azimuth_deg=descriptor.azimuth_deg,
-        azimuth_in_plane_deg=descriptor.azimuth_in_plane_deg,
-        z_fraction=descriptor.z_fraction,
+    conformer_index = _require_conformer_index(descriptor.conformer_index)
+    x_rel = _require_finite_float(descriptor.x, "x")
+    y_rel = _require_finite_float(descriptor.y, "y")
+    z_offset = _require_finite_float(descriptor.z_offset, "z_offset")
+    tilt_deg = _require_finite_float(descriptor.tilt_deg, "tilt_deg")
+    azimuth_deg = _require_finite_float(descriptor.azimuth_deg, "azimuth_deg")
+    azimuth_in_plane_deg = _require_finite_float(
+        descriptor.azimuth_in_plane_deg, "azimuth_in_plane_deg"
+    )
+    z_fraction = _require_finite_float(descriptor.z_fraction, "z_fraction")
+    site_xy_frac_a = (
+        _require_finite_float(descriptor.site_xy_frac_a, "site_xy_frac_a")
+        if descriptor.site_xy_frac_a is not None
+        else None
+    )
+    site_xy_frac_b = (
+        _require_finite_float(descriptor.site_xy_frac_b, "site_xy_frac_b")
+        if descriptor.site_xy_frac_b is not None
+        else None
+    )
+    fragment_positions = (
+        tuple(
+            (
+                _require_finite_float(pt[0], "fragment_positions.x"),
+                _require_finite_float(pt[1], "fragment_positions.y"),
+                _require_finite_float(pt[2], "fragment_positions.z"),
+            )
+            for pt in descriptor.fragment_positions
+        )
+        if descriptor.fragment_positions is not None
+        else None
+    )
+    return replace(
+        descriptor,
+        conformer_index=conformer_index,
+        tilt_deg=tilt_deg,
+        azimuth_deg=azimuth_deg,
+        azimuth_in_plane_deg=azimuth_in_plane_deg,
+        z_fraction=z_fraction,
         placement_index=(
             descriptor.placement_index if placement_index is None else placement_index
         ),
-        x=float(descriptor.x),
-        y=float(descriptor.y),
+        x=x_rel,
+        y=y_rel,
         z_offset=z_offset,
         x_abs=x_abs,
         y_abs=y_abs,
         surface_ref_z_abs=surface_ref_z_abs,
         z_abs=z_abs,
-        shape=descriptor.shape,
-        slab_indices=descriptor.slab_indices,
-        placement_mode_resolved=descriptor.placement_mode_resolved,
-        site_source=descriptor.site_source,
-        site_reference_frame=descriptor.site_reference_frame,
-        site_xy_frac_a=(
-            float(descriptor.site_xy_frac_a)
-            if descriptor.site_xy_frac_a is not None
-            else 0.0
-        ),
-        site_xy_frac_b=(
-            float(descriptor.site_xy_frac_b)
-            if descriptor.site_xy_frac_b is not None
-            else 0.0
-        ),
+        site_xy_frac_a=site_xy_frac_a,
+        site_xy_frac_b=site_xy_frac_b,
         quat_w=quat_w,
         quat_x=quat_x,
         quat_y=quat_y,
         quat_z=quat_z,
-        fragment_positions=descriptor.fragment_positions,
+        fragment_positions=fragment_positions,
     )
 
 
@@ -245,10 +369,10 @@ def _descriptor_from_spec(spec: PlacementSpec) -> PlacementDescriptor:
         z_abs=0.0,
         shape="round",
         placement_mode_resolved="sites" if spec.site_index >= 0 else "no_sites",
-        site_source="spec_placeholder",
+        site_source=_SPEC_PLACEHOLDER_TAG,
         site_reference_frame="global_top_layer",
-        site_xy_frac_a=0.0,
-        site_xy_frac_b=0.0,
+        site_xy_frac_a=None,
+        site_xy_frac_b=None,
         quat_w=1.0,
         quat_x=0.0,
         quat_y=0.0,
@@ -272,19 +396,27 @@ class ComputationContext:
     dispersion: str = DEFAULT_DISPERSION
     material_type: str = field(kw_only=True)
     fmax: float = DEFAULT_FMAX
-    stage1_steps: int = DEFAULT_STAGE1_STEPS
-    stage2_steps: int = DEFAULT_STAGE2_STEPS
+    relaxation_steps: int = DEFAULT_RELAXATION_STEPS
     device: str = DEFAULT_DEVICE
     seed: int = DEFAULT_SEED
-    placement_z_range: tuple[float, float] = DEFAULT_PLACEMENT_Z_RANGE
-    placement_z_scale_by_covalent_radius: bool = True
     min_initial_distance: float = MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM
     min_contact_ratio: float = MIN_CONTACT_RATIO_DEFAULT
     contact_covalent_scale: float = CONTACT_COVALENT_SCALE_DEFAULT
     top_layer_tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE
     symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE
     site_equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE
-    planar_z_variance_threshold: float = DEFAULT_PLANAR_Z_VARIANCE_THRESHOLD
+
+    def __post_init__(self) -> None:
+        """Coerce field values to canonical Python str/int/float types."""
+        for spec in _CONTEXT_FIELDS:
+            setattr(
+                self, spec.name, _parse_context_field(spec, getattr(self, spec.name))
+            )
+        if self.material_type not in MATERIAL_PBC:
+            allowed = ", ".join(sorted(MATERIAL_PBC))
+            raise ValueError(
+                f"Invalid material_type {self.material_type!r}; expected one of: {allowed}"
+            )
 
     @classmethod
     def from_config(
@@ -319,14 +451,29 @@ class ComputationContext:
         -------
         dict[str, Any]
         """
-        d = asdict(self)
-        d["placement_z_range"] = list(d["placement_z_range"])
-        return d
+        return asdict(self)
 
     def settings_hash(self) -> str:
         """Deterministic hash of computation settings (first 12 hex chars)."""
         blob = json.dumps(self.to_dict(), sort_keys=True).encode()
-        return hashlib.sha256(blob).hexdigest()[:12]
+        return hashlib.sha256(blob).hexdigest()[:_SETTINGS_HASH_HEX_LEN]
+
+    def to_flat_row(
+        self,
+        *,
+        include_provenance: bool = False,
+        context_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Serialize schema version, settings hash, and optional ``ctx_*`` fields."""
+        row: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "context_hash": (
+                context_hash if context_hash is not None else self.settings_hash()
+            ),
+        }
+        if include_provenance:
+            row.update({f"ctx_{k}": v for k, v in self.to_dict().items()})
+        return row
 
     def to_config(self) -> AdsorptionConfig:
         """Build an AdsorptionConfig matching this computation context."""
@@ -337,6 +484,11 @@ class ComputationContext:
                 if spec.name != "material_type"
             }
         )
+
+
+_LEAN_DEFAULT_HASH_TO_MATERIAL: dict[str, str] = {
+    ComputationContext(material_type=mt).settings_hash(): mt for mt in MATERIAL_PBC
+}
 
 
 def _context_for_record(
@@ -371,12 +523,8 @@ def config_to_context_row(
     if include_provenance is None:
         include_provenance = bool(config.export_placement_provenance)
     ctx = _context_for_record(config, material_type=material_type)
-    row: dict[str, Any] = {
-        "context_hash": ctx.settings_hash(),
-        "schema_version": SCHEMA_VERSION,
-    }
+    row = ctx.to_flat_row(include_provenance=include_provenance)
     if include_provenance:
-        row.update({f"ctx_{k}": v for k, v in ctx.to_dict().items()})
         row["reference_optimization_steps"] = config.reference_optimization_steps
     return row
 
@@ -425,54 +573,31 @@ class PlacementRecord:
     )
 
     def __post_init__(self) -> None:
-        """Canonicalize quaternion representation for deterministic records."""
+        """Canonicalize placement_id, descriptor pose, and quaternion for deterministic records."""
+        self.placement_id = _parse_int_strict(self.placement_id)
         self.descriptor = _normalized_descriptor(
             self.descriptor, placement_index=self.placement_id
         )
-        q = normalize_quaternion(
-            np.array(
-                [
-                    self.descriptor.quat_w,
-                    self.descriptor.quat_x,
-                    self.descriptor.quat_y,
-                    self.descriptor.quat_z,
-                ],
-                dtype=float,
-            )
-        )
-        self.descriptor.quat_w = float(q[0])
-        self.descriptor.quat_x = float(q[1])
-        self.descriptor.quat_y = float(q[2])
-        self.descriptor.quat_z = float(q[3])
 
     def to_placement_descriptor(self) -> PlacementDescriptor:
         """Return the stored PlacementDescriptor for placement replay.
 
-        Absolute pose fields must be finite. Dissociative replay also needs
+        Absolute pose fields must be finite and must not originate from an
+        unmaterialized ``spec_placeholder``. Dissociative replay also needs
         ``fragment_positions`` on the in-memory record (CSV lean exports omit it;
         enable ``export_placement_provenance`` to persist ``initial_fragment_positions``).
         """
         d = self.descriptor
-        required_fields = {
-            "x_abs": d.x_abs,
-            "y_abs": d.y_abs,
-            "z_abs": d.z_abs,
-            "quat_w": d.quat_w,
-            "quat_x": d.quat_x,
-            "quat_y": d.quat_y,
-            "quat_z": d.quat_z,
-        }
-        missing = [
-            name
-            for name, value in required_fields.items()
-            if not _is_finite_number(value)
-        ]
-        if missing:
-            missing_csv = ", ".join(missing)
+        if _is_spec_placeholder(d):
             raise ValueError(
-                "PlacementRecord is missing finite deterministic geometry fields: "
-                f"{missing_csv}"
+                "Cannot replay an unmaterialized spec_placeholder descriptor; "
+                "materialize pose geometry first"
             )
+        _require_descriptor_pose(d)
+        _require_conformer_index(d.conformer_index)
+        _require_finite_float(d.x, "x")
+        _require_finite_float(d.y, "y")
+        _require_finite_float(d.z_offset, "z_offset")
         return d
 
     def to_config(self) -> AdsorptionConfig:
@@ -515,7 +640,7 @@ class PlacementRecord:
             energy_slab=result.energy_slab,
             energy_adsorbate=result.energy_adsorbate,
             distance=result.distance,
-            converged=True,
+            converged=bool(result.converged),
             failure_stage=None,
             failure_reason=None,
             is_penalty_label=False,
@@ -564,7 +689,7 @@ class PlacementRecord:
             smiles=smiles,
             surface_id=surface_id,
             placement_id=pid,
-            descriptor=_normalized_descriptor(descriptor, placement_index=pid),
+            descriptor=descriptor,
             context=_context_for_record(config, material_type=material_type),
         )
 
@@ -625,38 +750,50 @@ class PlacementRecord:
             surface_ref_z_abs,
             z_abs,
         ) = _require_descriptor_pose(d)
+        conformer_index = _require_conformer_index(d.conformer_index)
+        rqw = _round6(quat_w)
+        rqx = _round6(quat_x)
+        rqy = _round6(quat_y)
+        rqz = _round6(quat_z)
+        if rqw < 0.0 or (rqw == 0.0 and (rqx, rqy, rqz) < (0.0, 0.0, 0.0)):
+            rqw = -rqw + 0.0
+            rqx = -rqx + 0.0
+            rqy = -rqy + 0.0
+            rqz = -rqz + 0.0
         key_dict = {
             "molecule": str(self.molecule),
             "smiles": str(self.smiles),
             "surface_id": str(self.surface_id),
-            "placement_id": int(self.placement_id),
-            "conformer_index": int(d.conformer_index),
+            "placement_id": _parse_int_strict(self.placement_id),
+            "conformer_index": conformer_index,
             "orientation_type": str(d.orientation_type),
             "face_flip": bool(d.face_flip),
-            "en_atom_index": int(d.en_atom_index)
+            "en_atom_index": _parse_int_strict(d.en_atom_index)
             if d.en_atom_index is not None
             else None,
-            "site_index": int(d.site_index),
+            "site_index": _parse_int_strict(d.site_index),
             "site_type": str(d.site_type) if d.site_type is not None else None,
-            "tilt_deg": round(float(d.tilt_deg), 6),
-            "azimuth_deg": round(float(d.azimuth_deg), 6),
-            "azimuth_in_plane_deg": round(float(d.azimuth_in_plane_deg), 6),
-            "z_fraction": round(float(d.z_fraction), 6),
-            "x_abs": round(x_abs, 6),
-            "y_abs": round(y_abs, 6),
-            "z_offset": round(float(d.z_offset), 6),
-            "surface_ref_z_abs": round(surface_ref_z_abs, 6),
-            "z_abs": round(z_abs, 6),
-            "quat_w": round(quat_w, 6),
-            "quat_x": round(quat_x, 6),
-            "quat_y": round(quat_y, 6),
-            "quat_z": round(quat_z, 6),
+            "tilt_deg": _round6(_require_finite_float(d.tilt_deg, "tilt_deg")),
+            "azimuth_deg": _round6(_require_finite_float(d.azimuth_deg, "azimuth_deg")),
+            "azimuth_in_plane_deg": _round6(
+                _require_finite_float(d.azimuth_in_plane_deg, "azimuth_in_plane_deg")
+            ),
+            "z_fraction": _round6(_require_finite_float(d.z_fraction, "z_fraction")),
+            "x_abs": _round6(x_abs),
+            "y_abs": _round6(y_abs),
+            "z_offset": _round6(_require_finite_float(d.z_offset, "z_offset")),
+            "surface_ref_z_abs": _round6(surface_ref_z_abs),
+            "z_abs": _round6(z_abs),
+            "quat_w": rqw,
+            "quat_x": rqx,
+            "quat_y": rqy,
+            "quat_z": rqz,
             "fragment_positions": (
                 tuple(
                     (
-                        round(float(p[0]), 6),
-                        round(float(p[1]), 6),
-                        round(float(p[2]), 6),
+                        _round6(_require_finite_float(p[0], "fragment_positions.x")),
+                        _round6(_require_finite_float(p[1], "fragment_positions.y")),
+                        _round6(_require_finite_float(p[2], "fragment_positions.z")),
                     )
                     for p in d.fragment_positions
                 )
@@ -668,7 +805,7 @@ class PlacementRecord:
             else self.context.settings_hash(),
         }
         blob = json.dumps(key_dict, sort_keys=True).encode()
-        return hashlib.sha256(blob).hexdigest()[:16]
+        return hashlib.sha256(blob).hexdigest()[:_RECORD_HASH_HEX_LEN]
 
     def to_flat_dict(self, *, include_provenance: bool = False) -> dict[str, Any]:
         """Flatten into a single-level dict suitable for DataFrame rows.
@@ -682,6 +819,11 @@ class PlacementRecord:
         include_provenance
             If True, include full provenance and context fields.
         """
+        if not include_provenance and _is_spec_placeholder(self.descriptor):
+            raise ValueError(
+                "Cannot export an unmaterialized spec_placeholder record without "
+                "include_provenance=True; materialize pose geometry first"
+            )
         context_hash = self.context.settings_hash()
         row: dict[str, Any] = {
             "record_hash": self.record_hash(context_hash=context_hash),
@@ -700,51 +842,38 @@ class PlacementRecord:
             "failure_reason": self.failure_reason,
             "is_penalty_label": self.is_penalty_label,
             "label_source": self.label_source,
-            "schema_version": SCHEMA_VERSION,
-            "context_hash": context_hash,
+            **self.context.to_flat_row(
+                include_provenance=include_provenance,
+                context_hash=context_hash,
+            ),
         }
-        if include_provenance:
-            for key, value in self.context.to_dict().items():
-                row[f"ctx_{key}"] = value
         return row
 
     @classmethod
     def from_flat_dict(cls, row: dict[str, Any]) -> "PlacementRecord":
         """Reconstruct a PlacementRecord from a flattened dict (e.g. CSV row).
 
-        Lean rows (no ``ctx_*`` / ``initial_*``) require pose, energies, and
-        identity columns; ``context_hash`` must match a default
-        :class:`ComputationContext` when present. Rich rows require the full
-        ``ctx_*`` and ``initial_*`` sets.
+        Lean rows (no ``ctx_*`` / ``initial_*``) require pose, energies,
+        identity columns, and a ``context_hash`` matching a default
+        :class:`ComputationContext`. Rich rows require the full ``ctx_*`` and
+        ``initial_*`` sets.
 
         Parameters
         ----------
         row
             Flat dictionary representing a placement record.
         """
-        schema_version = row.get("schema_version")
-        if not _is_missing(schema_version) and str(schema_version) != SCHEMA_VERSION:
-            raise ValueError(
-                f"Unsupported schema_version {schema_version!r}; "
-                f"expected {SCHEMA_VERSION!r}"
-            )
+        validate_schema_version(row.get("schema_version"))
+        placement_id = _parse_int_strict(_require_row_value(row, "placement_id"))
 
-        has_ctx_columns = any(
-            isinstance(key, str) and key.startswith("ctx_") for key in row
+        row_keys = row.keys()
+        rich = bool(
+            (row_keys & _CTX_COLUMN_NAMES) or (row_keys & _INITIAL_COLUMN_NAMES)
         )
-        has_initial_columns = any(
-            isinstance(key, str) and key.startswith("initial_") for key in row
-        )
-        rich = has_ctx_columns or has_initial_columns
 
-        ctx_field_names = tuple(f.name for f in dataclass_fields(ComputationContext))
         if rich:
-            missing_ctx = [
-                f"ctx_{name}" for name in ctx_field_names if f"ctx_{name}" not in row
-            ]
-            missing_initial = [
-                col for col in INITIAL_PROVENANCE_COLUMN_MAP.values() if col not in row
-            ]
+            missing_ctx = [col for col in _CTX_COLUMN_NAMES if col not in row]
+            missing_initial = [col for col in _INITIAL_COLUMN_NAMES if col not in row]
             if missing_ctx or missing_initial:
                 parts = []
                 if missing_ctx:
@@ -752,6 +881,10 @@ class PlacementRecord:
                 if missing_initial:
                     parts.append("initial_*: " + ", ".join(sorted(missing_initial)))
                 raise ValueError("Rich CSV row incomplete; missing " + "; ".join(parts))
+            if not any(not _is_missing(row[col]) for col in _INITIAL_COLUMN_NAMES):
+                raise ValueError(
+                    "Rich CSV row incomplete; all initial_* provenance columns are missing"
+                )
             ctx = ComputationContext(
                 **{
                     spec.name: _parse_context_field(spec, _context_cell(row, spec))
@@ -761,52 +894,72 @@ class PlacementRecord:
             row_hash = row.get("context_hash")
             if not _is_missing(row_hash):
                 reconstructed = ctx.settings_hash()
-                if str(row_hash) != reconstructed:
+                if str(row_hash).strip() != reconstructed:
                     raise ValueError(
                         "context_hash does not match reconstructed ComputationContext "
                         f"(row={row_hash!r}, reconstructed={reconstructed!r})"
                     )
         else:
-            ctx = ComputationContext(material_type="slab")
             row_hash = row.get("context_hash")
-            if not _is_missing(row_hash):
-                default_hash = ctx.settings_hash()
-                if str(row_hash) != default_hash:
-                    raise ValueError(
-                        "Lean CSV row cannot reconstruct ComputationContext: "
-                        f"context_hash={row_hash!r} does not match default "
-                        f"{default_hash!r}. Export with include_provenance/"
-                        "export_placement_provenance=True to preserve ctx_* columns."
-                    )
+            if _is_missing(row_hash):
+                raise ValueError(
+                    "Lean CSV row missing required 'context_hash'; cannot "
+                    "reconstruct ComputationContext without silently guessing "
+                    "material_type. Export with include_provenance/"
+                    "export_placement_provenance=True to preserve ctx_* columns."
+                )
+            matched_material = _LEAN_DEFAULT_HASH_TO_MATERIAL.get(str(row_hash).strip())
+            if matched_material is None:
+                expected = ", ".join(sorted(_LEAN_DEFAULT_HASH_TO_MATERIAL))
+                raise ValueError(
+                    "Lean CSV row cannot reconstruct ComputationContext: "
+                    f"context_hash={row_hash!r} does not match any default "
+                    f"material context ({expected}). Export with include_provenance/"
+                    "export_placement_provenance=True to preserve ctx_* columns."
+                )
+            ctx = ComputationContext(material_type=matched_material)
 
-        placement_id = int(_require_row_value(row, "placement_id"))
-        converged_raw = _require_row_value(row, "converged")
+        converged_val = row.get("converged")
+        converged = (
+            True if _is_missing(converged_val) else _parse_bool_strict(converged_val)
+        )
+        penalty_val = row.get("is_penalty_label")
+        is_penalty_label = (
+            False if _is_missing(penalty_val) else _parse_bool_strict(penalty_val)
+        )
+        failure_stage: FailureStage | None = None
+        stage_val = row.get("failure_stage")
+        if not _is_missing(stage_val):
+            stage_text = str(stage_val).strip()
+            if stage_text not in _ALLOWED_FAILURE_STAGES:
+                allowed_csv = ", ".join(sorted(_ALLOWED_FAILURE_STAGES))
+                raise ValueError(
+                    f"Invalid failure_stage {stage_val!r}; "
+                    f"expected one of: {allowed_csv}"
+                )
+            failure_stage = cast(FailureStage, stage_text)
+        reason_val = row.get("failure_reason")
+        failure_reason = None if _is_missing(reason_val) else str(reason_val)
+
         return cls(
-            molecule=str(_require_row_key(row, "molecule") or ""),
-            smiles=str(_require_row_key(row, "smiles") or ""),
-            surface_id=str(_require_row_key(row, "surface_id") or ""),
+            molecule=_optional_str_cell(row, "molecule"),
+            smiles=_optional_str_cell(row, "smiles"),
+            surface_id=_optional_str_cell(row, "surface_id"),
             placement_id=placement_id,
             descriptor=PlacementDescriptor.from_row(row, placement_index=placement_id),
-            energy_adsorption=float(_require_row_value(row, "energy_adsorption")),
-            energy_adslab=float(_require_row_value(row, "energy_adslab")),
-            energy_slab=float(_require_row_value(row, "energy_slab")),
-            energy_adsorbate=float(_require_row_value(row, "energy_adsorbate")),
-            distance=float(_require_row_value(row, "distance")),
-            converged=_parse_bool(converged_raw, default=True),
-            failure_stage=(
-                cast(FailureStage, str(row["failure_stage"]))
-                if "failure_stage" in row and not _is_missing(row.get("failure_stage"))
-                else None
+            energy_adsorption=_parse_float_strict(
+                _require_row_value(row, "energy_adsorption")
             ),
-            failure_reason=(
-                str(row["failure_reason"])
-                if "failure_reason" in row
-                and not _is_missing(row.get("failure_reason"))
-                else None
+            energy_adslab=_parse_float_strict(_require_row_value(row, "energy_adslab")),
+            energy_slab=_parse_float_strict(_require_row_value(row, "energy_slab")),
+            energy_adsorbate=_parse_float_strict(
+                _require_row_value(row, "energy_adsorbate")
             ),
-            is_penalty_label=_parse_bool(
-                _require_row_value(row, "is_penalty_label"), default=False
-            ),
+            distance=_parse_float_strict(_require_row_value(row, "distance")),
+            converged=converged,
+            failure_stage=failure_stage,
+            failure_reason=failure_reason,
+            is_penalty_label=is_penalty_label,
             label_source=str(_require_row_value(row, "label_source")),
             context=ctx,
         )

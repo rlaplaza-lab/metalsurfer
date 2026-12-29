@@ -10,6 +10,9 @@ from typing import Literal
 import numpy as np
 from ase import Atoms
 
+from .._geom_pbc import reciprocal_plane_spacings
+from .._numeric_defaults import CELL_C_PERP_TOL_ANG, MIN_CALCULATOR_CELL_C_ANG
+from .._utils import cell_has_volume
 from ..exceptions import GeometryValidationError
 from .site_types import Site
 
@@ -110,6 +113,53 @@ def calculator_pbc_for_atoms(atoms: Atoms) -> list[bool]:
     return [False, False, False]
 
 
+def validate_slab_c_spacing(
+    cell: np.ndarray,
+    *,
+    context: str,
+    error_cls: type[Exception] = GeometryValidationError,
+    c_perp: float | None = None,
+) -> float:
+    """Validate that a slab cell's perpendicular c-spacing meets calculator minimums."""
+    spacing = (
+        float(reciprocal_plane_spacings(cell)[2]) if c_perp is None else float(c_perp)
+    )
+    if spacing + CELL_C_PERP_TOL_ANG < MIN_CALCULATOR_CELL_C_ANG:
+        raise error_cls(
+            f"{context}: slab perpendicular c-spacing ({spacing:.3f} A) is below "
+            f"the minimum {MIN_CALCULATOR_CELL_C_ANG:.1f} A required by the "
+            "calculator. Increase vacuum via ensure_slab_z_alignment."
+        )
+    return spacing
+
+
+def prepare_atoms_for_calculator(
+    atoms: Atoms,
+    *,
+    context: str,
+    error_cls: type[Exception] = GeometryValidationError,
+    copy: bool = True,
+    material_type: str | None = None,
+) -> Atoms:
+    """Promote *atoms* to calculator-legal PBC and verify slab c-spacing."""
+    if material_type is not None:
+        validate_material_type(material_type)
+    work = atoms.copy() if copy else atoms
+    orig_pbc = [bool(x) for x in work.get_pbc()]
+    target_pbc = calculator_pbc_for_atoms(work)
+    if all(target_pbc):
+        cell = np.asarray(work.get_cell(), dtype=float)
+        if not cell_has_volume(cell):
+            raise error_cls(f"{context}: periodic cell is degenerate (zero volume).")
+        enforce_c_min = material_type == "slab" or (
+            material_type is None and not all(orig_pbc)
+        )
+        if enforce_c_min:
+            validate_slab_c_spacing(cell, context=context, error_cls=error_cls)
+    work.set_pbc(target_pbc)
+    return work
+
+
 def material_type_for_placement(
     site: Site | None,
     *,
@@ -127,4 +177,4 @@ def material_type_for_placement(
     """
     if site is None:
         return validate_material_type(when_no_site)
-    return str(site.material_type)
+    return validate_material_type(str(site.material_type))

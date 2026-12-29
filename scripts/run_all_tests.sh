@@ -52,16 +52,16 @@ _run_phase() {
 }
 
 _run_phase "1_quick" \
-  bash -c "
-    '$PYTHON' -m pytest tests/ -m quick \
-      --cov=src/metalsurfer \
-      --cov-report=term-missing \
-      --tb=short -v && \
-    '$PYTHON' -m coverage report
-  "
+  "$PYTHON" -m pytest tests/ -m quick \
+    --cov=src/metalsurfer \
+    --cov-report=term-missing \
+    --tb=short -v
 
 _run_phase "2_cpu" \
   "$PYTHON" -m pytest tests/ -m "cpu and not quick" --tb=short -v
+
+_run_phase "2b_dependency_behavior" \
+  "$PYTHON" -m pytest tests/ -m dependency_behavior --tb=short -v
 
 _run_phase "3_gpu" \
   bash "$ROOT/scripts/run_gpu_tests.sh" "$PYTHON"

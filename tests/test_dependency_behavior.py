@@ -37,11 +37,16 @@ _real_import = builtins.__import__
 @contextmanager
 def _reload_with_missing(module, missing: dict[str, object]):
     """Temporarily hide optional deps, reload module, then restore cleanly."""
+    deps_submod = getattr(module, "_deps", None)
     try:
         with patch.dict(sys.modules, missing):
+            if deps_submod is not None:
+                importlib.reload(deps_submod)
             importlib.reload(module)
             yield module
     finally:
+        if deps_submod is not None:
+            importlib.reload(deps_submod)
         importlib.reload(module)
 
 
@@ -86,7 +91,6 @@ class TestMissingRDKit:
         import metalsurfer.filters as fmod
 
         with _reload_with_missing_rdkit(fmod):
-            assert fmod._formula_from_smiles("O") is None
             assert fmod._mol_from_smiles("O") is None
 
     def test_check_decomposition_raises_when_rdkit_missing(self):
@@ -175,13 +179,8 @@ class TestMissingTorchSim:
                     config=AdsorptionConfig(),
                 )
 
-    def test_autobatcher_returns_none_when_unavailable(self):
-        """_get_inflight_autobatcher should degrade gracefully to a null pair.
-
-        The accessor always returns ``(autobatcher, cache_key)`` so the
-        unpacking call sites in ``_optimize`` keep working when the optional
-        MLIP stack is missing.
-        """
+    def test_capacity_estimation_falls_back_when_unavailable(self):
+        """estimate_parallel_relaxation_capacity degrades to capacity=1 without torch_sim."""
         import metalsurfer.optimization as omod
 
         with _reload_with_missing(
@@ -192,11 +191,17 @@ class TestMissingTorchSim:
                 "torch_sim.constraints": None,
             },
         ):
-            autobatcher, cache_key = omod._cache._get_inflight_autobatcher(
-                ts_model=None, max_n_atoms=0
+            from ase import Atoms
+
+            rep = Atoms("Cu", positions=[[0.0, 0.0, 0.0]], cell=[10, 10, 20], pbc=True)
+            cap = omod.estimate_parallel_relaxation_capacity(
+                None,
+                rep,
+                AdsorptionConfig(),
+                frozen_indices=[],
             )
-            assert autobatcher is None
-            assert cache_key is None
+            assert cap.n_systems == 1
+            assert cap.max_memory_scaler is None
 
 
 # ---------------------------------------------------------------------------
@@ -204,18 +209,47 @@ class TestMissingTorchSim:
 # ---------------------------------------------------------------------------
 
 
+def _chained_pkg_resources_error() -> ImportError:
+    outer = ImportError("cannot import")
+    outer.__cause__ = ModuleNotFoundError(
+        "No module named 'pkg_resources'", name="pkg_resources"
+    )
+    return outer
+
+
 class TestCreateSlabFromBulkImportErrors:
     """``create_slab_from_bulk`` must report setuptools vs fairchem-data-oc accurately."""
 
-    def test_raises_setuptools_hint_when_pkg_resources_missing(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("exc", "match"),
+        [
+            (ModuleNotFoundError("pkg_resources"), "setuptools"),
+            (_chained_pkg_resources_error(), "setuptools"),
+            (
+                ModuleNotFoundError("No module named 'fairchem.data.oc'"),
+                "fairchem-data-oc",
+            ),
+            (
+                ImportError("cannot import name 'foo' from 'fairchem.core'"),
+                "Underlying error:.*foo",
+            ),
+        ],
+        ids=[
+            "pkg_resources",
+            "pkg_resources_cause",
+            "fairchem_data_oc",
+            "underlying_import_error",
+        ],
+    )
+    def test_create_slab_from_bulk_import_errors(self, tmp_path, exc, match):
         def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
             if name == "fairchem.data.oc.core":
-                raise ModuleNotFoundError("pkg_resources")
+                raise exc
             return _real_import(name, globals, locals, fromlist, level)
 
         with (
             patch("builtins.__import__", side_effect=fake_import),
-            pytest.raises(DependencyMissingError, match="setuptools"),
+            pytest.raises(DependencyMissingError, match=match),
         ):
             create_slab_from_bulk(
                 "mp-23",
@@ -224,22 +258,52 @@ class TestCreateSlabFromBulkImportErrors:
                 config=AdsorptionConfig(),
             )
 
-    def test_raises_fairchem_data_oc_hint_when_fairchem_missing(self, tmp_path):
+    def test_bridges_relocated_download_large_files_in_fairchem_227(self):
+        import types
+
+        from metalsurfer.surface_prep._surfaces import _import_fairchem_bulk_slab
+
+        fake_dlf = types.ModuleType("fairchem.core.common.download_large_files")
+        fake_common = types.ModuleType("fairchem.core.common")
+        fake_common.download_large_files = fake_dlf  # type: ignore[attr-defined]
+        fake_scripts = types.ModuleType("fairchem.core.scripts")
+        fake_core = types.ModuleType("fairchem.core")
+        fake_core.common = fake_common  # type: ignore[attr-defined]
+        fake_core.scripts = fake_scripts  # type: ignore[attr-defined]
+        fake_fc = types.ModuleType("fairchem")
+        fake_fc.core = fake_core  # type: ignore[attr-defined]
+
+        sentinel_bulk = object()
+        sentinel_slab = object()
+        fake_oc_core = types.ModuleType("fairchem.data.oc.core")
+        fake_oc_core.Bulk = sentinel_bulk  # type: ignore[attr-defined]
+        fake_oc_core.Slab = sentinel_slab  # type: ignore[attr-defined]
+
         def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
             if name == "fairchem.data.oc.core":
-                raise ModuleNotFoundError("No module named 'fairchem.data.oc'")
+                if not hasattr(fake_scripts, "download_large_files"):
+                    raise ImportError(
+                        "cannot import name 'download_large_files' from "
+                        "'fairchem.core.scripts'"
+                    )
+                return fake_oc_core
             return _real_import(name, globals, locals, fromlist, level)
 
         with (
+            patch.dict(sys.modules),
             patch("builtins.__import__", side_effect=fake_import),
-            pytest.raises(DependencyMissingError, match="fairchem-data-oc"),
         ):
-            create_slab_from_bulk(
-                "mp-23",
-                results_dir=str(tmp_path / "results_test_dep"),
-                material_type="slab",
-                config=AdsorptionConfig(),
-            )
+            sys.modules["fairchem"] = fake_fc
+            sys.modules["fairchem.core"] = fake_core
+            sys.modules["fairchem.core.common"] = fake_common
+            sys.modules["fairchem.core.common.download_large_files"] = fake_dlf
+            sys.modules["fairchem.core.scripts"] = fake_scripts
+            sys.modules.pop("fairchem.core.scripts.download_large_files", None)
+            bulk_cls, slab_cls = _import_fairchem_bulk_slab()
+
+        assert bulk_cls is sentinel_bulk
+        assert slab_cls is sentinel_slab
+        assert fake_scripts.download_large_files is fake_dlf  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------
@@ -252,8 +316,9 @@ class TestCreateSlabFromBulkImportErrors:
     reason="torch installed (covered in CI job without torch); patching unreliable when present",
 )
 class TestMissingFAIRChem:
-    def test_setup_single_model_raises(self):
-        """setup_single_model must raise DependencyMissingError when torch_sim is missing."""
+    @pytest.mark.parametrize("fn_name", ["setup_single_model", "setup_torchsim_model"])
+    def test_setup_model_raises(self, fn_name):
+        """Model setup helpers raise DependencyMissingError when torch_sim.models is missing."""
         import metalsurfer.optimization as omod
 
         with (
@@ -263,17 +328,4 @@ class TestMissingFAIRChem:
             ),
             pytest.raises(DependencyMissingError, match="torch-sim"),
         ):
-            omod.setup_single_model()
-
-    def test_setup_torchsim_model_raises(self):
-        """setup_torchsim_model must raise DependencyMissingError when torch_sim.models is missing."""
-        import metalsurfer.optimization as omod
-
-        with (
-            _reload_with_missing(
-                omod,
-                {"torch_sim.models": None, "torch_sim.models.fairchem": None},
-            ),
-            pytest.raises(DependencyMissingError, match="torch-sim"),
-        ):
-            omod.setup_torchsim_model()
+            getattr(omod, fn_name)()

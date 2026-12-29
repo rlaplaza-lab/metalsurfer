@@ -6,6 +6,8 @@ The lightweight, sklearn-free helpers (``features``, ``schema``) are imported
 eagerly because other modules depend on them at import time.
 """
 
+from typing import TYPE_CHECKING
+
 from .features import (
     FEATURE_ABS_COLUMNS,
     FEATURE_NAMES,
@@ -14,6 +16,9 @@ from .features import (
     placement_pose_from_features,
 )
 from .schema import ComputationContext, PlacementRecord
+
+if TYPE_CHECKING:
+    from . import regression as regression
 
 __all__ = [
     "ComputationContext",

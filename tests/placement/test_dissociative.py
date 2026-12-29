@@ -1,11 +1,14 @@
 """Dissociative (fragment) placement pathways."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from ase import Atoms
 from scipy.spatial import KDTree
 
 from metalsurfer.config import AdsorptionConfig
+from metalsurfer.filters import adsorbates_mutually_disconnected
 from metalsurfer.ml.features import FEATURE_NAMES, extract_features
 from metalsurfer.ml.schema import PlacementRecord
 from metalsurfer.placement import (
@@ -21,50 +24,44 @@ from metalsurfer.placement._constants import (
 from metalsurfer.placement.dissociative import (
     _compute_dissociative_site_pairs,
     _dissociative_pair_cache_key,
+    _DissociativeSitePair,
+    _generate_dissociative_placement_from_spec,
     _get_dissociative_site_pairs,
     _resolve_dissociative_site_entries,
 )
-from metalsurfer.placement.site_context import site_context_for_sampling
-from metalsurfer.placement.site_types import Site
+from metalsurfer.placement.site_context import SiteContext, site_context_for_sampling
 
 from ..conftest import (
     make_h2,
     make_nanoparticle,
     make_porous_framework,
     make_slab,
+    make_water,
 )
-from ._helpers import dissoc_placement_spec
+from ._helpers import _make_site, dissoc_placement_spec
 
 
 def test_dissociative_heights_are_evenly_spaced_contact_to_vdw():
-    """Fragments use the wall interval, not placement_z_range or a hollow offset."""
+    """Fragments use the contact-to-vdW wall interval, not a hollow offset."""
     slab = make_slab()
     h2 = make_h2()
-
-    def _offsets(z_range: tuple[float, float]) -> list[float]:
-        config = AdsorptionConfig(
-            skip_topology_check=True,
-            placement_z_range=z_range,
+    config = AdsorptionConfig(skip_topology_check=True)
+    offsets = []
+    for zf in (0.5, 0.7, 0.9):
+        result, reason = generate_placement_from_spec_with_reason(
+            dissoc_placement_spec(z_fraction=zf),
+            [h2],
+            slab,
+            config,
+            smiles="[H][H]",
+            material_type="slab",
         )
-        out = []
-        for zf in (0.5, 0.7, 0.9):
-            result, reason = generate_placement_from_spec_with_reason(
-                dissoc_placement_spec(z_fraction=zf),
-                [h2],
-                slab,
-                config,
-                smiles="[H][H]",
-                material_type="slab",
-            )
-            assert result is not None, f"dissociative H2 failed at z={zf}: {reason}"
-            out.append(float(result[1].z_offset))
-        return out
+        assert result is not None, f"dissociative H2 failed at z={zf}: {reason}"
+        offsets.append(float(result[1].z_offset))
 
-    offsets = _offsets((1.0, 1.5))
     step = offsets[1] - offsets[0]
     assert step == pytest.approx(offsets[2] - offsets[1], abs=1e-6)
     assert step > 0.3
-    assert _offsets((2.0, 4.0)) == pytest.approx(offsets, abs=1e-6)
 
 
 def test_hollow_site_pairs_found_for_slab():
@@ -109,18 +106,18 @@ def test_porous_dissociative_places_fragment2_on_mic_image():
     )
     config = AdsorptionConfig(skip_topology_check=True)
 
-    def _site(xyz: list[float]) -> Site:
-        return Site(
-            xyz=np.array(xyz, dtype=float),
-            normal=np.array([1.0, 0.0, 0.0]),
+    sites = [
+        _make_site(
+            xyz,
+            normal=(1.0, 0.0, 0.0),
             site_type="hollow",
             slab_indices=(0,),
             material_type="porous",
-            site_source="test",
+            source="test",
             env_fingerprint=(("C",), (0,), 0),
         )
-
-    sites = [_site([0.5, 5.0, 5.0]), _site([8.5, 5.0, 5.0])]
+        for xyz in ([0.5, 5.0, 5.0], [8.5, 5.0, 5.0])
+    ]
     pairs = _compute_dissociative_site_pairs(
         framework,
         config,
@@ -136,9 +133,6 @@ def test_porous_dissociative_places_fragment2_on_mic_image():
 
 def test_dissociative_pairs_ignore_calculator_ttt_on_slabs():
     """Slab pairs and occupancy follow material PBC, not calculator [T, T, T]."""
-    from ase import Atoms
-
-    from metalsurfer.placement.dissociative import _compute_dissociative_site_pairs
 
     slab = Atoms(
         "H2",
@@ -151,23 +145,17 @@ def test_dissociative_pairs_ignore_calculator_ttt_on_slabs():
         skip_topology_check=True,
     )
 
-    def _site(xyz: list[float]) -> Site:
-        return Site(
-            xyz=np.array(xyz, dtype=float),
-            normal=np.array([0.0, 0.0, 1.0]),
-            site_type="hollow",
-            slab_indices=(0,),
-            material_type="slab",
-            site_source="test",
-            env_fingerprint=(("H",), (0,), 1),
-        )
-
     # C sits under A. With z-periodic MIC the gap wraps to ~2.4 Å and would
     # be paired; xy-only MIC keeps the in-plane gap at 0 and rejects it.
     stacked = [
-        _site([2.0, 2.0, 8.0]),
-        _site([4.0, 2.0, 8.0]),
-        _site([2.0, 2.0, 0.4]),
+        _make_site(
+            xyz,
+            site_type="hollow",
+            slab_indices=(0,),
+            source="test",
+            env_fingerprint=(("H",), (0,), 1),
+        )
+        for xyz in ([2.0, 2.0, 8.0], [4.0, 2.0, 8.0], [2.0, 2.0, 0.4])
     ]
     pairs = _compute_dissociative_site_pairs(
         slab, config, pre_resolved_sites=stacked, material_type="slab"
@@ -192,41 +180,11 @@ def test_dissociative_pairs_ignore_calculator_ttt_on_slabs():
     assert kept
 
 
-def test_hollow_site_pairs_include_pbc_adjacent_on_small_cell():
-    """Small PBC cells must retain MIC-adjacent pairs missed by Cartesian KDTree."""
+def test_periodic_site_pair_candidates_match_find_mic_on_wrap_cell():
+    """Small PBC cells retain MIC-adjacent pairs missed by Cartesian KDTree with exact MIC distances."""
     from ase.geometry import find_mic
 
-    from metalsurfer.placement.dissociative import _periodic_site_pair_candidates
-
-    # 2x2 top-layer-like points near cell corners.
-    sites = np.array(
-        [
-            [0.5, 0.5, 5.0],
-            [3.5, 0.5, 5.0],
-            [0.5, 3.5, 5.0],
-            [3.5, 3.5, 5.0],
-        ],
-        dtype=float,
-    )
-    cell = np.diag([4.0, 4.0, 20.0])
-    pbc = [True, True, False]
-    # Cartesian nearest within cell is ~3 A; MIC wrap between (0.5,0.5) and (3.5,0.5) is 1 A.
-    cart = set()
-
-    for i, j in KDTree(sites).query_pairs(r=1.5):
-        cart.add((min(i, j), max(i, j)))
-    periodic = _periodic_site_pair_candidates(sites, cell, pbc, max_sep=1.5)
-    assert (0, 1) in periodic  # wrap across a
-    assert (0, 1) not in cart
-    _, d = find_mic((sites[0] - sites[1]).reshape(1, 3), cell, pbc=pbc)
-    assert float(d[0]) <= 1.5
-
-
-def test_periodic_site_pair_distances_match_find_mic_on_wrap_cell():
-    """Distances returned alongside the pairs must be the true MIC distances."""
-    from ase.geometry import find_mic
-
-    from metalsurfer.placement.dissociative import _periodic_site_pair_candidates
+    from metalsurfer.placement import geometry as geom
 
     sites = np.array(
         [
@@ -241,8 +199,11 @@ def test_periodic_site_pair_distances_match_find_mic_on_wrap_cell():
     pbc = [True, True, False]
     max_sep = 1.5
 
-    pairs = _periodic_site_pair_candidates(sites, cell, pbc, max_sep=max_sep)
+    cart = {(min(i, j), max(i, j)) for i, j in KDTree(sites).query_pairs(r=max_sep)}
+    pairs = geom._pbc_pair_dists_for_points(sites, max_sep, cell, pbc)
     assert pairs, "wrap-around cell must yield MIC-adjacent pairs"
+    assert (0, 1) in pairs and (0, 1) not in cart
+
     for (i, j), d in pairs.items():
         _, dm = find_mic((sites[i] - sites[j]).reshape(1, 3), cell, pbc=pbc)
         assert abs(float(dm[0]) - d) < 1e-9, (
@@ -309,17 +270,33 @@ def test_dissociative_placement_supported_for_nanoparticle():
         nanoparticle, config, material_type="nanoparticle"
     )
     assert pairs, "Au₁₃ fixture must expose dissociative site pairs"
-    # Pair catalog must come from wall hollow/bridge sites only (not atop/void).
-    hollow_sites = [
-        s
-        for s in get_unified_sites(nanoparticle, material_type="nanoparticle")
-        if s.site_type in ("hollow", "bridge") and s.kind == "wall"
-    ]
-    assert hollow_sites, "NP fixture must expose hollow/bridge sites"
-    hollow_xyz = {tuple(np.round(s.xyz, 6)) for s in hollow_sites}
-    for pair in pairs:
-        assert tuple(np.round(pair.xyz1, 6)) in hollow_xyz
-        assert tuple(np.round(pair.xyz2, 6)) in hollow_xyz
+    # Pair catalog must come from wall hollow/bridge sites only (not atop/void),
+    # including when passed an explicit mixed raw catalog.
+    all_sites = get_unified_sites(nanoparticle, material_type="nanoparticle")
+    assert {"atop", "hollow"} <= {s.site_type for s in all_sites}
+    cell = np.asarray(nanoparticle.get_cell(), dtype=float)
+    filtered = _resolve_dissociative_site_entries(
+        nanoparticle,
+        config,
+        raw_sites=all_sites,
+        cell_arr=cell,
+        material_type="nanoparticle",
+    )
+    assert filtered
+    assert all(
+        s.site_type in ("hollow", "bridge") and s.kind == "wall" for s in filtered
+    )
+    hollow_xyz = {tuple(np.round(s.xyz, 6)) for s in filtered}
+    for catalog in (
+        pairs,
+        _get_dissociative_site_pairs(
+            nanoparticle, config, raw_sites=all_sites, material_type="nanoparticle"
+        ),
+    ):
+        assert catalog
+        for pair in catalog:
+            assert tuple(np.round(pair.xyz1, 6)) in hollow_xyz
+            assert tuple(np.round(pair.xyz2, 6)) in hollow_xyz
     h2 = make_h2()
     spec = dissoc_placement_spec()
 
@@ -335,7 +312,6 @@ def test_dissociative_placement_supported_for_nanoparticle():
     assert descriptor.orientation_type == "dissociative"
     assert descriptor.site_source is not None
     assert "dissociative" in str(descriptor.site_source)
-    assert descriptor.site_type == "hollow"
     assert descriptor.surface_ref_z_abs is not None
     hh = float(
         np.linalg.norm(
@@ -351,6 +327,8 @@ def test_dissociative_placement_supported_for_nanoparticle():
         material_type="nanoparticle",
     )
     pair = placed_pairs[int(descriptor.site_index)]
+    assert descriptor.site_type == pair.site_type1
+    assert descriptor.site_type in ("hollow", "bridge")
     pair_sep = float(np.linalg.norm(np.asarray(pair.xyz1) - np.asarray(pair.xyz2)))
     assert hh == pytest.approx(pair_sep, abs=1e-9), (
         f"H–H separation {hh:.3f} should track pair spacing {pair_sep:.3f}"
@@ -364,42 +342,6 @@ def test_dissociative_placement_supported_for_nanoparticle():
     # A hollow that already clears laterally can have a gap well below the
     # 3D pair distance.
     assert descriptor.z_offset >= 0.0
-
-
-def test_np_dissociative_pairs_ignore_atop_and_bridge_in_mixed_catalog():
-    """A mixed raw catalog must not produce atop–atop or atop–hollow pairs."""
-    nanoparticle = make_nanoparticle()
-    config = AdsorptionConfig(
-        enable_dissociative_placement=True,
-        skip_topology_check=True,
-    )
-    all_sites = get_unified_sites(nanoparticle, material_type="nanoparticle")
-    types = {s.site_type for s in all_sites}
-    assert "atop" in types or "bridge" in types
-    assert "hollow" in types
-
-    cell = np.asarray(nanoparticle.get_cell(), dtype=float)
-    filtered = _resolve_dissociative_site_entries(
-        nanoparticle,
-        config,
-        raw_sites=all_sites,
-        cell_arr=cell,
-        material_type="nanoparticle",
-    )
-    assert filtered
-    assert all(
-        s.site_type in ("hollow", "bridge") and s.kind == "wall" for s in filtered
-    )
-    assert all(s.site_type != "atop" for s in filtered)
-
-    pairs = _get_dissociative_site_pairs(
-        nanoparticle, config, raw_sites=all_sites, material_type="nanoparticle"
-    )
-    assert pairs, "hollow subset must still yield dissociative pairs"
-    hollow_xyz = {tuple(np.round(s.xyz, 6)) for s in filtered}
-    for pair in pairs:
-        assert tuple(np.round(pair.xyz1, 6)) in hollow_xyz
-        assert tuple(np.round(pair.xyz2, 6)) in hollow_xyz
 
 
 def test_dissociative_wrap_pair_cartesian_separation_matches_mic():
@@ -522,16 +464,22 @@ def test_dissociative_placement_on_slab_separates_and_clears_surface():
     assert assigned_distinct, (
         "each H must map to a distinct hollow column at surface_ref + z_offset"
     )
-    # Lower floor is gated by the contact gate; only the slack upper tail is checked.
-    assert float(min_d) <= descriptor.z_offset + 0.8, (
+    from metalsurfer.placement.site_coords import top_layer_mask_by_normal
+
+    slab_pos = np.asarray(slab.get_positions(), dtype=float)
+    top_pos = slab_pos[top_layer_mask_by_normal(slab_pos, cell, 0.5)]
+    min_r_lat = min(
+        float(np.min(find_mic(top_pos - site_pt, cell)[1]))
+        for site_pt in (site_a, site_b)
+    )
+    assert 1.5 - 1e-6 <= float(min_d) <= 2.25, (
         f"dissociative H–surface distance should be chemisorption-like, got {min_d:.3f}"
     )
+    assert float(min_d) == pytest.approx(float(np.hypot(min_r_lat, z_off)), abs=1e-5)
 
 
 def test_dissociative_site_context_does_not_reenumerate(monkeypatch):
     """A provided site_context must not silently widen via get_unified_sites."""
-    from metalsurfer.placement.site_context import SiteContext
-
     slab = make_slab()
     config = AdsorptionConfig(enable_dissociative_placement=True)
     cell = np.asarray(slab.get_cell(), dtype=float)
@@ -540,9 +488,8 @@ def test_dissociative_site_context_does_not_reenumerate(monkeypatch):
     def _boom(*_a, **_k):
         raise AssertionError("must not re-enumerate when site_context is provided")
 
-    monkeypatch.setattr("metalsurfer.placement.dissociative.get_unified_sites", _boom)
     monkeypatch.setattr(
-        "metalsurfer.placement.dissociative.get_hollow_sites_for_adatoms", _boom
+        "metalsurfer.placement.dissociative._get_clustered_sites", _boom
     )
     assert (
         _resolve_dissociative_site_entries(
@@ -551,58 +498,64 @@ def test_dissociative_site_context_does_not_reenumerate(monkeypatch):
         == []
     )
 
+    # Without site_context, slab dissociative site catalog matches site_context.clustered_sites.
+    monkeypatch.undo()
+
+    auto_ctx = site_context_for_sampling(slab, config, material_type="slab")
+    with_ctx = _resolve_dissociative_site_entries(
+        slab, config, site_context=auto_ctx, cell_arr=cell, material_type="slab"
+    )
+    without_ctx = _resolve_dissociative_site_entries(
+        slab, config, site_context=None, cell_arr=cell, material_type="slab"
+    )
+    assert len(with_ctx) == len(without_ctx)
+    assert {s.site_type for s in with_ctx} == {s.site_type for s in without_ctx}
+
 
 def test_porous_wall_hollows_pair_when_dissociative_enabled():
     """With the flag on, wall hollows on a porous cell form pairs; pores do not."""
     from metalsurfer.placement.dissociative import _filter_hollow_pore_sites
-    from metalsurfer.placement.site_context import SiteContext
 
     porous = make_porous_framework()
     config = AdsorptionConfig(
         enable_dissociative_placement=True,
         skip_topology_check=True,
     )
-    wall_a = Site(
-        xyz=np.array([2.0, 2.0, 5.0]),
-        normal=np.array([0.0, 0.0, 1.0]),
+    wall_a = _make_site(
+        [2.0, 2.0, 5.0],
         site_type="hollow",
-        kind="wall",
+        source="test",
         slab_indices=(0, 1, 2),
         material_type="porous",
-        site_source="test",
         env_fingerprint=((), (), 0),
         nn_distance=2.5,
     )
-    wall_b = Site(
-        xyz=np.array([4.0, 2.0, 5.0]),
-        normal=np.array([0.0, 0.0, 1.0]),
+    wall_b = _make_site(
+        [4.0, 2.0, 5.0],
         site_type="hollow",
-        kind="wall",
+        source="test",
         slab_indices=(3, 4, 5),
         material_type="porous",
-        site_source="test",
         env_fingerprint=((), (), 0),
         nn_distance=2.5,
     )
-    pore_a = Site(
-        xyz=np.array([6.0, 6.0, 6.0]),
-        normal=np.array([0.0, 0.0, 1.0]),
+    pore_a = _make_site(
+        [6.0, 6.0, 6.0],
         site_type="pore",
+        source="test",
         kind="void",
         slab_indices=(),
         material_type="porous",
-        site_source="test",
         env_fingerprint=((), (), 0),
         nn_distance=4.0,
     )
-    pore_b = Site(
-        xyz=np.array([8.0, 6.0, 6.0]),
-        normal=np.array([0.0, 0.0, 1.0]),
+    pore_b = _make_site(
+        [8.0, 6.0, 6.0],
         site_type="pore",
+        source="test",
         kind="void",
         slab_indices=(),
         material_type="porous",
-        site_source="test",
         env_fingerprint=((), (), 0),
         nn_distance=4.0,
     )
@@ -739,28 +692,31 @@ def test_dissociative_com_features_and_record_replay():
     # Absolute COM features distinguish lateral sites as well as height/orientation.
     assert len(set(feature_rows)) >= 2
     # Distinct z_fraction on the same hollow pair must change COM height features.
-    for _pair_idx, rows in by_pair.items():
-        z_to_feat = {}
-        for zf, row in rows:
-            z_to_feat.setdefault(zf, row)
-        if len(z_to_feat) >= 2:
-            assert len(set(z_to_feat.values())) == len(z_to_feat)
+    pair_spec = specs[0]
+    z_feats: list[tuple[float, ...]] = []
+    for zf in (0.15, 0.85):
+        res_z, reason_z = generate_placement_from_spec_with_reason(
+            replace(pair_spec, z_fraction=zf),
+            [h2],
+            slab,
+            config,
+            material_type="slab",
+        )
+        assert res_z is not None, reason_z
+        _, desc_z = res_z
+        rec_z = PlacementRecord.from_descriptor(
+            desc_z, molecule="H2", smiles="[H][H]", material_type="slab"
+        )
+        feats_z = extract_features(rec_z)
+        z_feats.append(tuple(round(feats_z[name], 10) for name in FEATURE_NAMES))
+    assert z_feats[0] != z_feats[1]
 
 
-def test_fcc_catalog_has_atop_bridge_hollow_and_topology_majority():
-    slab = make_slab(nx=4, ny=4, n_layers=3)
-    sites = get_unified_sites(slab, material_type="slab", enrich=True)
-    types = {s.site_type for s in sites}
-    assert {"atop", "bridge", "hollow"} <= types
-    topo = sum(1 for s in sites if str(s.site_source).startswith("topology"))
-    assert topo >= len(sites) // 3
-
-
-def test_dissociative_pair_cache_key_includes_voronoi_params():
+def test_dissociative_pair_cache_key_includes_site_params():
     slab = make_slab()
     base = AdsorptionConfig()
     alt = AdsorptionConfig(
-        voronoi_probe_radius=(base.voronoi_probe_radius or 1.0) + 0.5,
+        site_probe_radius=base.site_probe_radius + 0.5,
     )
     assert _dissociative_pair_cache_key(
         slab, base, material_type="slab"
@@ -774,18 +730,15 @@ def test_dissociative_pair_cache_key_includes_voronoi_params():
 def test_dissociative_pair_cache_ignores_site_context_calls():
     """site_context catalogs must not poison the clean-slab process cache."""
     from metalsurfer.placement.dissociative import _DISSOCIATIVE_PAIR_CACHE
-    from metalsurfer.placement.site_context import SiteContext
 
     slab = make_slab()
     config = AdsorptionConfig(skip_topology_check=True)
 
-    lonely = Site(
-        xyz=np.array([1.0, 1.0, 6.0]),
-        normal=np.array([0.0, 0.0, 1.0]),
+    lonely = _make_site(
+        [1.0, 1.0, 6.0],
         site_type="hollow",
+        source="test",
         slab_indices=(0,),
-        material_type="slab",
-        site_source="test",
         env_fingerprint=((), (), 0),
     )
     ctx = SiteContext(
@@ -809,10 +762,7 @@ def test_dissociative_pair_cache_hits_with_site_context_and_occupancy(monkeypatc
     """Same site_context + occupancy positions must hit the process cache."""
     from metalsurfer.placement import dissociative as dissoc_mod
     from metalsurfer.placement.dissociative import _DISSOCIATIVE_PAIR_CACHE
-    from metalsurfer.placement.site_context import (
-        SiteContext,
-        _get_unique_sites_for_specs,
-    )
+    from metalsurfer.placement.site_context import _get_unique_sites_for_specs
 
     slab = make_slab()
     config = AdsorptionConfig(skip_topology_check=True)
@@ -868,10 +818,7 @@ def test_dissociative_pair_cache_hits_with_site_context_and_occupancy(monkeypatc
 
 def test_dissociative_uses_clustered_not_raw_near_duplicates():
     """Near-duplicate raw hollows must not inflate the dissociative catalog."""
-    from metalsurfer.placement.site_context import (
-        SiteContext,
-        _get_unique_sites_for_specs,
-    )
+    from metalsurfer.placement.site_context import _get_unique_sites_for_specs
 
     slab = make_slab(nx=3, ny=3)
     config = AdsorptionConfig(skip_topology_check=True)
@@ -880,13 +827,13 @@ def test_dissociative_uses_clustered_not_raw_near_duplicates():
     hollows = [s for s in core.clustered_sites if s.site_type in ("hollow", "pore")]
     assert len(hollows) >= 2
     base = hollows[0]
-    twin = Site(
-        xyz=np.asarray(base.xyz, dtype=float) + np.array([0.02, 0.0, 0.0]),
-        normal=np.asarray(base.normal, dtype=float).copy(),
+    twin = _make_site(
+        np.asarray(base.xyz, dtype=float) + np.array([0.02, 0.0, 0.0]),
         site_type=base.site_type,
+        source=base.site_source,
+        normal=np.asarray(base.normal, dtype=float).copy(),
         slab_indices=base.slab_indices,
         material_type=base.material_type,
-        site_source=base.site_source,
         env_fingerprint=base.env_fingerprint,
     )
     inflated_raw = list(core.raw_unclustered or []) + [twin]
@@ -927,3 +874,651 @@ def test_dissociative_uses_clustered_not_raw_near_duplicates():
         )
     )
     assert n_legacy == n_clustered
+
+
+def test_dissociative_rejects_opposite_face_and_ligand_sites():
+    """Opposite-face pairs and ligand sites are excluded; zero-cell NP does not crash."""
+    from metalsurfer.placement.dissociative import (
+        _filter_hollow_pore_sites,
+        _place_dissociative_two_sites_with_reason,
+    )
+
+    np_atoms = Atoms(
+        "Pt4", positions=[[0, 0, 0], [2.7, 0, 0], [0, 2.7, 0], [2.7, 2.7, 0]]
+    )
+    s_top = _make_site(
+        [1.35, 1.35, 0.0],
+        site_type="hollow",
+        source="test",
+        slab_indices=(0, 1, 2),
+        material_type="nanoparticle",
+        env_fingerprint=((), (), 0),
+    )
+    s_bot = _make_site(
+        [1.35, 1.35, -1.5],
+        site_type="hollow",
+        source="test",
+        normal=(0.0, 0.0, -1.0),
+        slab_indices=(0, 1, 2),
+        material_type="nanoparticle",
+        env_fingerprint=((), (), 0),
+    )
+    s_lig = _make_site(
+        [2.0, 2.0, 1.0],
+        site_type="bridge",
+        source="ligand_bridge",
+        slab_indices=(0, 4),
+        material_type="nanoparticle",
+        env_fingerprint=((), (), 0),
+    )
+    assert _filter_hollow_pore_sites([s_top, s_lig], n_substrate=4) == [s_top]
+    ctx = SiteContext(
+        sites=[s_top, s_bot],
+        use_sites=True,
+        source="test",
+        clustered_sites=[s_top, s_bot],
+    )
+    assert (
+        _get_dissociative_site_pairs(
+            np_atoms, AdsorptionConfig(), site_context=ctx, material_type="nanoparticle"
+        )
+        == []
+    )
+
+    s_top2 = _make_site(
+        [3.35, 1.35, 0.0],
+        site_type="hollow",
+        source="test",
+        slab_indices=(1, 2, 3),
+        material_type="nanoparticle",
+        env_fingerprint=((), (), 0),
+    )
+    spec = dissoc_placement_spec(conformer_index=2)
+    placed, fail_reason = _place_dissociative_two_sites_with_reason(
+        make_h2(),
+        [s_top, s_top2],
+        config=AdsorptionConfig(),
+        material_type="nanoparticle",
+        spec=spec,
+        height_override=2.0,
+        slab=np_atoms,
+        slab_for_sites=None,
+    )
+    assert fail_reason is None and placed is not None
+    _, desc = placed
+    assert desc.site_xy_frac_a is None and desc.site_xy_frac_b is None
+    assert desc.conformer_index == 2
+
+
+def test_dissociative_sparse_np_cap_rejects_opposite_face_pair():
+    """Sparse NP with opposite-face hollows 12 Å apart must not pair across the NP."""
+    sparse_np = Atoms(
+        "Au4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 12.0],
+            [2.5, 0.0, 0.0],
+            [2.5, 0.0, 12.0],
+        ],
+        pbc=False,
+    )
+    h1 = _make_site(
+        [1.25, 0.0, 0.0],
+        normal=(0.0, 0.0, -1.0),
+        slab_indices=(0, 2),
+        material_type="nanoparticle",
+        source="test",
+        env_fingerprint=((), (), 0),
+    )
+    h2 = _make_site(
+        [1.25, 0.0, 12.0],
+        normal=(0.0, 0.0, 1.0),
+        slab_indices=(1, 3),
+        material_type="nanoparticle",
+        source="test",
+        env_fingerprint=((), (), 0),
+    )
+    assert (
+        _compute_dissociative_site_pairs(
+            sparse_np,
+            AdsorptionConfig(enable_dissociative_placement=True),
+            material_type="nanoparticle",
+            pre_resolved_sites=[h1, h2],
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_reason"),
+    [
+        ("non_diatomic", "not_dissociable_diatomic"),
+        ("heteronuclear", "not_dissociable_diatomic"),
+        ("close_pair", "fragments_too_close"),
+        ("empty_sites", "no_hollow_site_pairs"),
+        ("oob_index", "invalid_site_index"),
+    ],
+)
+def test_dissociative_failure_reasons(case, expected_reason):
+    """Explicit failure reasons cover input validation, empty pairs, OOB index, and close fragments."""
+    slab = make_slab(nx=3, ny=3)
+    config = AdsorptionConfig(enable_dissociative_placement=True)
+    spec = dissoc_placement_spec()
+    ads = make_h2()
+    site_context = None
+    pairs = None
+
+    if case == "non_diatomic":
+        ads = make_water()
+    elif case == "heteronuclear":
+        ads = Atoms("CO", positions=[[0.0, 0.0, 0.0], [1.13, 0.0, 0.0]])
+    elif case == "close_pair":
+        real_pair = _get_dissociative_site_pairs(slab, config, material_type="slab")[0]
+        pairs = [
+            _DissociativeSitePair(
+                xyz1=real_pair.xyz1,
+                normal1=real_pair.normal1,
+                xyz2=np.asarray(real_pair.xyz1, dtype=float)
+                + np.array([0.35, 0.0, 0.0]),
+                normal2=real_pair.normal1,
+                indices1=real_pair.indices1,
+                indices2=real_pair.indices1,
+            )
+        ]
+    elif case == "empty_sites":
+        site_context = SiteContext(
+            sites=[], use_sites=True, source="test", clustered_sites=[]
+        )
+    elif case == "oob_index":
+        spec = dissoc_placement_spec(site_index=999)
+
+    placed, reason = _generate_dissociative_placement_from_spec(
+        ads,
+        spec,
+        slab,
+        config,
+        site_context=site_context,
+        pairs=pairs,
+        material_type="slab",
+    )
+    assert placed is None
+    assert reason == expected_reason
+
+
+def test_dissociative_covered_slab_excludes_occupied_hollows_and_stays_clash_free():
+    """Covered-slab dissociation excludes occupied hollows and places clash-free fragments."""
+    from ase.geometry import find_mic
+
+    slab = make_slab(nx=4, ny=4)
+    config = AdsorptionConfig(
+        enable_dissociative_placement=True,
+        min_adsorbate_separation=1.5,
+        seed=0,
+    )
+    bare_pairs = _get_dissociative_site_pairs(
+        slab, config, material_type="slab", adsorbate_symbols=["H", "H"]
+    )
+    assert len(bare_pairs) >= 4
+
+    # Occupy the first hollow with a bound O pre-adsorbate directly above it.
+    blocked_xyz = np.asarray(bare_pairs[0].xyz1, dtype=float)
+    z_top = float(np.max(slab.get_positions()[:, 2]))
+    pre_pos = np.array([[blocked_xyz[0], blocked_xyz[1], z_top + 1.8]], dtype=float)
+    pre_ads = Atoms("O", positions=pre_pos)
+    covered = slab.copy() + pre_ads
+    covered.set_cell(slab.get_cell())
+    covered.set_pbc(slab.get_pbc())
+
+    covered_pairs = _get_dissociative_site_pairs(
+        covered,
+        config,
+        slab_for_sites=slab,
+        existing_adsorbate_positions=pre_pos,
+        material_type="slab",
+        adsorbate_symbols=["H", "H"],
+    )
+    assert covered_pairs
+    assert len(covered_pairs) < len(bare_pairs)
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    for pair in covered_pairs:
+        for pt in (pair.xyz1, pair.xyz2):
+            _, d_mic = find_mic(
+                (np.asarray(pt) - pre_pos[0]).reshape(1, 3),
+                cell,
+                pbc=[True, True, False],
+            )
+            # In-plane MIC separation from occupied hollow must exceed min_adsorbate_separation.
+            delta_xy = find_mic(
+                (np.asarray(pt) - pre_pos[0]).reshape(1, 3),
+                cell,
+                pbc=[True, True, False],
+            )[0][0, :2]
+            assert (
+                float(np.linalg.norm(delta_xy))
+                >= config.min_adsorbate_separation - 1e-6
+            )
+            assert float(d_mic[0]) > 1.0
+
+    placed, reason = generate_placement_from_spec_with_reason(
+        dissoc_placement_spec(site_index=0),
+        [make_h2()],
+        covered,
+        config,
+        slab_for_sites=slab,
+        material_type="slab",
+    )
+    assert placed is not None, reason
+    ads_atoms, _desc = placed
+    ok, min_d, dist_reason = check_initial_placement_distance(
+        ads_atoms, slab, material_type="slab"
+    )
+    assert ok, (min_d, dist_reason)
+    assert adsorbates_mutually_disconnected(
+        ads_atoms,
+        pre_ads,
+        config.connectivity_multiplier,
+        cell=slab.get_cell(),
+        material_type="slab",
+    )
+
+
+def test_dissociative_stepped_slab_does_not_pair_across_large_step():
+    """Two hollows separated vertically by dz=5.0 Å (d_xy=2.0 Å) must not pair under 3D MIC."""
+    stepped = Atoms(
+        "Ru3",
+        positions=[[2.0, 2.0, 3.0], [4.5, 2.0, 3.0], [4.0, 2.0, 8.0]],
+        cell=np.diag([10.0, 10.0, 20.0]),
+        pbc=[True, True, False],
+    )
+    config = AdsorptionConfig(enable_dissociative_placement=True)
+    h_low_a = _make_site([2.0, 2.0, 3.0], slab_indices=(0,), source="test")
+    h_low_b = _make_site([4.5, 2.0, 3.0], slab_indices=(1,), source="test")
+    h_high = _make_site([4.0, 2.0, 8.0], slab_indices=(2,), source="test")
+
+    # Only the two step-separated hollows (d_xy=2.0, dz=5.0 -> 3D d=5.385 Å): no pair.
+    assert (
+        _compute_dissociative_site_pairs(
+            stepped,
+            config,
+            pre_resolved_sites=[h_low_a, h_high],
+            material_type="slab",
+        )
+        == []
+    )
+    # With a same-terrace partner present (d_xy=2.5 Å), only the same-terrace pair forms.
+    pairs = _compute_dissociative_site_pairs(
+        stepped,
+        config,
+        pre_resolved_sites=[h_low_a, h_low_b, h_high],
+        material_type="slab",
+    )
+    assert len(pairs) == 1
+    assert abs(float(pairs[0].xyz1[2] - pairs[0].xyz2[2])) < 1e-9
+
+
+def test_dissociative_pair_readonly_arrays_pbc_cache_key_and_occupancy_scale_invariance():
+    """Pair arrays are read-only, cache key includes PBC, and occupancy preserves pairing window."""
+    pair = _DissociativeSitePair(
+        xyz1=np.array([0.0, 0.0, 1.0]),
+        normal1=np.array([0.0, 0.0, 1.0]),
+        xyz2=np.array([2.5, 0.0, 1.0]),
+        normal2=np.array([0.0, 0.0, 1.0]),
+    )
+    for field in (pair.xyz1, pair.normal1, pair.xyz2, pair.normal2):
+        assert not field.flags.writeable
+        with pytest.raises(ValueError, match="read-only"):
+            field[0] = 99.0
+
+    # Cache key distinguishes PBC flags on identical geometry.
+    slab_a = make_slab(nx=2, ny=2)
+    slab_b = slab_a.copy()
+    slab_b.set_pbc([True, True, True])
+    cfg = AdsorptionConfig(enable_dissociative_placement=True)
+    assert _dissociative_pair_cache_key(
+        slab_a, cfg, material_type="slab"
+    ) != _dissociative_pair_cache_key(slab_b, cfg, material_type="slab")
+
+    # Blocking intermediate hollows must not widen mean_nn_sep to pair distant hollows.
+    row_slab = Atoms(
+        "Cu5",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.5, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [7.5, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+        ],
+        cell=np.diag([20.0, 20.0, 20.0]),
+        pbc=[True, True, False],
+    )
+    hollows = [
+        _make_site([x, 0.0, 0.0], site_type="hollow", slab_indices=(i,), source="test")
+        for i, x in enumerate((0.0, 2.5, 5.0, 7.5, 10.0))
+    ]
+    # Occupy the middle three hollows (2.5, 5.0, 7.5): remaining (0.0, 10.0) are 10 A apart
+    # and must NOT pair even though their post-occupancy separation is 10 A.
+    occ = np.array([[2.5, 0.0, 0.2], [5.0, 0.0, 0.2], [7.5, 0.0, 0.2]])
+    pairs_occ = _compute_dissociative_site_pairs(
+        row_slab,
+        cfg,
+        pre_resolved_sites=hollows,
+        existing_adsorbate_positions=occ,
+        material_type="slab",
+    )
+    assert pairs_occ == []
+
+
+def test_dissociative_preserves_adsorbate_info_arrays_and_clamps_contact_pad(
+    monkeypatch,
+):
+    """Dissociative placement preserves adsorbate info/arrays and clamps z_offset <= max_allowed_gap."""
+    from metalsurfer.placement import dissociative as dissoc_mod
+    from metalsurfer.placement._constants import _CONTACT_CLEARANCE_PAD_ANGSTROM
+    from metalsurfer.placement.pose.context import _HeightInterval
+
+    slab = make_slab()
+    h2 = make_h2()
+    h2.info["charge"] = 1
+    h2.info["spin"] = 2
+    h2.set_initial_magnetic_moments([0.5, -0.5])
+    h2.set_initial_charges([0.1, -0.1])
+    config = AdsorptionConfig(skip_topology_check=True)
+    result, reason = generate_placement_from_spec_with_reason(
+        dissoc_placement_spec(z_fraction=0.5),
+        [h2],
+        slab,
+        config,
+        smiles="[H][H]",
+        material_type="slab",
+    )
+    assert result is not None, reason
+    placed, _desc = result
+    assert placed.info["charge"] == 1
+    assert placed.info["spin"] == 2
+    np.testing.assert_allclose(placed.get_initial_magnetic_moments(), [0.5, -0.5])
+    np.testing.assert_allclose(placed.get_initial_charges(), [0.1, -0.1])
+
+    # When site A's contact_gap exceeds site B's upper_gap by < pad, z_offset must clamp
+    # to <= max_allowed_gap instead of exceeding site B's upper_gap.
+    pairs = _get_dissociative_site_pairs(slab, config, material_type="slab")
+    assert pairs
+    pair = pairs[0]
+    plane_h = float(slab.positions[:, 2].max())
+    tight_upper = 2.0
+    slightly_over = tight_upper + 0.5 * _CONTACT_CLEARANCE_PAD_ANGSTROM
+    intervals = iter(
+        [
+            _HeightInterval(
+                com_lo=plane_h + slightly_over,
+                com_nominal=plane_h + slightly_over,
+                com_hi=plane_h + 3.0,
+            ),
+            _HeightInterval(
+                com_lo=plane_h + 1.5,
+                com_nominal=plane_h + 1.5,
+                com_hi=plane_h + tight_upper,
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        dissoc_mod, "_feasible_height_interval", lambda *a, **kw: next(intervals)
+    )
+    monkeypatch.setattr(dissoc_mod, "_height_above_supports", lambda *a, **kw: plane_h)
+    res_tight, reason_tight = _generate_dissociative_placement_from_spec(
+        h2,
+        dissoc_placement_spec(site_index=0, z_fraction=0.5),
+        slab,
+        config,
+        material_type="slab",
+        pairs=[pair],
+    )
+    assert res_tight is not None, reason_tight
+    assert float(res_tight[1].z_offset) <= tight_upper + 1e-12
+
+
+def test_dissociative_separation_window_heavy_diatomic_does_not_collapse():
+    """Heavy diatomics (e.g. I2 with high connectivity_multiplier) keep a usable pairing span."""
+    from metalsurfer.placement._constants import (
+        _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM,
+        _DISSOCIATIVE_PAIR_WINDOW_SPAN_ANGSTROM,
+    )
+    from metalsurfer.placement.dissociative import _dissociative_separation_window
+
+    cfg = AdsorptionConfig(
+        enable_dissociative_placement=True,
+        connectivity_multiplier=1.9,
+    )
+    hollows = [
+        _make_site(
+            [0.0, 0.0, 0.0], site_type="hollow", slab_indices=(0,), source="test"
+        ),
+        _make_site(
+            [5.6, 0.0, 0.0], site_type="hollow", slab_indices=(1,), source="test"
+        ),
+    ]
+    cell = np.diag([16.0, 16.0, 20.0])
+
+    for pbc in ([True, True, False], [False, False, False]):
+        min_sep, max_sep = _dissociative_separation_window(
+            hollows,
+            mean_top_radius=1.32,
+            cell_arr=cell,
+            pbc=pbc,
+            config=cfg,
+            adsorbate_symbols=["I", "I"],
+        )
+        assert min_sep > _DISSOCIATIVE_NP_MAX_ADJACENT_SEP_CAP_ANGSTROM
+        assert max_sep - min_sep == pytest.approx(
+            _DISSOCIATIVE_PAIR_WINDOW_SPAN_ANGSTROM, abs=1e-9
+        )
+
+    # End-to-end pair computation finds the 5.6 A hollow pair for I2.
+    wide_slab = Atoms(
+        "Cu2",
+        positions=[[0.0, 0.0, 0.0], [5.6, 0.0, 0.0]],
+        cell=cell,
+        pbc=[True, True, False],
+    )
+    pairs = _compute_dissociative_site_pairs(
+        wide_slab,
+        cfg,
+        pre_resolved_sites=hollows,
+        material_type="slab",
+        adsorbate_symbols=["I", "I"],
+    )
+    assert len(pairs) == 1
+
+
+def test_dissociative_bridge_pair_preserves_bridge_site_type():
+    """Bridge-only dissociative site pairs record site_type='bridge' instead of 'hollow'."""
+    slab = make_slab(nx=3, ny=3)
+    top_z = float(slab.positions[:, 2].max())
+    bridges = [
+        _make_site(
+            [1.28, 0.74, top_z],
+            site_type="bridge",
+            slab_indices=(0, 1),
+            source="test",
+        ),
+        _make_site(
+            [3.84, 0.74, top_z],
+            site_type="bridge",
+            slab_indices=(1, 2),
+            source="test",
+        ),
+    ]
+    cfg = AdsorptionConfig(
+        skip_topology_check=True,
+        enable_dissociative_placement=True,
+    )
+    pairs = _compute_dissociative_site_pairs(
+        slab,
+        cfg,
+        pre_resolved_sites=bridges,
+        material_type="slab",
+        adsorbate_symbols=["H", "H"],
+    )
+    assert len(pairs) == 1
+    assert pairs[0].site_type1 == "bridge"
+    assert pairs[0].site_type2 == "bridge"
+
+    res, reason = _generate_dissociative_placement_from_spec(
+        make_h2(),
+        dissoc_placement_spec(site_index=0, z_fraction=0.5),
+        slab,
+        cfg,
+        material_type="slab",
+        pairs=pairs,
+    )
+    assert res is not None, reason
+    _placed, descriptor = res
+    assert descriptor.site_type == "bridge"
+
+    from metalsurfer.placement.dissociative import _dissociative_separation_window
+
+    d_min, d_max = _dissociative_separation_window(
+        [],
+        1.2,
+        np.asarray(slab.get_cell(), dtype=float),
+        list(slab.get_pbc()),
+        AdsorptionConfig(min_initial_distance=5.0),
+        adsorbate_symbols=None,
+    )
+    assert d_max >= d_min
+
+    # Dissociative spec.site_index indexes unfiltered bare-substrate pairs even under
+    # wall occupancy (overhead blocker removes pair 0; opposite-face atom does not).
+    from metalsurfer.placement.dissociative import _available_dissociative_pair_indices
+
+    bare = make_slab(nx=4, ny=4, n_layers=3)
+    all_pairs = _get_dissociative_site_pairs(
+        bare, cfg, material_type="slab", adsorbate_symbols=["H", "H"]
+    )
+    assert len(all_pairs) >= 4
+    blocker_xyz = all_pairs[0].xyz1 + np.array([0.0, 0.0, 2.1])
+    avail = _available_dissociative_pair_indices(
+        all_pairs,
+        blocker_xyz,
+        cell=np.asarray(bare.get_cell(), dtype=float),
+        pbc=list(bare.get_pbc()),
+        min_separation=2.0,
+    )
+    assert 0 not in avail and len(avail) < len(all_pairs)
+    # Opposite-face adsorbate > 2.0 A behind the support plane must not block front-face pairs
+    # even when raw 3D Euclidean distance (2.5 A) is below min_separation (3.0 A).
+    behind_xyz = all_pairs[0].xyz1 - np.array([0.0, 0.0, 2.5])
+    assert 0 in _available_dissociative_pair_indices(
+        all_pairs,
+        behind_xyz,
+        cell=np.asarray(bare.get_cell(), dtype=float),
+        pbc=list(bare.get_pbc()),
+        min_separation=3.0,
+    )
+
+    occ_slab = bare.copy() + Atoms("O", positions=[blocker_xyz])
+    specs = enumerate_placement_specs(
+        [make_h2()],
+        bare,
+        cfg,
+        "[H][H]",
+        n_desired=2,
+        full_slab=occ_slab,
+        material_type="slab",
+    )
+    assert specs and all(s.site_index in avail for s in specs)
+    s0 = specs[0]
+    res_mat, err = _generate_dissociative_placement_from_spec(
+        make_h2(),
+        s0,
+        occ_slab,
+        cfg,
+        slab_for_sites=bare,
+        material_type="slab",
+        pairs=None,
+    )
+    assert res_mat is not None, err
+    assert res_mat[1].site_index == s0.site_index
+    placed_xy = res_mat[0].get_positions()[:, :2]
+    expected_pair = all_pairs[s0.site_index]
+    expected_xy = np.vstack([expected_pair.xyz1[:2], expected_pair.xyz2[:2]])
+    np.testing.assert_allclose(placed_xy, expected_xy, atol=1e-4)
+
+    # Cover _site_outward_normal fallbacks (NP COM, porous MIC supports, slab_normal) & error guards.
+    from metalsurfer.placement.dissociative import _site_outward_normal
+    from metalsurfer.placement.site_types import Site
+
+    ref_pos = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]])
+    zero_site = Site(
+        xyz=np.array([0.0, 0.0, 3.0]),
+        normal=np.zeros(3),
+        site_type="hollow",
+        slab_indices=(0, 1, 2),
+        material_type="nanoparticle",
+        site_source="test",
+        env_fingerprint=((), (), 0),
+        kind="void",
+    )
+    n_np = _site_outward_normal(
+        zero_site.xyz,
+        zero_site,
+        reference_positions=ref_pos,
+        material_type="nanoparticle",
+        slab_normal=np.array([0.0, 0.0, 1.0]),
+        cell=np.diag([20.0, 20.0, 20.0]),
+        pbc=[False, False, False],
+    )
+    assert float(n_np[2]) > 0.5
+    n_por = _site_outward_normal(
+        zero_site.xyz,
+        zero_site,
+        reference_positions=ref_pos,
+        material_type="porous",
+        slab_normal=np.array([0.0, 0.0, 1.0]),
+        cell=np.diag([20.0, 20.0, 20.0]),
+        pbc=[True, True, True],
+    )
+    assert float(n_por[2]) > 0.5
+    n_fb = _site_outward_normal(
+        np.zeros(3),
+        zero_site,
+        reference_positions=np.zeros((0, 3)),
+        material_type="slab",
+        slab_normal=np.array([0.0, 0.0, 1.0]),
+        cell=np.diag([20.0, 20.0, 20.0]),
+        pbc=[True, True, False],
+    )
+    np.testing.assert_allclose(n_fb, [0.0, 0.0, 1.0])
+
+    assert _generate_dissociative_placement_from_spec(
+        make_h2(), s0, bare, cfg, material_type="bogus"
+    ) == (None, "dissociative_not_supported_for_bogus")
+    assert _generate_dissociative_placement_from_spec(
+        make_water(), s0, bare, cfg, material_type="slab"
+    ) == (None, "not_dissociable_diatomic")
+    assert _generate_dissociative_placement_from_spec(
+        make_h2(),
+        dissoc_placement_spec(site_index=999),
+        bare,
+        cfg,
+        material_type="slab",
+        pairs=all_pairs,
+    ) == (None, "invalid_site_index")
+
+
+def test_close_packed_slab_dissociative_pairs_include_same_sublattice_hollows():
+    """Close-packed Ru(0001) hollow pairing includes both fcc-hcp and fcc-fcc/hcp-hcp shells."""
+    from ase.build import hcp0001
+
+    ru = hcp0001("Ru", size=(4, 4, 3), vacuum=10.0)
+    ru.set_pbc([True, True, False])
+    cfg = AdsorptionConfig(enable_dissociative_placement=True)
+    pairs = _get_dissociative_site_pairs(
+        ru, cfg, material_type="slab", adsorbate_symbols=["H", "H"]
+    )
+    dists = {round(float(np.linalg.norm(p.xyz2 - p.xyz1)), 3) for p in pairs}
+    # fcc-hcp (~1.559 Å, 2 shared Ru) and fcc-fcc/hcp-hcp (~2.700 Å, 1 shared Ru),
+    # excluding the 3rd-neighbor shell (~3.118 Å).
+    assert any(abs(d - 1.559) < 0.05 for d in dists)
+    assert any(abs(d - 2.700) < 0.05 for d in dists)
+    assert all(d < 3.0 for d in dists)
+    assert all(p.site_type1 == "hollow" and p.site_type2 == "hollow" for p in pairs)

@@ -227,8 +227,6 @@ TRANSFER_KWARGS = {
     "trust_patience": _t.trust_patience,
     "min_step_observations": _t.min_step_observations,
     "exploration_fraction": _t.exploration_fraction,
-    "proximity_lengthscale": _t.proximity_lengthscale,
-    "proximity_floor": _t.proximity_floor,
     "recency_lengthscale": _t.recency_lengthscale,
 }
 TRANSFER_WINDOW = _t.prior_step_window
@@ -668,7 +666,6 @@ def _run_replay(
                         mae_tolerance=float(xfer_kw["mae_tolerance"]),
                         transfer_bad_rounds=transfer_bad_rounds,
                         trust_patience=int(xfer_kw["trust_patience"]),
-                        proximity_lengthscale=float(xfer_kw["proximity_lengthscale"]),
                         prior_step_ages=prior.step_ages,
                         recency_lengthscale=float(xfer_kw["recency_lengthscale"]),
                     )
@@ -703,6 +700,7 @@ def _run_replay(
                 X,
                 batch_size=batch,
                 kappa=kappa,
+                xi=float(config.bo.acquisition_xi),
                 evaluated_indices=evaluated,
                 acquisition=acquisition,  # type: ignore[arg-type]
                 f_best=best if np.isfinite(best) else None,
@@ -825,8 +823,6 @@ def _transfer_kwargs_from_config(config: AdsorptionConfig) -> dict[str, float | 
         "trust_patience": config.bo.transfer.trust_patience,
         "min_step_observations": config.bo.transfer.min_step_observations,
         "exploration_fraction": config.bo.transfer.exploration_fraction,
-        "proximity_lengthscale": config.bo.transfer.proximity_lengthscale,
-        "proximity_floor": config.bo.transfer.proximity_floor,
         "recency_lengthscale": config.bo.transfer.recency_lengthscale,
     }
 
@@ -1051,7 +1047,7 @@ def run_step1_sweeps(data_dir: str, *, seeds: int) -> dict[str, pd.DataFrame]:
                     "std_best": float(row["std_best"]),
                     "oracle_best": oracle,
                     "batch_size": batch_size,
-                    "total_budget": budget,
+                    "eval_budget": budget,
                 }
             )
         logger.info("Batch sweep %s: capped budget=%d", key, budget)
@@ -1381,12 +1377,17 @@ def write_report(
     init_curves: pd.DataFrame,
 ) -> None:
     cfg = _cfg()
+    acq_param = (
+        f"κ={cfg.bo.ucb_kappa}"
+        if cfg.bo.acquisition == "lcb"
+        else f"ξ={cfg.bo.acquisition_xi}"
+    )
     lines = [
         "# BO Benchmark Report",
         "",
         f"Data directory: `{data_dir}`",
         f"Seeds: {seeds}",
-        f"Default BO: `{cfg.bo.surrogate}` / `{cfg.bo.acquisition}` (κ={cfg.bo.ucb_kappa}), "
+        f"Default BO: `{cfg.bo.surrogate}` / `{cfg.bo.acquisition}` ({acq_param}), "
         f"init=`{cfg.bo.initial_sampling}`",
         f"Transfer: `{cfg.bo.transfer.mode}`, window={cfg.bo.transfer.prior_step_window}, "
         f"recency_ls={cfg.bo.transfer.recency_lengthscale}",

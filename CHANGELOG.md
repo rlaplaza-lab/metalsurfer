@@ -5,7 +5,177 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.12.0] - 2026-12-30
+
+### Added
+
+- **TorchSim 0.8+ native batched relaxation & precomputed reuse**: native
+  batched `ts.optimize()` for substrate equilibration (`relax_substrate`),
+  multi-variant `deposit_adatoms` (`relax_structures_batched`), and
+  `TorchSimCalculator.from_precomputed` so relaxed structures reuse final
+  energies and forces without a redundant model pass.
+- **Per-system convergence tracking**: batched TorchSim relaxations evaluate
+  per-system ionic and optional cell-force convergence against `fmax`, log
+  unconverged structures, and propagate `converged` into `ScreeningResult`,
+  CSV exports, and `PlacementRecord`.
+- **Charge & spin propagation**: `charge` and `spin` in `Atoms.info` are
+  forwarded into `TorchSimCalculator` and `batch_static` (enforcing neutral
+  periodic slabs while tracking charged/open-shell adsorbates and 0D
+  nanoparticles), with ground-state Hund's-rule neutral-atom spins, triplet
+  `O2`/`S2`, and `warn_once` fallback warnings for d/f-block ions, polyatomic
+  complexes, and unmapped actinides.
+- **Auditable outputs & config round-trips**: added `pack_size` to
+  `ScreeningResult` (exported on multi-unit composite rows), canonical
+  `AdsorptionConfig.to_dict()` / `AdsorptionConfig.from_dict()` (used by
+  `run_metadata.json` with `placement_filter_set`, and `campaign_schema`),
+  and deterministic JSON serialization for `per_molecule_budgets` and
+  `molecule_counts` in multi-molecule saturation CSVs.
+- **Saturation site-base overrides & safety**: explicit `base_slab_for_sites` /
+  `base_slab_for_sites_n` in saturation `process_kwargs`
+  (`resolve_saturation_slab_refs` / `SaturationSlabRefs`), and path-traversal
+  validation (`validate_safe_path_label`) on `surface_type` and molecule labels.
+- **CI, packaging & release gates**: added `.github/workflows/slow.yml` for
+  weekly/manual slow tests (edge-placement snapshot parity and porous/multi-unit
+  checks), `.github/actions/quality-checks` (`ruff`, `mypy`, `vulture`),
+  `.github/scripts/check_packaging_resolution.py` (wheel & `[mlip]` resolution
+  checks in `ci.yml` and `publish-pypi.yml`), `twine check` packaging builds,
+  and self-contained Kaggle GPU CI (`kaggle_run_kernel.py` +
+  `kaggle_gpu_runner.template.py`) with `RUN_STAMP` verification and automatic
+  kernel cancellation.
+
+### Changed
+
+- **Dependency & Python support**: upgraded `[mlip]` floors to `torch>=2.13`,
+  `torch-sim-atomistic>=0.8.0`, `fairchem-core>=2.27` (with explicit DFT-D3
+  `D3Parameters` loading via `_load_dftd3_parameters` /
+  `METALSURFER_D3_PARAM_FILE`), and `fairchem-data-oc>=1.0.2`; widened core
+  bounds to `numpy>=1.26,<3` and `rdkit>=2024.9`; extended support and CI to
+  Python 3.12–3.14; updated GitHub Actions pins to Node 24 majors
+  (`actions/checkout@v7`, `actions/setup-python@v7`, `actions/cache@v6`).
+- **Bayesian optimization & surrogates**: `bo.acquisition` now defaults to
+  `"ei"` (with `bo.acquisition_xi=0.01`); auto-sized candidate pools cap at
+  `max(2500, 4 * eval_budget * poses_per_eval)`; cross-step transfer uses a
+  single upper-bound `weight_cap` (`0.35`) with antipodal-invariant
+  `_PoseMetricScaler` similarity and `GroupKFold` OOF trust gating; GP
+  surrogates use pure epistemic `ConstantKernel * Matern(nu=2.5)` with
+  deterministic nugget `alpha=1e-4` (`0.25` on penalty rows) and auto-disabled
+  default `bo.transfer`; `BaseForest` uncertainty uses `O(N)`-memory Welford
+  streaming; and `_PoseMetricScaler` dropped the unused `quat_cols` parameter.
+- **Placement, site detection & packing**:
+  - `placement_x_range`, `placement_y_range`, and
+    `flat_aromatic_parallel_fraction` now default to `None` (automatic scaling
+    while honoring explicit values verbatim).
+  - Monoatomic adsorbates collapse to a single `(tilt=0, az=0)` pose per
+    `(site, z)`; asymmetric linear adsorbates sample both poles
+    (`face_flip in (False, True)`); multi-binder non-aromatics cycle across all
+    binders.
+  - Slab topology merges cocircular right-triangle pairs into 4-fold hollows
+    and detects chordless planar 6-rings (graphene / h-BN); 2D nanoflakes emit
+    dual-face normals; `resize_substrate_for_molecule` expands porous 3D
+    supercells alongside 2D slabs; and saturation freeze defaults to the full
+    prepared covered substrate independently of the site cut.
+  - Joint n-tuplet packing adds chemistry-agnostic non-bonded lateral-contact
+    packing with `S² × S²` orientation diversity, persisting phase and motif
+    state across joint-BO batches; `saturation_omega_shift` is applied linearly
+    in energy space.
+- **Package surface & metadata**: exported `Substrate` at top level with
+  `TYPE_CHECKING` re-exports for lazy public symbols; added PEP 639 license,
+  `readme`, `[project.urls]`, and dynamic `metalsurfer._version.__version__`
+  metadata in `pyproject.toml`; centralized numeric constants in
+  `_numeric_defaults` and `placement._constants`; froze `SiteContext` and
+  wrapped module default mappings / shell-graph caches in read-only views; and
+  routed all optional MLIP/D3 imports through `optimization/_deps.py`.
+- **Test-suite & CI hygiene**: raised quick coverage gate to 95%, isolated
+  reload-based `dependency_behavior` tests from `-m cpu`, marked the
+  multi-thread barrier stress test `@pytest.mark.slow`, removed vestigial
+  `integration`/`docs` markers, and replaced string-grep checks in
+  `tests/test_gpu_runner.py` with behavioral execution tests.
+
+### Fixed
+
+- **PBC, symmetry & surface preparation**:
+  - Projected partial-PBC `wrap_cartesian` orthogonally onto the periodic
+    subspace (reconstructing 2D slabs from `slab_normal`), added 2D Gauss and
+    3D Minkowski/Selling reduced periodic bases in `_geom_pbc`, and rejected
+    non-finite or singular cells with `GeometryValidationError` across all
+    material types.
+  - Fixed `ensure_slab_z_alignment` vacuum/exposed-face handling on left-handed
+    and `c`-face-straddling slabs, clarified left-handed diagnostics in
+    `validate_substrate`, preserved attached calculators across z-shifts in
+    `_anchor_atoms_bottom`, fixed `slab_vacuum_face_sign` /
+    `identify_relaxable_surface_indices` / `top_layer_indices_by_height` on
+    decorated/adatom slabs, applied MIC displacements and `[min, max]` overflow
+    logging in `freeze.py`, and fixed porous `SymmetryAnalysisError` orbit
+    merging, cluster-mode symmetry unwrapping, and rotated `O_h`/C1 cluster box
+    alignment.
+- **Site detection, pose height, recovery & dissociative placement**:
+  - Enforced per-atom overhead ceilings and multi-image 3D-PBC expansion in
+    `pose/height.py` (preventing wall tunneling in narrow/anisotropic pores),
+    exact Wigner-Seitz half-spans, radius-subtracted porous wall normals,
+    order-independent transitive union-find deduplication and both-endpoint
+    ridge gating in `site_voronoi.py`, and probe-clearance / SO(3)-equivariant
+    normals in `site_topology.py` and `site_rolling_probe.py`.
+  - Deferred `insufficient_contact_atoms` to analytic downward-nudge recovery
+    when `placement_distance_recovery=True`, validated SMILES binder indices
+    against conformer atom counts/symbols in `_marked_binders`, validated
+    cell/numbers/positions on `_PoseBatchCache` hits, and applied
+    `_dedupe_same_height_specs` to BO candidate pools.
+  - Stabilized dissociative `spec.site_index` against occupancy shifts via
+    unfiltered bare-substrate pair indexing with wall-aware lateral occupancy,
+    propagated actual `bridge`/`hollow` `site_type`, and widened the 2D-slab
+    dissociative hollow-pair scale to `1.8 * mean_nn_sep` (capped at `3.2 Å`)
+    so close-packed `fcc(111)`/`hcp(0001)` surfaces sample vertex-sharing
+    `fcc–fcc`/`hcp–hcp` pairs alongside edge-sharing `fcc–hcp` pairs.
+- **Optimization, ML/BO & workflows**:
+  - Canonicalized `"cuda"` to `"cuda:<current_device>"` across calculator reuse
+    and scaler caches, fixed `TorchSimCalculator.check_state` for falsy-zero
+    `charge`/`spin` and PBC parity, hardened progressive OOM backoff (avoiding
+    redundant floor retries and validating `autobatcher_max_atoms_to_try`), and
+    hardened `torchsim_output_capture()` against `wandb`/stdio wrappers.
+  - Filtered zero-weight rows consistently across surrogates/OOF, validated
+    `precomputed_oof_residuals` (finite, `>= 2` entries, weight-aware RMS) and
+    forwarded it through `EnsembleRegressor`, eliminated transfer OOF anchor
+    leakage and 1-ULP boundary disagreement, and fixed acquisition deep-tail
+    overflow and `NaN`/`±inf` ordering.
+  - Fixed `_grow_packed_group` dropping `next_phase` write-back during
+    `n >= 3` round-robin packing, recorded fallback species slots in
+    `screen_joint_tuplet_multi`, propagated autotuned saturation
+    `resolved_config` into campaign persistence, routed empty inline molecule
+    lists to the same early exit as empty CSVs, warned on saturation CSV
+    prune-key mismatches, rejected lean CSV rows missing `context_hash`, matched
+    `PANDAS_NA_VALUES` case-sensitively so `"Na"` (sodium) is never treated as
+    missing, and added `__reduce__` to custom exceptions for pickle round-trips.
+  - Fixed Kaggle GPU runner dependency resolution, signal/timeout kernel
+    cancellation, stale-log guards, and auto-extracted `<dataset>/metalsurfer-src/`
+    input layout detection.
+
+### Performance
+
+- Cached SVD-free reduced periodic bases, BLAS matrix-form MIC deltas,
+  precomputed wall-near image shifts, BFS occupancy neighbor graphs, KDTree
+  nearest-neighbor lookups, and precomputed RDKit reference fingerprints;
+  vectorized simplex edge distances, rolling-probe contacts, and orbit
+  connectivity; dropped the sole `scipy.stats` import via masked `_norm_pdf`;
+  and added pre-flight `skip_existing` short-circuiting and zero-threshold
+  dedup fast paths.
+
+### Removed
+
+- Legacy `AdsorptionConfig` fields (`placement_z_range`,
+  `placement_z_scale_by_covalent_radius`, `stage1_steps`, `stage2_steps`,
+  `optimize_isolated_sequentially`, `saturation_autobatcher_reuse*`,
+  `adaptive_grid_*`, `voronoi_*`, `site_classification_method`,
+  `planar_z_variance_threshold`), the `adaptive_grid` plugin,
+  `site_generator="voronoi"` on slabs, `side_policy="external"`, legacy config
+  migration tables, and obsolete `fairchem-core<=2.26` / TorchSim 0.7 shims.
+- Redundant placement modules (`site_wall_near_common.py`, `site_np.py`,
+  `site_adaptive_grid.py`, and the 10-file `site_plugins/` package consolidated
+  into `site_plugins.py`, `site_topology.py`, `site_coords.py`, and
+  `site_rolling_probe.py`), `examples/compare_adaptive_grid_ab.py`, and
+  dead internal wrappers/fallbacks across placement, optimization, ML, and
+  workflow (`already_topology_filtered`, `capacity is None` fallback,
+  `_positive_scale`/`_non_negative_distance`, uncalled `site_voronoi` wrapper,
+  and unused parameters).
 
 ## [0.11.0] - 2026-12-01
 
@@ -58,8 +228,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Config fields and helper kwarg defaults share one value per knob.
   Cumulative-refit library defaults stay
   ``BO_CUMULATIVE_REFIT_WEIGHT_CAP_DEFAULT`` (``0.5``) and
-  ``BO_CUMULATIVE_REFIT_PROXIMITY_FLOOR_DEFAULT`` (``0.05``). Campaigns pass
-  ``bo.transfer`` (weight cap ``0.35``, proximity floor ``0.0``) instead.
+  ``BO_CUMULATIVE_REFIT_PROXIMITY_FLOOR_DEFAULT`` (``0.0``, aligned with
+  ``bo.transfer.proximity_floor``).
 - An empty adsorption campaign worklist emits a ``UserWarning`` only.
   Saturation still logs the same message with ``logger.warning``.
 - Unknown campaign ``config:`` keys are reported together in one error, each

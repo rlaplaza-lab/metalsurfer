@@ -1,74 +1,137 @@
-"""Tests for optimization package: pure CPU helpers, TorchSimCalculator, setup_single_model."""
+"""Tests for consolidated TorchSim 0.8+ optimization package."""
 
 import gc
 import logging
+import sys
 import threading
-import warnings
+import types
+import weakref
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.calculators.calculator import Calculator, PropertyNotImplementedError
+from ase.constraints import FixAtoms
 
 from metalsurfer.config import D3_BJ_PBE, D3_BJ_R2SCAN, AdsorptionConfig
+from metalsurfer.exceptions import DependencyMissingError, OptimizationError
 from metalsurfer.optimization import (
     TorchSimCalculator,
-    _cache,
     _deps,
     _model,
     _optimize,
-    _validation,
+    batch_static,
+    clear_autobatcher_cache,
+    estimate_parallel_relaxation_capacity,
+    optimize_adsorbate_slab_batched,
     optimize_isolated_molecules_batched,
 )
+from metalsurfer.surface_prep.freeze import frozen_indices_from_constraints
 
 from .conftest import make_slab
-from .mlip_marks import MLIP_CPU_MARKS, load_uma
-
-# ---------------------------------------------------------------------------
-# CPU unit tests (no MLIP/GPU required, no skip markers)
-# ---------------------------------------------------------------------------
+from .mlip_marks import cpu_mlip_test, gpu_mlip_test, load_uma
 
 
 class _FakeTensor:
-    """Minimal stand-in for a torch tensor that supports the ``.detach().cpu().numpy()`` chain."""
+    """Minimal stand-in for a torch tensor supporting ``.detach().cpu().numpy()``."""
 
-    def __init__(self, array):
+    def __init__(self, array: Any) -> None:
         self._array = np.asarray(array)
 
-    def detach(self):
+    def detach(self) -> "_FakeTensor":
         return self
 
-    def cpu(self):
+    def cpu(self) -> "_FakeTensor":
         return self
 
-    def numpy(self):
+    def numpy(self) -> np.ndarray:
         return self._array
 
-    def squeeze(self):
+    def squeeze(self) -> "_FakeTensor":
         return _FakeTensor(self._array.squeeze())
 
-    def item(self):
+    def item(self) -> float:
         return float(self._array.squeeze())
 
 
 def _fake_batch_forces(
     n_systems: int, n_atoms_each: int
 ) -> tuple[_FakeTensor, _FakeTensor]:
-    """Per-atom forces + system_idx matching *n_systems* of equal size."""
     forces = _FakeTensor(np.zeros((n_systems * n_atoms_each, 3)))
     system_idx = _FakeTensor(np.repeat(np.arange(n_systems), n_atoms_each))
     return forces, system_idx
 
 
+class _FakeSimState:
+    def __init__(self, items: list[Atoms], *, device: str = "cuda:0") -> None:
+        self.items = items
+        self.positions = SimpleNamespace(dtype="float32", device=device)
+        self.constraints: list[Any] = []
+        self._system_extras: dict[str, Any] = {}
+
+
+class _FakeFinalBatch:
+    def __init__(
+        self,
+        items: list[Atoms],
+        *,
+        energies: list[float] | None = None,
+        clear_constraints: bool = False,
+        clear_info: bool = False,
+    ) -> None:
+        self._items = items
+        self._clear_constraints = clear_constraints
+        self._clear_info = clear_info
+        vals = (
+            energies if energies is not None else [-5.0 - i for i in range(len(items))]
+        )
+        self.energy = [_FakeTensor([e]) for e in vals]
+        self.forces, self.system_idx = _fake_batch_forces(len(items), len(items[0]))
+
+    def to_atoms(self) -> list[Atoms]:
+        out = []
+        for a in self._items:
+            cp = a.copy()
+            if self._clear_constraints:
+                cp.set_constraint()
+            if self._clear_info:
+                cp.info.clear()
+            out.append(cp)
+        return out
+
+
+def _make_recording_batcher(
+    seen_kwargs: dict[str, Any] | None = None,
+    seen_scalers: list[float | None] | None = None,
+    *,
+    default_scaler: float | None = None,
+) -> type:
+    class _RecordedBatcher:
+        def __init__(self, model: Any, **kwargs: Any) -> None:
+            self.model = model
+            if seen_kwargs is not None:
+                seen_kwargs.update(kwargs)
+            raw = kwargs.get("max_memory_scaler")
+            if seen_scalers is not None:
+                seen_scalers.append(raw)
+            self.max_memory_scaler = (
+                default_scaler if raw is None and default_scaler is not None else raw
+            )
+
+    return _RecordedBatcher
+
+
 def _make_atoms_with_cell() -> Atoms:
-    """Atoms with PBC for TorchSim (needs cell)."""
     slab = make_slab(nx=2, ny=2, n_layers=2)
     slab.set_pbc([True, True, True])
     return slab
 
 
-def _fake_ts_result(energy_val, n_atoms):
+def _fake_ts_result(energy_val: float, n_atoms: int) -> list[dict[str, _FakeTensor]]:
     return [
         {
             "potential_energy": _FakeTensor([[energy_val]]),
@@ -78,175 +141,170 @@ def _fake_ts_result(energy_val, n_atoms):
     ]
 
 
-@pytest.fixture(autouse=True)
-def _restore_optimization_caches():
-    saved_autobatch = dict(_cache._AUTOBATCHER_CACHE)
-    saved_capacity = dict(_cache._PARALLEL_CAPACITY_CACHE)
-    try:
-        yield
-    finally:
-        _cache._AUTOBATCHER_CACHE.clear()
-        _cache._AUTOBATCHER_CACHE.update(saved_autobatch)
-        _cache._PARALLEL_CAPACITY_CACHE.clear()
-        _cache._PARALLEL_CAPACITY_CACHE.update(saved_capacity)
+def _fake_torch(
+    *, tensor_fn: Any = None, cuda_available: bool = False
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        long="int64",
+        tensor=tensor_fn or (lambda vals, dtype=None, device=None: list(vals)),
+        cuda=SimpleNamespace(is_available=lambda: cuda_available),
+    )
 
 
-@pytest.fixture
-def stub_autobatcher(monkeypatch: pytest.MonkeyPatch):
-    _cache._AUTOBATCHER_CACHE.clear()
-    monkeypatch.setattr(_deps, "ts", object())
+def _make_fake_ts(
+    *,
+    static_fn: Any = None,
+    optimize_fn: Any = None,
+    atoms_to_state: Any = None,
+    convergence_fn: Any = None,
+    with_optimizer: bool = False,
+    with_cell_filter: bool = False,
+) -> SimpleNamespace:
+    ns: dict[str, Any] = {
+        "io": SimpleNamespace(
+            atoms_to_state=atoms_to_state or (lambda items, **_kw: items)
+        ),
+    }
+    if static_fn is not None:
+        ns["static"] = static_fn
+    if optimize_fn is not None:
+        ns["optimize"] = optimize_fn
+    if convergence_fn is not None:
+        ns["generate_force_convergence_fn"] = convergence_fn
+    elif optimize_fn is not None:
+        ns["generate_force_convergence_fn"] = lambda *_a, **_k: lambda *_x: True
+    if with_optimizer or optimize_fn is not None:
+        ns["Optimizer"] = MagicMock()
+    if with_cell_filter:
+        ns["CellFilter"] = SimpleNamespace(unit="unit_cell_filter")
+    return SimpleNamespace(**ns)
+
+
+def _patch_capacity_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    scalers_fn: Any = None,
+    probe_fn: Any = None,
+    fix_atoms: Any = None,
+    patch_torch: bool = False,
+) -> None:
+    monkeypatch.setattr(_deps, "ts", SimpleNamespace())
     monkeypatch.setattr(
         _deps,
-        "InFlightAutoBatcher",
-        lambda *args, **kwargs: object(),
+        "ts_constraints",
+        SimpleNamespace(FixAtoms=fix_atoms if fix_atoms is not None else MagicMock()),
     )
-    yield
-    _cache._AUTOBATCHER_CACHE.clear()
+    if patch_torch:
+        monkeypatch.setattr(_deps, "torch", _fake_torch())
+    if scalers_fn is not None:
+        monkeypatch.setattr(_deps, "calculate_memory_scalers", scalers_fn)
+    if probe_fn is not None:
+        monkeypatch.setattr(_deps, "determine_max_batch_size", probe_fn)
 
 
-# -- _validate_model_pbc -----------------------------------------------------
+def _cached_scaler(key: _optimize._ScalerKey) -> float | None:
+    with _optimize._CACHE_LOCK:
+        return _optimize._SCALER_CACHE.get(key)
 
 
-def test_validate_model_pbc_rejects_mixed():
+# ---------------------------------------------------------------------------
+# Pure validation, device resolution, OOM classification & probe caps
+# ---------------------------------------------------------------------------
+
+
+def test_validate_model_pbc_rejects_mixed_and_bad_shape():
     atoms = _make_atoms_with_cell()
     atoms.set_pbc([True, False, True])
     with pytest.raises(ValueError, match="mixed PBC"):
-        _validation._validate_model_pbc(atoms, context="test")
+        _model._validate_model_pbc(atoms, context="test")
 
-
-def test_validate_model_pbc_rejects_bad_shape():
-    atoms = _make_atoms_with_cell()
     with (
         patch.object(Atoms, "get_pbc", return_value=np.array([True, True])),
         pytest.raises(ValueError, match="invalid PBC shape"),
     ):
-        _validation._validate_model_pbc(atoms, context="test")
+        _model._validate_model_pbc(atoms, context="test")
 
 
 @pytest.mark.parametrize("pbc", [[True, True, True], [False, False, False]])
 def test_validate_model_pbc_passes(pbc):
     atoms = _make_atoms_with_cell()
     atoms.set_pbc(pbc)
-    # should not raise
-    _validation._validate_model_pbc(atoms, context="test")
-
-
-# -- _resolve_ts_optimizer --------------------------------------------------
+    assert _model._validate_model_pbc(atoms, context="test") is None
+    assert list(atoms.get_pbc()) == pbc
 
 
 def test_resolve_ts_optimizer(monkeypatch: pytest.MonkeyPatch):
-    from metalsurfer.exceptions import DependencyMissingError
-
     fire = object()
     ts_stub = MagicMock()
     ts_stub.Optimizer.fire = fire
     ts_stub.Optimizer.lbfgs = object()
     ts_stub.Optimizer.bfgs = object()
     monkeypatch.setattr(_deps, "ts", ts_stub)
-    assert _validation._resolve_ts_optimizer("fire") is fire
+    assert _optimize._resolve_ts_optimizer("fire") is fire
     with pytest.raises(ValueError, match="Unknown ts_optimizer"):
-        _validation._resolve_ts_optimizer("does-not-exist")
+        _optimize._resolve_ts_optimizer("does-not-exist")
 
     monkeypatch.setattr(_deps, "ts", None)
-    with pytest.raises(DependencyMissingError):
-        _validation._resolve_ts_optimizer("fire")
+    with pytest.raises(DependencyMissingError, match="torch-sim"):
+        _optimize._resolve_ts_optimizer("fire")
 
 
-# -- _resolve_device --------------------------------------------------------
+def test_resolve_device_and_cuda_detection(monkeypatch: pytest.MonkeyPatch, caplog):
+    assert _model._resolve_device(None) is None
+    assert _model._resolve_device("cpu") == "cpu"
+    assert _model._device_is_cuda("cuda") is True
+    assert _model._device_is_cuda("cuda:0") is True
+    assert _model._device_is_cuda("cpu") is False
+    assert _model._device_is_cuda(None) is False
+    assert _model._device_key(None) == "unknown"
+    assert _model._device_key("cuda:0") == "cuda:0"
 
+    torch_dev = SimpleNamespace(type="cuda")
+    assert _model._device_is_cuda(torch_dev) is True
+    assert _model._device_is_cuda(SimpleNamespace(type="cpu")) is False
 
-def test_resolve_device_passthrough():
-    assert _validation._resolve_device(None) is None
-    assert _validation._resolve_device("cpu") == "cpu"
-    assert _validation._device_is_cuda("cuda") is True
-    assert _validation._device_is_cuda("cuda:0") is True
-    assert _validation._device_is_cuda("cpu") is False
-    assert _validation._device_is_cuda(None) is False
-    torch_dev = MagicMock()
-    torch_dev.type = "cuda"
-    assert _validation._device_is_cuda(torch_dev) is True
-    torch_dev.type = "cpu"
-    assert _validation._device_is_cuda(torch_dev) is False
-    assert _validation._device_key(None) == "unknown"
-    assert _validation._device_key("cuda") == "cuda"
-
-
-def test_resolve_device_cuda_falls_back_when_no_torch(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(_deps, "torch", None)
-    assert _validation._resolve_device("cuda") == "cpu"
+    assert _model._resolve_device("cuda") == "cpu"
 
-
-def test_resolve_device_cuda_falls_back_when_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-):
     torch_stub = MagicMock()
     torch_stub.cuda.is_available.return_value = False
     monkeypatch.setattr(_deps, "torch", torch_stub)
-    assert _validation._resolve_device("cuda") == "cpu"
+    assert _model._resolve_device("cuda") == "cpu"
 
-
-def test_resolve_device_cuda_probe_failure_falls_back_with_warning(
-    monkeypatch: pytest.MonkeyPatch, caplog
-):
-    torch_stub = MagicMock()
-    torch_stub.cuda.is_available.side_effect = RuntimeError("driver failure")
-    monkeypatch.setattr(_deps, "torch", torch_stub)
+    torch_stub.cuda.is_available = MagicMock(side_effect=RuntimeError("driver failure"))
     with caplog.at_level(logging.WARNING):
-        assert _validation._resolve_device("cuda") == "cpu"
+        assert _model._resolve_device("cuda") == "cpu"
     assert "CUDA probe failed" in caplog.text
 
-
-def test_resolve_device_cuda_kept_when_available(monkeypatch: pytest.MonkeyPatch):
-    torch_stub = MagicMock()
-    torch_stub.cuda.is_available.return_value = True
-    monkeypatch.setattr(_deps, "torch", torch_stub)
-    assert _validation._resolve_device("cuda") == "cuda"
-
-    class _NoDevice:
-        pass
-
-    monkeypatch.setattr(_validation, "_resolve_device", lambda _d: None)
-    assert (
-        _validation._resolve_model_device(_NoDevice(), AdsorptionConfig(device="cuda"))
-        == "cpu"
-    )
-
-    class _HasDevice:
-        device = "cuda:1"
+    torch_stub.cuda.is_available = MagicMock(return_value=True)
+    assert _model._resolve_device("cuda") == "cuda"
 
     assert (
-        _validation._resolve_model_device(_HasDevice(), AdsorptionConfig(device="cpu"))
+        _model._resolve_model_device(
+            SimpleNamespace(device="cuda:1"), AdsorptionConfig(device="cpu")
+        )
         == "cuda:1"
     )
-
-
-# -- _positions_cell_hash ---------------------------------------------------
-
-
-def test_positions_cell_hash_deterministic_and_changes():
-    a = _make_atoms_with_cell()
-    assert _validation._positions_cell_hash(a) == _validation._positions_cell_hash(a)
-    b = a.copy()
-    b.positions[0] += 0.01
-    assert _validation._positions_cell_hash(a) != _validation._positions_cell_hash(b)
-
-
-# -- _is_cuda_oom_error -----------------------------------------------------
+    monkeypatch.setattr(_model, "_resolve_device", lambda _d: None)
+    assert (
+        _model._resolve_model_device(object(), AdsorptionConfig(device="cuda")) == "cpu"
+    )
 
 
 @pytest.mark.parametrize(
     "msg",
-    ["CUDA out of memory", "CUDA OOM", "cuda out of memory during forward"],
+    [
+        "CUDA out of memory",
+        "CUDA OOM",
+        "cuda out of memory during forward",
+        "Warp RuntimeError: Failed to allocate 536870912 bytes on device",
+    ],
 )
 def test_is_cuda_oom_error_true(msg):
-    assert _validation._is_cuda_oom_error(RuntimeError(msg)) is True
+    assert _optimize._is_cuda_oom_error(RuntimeError(msg)) is True
 
 
-def test_is_cuda_oom_error_true_for_cuda_oom_type(monkeypatch):
-    from types import SimpleNamespace
-
-    from metalsurfer.optimization import _deps
-
+def test_is_cuda_oom_error_type_and_false(monkeypatch: pytest.MonkeyPatch):
     class FakeCudaOOM(RuntimeError):
         pass
 
@@ -255,2028 +313,2513 @@ def test_is_cuda_oom_error_true_for_cuda_oom_type(monkeypatch):
         "torch",
         SimpleNamespace(cuda=SimpleNamespace(OutOfMemoryError=FakeCudaOOM)),
     )
-    assert _validation._is_cuda_oom_error(FakeCudaOOM("boom")) is True
-
-
-@pytest.mark.parametrize("msg", ["boom", "shape mismatch", ""])
-def test_is_cuda_oom_error_false(msg):
-    assert _validation._is_cuda_oom_error(RuntimeError(msg)) is False
-
-
-# -- _resolve_autobatcher_max_atoms_to_try ----------------------------------
-
-
-def test_resolve_autobatcher_max_atoms_to_try_uses_config_override():
-    config = AdsorptionConfig(autobatcher_max_atoms_to_try=12_345)
-    cap, source = _validation._resolve_autobatcher_max_atoms_to_try(
-        max_n_atoms=400,
-        n_systems=40,
-        config=config,
+    assert _optimize._is_cuda_oom_error(FakeCudaOOM("boom")) is True
+    assert _optimize._is_cuda_oom_error(RuntimeError("shape mismatch")) is False
+    assert _optimize._is_batcher_capacity_error(
+        ValueError("metric 870 is greater than max_metric 696.0")
     )
-    assert cap == 12_345
-    assert source == "config_override"
+    assert not _optimize._is_batcher_capacity_error(ValueError("other"))
 
 
-def test_resolve_autobatcher_max_atoms_to_try_uses_dynamic_policy():
-    config = AdsorptionConfig(autobatcher_max_atoms_to_try=None)
-    cap, source = _validation._resolve_autobatcher_max_atoms_to_try(
-        max_n_atoms=400,
-        n_systems=10,
-        config=config,
-    )
-    assert cap == 10_000
-    assert source == "dynamic"
+def test_resolve_autobatcher_max_atoms_to_try_policies():
+    override_cfg = AdsorptionConfig(autobatcher_max_atoms_to_try=12_345)
+    assert _optimize._resolve_autobatcher_max_atoms_to_try(
+        max_n_atoms=400, n_systems=40, config=override_cfg
+    ) == (12_345, "config_override")
+
+    dyn_cfg = AdsorptionConfig(autobatcher_max_atoms_to_try=None)
+    for max_n, n_sys, expected in (
+        (400, 10, 10_000),
+        (400, 11, 10_000),
+        (20, 2, 5_000),
+        (2_000, 100, 200_000),
+    ):
+        assert _optimize._resolve_autobatcher_max_atoms_to_try(
+            max_n_atoms=max_n, n_systems=n_sys, config=dyn_cfg
+        ) == (expected, "dynamic")
 
 
-def test_resolve_autobatcher_max_atoms_to_try_floor_and_ceiling():
-    config = AdsorptionConfig(autobatcher_max_atoms_to_try=None)
-    floor_cap, _ = _validation._resolve_autobatcher_max_atoms_to_try(
-        max_n_atoms=20, n_systems=2, config=config
-    )
-    ceil_cap, _ = _validation._resolve_autobatcher_max_atoms_to_try(
-        max_n_atoms=2_000, n_systems=100, config=config
-    )
-    assert floor_cap == 5_000
-    assert ceil_cap == 200_000
-    assert all(
-        c >= _validation._DYNAMIC_AUTOBATCHER_CAP_MIN
-        and c <= _validation._DYNAMIC_AUTOBATCHER_CAP_MAX
-        for c in (floor_cap, ceil_cap)
-    )
-
-
-def test_resolve_autobatcher_max_atoms_to_try_buckets():
-    config = AdsorptionConfig(autobatcher_max_atoms_to_try=None)
-    a, _ = _validation._resolve_autobatcher_max_atoms_to_try(
-        max_n_atoms=400, n_systems=10, config=config
-    )
-    b, _ = _validation._resolve_autobatcher_max_atoms_to_try(
-        max_n_atoms=400, n_systems=11, config=config
-    )
-    assert a == b == 10_000
-
-
-# -- _setup_inflight_autobatcher --------------------------------------------
-
-
-def test_setup_inflight_autobatcher_fetch_false_skips_get(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    calls: list[object] = []
-
-    def _fake_get(*args, **kwargs):
-        calls.append((args, kwargs))
-        return object(), ("key",)
-
-    monkeypatch.setattr(_optimize, "_get_inflight_autobatcher", _fake_get)
-    systems = [Atoms("H"), Atoms("H2")]
-    config = AdsorptionConfig(autobatcher_max_atoms_to_try=12_345)
-    setup = _optimize._setup_inflight_autobatcher(
-        systems,
-        ts_model=object(),
-        config=config,
-        log_prefix="Autobatcher probe",
-        fetch=False,
-        saturation_reuse=True,
-    )
-    assert calls == []
-    assert setup.autobatcher is None
-    assert setup.cache_key is None
-    assert setup.max_n_atoms == 2
-    assert setup.resolved_max_atoms_to_try == 12_345
-    assert setup.cap_source == "config_override"
-
-
-def test_setup_inflight_autobatcher_fetch_true_passes_kwargs(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    calls: list[tuple] = []
-    fake_ab = object()
-    fake_key = ("cache",)
-
-    def _fake_get(ts_model, max_n_atoms, **kwargs):
-        calls.append((ts_model, max_n_atoms, kwargs))
-        return fake_ab, fake_key
-
-    monkeypatch.setattr(_optimize, "_get_inflight_autobatcher", _fake_get)
-    systems = [Atoms("H"), Atoms("Cu2")]
-    config = AdsorptionConfig(autobatcher_max_atoms_to_try=9_999)
-    ts_model = object()
-    setup = _optimize._setup_inflight_autobatcher(
-        systems,
-        ts_model=ts_model,
-        config=config,
-        log_prefix="Isolated autobatcher probe",
-        fetch=True,
-        saturation_reuse=True,
-    )
-    assert len(calls) == 1
-    assert calls[0][0] is ts_model
-    assert calls[0][1] == 2
-    assert calls[0][2]["config"] is config
-    assert calls[0][2]["saturation_reuse"] is True
-    assert calls[0][2]["max_atoms_to_try"] == 9_999
-    assert setup.autobatcher is fake_ab
-    assert setup.cache_key is fake_key
-    assert setup.max_n_atoms == 2
-    assert setup.resolved_max_atoms_to_try == 9_999
-
-
-# -- _parallel_capacity_cache_key -------------------------------------------
-
-
-def test_parallel_capacity_cache_key_deterministic():
-    model = object()
-    config = AdsorptionConfig()
-    k1 = _validation._parallel_capacity_cache_key(model, 100, config)
-    k2 = _validation._parallel_capacity_cache_key(model, 100, config)
-    assert k1 == k2
-    assert k1[0] == id(model)
-    assert k1[1] == "unknown"  # no .device on model -> unified None key
-
-
-# -- clear_autobatcher_cache ------------------------------------------------
-
-
-def test_clear_autobatcher_cache_full_preserves_capacity(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """Default clear evicts autobatchers (GPU memory) but keeps probed capacities."""
-    _cache._AUTOBATCHER_CACHE.clear()
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-    fake = object()
-    _cache._AUTOBATCHER_CACHE[("k",)] = fake
-    _cache._PARALLEL_CAPACITY_CACHE[("k",)] = _cache.ParallelCapacity(n_systems=1)
-    torch_stub = MagicMock()
-    torch_stub.cuda.is_available.return_value = False
-    monkeypatch.setattr(_deps, "torch", torch_stub)
-    _cache.clear_autobatcher_cache()
-    assert _cache._AUTOBATCHER_CACHE == {}
-    expected = {("k",): _cache.ParallelCapacity(n_systems=1)}
-    assert expected == _cache._PARALLEL_CAPACITY_CACHE
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-
-
-def test_clear_autobatcher_cache_clear_capacity_wipes_both(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    _cache._AUTOBATCHER_CACHE.clear()
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-    _cache._AUTOBATCHER_CACHE[("k",)] = object()
-    _cache._PARALLEL_CAPACITY_CACHE[("k",)] = _cache.ParallelCapacity(n_systems=1)
-    torch_stub = MagicMock()
-    torch_stub.cuda.is_available.return_value = False
-    monkeypatch.setattr(_deps, "torch", torch_stub)
-    _cache.clear_autobatcher_cache(clear_capacity=True)
-    assert _cache._AUTOBATCHER_CACHE == {}
-    assert _cache._PARALLEL_CAPACITY_CACHE == {}
-
-
-def test_clear_autobatcher_cache_threshold_eviction(monkeypatch: pytest.MonkeyPatch):
-    _cache._AUTOBATCHER_CACHE.clear()
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-    model = object()
-    small = (id(model), "cpu", "n_atoms", 0.5, 1000, None, 100_000)
-    large = (id(model), "cpu", "n_atoms", 0.5, 50_000, None, 100_000)
-    _cache._AUTOBATCHER_CACHE[small] = object()
-    _cache._AUTOBATCHER_CACHE[large] = object()
-    _cache._PARALLEL_CAPACITY_CACHE[small] = _cache.ParallelCapacity(n_systems=7)
-    torch_stub = MagicMock()
-    torch_stub.cuda.is_available.return_value = False
-    monkeypatch.setattr(_deps, "torch", torch_stub)
-    _cache.clear_autobatcher_cache(max_n_atoms_threshold=10_000)
-    assert small not in _cache._AUTOBATCHER_CACHE
-    assert large in _cache._AUTOBATCHER_CACHE
-    # threshold eviction never touches the capacity cache
-    expected = {small: _cache.ParallelCapacity(n_systems=7)}
-    assert expected == dict(_cache._PARALLEL_CAPACITY_CACHE)
-    _cache._AUTOBATCHER_CACHE.clear()
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-
-
-def test_capacity_cache_helpers_round_trip():
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-    key = ("model", "cpu", 100)
-    assert _cache.capacity_cache_get(key) is None
-    _cache.capacity_cache_set(key, _cache.ParallelCapacity(n_systems=12))
-    assert _cache.capacity_cache_get(key) == _cache.ParallelCapacity(n_systems=12)
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-
-
-def test_pop_autobatcher_returns_and_removes_entry():
-    _cache._AUTOBATCHER_CACHE.clear()
-    key = ("k",)
-    sentinel = object()
-    _cache._AUTOBATCHER_CACHE[key] = sentinel
-    assert _cache.pop_autobatcher(key) is sentinel
-    assert key not in _cache._AUTOBATCHER_CACHE
-    assert _cache.pop_autobatcher(key) is None
-
-
-def test_cache_helpers_are_thread_safe(
-    monkeypatch: pytest.MonkeyPatch, stub_autobatcher
-):
-    """Concurrent get/clear must not raise or leave a thread behind."""
-    _ = stub_autobatcher
-
-    torch_stub = MagicMock()
-    torch_stub.cuda.is_available.return_value = False
-    monkeypatch.setattr(_deps, "torch", torch_stub)
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-
-    models = [type("MockModel", (), {"device": "cpu"})() for _ in range(4)]
-    errors: list[BaseException] = []
-    barrier = threading.Barrier(4)
-
-    def worker(idx: int) -> None:
-        try:
-            barrier.wait(timeout=5)
-            for i in range(12):
-                _cache._get_inflight_autobatcher(models[idx], 100)
-                _cache.capacity_cache_set(
-                    (idx, i), _cache.ParallelCapacity(n_systems=i)
-                )
-                _cache.capacity_cache_get((idx, i))
-                if i % 5 == 4:
-                    barrier.wait(timeout=5)
-                    if idx == 0:
-                        _cache.clear_autobatcher_cache()
-                    barrier.wait(timeout=5)
-        except BaseException as exc:  # pragma: no cover - only on a real failure
-            errors.append(exc)
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=30)
-
-    assert not any(thread.is_alive() for thread in threads)
-    assert errors == []
-
-
-def test_clear_autobatcher_cache_runs_cuda_path(monkeypatch: pytest.MonkeyPatch):
-    _cache._AUTOBATCHER_CACHE.clear()
-    _cache._AUTOBATCHER_CACHE[("k",)] = object()
-    torch_stub = MagicMock()
-    torch_stub.cuda.is_available.return_value = True
-    torch_stub.cuda.ipc_collect = MagicMock()
-    monkeypatch.setattr(_deps, "torch", torch_stub)
-    _cache.clear_autobatcher_cache(drain_cuda=True)
-    torch_stub.cuda.synchronize.assert_called()
-    torch_stub.cuda.empty_cache.assert_called()
-    assert _cache._AUTOBATCHER_CACHE == {}
-
-
-def test_clear_autobatcher_cache_default_skips_cuda_drain(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """Per-batch eviction must not synchronize/empty_cache by default."""
-    _cache._AUTOBATCHER_CACHE.clear()
-    _cache._AUTOBATCHER_CACHE[("k",)] = object()
-    torch_stub = MagicMock()
-    torch_stub.cuda.is_available.return_value = True
-    monkeypatch.setattr(_deps, "torch", torch_stub)
-    _cache.clear_autobatcher_cache()
-    torch_stub.cuda.synchronize.assert_not_called()
-    torch_stub.cuda.empty_cache.assert_not_called()
-    assert _cache._AUTOBATCHER_CACHE == {}
-
-
-def test_clear_autobatcher_cache_clear_capacity_drains_cuda(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    _cache._AUTOBATCHER_CACHE.clear()
-    _cache._AUTOBATCHER_CACHE[("k",)] = object()
-    torch_stub = MagicMock()
-    torch_stub.cuda.is_available.return_value = True
-    torch_stub.cuda.ipc_collect = MagicMock()
-    monkeypatch.setattr(_deps, "torch", torch_stub)
-    _cache.clear_autobatcher_cache(clear_capacity=True)
-    torch_stub.cuda.synchronize.assert_called()
-    torch_stub.cuda.empty_cache.assert_called()
-    assert _cache._AUTOBATCHER_CACHE == {}
-
-
-def test_clip_frozen_indices_to_slab_drops_out_of_range():
-    kept = _optimize._clip_frozen_indices_to_slab([0, 1, 5, 10], slab_size=5)
-    assert kept == [0, 1]
+def test_clip_frozen_indices_to_slab():
+    assert _optimize._clip_frozen_indices_to_slab([0, 1, 5, 10], slab_size=5) == [0, 1]
     assert _optimize._clip_frozen_indices_to_slab([0, 1, 2], slab_size=5) == [0, 1, 2]
     assert _optimize._clip_frozen_indices_to_slab([], slab_size=5) == []
 
 
-def test_get_inflight_autobatcher_returns_none_without_ts():
-    batcher, cache_key = _cache._get_inflight_autobatcher(ts_model=None, max_n_atoms=0)
-    assert batcher is None
-    assert cache_key is None
+# ---------------------------------------------------------------------------
+# Unified (model_id, device, padding) memory-scaler cache
+# ---------------------------------------------------------------------------
 
 
-# -- _maybe_clear_cuda_cache ------------------------------------------------
+def test_scaler_cache_clear_and_cuda_drain(monkeypatch: pytest.MonkeyPatch):
+    key = _optimize._ScalerKey(model_id=1, device="cuda:0", padding=0.5)
+    _optimize._record_scaler(key, 640.0)
+    assert _cached_scaler(key) == 640.0
 
-
-def test_maybe_clear_cuda_cache_clears_on_cuda(monkeypatch: pytest.MonkeyPatch):
     torch_stub = MagicMock()
     torch_stub.cuda.is_available.return_value = True
+    torch_stub.cuda.ipc_collect = MagicMock()
     monkeypatch.setattr(_deps, "torch", torch_stub)
-    model = MagicMock()
-    model.device = "cuda:0"
-    _cache._maybe_clear_cuda_cache(model)
+
+    clear_autobatcher_cache()
+    assert _cached_scaler(key) is None
+    torch_stub.cuda.synchronize.assert_not_called()
+    torch_stub.cuda.empty_cache.assert_not_called()
+
+    _optimize._record_scaler(key, 640.0)
+    clear_autobatcher_cache(drain_cuda=True)
+    assert _cached_scaler(key) is None
+    torch_stub.cuda.synchronize.assert_called_once()
     torch_stub.cuda.empty_cache.assert_called_once()
 
-
-def test_maybe_clear_cuda_cache_noop_without_torch(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(_deps, "torch", None)
-    _cache._maybe_clear_cuda_cache(object())
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        clear_autobatcher_cache(clear_capacity=True)  # type: ignore[call-arg]
 
 
-# -- TorchSimCalculator -----------------------------------------------------
+def test_scaler_cache_weakref_eviction():
+    class _WeakModel:
+        device = "cuda:0"
+
+    model = _WeakModel()
+    key = _optimize._scaler_key(model, device="cuda:0", padding=0.5)
+    _optimize._record_scaler(key, 480.0, ts_model=model)
+    assert _cached_scaler(key) == 480.0
+
+    del model
+    gc.collect()
+    assert _cached_scaler(key) is None
 
 
-def test_torchsim_calculator_extracts_energy_forces_stress(
+@pytest.mark.slow
+def test_scaler_cache_thread_safety():
+    barrier = threading.Barrier(4)
+    errors: list[BaseException] = []
+
+    def _worker(tid: int) -> None:
+        try:
+            barrier.wait(timeout=30)
+            for i in range(40):
+                k = _optimize._ScalerKey(model_id=tid, device="cuda:0", padding=0.5)
+                _optimize._record_scaler(k, float(100 + i))
+                _cached_scaler(k)
+                if i % 10 == 9:
+                    barrier.wait(timeout=30)
+                    if tid == 0:
+                        clear_autobatcher_cache()
+                    barrier.wait(timeout=30)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert not any(t.is_alive() for t in threads)
+    assert errors == []
+
+
+class _CellForceBatch(_FakeFinalBatch):
+    def __init__(self, items: list[Atoms], cell_forces: np.ndarray) -> None:
+        super().__init__(items)
+        self.cell_forces = _FakeTensor(cell_forces)
+
+
+def _ensure_torchsim_package(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    if name in sys.modules:
+        return
+    mod = types.ModuleType(name)
+    monkeypatch.setattr(mod, "__path__", [], raising=False)
+    monkeypatch.setattr(mod, "__package__", name, raising=False)
+    monkeypatch.setitem(sys.modules, name, mod)
+
+
+class _FakeD3Params:
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.moved_to: tuple[Any, Any] | None = None
+
+    def to(self, *, device: Any = None, dtype: Any = None) -> "_FakeD3Params":
+        self.moved_to = (device, dtype)
+        return self
+
+
+_FAKE_D3_TABLE: dict[str, Any] = {"rcov": 1, "r4r2": 2, "c6ab": 3, "cn_ref": 4}
+
+
+def _install_fake_torchsim_models(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fairchem_cls: Any,
+    d3_cls: Any,
+    d3_params_cls: Any = _FakeD3Params,
+    d3_loader: Any = None,
+) -> None:
+    for pkg in (
+        "torch_sim",
+        "torch_sim.models",
+        "nvalchemiops",
+        "nvalchemiops.torch",
+        "nvalchemiops.torch.interactions",
+        "fairchem",
+        "fairchem.core",
+        "fairchem.core.calculate",
+    ):
+        _ensure_torchsim_package(monkeypatch, pkg)
+    loader = d3_loader or (lambda *_a, **_kw: dict(_FAKE_D3_TABLE))
+    for mod_name, attrs in (
+        ("torch_sim.models.fairchem", {"FairChemModel": fairchem_cls}),
+        (
+            "torch_sim.models.dispersion",
+            {"D3DispersionModel": d3_cls, "D3Parameters": d3_params_cls},
+        ),
+        ("torch_sim.models.interface", {"SumModel": lambda *m: m}),
+        ("nvalchemiops.torch.interactions.dispersion", {"D3Parameters": d3_params_cls}),
+        (
+            "fairchem.core.calculate.dftd3_calculator",
+            {"_load_dftd3_parameters": loader},
+        ),
+    ):
+        mod: Any = types.ModuleType(mod_name)
+        for attr, val in attrs.items():
+            setattr(mod, attr, val)
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+
+def test_setup_torchsim_model_forwarding_d3_and_multi_gpu(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    atoms = _make_atoms_with_cell()[:6]
-    atoms.set_cell([10, 10, 15])
-    atoms.set_pbc([True, True, True])
+    captured: dict[str, Any] = {}
+    entered_cuda_devices: list[Any] = []
+    move_called = {"count": 0}
 
-    class _FakeTs:
-        def static(self, system, model):
-            return _fake_ts_result(-42.5, 6)
+    class _FakePredictor:
+        def __init__(self) -> None:
+            self.device: Any = "cuda:0"
 
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
-    calc = TorchSimCalculator(object())
-    calc.calculate(atoms, ["energy", "forces", "stress"])
-    assert abs(calc.results["energy"] - (-42.5)) < 1e-6
-    assert calc.results["forces"].shape == (6, 3)
-    np.testing.assert_allclose(calc.results["stress"], [0.1, 0.1, 0.1, 0, 0, 0])
-    assert calc._geometry_hash_if_changed(atoms) == (False, calc._last_positions_hash)
-    # geometry edit invalidates cache
-    edited = atoms.copy()
-    edited.positions[0] += 0.5
-    changed, _ = calc._geometry_hash_if_changed(edited)
-    assert changed is True
+        def move_to_device(self) -> None:
+            move_called["count"] += 1
 
+    class _FakeFairChem:
+        def __init__(self, **kwargs: Any) -> None:
+            captured["fairchem"] = kwargs
+            self.device = kwargs["device"]
+            self.dtype = "float32"
+            self.predictor = _FakePredictor()
 
-def test_torchsim_calculator_matches_setup_identity(monkeypatch: pytest.MonkeyPatch):
-    calc = TorchSimCalculator(
-        object(), model_name="uma-s-1p1", device="cpu", task_name="oc20"
+    def _fake_loader(param_file: Any, auto_download: bool) -> dict[str, Any]:
+        captured["d3_loader"] = (param_file, auto_download)
+        return dict(_FAKE_D3_TABLE)
+
+    class _FakeD3:
+        def __init__(self, **kwargs: Any) -> None:
+            captured["d3"] = kwargs
+
+    class _FakeCudaCM:
+        def __init__(self, dev: Any) -> None:
+            self._dev = dev
+
+        def __enter__(self) -> "_FakeCudaCM":
+            entered_cuda_devices.append(self._dev)
+            return self
+
+        def __exit__(self, *_exc: Any) -> bool:
+            return False
+
+    class _CudaDev:
+        type = "cuda"
+        index = 1
+
+        def __str__(self) -> str:
+            return "cuda:1"
+
+    cuda1 = _CudaDev()
+    torch_stub = MagicMock()
+    torch_stub.cuda.is_available.return_value = True
+    torch_stub.device.return_value = cuda1
+    torch_stub.cuda.device = MagicMock(side_effect=_FakeCudaCM)
+
+    _install_fake_torchsim_models(
+        monkeypatch,
+        fairchem_cls=_FakeFairChem,
+        d3_cls=_FakeD3,
+        d3_loader=_fake_loader,
     )
+    monkeypatch.delenv("METALSURFER_D3_PARAM_FILE", raising=False)
+    monkeypatch.setattr(_deps, "ts", object())
+    monkeypatch.setattr(_deps, "torch", torch_stub)
+
+    loaded = _model.setup_torchsim_model("uma-s-1p2", "cuda:1")
+    assert captured["fairchem"]["task_name"] == "oc25"
+    assert captured["fairchem"]["compute_stress"] is False
+    assert entered_cuda_devices == [cuda1]
+    assert loaded.predictor.device is cuda1
+    assert move_called["count"] == 1
+
+    with pytest.raises(ValueError, match="double-count"):
+        _model.setup_torchsim_model("uma-s-1p2", "cpu", dispersion="d3")
+
+    for model_name, preset in [
+        ("uma-s-1p2", D3_BJ_PBE),
+        ("uma-s-1p2p1-ft-r2scan", D3_BJ_R2SCAN),
+    ]:
+        wrapped = _model.setup_torchsim_model(
+            model_name,
+            "cuda:1",
+            task_name="omat",
+            dispersion="d3",
+            compute_stress=True,
+        )
+        assert isinstance(wrapped, tuple) and len(wrapped) == 2
+        assert captured["fairchem"]["compute_stress"] is True
+        assert captured["d3"]["compute_stress"] is True
+        assert captured["d3"]["a1"] == preset.a1
+        assert captured["d3"]["s8"] == preset.s8
+        assert isinstance(captured["d3"]["d3_params"], _FakeD3Params)
+        assert captured["d3"]["d3_params"].moved_to == (cuda1, "float32")
+        assert captured["d3_loader"] == (None, True)
+        assert (
+            _model.fairchem_backbone(SimpleNamespace(models=list(wrapped)))
+            is wrapped[0]
+        )
+
+    assert _model.fairchem_backbone(None) is None
+
+
+def test_load_d3_params_env_fallback_and_dtype_coercion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    loader_calls: list[tuple[Any, bool]] = []
+    _install_fake_torchsim_models(
+        monkeypatch,
+        fairchem_cls=object,
+        d3_cls=object,
+        d3_loader=lambda p, auto_download: (
+            loader_calls.append((p, auto_download)) or {**_FAKE_D3_TABLE, "extra": 99}
+        ),
+    )
+    custom_pt = tmp_path / "custom_d3.pt"
+    monkeypatch.setenv("METALSURFER_D3_PARAM_FILE", str(custom_pt))
+
+    # Env override + fp32/fp64 preservation vs non-fp32/fp64 (bfloat16/None) coercion.
+    class dtype:
+        pass
+
+    f32, f64, bf16 = dtype(), dtype(), dtype()
+    monkeypatch.setattr(
+        _deps, "torch", SimpleNamespace(float32=f32, float64=f64, bfloat16=bf16)
+    )
+    params = _model._load_d3_params(device="cpu", dtype=f64)
+    assert loader_calls == [(str(custom_pt), True)]
+    assert params.kwargs == _FAKE_D3_TABLE
+    assert params.moved_to == ("cpu", f64)
+    assert _model._load_d3_params(device="cpu", dtype=bf16).moved_to == ("cpu", f32)
+    assert _model._load_d3_params(device="cpu", dtype=None).moved_to == ("cpu", f32)
+
+    # Direct torch.load fallback when FairChem's loader is absent + invalid table guard.
+    monkeypatch.setitem(sys.modules, "fairchem.core.calculate.dftd3_calculator", None)
+    torch_stub = MagicMock()
+    torch_stub.load.return_value = dict(_FAKE_D3_TABLE)
+    monkeypatch.setattr(_deps, "torch", torch_stub)
+    with pytest.raises(OptimizationError, match="METALSURFER_D3_PARAM_FILE"):
+        _model._load_d3_params(device="cpu", dtype="float32")
+    custom_pt.write_bytes(b"stub")
+    assert (
+        _model._load_d3_params(
+            device="cpu", dtype="float32", param_file=custom_pt
+        ).kwargs
+        == _FAKE_D3_TABLE
+    )
+    torch_stub.load.assert_called_once_with(
+        custom_pt, map_location="cpu", weights_only=True
+    )
+    torch_stub.load.return_value = {"rcov": 1}
+    with pytest.raises(OptimizationError, match="Invalid DFT-D3 parameter table"):
+        _model._load_d3_params(device="cpu", dtype="float32", param_file=custom_pt)
+
+    # Offline / download OSError from _load_dftd3_parameters maps to OptimizationError.
+    def _offline_loader(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise OSError("network unreachable")
+
+    _install_fake_torchsim_models(
+        monkeypatch,
+        fairchem_cls=lambda **kw: SimpleNamespace(
+            device=kw["device"], dtype="float32", predictor=None
+        ),
+        d3_cls=lambda **kw: kw,
+        d3_loader=_offline_loader,
+    )
+    monkeypatch.setattr(_deps, "ts", object())
+    with pytest.raises(OptimizationError, match="METALSURFER_D3_PARAM_FILE"):
+        _model.setup_torchsim_model(
+            "uma-s-1p2", "cpu", task_name="omat", dispersion="d3"
+        )
+
+
+def test_setup_torchsim_model_error_mapping(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(_deps, "ts", None)
+    with pytest.raises(DependencyMissingError, match="torch-sim-atomistic"):
+        _model.setup_torchsim_model("uma-s-1p2", "cpu")
+
+    monkeypatch.setattr(_deps, "ts", object())
+    monkeypatch.setattr(_deps, "torch", MagicMock())
+
+    class _BrokenD3Params:
+        def __init__(self, **_kwargs: Any) -> None:
+            raise ModuleNotFoundError(
+                "No module named 'nvalchemiops'", name="nvalchemiops"
+            )
+
+    _install_fake_torchsim_models(
+        monkeypatch,
+        fairchem_cls=lambda **kw: SimpleNamespace(
+            device=kw["device"], dtype="float32", predictor=None
+        ),
+        d3_cls=lambda **kw: kw,
+        d3_params_cls=_BrokenD3Params,
+    )
+
+    with pytest.raises(DependencyMissingError, match="nvalchemiops"):
+        _model.setup_torchsim_model(
+            "uma-s-1p2", "cpu", task_name="omat", dispersion="d3"
+        )
+
+
+# ---------------------------------------------------------------------------
+# TorchSimCalculator & batch_static
+# ---------------------------------------------------------------------------
+
+
+def test_torchsim_calculator_ase_subclass_extras_and_pbc_cache(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    assert issubclass(TorchSimCalculator, Calculator)
+    atoms = _make_atoms_with_cell()[:6]
+    atoms.set_cell([10, 10, 20])
+    atoms.set_pbc([True, True, True])
+    atoms.info["charge"] = -1
+    atoms.info["spin"] = 2
+
+    seen_extras: list[Any] = []
+    static_calls = {"n": 0}
+
+    def _fake_atoms_to_state(atoms_arg: Any, **kwargs: Any) -> Any:
+        seen_extras.append(kwargs.get("system_extras_map"))
+        return atoms_arg
+
+    def _static(system: Any, model: Any) -> list[dict[str, _FakeTensor]]:
+        _ = (system, model)
+        static_calls["n"] += 1
+        return _fake_ts_result(-42.5, 6)
+
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(atoms_to_state=_fake_atoms_to_state, static_fn=_static),
+    )
+    calc = TorchSimCalculator(object())
+    atoms.calc = calc
+    assert atoms.get_potential_energy() == pytest.approx(-42.5)
+    assert atoms.get_potential_energy(force_consistent=True) == pytest.approx(-42.5)
+    assert atoms.get_forces().shape == (6, 3)
+    np.testing.assert_allclose(atoms.get_stress(), [0.1, 0.1, 0.1, 0.0, 0.0, 0.0])
+    assert static_calls["n"] == 1
+    assert seen_extras == [{"charge": "charge", "spin": "spin"}]
+
+    # Restoring material-aware [True, True, False] PBC must NOT invalidate cache!
+    atoms.set_pbc([True, True, False])
+    assert calc.check_state(atoms) == []
+    assert atoms.get_potential_energy() == pytest.approx(-42.5)
+    assert static_calls["n"] == 1
+
+    # Position mutation MUST invalidate cache.
+    atoms.set_pbc([True, True, True])
+    atoms.positions[0, 0] += 0.25
+    assert "positions" in calc.check_state(atoms)
+    assert atoms.get_potential_energy() == pytest.approx(-42.5)
+    assert static_calls["n"] == 2
+
+    # Unimplemented ASE property raises PropertyNotImplementedError.
+    with pytest.raises(PropertyNotImplementedError, match="dipole"):
+        calc.get_property("dipole", atoms)
+
+
+def test_voigt_6_mapping_off_diagonal_shear_order(monkeypatch):
+    """TorchSimCalculator maps asymmetric 3x3 stress tensor to ASE Voigt-6 (xx,yy,zz,yz,xz,xy)."""
+    from metalsurfer.optimization._model import TorchSimCalculator
+
+    stress_3x3 = np.array(
+        [[1.0, 6.0, 5.0], [6.0, 2.0, 4.0], [5.0, 4.0, 3.0]], dtype=float
+    )
+    atoms = Atoms(
+        "Cu2", positions=[[0, 0, 0], [1.8, 1.8, 1.8]], cell=[3.6, 3.6, 3.6], pbc=True
+    )
+
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda **_k: [
+                {
+                    "potential_energy": _FakeTensor(np.array(-10.0)),
+                    "forces": _FakeTensor(np.zeros((2, 3))),
+                    "stress": _FakeTensor(stress_3x3),
+                }
+            ]
+        ),
+    )
+    calc = TorchSimCalculator(object())
+    atoms.calc = calc
+    # ASE Voigt-6 order: (xx=1, yy=2, zz=3, yz=4, xz=5, xy=6)
+    np.testing.assert_allclose(atoms.get_stress(), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+
+
+def test_estimate_parallel_capacity_respects_oom_backoff_cap(monkeypatch):
+    """OOM backoff caps must constrain subsequent capacity estimates instead of re-probing uncapped."""
+
+    atoms = Atoms(
+        "Cu4",
+        positions=[[0, 0, 0], [2, 0, 0], [0, 2, 0], [2, 2, 0]],
+        cell=[6, 6, 12],
+        pbc=True,
+    )
+    cfg = AdsorptionConfig(device="cuda", autobatcher_max_memory_padding=0.5)
+    model = SimpleNamespace(device="cuda")
+    key = _optimize._scaler_key(
+        model,
+        device="cuda",
+        padding=0.5,
+        mode="optimize",
+        periodic_3d=True,
+        include_cell_forces=False,
+        optimizer_name=cfg.ts_optimizer,
+    )
+    _optimize._SCALER_CACHE.clear()
+    _optimize._BACKOFF_SCALER_CAPS.clear()
+    _optimize._record_backoff_cap(key, 12.0, ts_model=model)
+    probed_calls: list[int] = []
+    _patch_capacity_probe(
+        monkeypatch,
+        scalers_fn=lambda *_a, **_k: [4.0],
+        probe_fn=lambda *_a, **_k: (probed_calls.append(1), 100)[1],
+    )
+    monkeypatch.setattr(_optimize, "_device_is_cuda", lambda _d: True)
+    monkeypatch.setattr(
+        _optimize, "_build_constrained_sim_state", lambda *a, **k: object()
+    )
+    try:
+        cap = _optimize.estimate_parallel_relaxation_capacity(
+            model, atoms, cfg, frozen_indices=()
+        )
+        assert probed_calls == []
+        assert cap.max_memory_scaler == pytest.approx(12.0)
+        assert cap.n_systems == 3
+    finally:
+        _optimize._SCALER_CACHE.clear()
+        _optimize._BACKOFF_SCALER_CAPS.clear()
+
+
+def test_relax_structures_batched_cell_only_always_freezes_all_atoms(monkeypatch):
+    """mode='cell_only' must freeze all atoms even if caller passes empty frozen_indices_per_system."""
+
+    atoms = Atoms(
+        "Cu2", positions=[[0, 0, 0], [1.8, 1.8, 1.8]], cell=[3.6, 3.6, 3.6], pbc=True
+    )
+    seen_frozen: list[Any] = []
+
+    def _fake_run_batched(items, **kwargs):
+        seen_frozen.append(kwargs.get("frozen_indices_per_system"))
+        return _optimize._BatchOptimizeResult(
+            [a.copy() for a in items],
+            np.array([-5.0]),
+            [np.zeros((2, 3))],
+            "cpu",
+            converged=[True],
+        )
+
+    monkeypatch.setattr(
+        _deps, "ts", SimpleNamespace(CellFilter=SimpleNamespace(unit="unit"))
+    )
+    monkeypatch.setattr(_optimize, "_run_batched_optimize", _fake_run_batched)
+    _optimize.relax_structures_batched(
+        [atoms],
+        ts_model=object(),
+        config=AdsorptionConfig(device="cpu"),
+        mode="cell_only",
+        frozen_indices_per_system=[[]],
+    )
+    assert seen_frozen == [[[0, 1]]]
+
+
+@cpu_mlip_test
+def test_atoms_to_sim_state_defaults_missing_charge_and_spin_per_system():
+    """FairChem reads charge/spin on every system; absent info keys default to 0."""
+    pytest.importorskip("torch_sim")
+    torch = pytest.importorskip("torch")
+
+    def _h2(**info: int) -> Atoms:
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[8, 8, 8])
+        atoms.set_pbc(True)
+        atoms.info.update(info)
+        return atoms
+
+    def _extras(atoms_or_list: Atoms | list[Atoms]) -> tuple[list[float], list[float]]:
+        state = _model._atoms_to_sim_state(
+            atoms_or_list, device=torch.device("cpu"), dtype=torch.float64
+        )
+        return state.charge.tolist(), state.spin.tolist()
+
+    assert _extras(_h2()) == ([0.0], [0.0])
+    assert _extras([_h2(charge=-1, spin=2), _h2()]) == ([-1.0, 0.0], [2.0, 0.0])
+    assert _extras([_h2(charge=1, spin=1), _h2(charge=0, spin=3)]) == (
+        [1.0, 0.0],
+        [1.0, 3.0],
+    )
+
+
+def test_torchsim_calculator_from_precomputed_and_matches_setup(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    atoms = _make_atoms_with_cell()[:4]
+    atoms.set_constraint()
+    forces = np.full((4, 3), 0.25)
+    calc = TorchSimCalculator.from_precomputed(
+        object(),
+        atoms,
+        energy=-19.0,
+        forces=forces,
+        model_name="uma-s-1p1",
+        device="cpu",
+        task_name="oc20",
+    )
+    atoms.set_pbc([True, True, False])
+    atoms.calc = calc
+    assert atoms.get_potential_energy() == pytest.approx(-19.0)
+    np.testing.assert_allclose(atoms.get_forces(), forces)
+
     assert calc.matches_setup("uma-s-1p1", "cpu", "oc20")
     assert not calc.matches_setup("uma-s-1p2", "cpu", "oc20")
-    assert not calc.matches_setup("uma-s-1p1", "cpu", "oc25")
-    assert not calc.matches_setup("uma-s-1p1", "cpu", "oc20", "d3")
-    d3_calc = TorchSimCalculator(
-        object(),
-        model_name="uma-s-1p2",
-        device="cpu",
-        task_name="omat",
-        dispersion="d3",
-    )
-    assert d3_calc.matches_setup("uma-s-1p2", "cpu", "omat", "d3")
-    assert not d3_calc.matches_setup("uma-s-1p2", "cpu", "omat", "none")
-    # Unknown provenance must not be reused.
-    assert not TorchSimCalculator(object()).matches_setup("uma-s-1p1", "cpu", "oc20")
-    # CUDA request that resolves to CPU still matches a CPU-built calculator.
+    assert not calc.matches_setup("uma-s-1p1", "cpu", "oc20", require_stress=True)
     monkeypatch.setattr(
         "metalsurfer.optimization._model._resolve_device",
-        lambda device: "cpu" if str(device).startswith("cuda") else device,
+        lambda d: "cpu" if str(d).startswith("cuda") else d,
     )
     assert calc.matches_setup("uma-s-1p1", "cuda", "oc20")
 
 
-def test_torchsim_calculator_non_finite_energy_raises(monkeypatch: pytest.MonkeyPatch):
-    class _FakeTs:
-        def static(self, system, model):
-            return [
-                {
-                    "potential_energy": _FakeTensor([[float("nan")]]),
-                    "forces": _FakeTensor(np.zeros((3, 3))),
-                }
-            ]
-
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
-    calc = TorchSimCalculator(object())
-    with pytest.raises(RuntimeError, match="non-finite energy"):
-        calc.calculate(_make_atoms_with_cell()[:3], ["energy", "forces"])
-
-
-# -- _forces_for_optimized_systems (D5) --------------------------------------
-
-
-def test_forces_for_optimized_systems_recovers_via_static(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from types import SimpleNamespace
-
-    n_systems = 3
-    result = [_make_atoms_with_cell()[:5] for _ in range(n_systems)]
-    energies = [_FakeTensor([[-100.0 - i]]) for i in range(n_systems)]
-    # Optimised batch hid its forces -> _split_forces_by_system returns None.
-    batch = SimpleNamespace(forces=None)
-
-    per_system_forces = [
-        np.full((5, 3), 0.1),
-        np.full((5, 3), 0.2),
-        np.full((5, 3), 0.3),
-    ]
-    captured = {}
-
-    class _FakeStatic:
-        def static(self, system=None, model=None):
-            captured["system"] = system
-            return [{"forces": _FakeTensor(f)} for f in per_system_forces]
-
-    monkeypatch.setattr(_deps, "ts", _FakeStatic())
-
-    out = _optimize._forces_for_optimized_systems(batch, energies, result, object())
-    assert out is not None
-    assert len(out) == n_systems
-    for i in range(n_systems):
-        assert out[i] is not None
-        assert np.allclose(out[i], per_system_forces[i])
-    # One fused static call over all finite-energy survivors.
-    assert len(captured["system"]) == n_systems
-
-
-def test_forces_for_optimized_systems_none_when_static_omits(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from types import SimpleNamespace
-
-    n_systems = 2
-    result = [_make_atoms_with_cell()[:4] for _ in range(n_systems)]
-    energies = [_FakeTensor([[-100.0]]) for _ in range(n_systems)]
-    batch = SimpleNamespace(forces=None)
-
-    class _FakeStatic:
-        def static(self, system=None, model=None):
-            # Both systems omit forces: must yield None, never zero-force fallback.
-            return [{"forces": None}, {"forces": None}]
-
-    monkeypatch.setattr(_deps, "ts", _FakeStatic())
-
-    out = _optimize._forces_for_optimized_systems(batch, energies, result, object())
-    assert out is not None
-    assert len(out) == n_systems
-    assert all(o is None for o in out)
-
-
-# -- batch_static -----------------------------------------------------------
-
-
-def test_batch_static_returns_energies_forces(monkeypatch: pytest.MonkeyPatch):
-    class _FakeTs:
-        def static(self, system, model):
-            return [_fake_ts_result(-1.0, len(a))[0] for a in system]
-
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
-    atoms_list = [_make_atoms_with_cell()[:3], _make_atoms_with_cell()[:4]]
-    out = _optimize.batch_static(atoms_list, ts_model=object())
-    assert len(out) == 2
-    assert all(np.isfinite(e) for e, _ in out)
-    assert out[0][1].shape == (3, 3)
-    assert out[1][1].shape == (4, 3)
-
-
-def test_batch_static_empty(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(_deps, "ts", MagicMock())
-    assert _optimize.batch_static([], ts_model=object()) == []
-
-
-def test_batch_static_raises_without_torchsim(monkeypatch: pytest.MonkeyPatch):
-    from metalsurfer.exceptions import DependencyMissingError
+def test_torchsim_calculator_error_handling(monkeypatch: pytest.MonkeyPatch):
+    empty_calc = TorchSimCalculator(object())
+    with pytest.raises(OptimizationError, match="no 'energy' result"):
+        empty_calc.get_potential_energy()
 
     monkeypatch.setattr(_deps, "ts", None)
+    with pytest.raises(DependencyMissingError, match="torch-sim"):
+        empty_calc.calculate(_make_atoms_with_cell()[:3])
+
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda **_k: [{"potential_energy": _FakeTensor([[float("nan")]])}]
+        ),
+    )
+    with pytest.raises(OptimizationError, match="non-finite energy"):
+        TorchSimCalculator(object()).calculate(_make_atoms_with_cell()[:3])
+
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda **_k: [{"potential_energy": _FakeTensor([[-5.0]])}]
+        ),
+    )
+    calc = TorchSimCalculator(object())
+    atoms = _make_atoms_with_cell()[:3]
+    with pytest.raises(OptimizationError, match="no 'forces'"):
+        calc.get_forces(atoms)
+
+
+def test_batch_static_forwards_extras_and_uses_binning_autobatcher_on_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(_deps, "ts", None)
     with pytest.raises(DependencyMissingError, match="torch-sim-atomistic"):
-        _optimize.batch_static([_make_atoms_with_cell()[:3]], ts_model=object())
+        batch_static([_make_atoms_with_cell()[:3]], ts_model=object())
+
+    seen: dict[str, Any] = {}
+    fake_binning = _make_recording_batcher(
+        seen_kwargs=seen.setdefault("binning_kwargs", {}), default_scaler=512.0
+    )
+
+    def _fake_atoms_to_state(atoms_list: list[Atoms], **kwargs: Any) -> list[Atoms]:
+        seen["extras_map"] = kwargs.get("system_extras_map")
+        return atoms_list
+
+    def _static(
+        system: list[Atoms], model: Any, autobatcher: Any = False
+    ) -> list[dict[str, _FakeTensor]]:
+        _ = model
+        seen["autobatcher"] = autobatcher
+        return [_fake_ts_result(-1.0 - i, len(a))[0] for i, a in enumerate(system)]
+
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(atoms_to_state=_fake_atoms_to_state, static_fn=_static),
+    )
+    monkeypatch.setattr(_deps, "BinningAutoBatcher", fake_binning)
+
+    assert batch_static([], ts_model=object()) == []
+
+    cuda_model = SimpleNamespace(device="cuda:0", dtype="float32")
+    a1, a2 = _make_atoms_with_cell()[:3], _make_atoms_with_cell()[:4]
+    a1.info["charge"] = 1
+    a2.info["charge"] = 0
+    a1.info["spin"] = 2
+    a2.info["spin"] = 1
+    out = batch_static([a1, a2], ts_model=cuda_model, max_memory_padding=0.6)
+    assert len(out) == 2
+    assert out[0][0] == pytest.approx(-1.0)
+    assert out[1][1] is not None and out[1][1].shape == (4, 3)
+    assert seen["extras_map"] == {"charge": "charge", "spin": "spin"}
+    assert isinstance(seen["autobatcher"], fake_binning)
+    key = _optimize._scaler_key(
+        cuda_model,
+        device="cuda:0",
+        padding=0.6,
+        mode="static",
+        periodic_3d=True,
+        optimizer_name="none",
+    )
+    assert _cached_scaler(key) == 512.0
+    # 3D optimize and 0D isolated keys stay segregated from static cache entry.
+    assert (
+        _cached_scaler(_optimize._scaler_key(cuda_model, device="cuda:0", padding=0.6))
+        is None
+    )
+    # Explicit max_memory_padding overrides config.autobatcher_max_memory_padding.
+    seen["binning_kwargs"].clear()
+    batch_static(
+        [a1, a2],
+        ts_model=cuda_model,
+        max_memory_padding=0.35,
+        config=AdsorptionConfig(autobatcher_max_memory_padding=0.1),
+    )
+    assert seen["binning_kwargs"]["max_memory_padding"] == pytest.approx(0.35)
 
 
-# -- _voigt_6 ---------------------------------------------------------------
-
-
-def test_voigt_6_mapping():
-    stress = np.array([[1.0, 0.1, 0.2], [0.1, 2.0, 0.3], [0.2, 0.3, 3.0]])
-    out = _model._voigt_6(stress)
-    np.testing.assert_allclose(out, [1.0, 2.0, 3.0, 0.3, 0.2, 0.1])
-
-
-# -- _model fairchem helpers + dependency-missing guards --------------------
-
-
-def test_ensure_scipy_sph_harm_noop_when_present(monkeypatch: pytest.MonkeyPatch):
-    sentinel = object()
-    monkeypatch.setattr(_model.sp_special, "sph_harm", sentinel, raising=False)
-    _model._ensure_scipy_sph_harm()
-    assert _model.sp_special.sph_harm is sentinel
-
-
-def test_ensure_scipy_sph_harm_wraps_sph_harm_y(monkeypatch: pytest.MonkeyPatch):
-    def fake_sph_harm_y(n, m, theta, phi):
-        return (n, m, theta, phi)
-
-    monkeypatch.setattr(_model.sp_special, "sph_harm", None, raising=False)
-    monkeypatch.setattr(_model.sp_special, "sph_harm_y", fake_sph_harm_y, raising=False)
-    _model._ensure_scipy_sph_harm()
-    assert _model.sp_special.sph_harm(1, 2, 0.3, 0.4) == (2, 1, 0.4, 0.3)
-
-
-def test_ensure_torch_checkpoint_safe_globals_noop_without_torch(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(_deps, "torch", None)
-    # should not raise
-    _model._ensure_torch_checkpoint_safe_globals()
-
-
-def test_ensure_torch_checkpoint_safe_globals_calls_add_safe_globals(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    add_sg = MagicMock()
-    torch_stub = MagicMock()
-    torch_stub.serialization.add_safe_globals = add_sg
-    monkeypatch.setattr(_deps, "torch", torch_stub)
-    _model._ensure_torch_checkpoint_safe_globals()
-    add_sg.assert_called_once()
-
-
-def test_fairchem_failure_messages():
-    assert "Check HF token" in _model._fairchem_load_failure_message("boom", "uma")
-    assert "weights_only" in _model._fairchem_pytorch26_unpickling_message()
-
-
-def test_raise_fairchem_load_error_weights_only():
-    with pytest.raises(RuntimeError, match="weights_only"):
-        _model._raise_fairchem_load_error(
-            RuntimeError("UnpicklingError weights only slice"), "uma"
+@pytest.mark.parametrize("mode", ["full", "cell_only"])
+def test_relax_structures_batched_rejects_cell_modes_without_stress(mode: str):
+    """Cell-relaxing modes require a model with compute_stress enabled."""
+    atoms = Atoms(
+        "Cu2", positions=[[0, 0, 0], [1.8, 1.8, 1.8]], cell=[3.6, 3.6, 3.6], pbc=True
+    )
+    with pytest.raises(ValueError, match="compute_stress=False"):
+        _optimize.relax_structures_batched(
+            [atoms],
+            ts_model=SimpleNamespace(compute_stress=False),
+            config=AdsorptionConfig(device="cpu"),
+            mode=mode,  # type: ignore[arg-type]
         )
 
 
-def test_raise_fairchem_load_error_generic():
-    with pytest.raises(RuntimeError, match="boom"):
-        _model._raise_fairchem_load_error(RuntimeError("boom"), "uma")
+def test_setup_torchsim_model_installs_jit_script_noop_before_fairchem_import(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """PyTorch 2.13+ shim for torch.jit.script is installed prior to FairChem import."""
+    import builtins
 
-
-def test_setup_torchsim_model_raises_without_torchsim(monkeypatch: pytest.MonkeyPatch):
-    from metalsurfer.exceptions import DependencyMissingError
-
-    real_import = (
-        __builtins__.__import__ if hasattr(__builtins__, "__import__") else __import__
+    fake_jit = SimpleNamespace()
+    fake_torch = SimpleNamespace(
+        jit=fake_jit,
+        device=lambda d: d,
+        cuda=SimpleNamespace(is_available=lambda: False),
     )
+    monkeypatch.setattr(_deps, "torch", fake_torch)
+    monkeypatch.setattr(_deps, "ts", object())
+    monkeypatch.delitem(sys.modules, "torch_sim.models.fairchem", raising=False)
 
-    def fake_import(name, *args, **kwargs):
+    order: list[str] = []
+    real_import = builtins.__import__
+
+    class _FakeFC:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+    fairchem_mod: Any = types.ModuleType("torch_sim.models.fairchem")
+    fairchem_mod.FairChemModel = _FakeFC
+
+    def _guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == "torch_sim.models.fairchem":
-            raise ImportError("no torch_sim")
+            assert callable(getattr(fake_jit, "script", None))
+            # Verify both @torch.jit.script and @torch.jit.script() decorator forms.
+            sample = lambda x: x  # noqa: E731
+            assert fake_jit.script(sample) is sample
+            assert fake_jit.script()(sample) is sample
+            order.append("import_fairchem")
+            return fairchem_mod
         return real_import(name, *args, **kwargs)
 
-    with (
-        patch("builtins.__import__", side_effect=fake_import),
-        pytest.raises(DependencyMissingError, match="torch-sim-atomistic"),
-    ):
-        _model.setup_torchsim_model("uma-s-1p2", "cpu")
-
-
-def test_setup_torchsim_model_forwards_task_name(monkeypatch: pytest.MonkeyPatch):
-    """setup_torchsim_model passes task_name through to FairChemModel."""
-    import sys
-    import types
-
-    captured: dict[str, object] = {}
-
-    def _fake_fairchem_model(**kwargs):
-        captured.update(kwargs)
-        return object()
-
-    fairchem_mod = types.ModuleType("torch_sim.models.fairchem")
-    fairchem_mod.FairChemModel = _fake_fairchem_model
-
-    device_sentinel = object()
-    torch_stub = MagicMock()
-    torch_stub.device.return_value = device_sentinel
-
-    monkeypatch.setattr(_deps, "ts", object())
-    monkeypatch.setattr(_deps, "torch", torch_stub)
-    monkeypatch.setitem(sys.modules, "torch_sim.models.fairchem", fairchem_mod)
-
-    model = _model.setup_torchsim_model("uma-s-1p1", "cpu", task_name="oc20")
-
-    assert model is not None
-    assert captured["model"] == "uma-s-1p1"
-    assert captured["device"] is device_sentinel
-    assert captured["task_name"] == "oc20"
-
-
-def test_setup_torchsim_model_default_task_name_is_oc25(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """setup_torchsim_model defaults to the oc25 task head."""
-    import sys
-    import types
-
-    captured: dict[str, object] = {}
-
-    def _fake_fairchem_model(**kwargs):
-        captured.update(kwargs)
-        return object()
-
-    fairchem_mod = types.ModuleType("torch_sim.models.fairchem")
-    fairchem_mod.FairChemModel = _fake_fairchem_model
-
-    torch_stub = MagicMock()
-    torch_stub.device.return_value = object()
-
-    monkeypatch.setattr(_deps, "ts", object())
-    monkeypatch.setattr(_deps, "torch", torch_stub)
-    monkeypatch.setitem(sys.modules, "torch_sim.models.fairchem", fairchem_mod)
-
-    _model.setup_torchsim_model()
-
-    assert captured["task_name"] == "oc25"
-    assert captured["model"] == "uma-s-1p2"
-    assert captured["compute_stress"] is False
-
-
-def test_setup_torchsim_model_rejects_d3_on_oc25():
-    with pytest.raises(ValueError, match="double-count"):
-        _model.setup_torchsim_model("uma-s-1p2", "cpu", dispersion="d3")
-
-
-def _ensure_torchsim_package(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    """Insert a package stub only when torch-sim itself is not installed."""
-    import sys
-    import types
-
-    if name in sys.modules:
-        return
-    mod = types.ModuleType(name)
-    mod.__path__ = []
-    mod.__package__ = name
-    monkeypatch.setitem(sys.modules, name, mod)
-
-
-@pytest.mark.parametrize(
-    ("model_name", "functional"),
-    [
-        ("uma-s-1p2", "pbe"),
-        ("uma-s-1p2p1-ft-r2scan", "r2scan"),
-    ],
-)
-def test_setup_torchsim_model_attaches_d3_preset(
-    monkeypatch: pytest.MonkeyPatch, model_name: str, functional: str
-):
-    """D3 uses the backbone dtype/device and the PBE or r2SCAN coefficients."""
-    import sys
-    import types
-
-    preset = D3_BJ_PBE if functional == "pbe" else D3_BJ_R2SCAN
-    backbone_dtype = object()
-    device_sentinel = object()
-    captured: dict[str, Any] = {}
-
-    class _FakeFairChem:
-        def __init__(self, **kwargs):
-            captured["fairchem"] = kwargs
-            self.dtype = backbone_dtype
-            self.device = kwargs["device"]
-            self.predictor = object()
-
-    class _FakeD3:
-        def __init__(self, **kwargs):
-            captured["d3"] = kwargs
-
-    def _fake_sum(*models):
-        captured["sum"] = models
-        return models
-
-    _ensure_torchsim_package(monkeypatch, "torch_sim")
-    _ensure_torchsim_package(monkeypatch, "torch_sim.models")
-    fairchem_mod = types.ModuleType("torch_sim.models.fairchem")
-    fairchem_mod.FairChemModel = _FakeFairChem
-    dispersion_mod = types.ModuleType("torch_sim.models.dispersion")
-    dispersion_mod.D3DispersionModel = _FakeD3
-    interface_mod = types.ModuleType("torch_sim.models.interface")
-    interface_mod.SumModel = _fake_sum
-    monkeypatch.setitem(sys.modules, "torch_sim.models.fairchem", fairchem_mod)
-    monkeypatch.setitem(sys.modules, "torch_sim.models.dispersion", dispersion_mod)
-    monkeypatch.setitem(sys.modules, "torch_sim.models.interface", interface_mod)
-
-    torch_stub = MagicMock()
-    torch_stub.device.return_value = device_sentinel
-    monkeypatch.setattr(_deps, "ts", object())
-    monkeypatch.setattr(_deps, "torch", torch_stub)
-
-    wrapped = _model.setup_torchsim_model(
-        model_name, "cpu", task_name="omat", dispersion="d3"
-    )
-
-    fairchem_kwargs = captured["fairchem"]
-    d3_kwargs = captured["d3"]
-    assert fairchem_kwargs["compute_stress"] is True
-    assert fairchem_kwargs["task_name"] == "omat"
-    assert d3_kwargs["dtype"] is backbone_dtype
-    assert d3_kwargs["device"] is device_sentinel
-    assert d3_kwargs["compute_stress"] is True
-    assert d3_kwargs["a1"] == preset.a1
-    assert d3_kwargs["a2"] == preset.a2
-    assert d3_kwargs["s6"] == preset.s6
-    assert d3_kwargs["s8"] == preset.s8
-    children = captured["sum"]
-    assert isinstance(children, tuple)
-    assert wrapped == children
-    assert len(children) == 2
-
-
-def test_optimize_isolated_raises_without_torchsim(monkeypatch: pytest.MonkeyPatch):
-    from metalsurfer.exceptions import DependencyMissingError
-
-    monkeypatch.setattr(_deps, "ts", None)
-    with pytest.raises(DependencyMissingError, match="torch-sim-atomistic"):
-        optimize_isolated_molecules_batched(
-            [_make_atoms_with_cell()[:3]],
-            ts_model=MagicMock(),
-            config=AdsorptionConfig(),
-        )
-
-
-def test_optimize_slab_raises_without_torchsim(monkeypatch: pytest.MonkeyPatch):
-    from metalsurfer.exceptions import DependencyMissingError
-
-    monkeypatch.setattr(_deps, "ts", None)
-    monkeypatch.setattr(_deps, "InFlightAutoBatcher", None)
-    monkeypatch.setattr(_deps, "ts_constraints", None)
-    slab = _make_atoms_with_cell()
-    with pytest.raises(DependencyMissingError, match="torch-sim-atomistic"):
-        _optimize.optimize_adsorbate_slab_batched(
-            [slab],
-            slab,
-            ts_model=MagicMock(),
-            config=AdsorptionConfig(),
-        )
-
-
-def test_optimize_slab_setup_failure_not_masked_by_unbound_local(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """A failure before ``max_n_atoms`` is assigned must not be masked.
-
-    ``max_n_atoms`` is read in ``finally`` to drive threshold eviction; if the
-    setup raises before assignment, an unbound local would replace the real
-    error with ``UnboundLocalError``.
-    """
-
-    class _FakeTs:
-        Optimizer = MagicMock()
-
-        @staticmethod
-        def generate_force_convergence_fn(force_tol, include_cell_forces):
-            _ = (force_tol, include_cell_forces)
-            return object()
-
-    def _boom(*_a, **_k):
-        raise RuntimeError("setup boom")
-
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
-    monkeypatch.setattr(_deps, "InFlightAutoBatcher", object())
-    monkeypatch.setattr(_optimize, "_setup_inflight_autobatcher", _boom)
-    _cache._AUTOBATCHER_CACHE.clear()
-
-    slab = _make_atoms_with_cell()
-    with pytest.raises(RuntimeError, match="setup boom"):
-        _optimize.optimize_adsorbate_slab_batched(
-            [slab.copy()],
-            slab,
-            ts_model=type("MockModel", (), {"device": "cpu"})(),
-            config=AdsorptionConfig(device="cpu"),
-        )
-
-
-def test_optimize_slab_raises_on_batch_size_mismatch(monkeypatch: pytest.MonkeyPatch):
-    """A short batch must raise, not silently return all-None placements.
-
-    torch-sim 0.5.2 guarantees count-preserving, original-order output, so this
-    is only reachable with a broken/faked autobatcher -- but silently nulling
-    every placement would hide real data loss.
-    """
-
-    class _FakeBatch:
-        """Returns fewer systems than were submitted."""
-
-        energy = None
-        forces = None
-
-        def to_atoms(self):
-            return [_make_atoms_with_cell()]
-
-    class _FakeTs:
-        Optimizer = MagicMock()
-
-        @staticmethod
-        def generate_force_convergence_fn(force_tol, include_cell_forces):
-            _ = (force_tol, include_cell_forces)
-            return object()
-
-        @staticmethod
-        def optimize(**kwargs):
-            return _FakeBatch()
-
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
-    monkeypatch.setattr(_deps, "InFlightAutoBatcher", lambda *a, **k: object())
-    monkeypatch.setattr(_deps, "torch", None)
-    monkeypatch.setattr(
-        _optimize,
-        "_make_state_with_frozen_constraint",
-        lambda *args, **kwargs: object(),
-    )
-    _cache._AUTOBATCHER_CACHE.clear()
-
-    slab = _make_atoms_with_cell()
-    combined = [slab.copy(), slab.copy(), slab.copy()]
-    with pytest.raises(RuntimeError, match=r"expected 3, got 1"):
-        _optimize.optimize_adsorbate_slab_batched(
-            combined,
-            slab,
-            ts_model=type("MockModel", (), {"device": "cpu"})(),
-            config=AdsorptionConfig(device="cpu"),
-        )
-    _cache._AUTOBATCHER_CACHE.clear()
-
-
-def test_optimize_slab_rebuilds_states_after_cuda_oom(monkeypatch: pytest.MonkeyPatch):
-    """On CUDA OOM the retry must rebuild systems and release the first attempt.
-
-    The retried ``ts.optimize`` receives freshly built states (disjoint tags),
-    and the first-attempt states must be released (weakrefs dead) so the failed
-    attempt's tensors cannot pin GPU memory.
-    """
-    import weakref
-
-    calls: list[list[int]] = []
-    refs: list[weakref.ref] = []
-    counter = {"n": 0}
-
-    class _State:
-        def __init__(self, tag):
-            self.tag = tag
-
-    def _spy_make_state(*args, **kwargs):
-        counter["n"] += 1
-        state = _State(counter["n"])
-        refs.append(weakref.ref(state))
-        return state
-
-    class _FakeBatch:
-        def __init__(self, n):
-            self.energy = [_FakeTensor([-1.0])] * n
-            # make_slab(nx=2, ny=2, n_layers=2) → 8 atoms; forces required
-            # so fail-closed attach does not enter ts.static recovery.
-            self.forces, self.system_idx = _fake_batch_forces(n, 8)
-
-        def to_atoms(self):
-            return [make_slab(nx=2, ny=2, n_layers=2) for _ in range(len(self.energy))]
-
-    class _FakeTs:
-        Optimizer = MagicMock()
-
-        @staticmethod
-        def generate_force_convergence_fn(force_tol, include_cell_forces):
-            _ = (force_tol, include_cell_forces)
-            return object()
-
-        def optimize(self, **kwargs):
-            tags = [s.tag for s in kwargs["system"]]
-            calls.append(tags)
-            if len(calls) == 1:
-                raise RuntimeError("CUDA out of memory")
-            return _FakeBatch(len(tags))
-
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
-    monkeypatch.setattr(_deps, "InFlightAutoBatcher", lambda *a, **k: object())
-    monkeypatch.setattr(_deps, "torch", None)
-    monkeypatch.setattr(
-        _optimize, "_make_state_with_frozen_constraint", _spy_make_state
-    )
-    _cache._AUTOBATCHER_CACHE.clear()
-
-    slab = _make_atoms_with_cell()
-    combined = [slab.copy(), slab.copy(), slab.copy()]
-    result = _optimize.optimize_adsorbate_slab_batched(
-        combined,
-        slab,
-        ts_model=type("MockModel", (), {"device": "cpu"})(),
-        config=AdsorptionConfig(device="cpu"),
-    )
-    _cache._AUTOBATCHER_CACHE.clear()
-
-    assert counter["n"] == 6
-    assert calls[0] == [1, 2, 3]
-    assert calls[1] == [4, 5, 6]
-    assert len(result) == 3
-    assert all(r is not None for r in result)
-
-    gc.collect()
-    assert all(r() is None for r in refs[:3])
-
-
-def test_optimize_slab_retries_after_batcher_capacity_error(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """TorchSim's batcher-capacity refusal must trigger the rebuild-and-retry path.
-
-    ``InFlightAutoBatcher.load_states`` raises a plain ``ValueError`` ("...is
-    greater than max_metric...") when incoming systems outgrow the probed
-    bucket (e.g. a reused batcher after VRAM shrank). Before the fix this
-    propagated and killed saturation runs mid-coverage.
-    """
-    calls: list[list[int]] = []
-    counter = {"n": 0}
-
-    class _State:
-        def __init__(self, tag):
-            self.tag = tag
-
-    def _spy_make_state(*args, **kwargs):
-        counter["n"] += 1
-        return _State(counter["n"])
-
-    class _FakeBatch:
-        def __init__(self, n):
-            self.energy = [_FakeTensor([-1.0])] * n
-            self.forces, self.system_idx = _fake_batch_forces(n, 8)
-
-        def to_atoms(self):
-            return [make_slab(nx=2, ny=2, n_layers=2) for _ in range(len(self.energy))]
-
-    class _FakeTs:
-        Optimizer = MagicMock()
-
-        @staticmethod
-        def generate_force_convergence_fn(force_tol, include_cell_forces):
-            _ = (force_tol, include_cell_forces)
-            return object()
-
-        def optimize(self, **kwargs):
-            tags = [s.tag for s in kwargs["system"]]
-            calls.append(tags)
-            if len(calls) == 1:
-                raise ValueError(
-                    "Max metric of system with index 0 in states: 870 is greater "
-                    "than max_metric 696.0, please set a larger max_metric or run "
-                    "smaller systems metric."
-                )
-            return _FakeBatch(len(tags))
-
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
-    monkeypatch.setattr(_deps, "InFlightAutoBatcher", lambda *a, **k: object())
-    monkeypatch.setattr(_deps, "torch", None)
-    monkeypatch.setattr(
-        _optimize, "_make_state_with_frozen_constraint", _spy_make_state
-    )
-    _cache._AUTOBATCHER_CACHE.clear()
-
-    slab = _make_atoms_with_cell()
-    combined = [slab.copy(), slab.copy()]
-    result = _optimize.optimize_adsorbate_slab_batched(
-        combined,
-        slab,
-        ts_model=type("MockModel", (), {"device": "cpu"})(),
-        config=AdsorptionConfig(device="cpu"),
-    )
-    _cache._AUTOBATCHER_CACHE.clear()
-
-    assert counter["n"] == 4
-    assert calls[0] == [1, 2]
-    assert calls[1] == [3, 4]
-    assert len(result) == 2
-    assert all(r is not None for r in result)
-
-
-def test_optimize_slab_cuda_streams_states_via_inflight_iterator(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """CUDA path must feed InFlightAutoBatcher an iterator, not a prebuilt list."""
-    import collections.abc
-
-    make_state_calls: list[int] = []
-    load_states_was_iterator = {"value": False}
-    make_before_consume = {"n": -1}
-    counter = {"n": 0}
-
-    class _OptimState:
-        def __init__(self, tag: int):
-            self.tag = tag
-            self.energy = _FakeTensor([-1.0])
-            self.n_systems = 1
-
-    def _spy_make_state(*args, **kwargs):
-        counter["n"] += 1
-        make_state_calls.append(counter["n"])
-        return _OptimState(counter["n"])
-
-    def _init_fn(*, model, state):
-        return state
-
-    def _step_fn(*, state, model):
-        return state
-
-    class _FakeBatch:
-        def __init__(self, states):
-            self._states = states
-            self.energy = [_FakeTensor([-1.0])] * len(states)
-            self.forces, self.system_idx = _fake_batch_forces(len(states), 8)
-
-        def to_atoms(self):
-            return [make_slab(nx=2, ny=2, n_layers=2) for _ in self._states]
-
-    class _FakeInFlight:
-        instances: list = []
-
-        def __init__(self, *args, **kwargs):
-            self.max_iterations = None
-            self.current_idx: list[int] = []
-            self._iter = None
-            self._first = True
-            self._og_order: list[int] = []
-            self._next_idx = 0
-            type(self).instances.append(self)
-
-        def load_states(self, states):
-            load_states_was_iterator["value"] = isinstance(
-                states, collections.abc.Iterator
-            ) and not isinstance(states, (list, tuple))
-            self._iter = iter(states)
-            make_before_consume["n"] = counter["n"]
-            self._first = True
-            self._og_order = []
-            self._next_idx = 0
-            self.current_idx = []
-
-        def next_batch(self, updated_state, convergence_tensor):
-            if self._first:
-                self._first = False
-                try:
-                    state = next(self._iter)
-                except StopIteration:
-                    return None, []
-                self.current_idx = [self._next_idx]
-                self._next_idx += 1
-                return state, []
-
-            completed = [updated_state]
-            self._og_order.append(self.current_idx[0])
-            try:
-                state = next(self._iter)
-            except StopIteration:
-                self.current_idx = []
-                return None, completed
-            self.current_idx = [self._next_idx]
-            self._next_idx += 1
-            return state, completed
-
-        def restore_original_order(self, completed_states):
-            by_og = {
-                og: state
-                for og, state in zip(self._og_order, completed_states, strict=True)
-            }
-            return [by_og[i] for i in range(len(completed_states))]
-
-    class _FakeTs:
-        fire = object()
-
-        @staticmethod
-        def generate_force_convergence_fn(force_tol, include_cell_forces):
-            _ = (force_tol, include_cell_forces)
-            return lambda state, last_energy: True
-
-        @staticmethod
-        def concatenate_states(states):
-            return _FakeBatch(states)
-
-        @staticmethod
-        def optimize(**kwargs):
-            raise AssertionError("CUDA path must not call ts.optimize")
-
-    monkeypatch.setattr(_deps, "ts", _FakeTs())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
-    monkeypatch.setattr(_deps, "InFlightAutoBatcher", _FakeInFlight)
-    monkeypatch.setattr(_deps, "OPTIM_REGISTRY", {_FakeTs.fire: (_init_fn, _step_fn)})
-    monkeypatch.setattr(_deps, "torch", None)
-    monkeypatch.setattr(
-        _optimize, "_make_state_with_frozen_constraint", _spy_make_state
-    )
-    monkeypatch.setattr(_optimize, "_resolve_ts_optimizer", lambda name: _FakeTs.fire)
-    _cache._AUTOBATCHER_CACHE.clear()
-    _FakeInFlight.instances.clear()
-
-    slab = _make_atoms_with_cell()
-    combined = [slab.copy() for _ in range(3)]
-    result = _optimize.optimize_adsorbate_slab_batched(
-        combined,
-        slab,
-        ts_model=type("MockModel", (), {"device": "cuda"})(),
-        config=AdsorptionConfig(device="cuda", stage1_steps=5, stage2_steps=5),
-    )
-    _cache._AUTOBATCHER_CACHE.clear()
-
-    assert load_states_was_iterator["value"] is True
-    assert make_before_consume["n"] == 0
-    assert make_state_calls == [1, 2, 3]
-    assert len(result) == 3
-    assert all(r is not None for r in result)
-    assert _FakeInFlight.instances[0].max_iterations == 2
+    monkeypatch.setattr(builtins, "__import__", _guarded_import)
+    model = _model.setup_torchsim_model("uma-s-1p2", "cpu")
+    assert isinstance(model, _FakeFC)
+    assert order == ["import_fairchem"]
 
 
 # ---------------------------------------------------------------------------
-# MLIP-gated tests (only run when the full stack is installed)
+# Parallel capacity estimation & unified _run_batched_optimize
 # ---------------------------------------------------------------------------
 
 
-class TestTorchSimCalculator:
-    """Unit tests with mocked model."""
-
-    pytestmark = MLIP_CPU_MARKS
-
-    def test_calculator_interface_with_mock_model(self):
-        """TorchSimCalculator returns energy/forces via ts.static() with mock."""
-        import torch
-
-        mock_model = type("MockModel", (), {})()
-        mock_model.device = torch.device("cpu")
-        mock_model.dtype = torch.float32
-
-        energy_val = -42.5
-        n_atoms = 6
-
-        calc = TorchSimCalculator(mock_model)
-        atoms = _make_atoms_with_cell()
-        atoms = atoms[:n_atoms]
-        atoms.set_cell([10.0, 10.0, 15.0])
-        atoms.set_pbc([True, True, True])
-
-        fake_result = [
-            {
-                "potential_energy": torch.tensor([[energy_val]], dtype=torch.float32),
-                "forces": torch.randn(n_atoms, 3, dtype=torch.float32) * 0.1,
-            }
-        ]
-        with patch("torch_sim.static", return_value=fake_result):
-            calc.calculate(atoms, ["energy", "forces"])
-            assert "energy" in calc.results
-            assert abs(calc.results["energy"] - energy_val) < 1e-6
-            assert "forces" in calc.results
-            assert calc.results["forces"].shape == (n_atoms, 3)
-
-            e = calc.get_potential_energy(atoms)
-            assert abs(e - energy_val) < 1e-6
-            f = calc.get_forces(atoms)
-            assert f.shape == (n_atoms, 3)
-
-    def test_get_stress_recomputes_when_missing_from_prior_calculate(self):
-        """Same geometry: energy-only calculate then get_stress must not return zeros."""
-        import torch
-
-        mock_model = type("MockModel", (), {})()
-        mock_model.device = torch.device("cpu")
-        mock_model.dtype = torch.float32
-
-        n_atoms = 6
-        calc = TorchSimCalculator(mock_model)
-        atoms = _make_atoms_with_cell()[:n_atoms]
-        atoms.set_cell([10.0, 10.0, 15.0])
-        atoms.set_pbc([True, True, True])
-
-        energy_only = [
-            {
-                "potential_energy": torch.tensor([[-42.5]], dtype=torch.float32),
-                "forces": torch.randn(n_atoms, 3, dtype=torch.float32) * 0.1,
-            }
-        ]
-        with_stress = [
-            {
-                "potential_energy": torch.tensor([[-42.5]], dtype=torch.float32),
-                "forces": torch.randn(n_atoms, 3, dtype=torch.float32) * 0.1,
-                "stress": torch.eye(3, dtype=torch.float32) * 0.05,
-            }
-        ]
-        with patch(
-            "torch_sim.static", side_effect=[energy_only, with_stress]
-        ) as mock_static:
-            calc.calculate(atoms, ["energy", "forces"])
-            assert "stress" not in calc.results
-            stress = calc.get_stress(atoms)
-            assert mock_static.call_count == 2
-            assert stress.shape == (6,)
-            assert not np.allclose(stress, 0.0)
-
-    def test_get_forces_raises_when_missing(self):
-        """Missing forces after calculate must raise, not return zeros."""
-        import torch
-
-        mock_model = type("MockModel", (), {})()
-        mock_model.device = torch.device("cpu")
-        mock_model.dtype = torch.float32
-
-        n_atoms = 4
-        calc = TorchSimCalculator(mock_model)
-        atoms = _make_atoms_with_cell()[:n_atoms]
-        atoms.set_cell([10.0, 10.0, 15.0])
-        atoms.set_pbc([True, True, True])
-
-        no_forces = [
-            {
-                "potential_energy": torch.tensor([[-10.0]], dtype=torch.float32),
-            }
-        ]
-        with patch("torch_sim.static", return_value=no_forces):
-            calc.calculate(atoms, ["energy", "forces"])
-            with pytest.raises(RuntimeError, match="no forces"):
-                calc.get_forces(atoms)
-
-
-class TestTorchSimCalculatorDeps:
-    """Calculator behavior without a real MLIP model."""
-
-    def test_calculate_raises_when_torchsim_missing(self, monkeypatch):
-        monkeypatch.setattr(_deps, "ts", None)
-        calc = TorchSimCalculator(object())
-        atoms = _make_atoms_with_cell()
-        from metalsurfer.exceptions import DependencyMissingError
-
-        with pytest.raises(DependencyMissingError, match="torch-sim"):
-            calc.calculate(atoms, ["energy", "forces"])
-
-
-class TestSetupSingleModel:
-    """Integration tests with real FairChemModel."""
-
-    pytestmark = MLIP_CPU_MARKS
-
-    def test_setup_single_model_returns_calculator_and_model(self):
-        """setup_single_model returns (calculator, ts_model) tuple."""
-        calculator, ts_model = load_uma("uma-s-1p1", "cpu", "oc20")
-        assert calculator is not None
-        assert ts_model is not None
-        assert isinstance(calculator, TorchSimCalculator)
-
-    def test_torchsim_calculator_single_point_with_real_model(self):
-        """TorchSimCalculator from setup_single_model gives finite energy/forces."""
-        calculator, _ = load_uma("uma-s-1p1", "cpu", "oc20")
-        atoms = _make_atoms_with_cell()
-        atoms.calc = calculator
-
-        energy = atoms.get_potential_energy()
-        assert np.isfinite(energy)
-        forces = atoms.get_forces()
-        assert forces.shape == (len(atoms), 3)
-        assert np.all(np.isfinite(forces))
-
-        # The single point is not force-minimised, so we use generous (but
-        # non-trivial) tolerances. Total force on a periodic system must vanish
-        # (momentum conservation: internal forces sum to zero).
-        assert np.linalg.norm(forces.sum(axis=0)) < 1e-2
-
-        # Rotational covariance: forces transform as vectors under an SO(3)
-        # rotation of the structure (positions and cell rotated by R). The real
-        # UMA model does not expose stress for this system, so the stress-tensor
-        # symmetry check from the plan is intentionally omitted here.
-        from scipy.spatial.transform import Rotation as _Rot
-
-        R = _Rot.from_euler("z", 30.0, degrees=True).as_matrix()
-        rotated = atoms.copy()
-        rotated.set_positions(rotated.get_positions() @ R.T)
-        cell = np.asarray(rotated.get_cell(), dtype=float)
-        rotated.set_cell(cell @ R.T)
-        rotated.calc = calculator
-        forces_rot = rotated.get_forces()
-        assert np.allclose(forces_rot, forces @ R.T, atol=1e-2)
-
-    def test_optimize_isolated_sequentially_skips_autobatcher(self):
-        """With optimize_isolated_sequentially=True, _get_inflight_autobatcher is not called."""
-        calculator, ts_model = load_uma("uma-s-1p1", "cpu", "oc20")
-        config = AdsorptionConfig(
-            optimize_isolated_sequentially=True,
-            device="cpu",
-        )
-        conformers = [_make_atoms_with_cell()[:6]]  # small system
-        for c in conformers:
-            c.set_cell([10.0, 10.0, 15.0])
-            c.set_pbc([True, True, True])
-
-        with (
-            patch(
-                "metalsurfer.optimization._cache._get_inflight_autobatcher"
-            ) as mock_get_ab,
-            warnings.catch_warnings(),
-        ):
-            # Short max_steps intentionally hits TorchSim's step-budget notice.
-            warnings.filterwarnings(
-                "ignore",
-                message=r"All systems have reached the maximum number of steps",
-                category=UserWarning,
-            )
-            results = optimize_isolated_molecules_batched(
-                conformers,
-                ts_model,
-                fmax=0.1,
-                steps=5,
-                config=config,
-            )
-            mock_get_ab.assert_not_called()
-        assert len(results) == 1
-        atoms, energy = results[0]
-        assert np.isfinite(energy)
-
-
-def test_get_inflight_autobatcher_saturation_reuses_small_growth(stub_autobatcher):
-    """Saturation mode reuses the batcher for a small max_n_atoms increase.
-
-    The entry is re-keyed under the requested size so that end-of-call
-    eviction (``key[4] < max_n_atoms``) keeps — not evicts — the reused
-    batcher for subsequent steps of the same size.
-    """
-    _ = stub_autobatcher
-    model = type("MockModel", (), {"device": "cpu"})()
-    config = AdsorptionConfig(
-        device="cpu",
-        saturation_autobatcher_reuse_growth_atoms=8,
-        saturation_autobatcher_reuse_growth_fraction=0.0,
-    )
-    ab1, key1 = _cache._get_inflight_autobatcher(
-        model,
-        100,
-        config=config,
-        saturation_reuse=True,
-    )
-    ab2, key2 = _cache._get_inflight_autobatcher(
-        model,
-        105,
-        config=config,
-        saturation_reuse=True,
-    )
-    assert ab1 is not None
-    assert ab2 is ab1
-    # Re-keyed to the new size; old key is gone.
-    assert key2 == (key1[0], key1[1], key1[2], key1[3], 105, key1[5], key1[6])
-    assert _cache._AUTOBATCHER_CACHE.get(key1) is None
-    assert _cache._AUTOBATCHER_CACHE.get(key2) is ab1
-    # A repeat call at the reused size hits the exact key.
-    ab3, key3 = _cache._get_inflight_autobatcher(
-        model,
-        105,
-        config=config,
-        saturation_reuse=True,
-    )
-    assert ab3 is ab1
-    assert key3 == key2
-    # End-of-call eviction at the current threshold must keep the entry.
-    _cache.clear_autobatcher_cache(max_n_atoms_threshold=105)
-    assert _cache._AUTOBATCHER_CACHE.get(key2) is ab1
-
-
-def test_get_inflight_autobatcher_non_saturation_uses_exact_size_key(stub_autobatcher):
-    """Non-saturation mode should not reuse different max_n_atoms keys."""
-    _ = stub_autobatcher
-    model = type("MockModel", (), {"device": "cpu"})()
-    config = AdsorptionConfig(device="cpu")
-    ab1, key1 = _cache._get_inflight_autobatcher(
-        model,
-        100,
-        config=config,
-        saturation_reuse=False,
-    )
-    ab2, key2 = _cache._get_inflight_autobatcher(
-        model,
-        105,
-        config=config,
-        saturation_reuse=False,
-    )
-    assert ab1 is not None
-    assert ab2 is not None
-    assert ab2 is not ab1
-    assert key2 != key1
-
-
-def test_get_inflight_autobatcher_saturation_reuse_ignores_probe_cap_key(
-    stub_autobatcher,
-):
-    """Saturation fuzzy match ignores key[6]; re-key stores the new cap.
-
-    Probe cap only bounds construction-time GPU probing. BO/saturation steps
-    often change n_systems (and thus resolved max_atoms_to_try) without
-    invalidating an existing batcher's admitted capacity.
-    """
-    _ = stub_autobatcher
-    model = type("MockModel", (), {"device": "cpu"})()
-    config = AdsorptionConfig(
-        device="cpu",
-        saturation_autobatcher_reuse_growth_atoms=8,
-        saturation_autobatcher_reuse_growth_fraction=0.0,
-    )
-    ab1, key1 = _cache._get_inflight_autobatcher(
-        model,
-        100,
-        config=config,
-        max_atoms_to_try=5_000,
-        saturation_reuse=True,
-    )
-    ab2, key2 = _cache._get_inflight_autobatcher(
-        model,
-        105,
-        config=config,
-        max_atoms_to_try=15_000,
-        saturation_reuse=True,
-    )
-    assert ab1 is not None
-    assert ab2 is ab1
-    assert int(key1[6]) == 5_000
-    assert int(key2[6]) == 15_000
-    assert key2[4] == 105
-    assert _cache._AUTOBATCHER_CACHE.get(key2) is ab1
-
-
-def test_get_inflight_autobatcher_uses_explicit_probe_cap(stub_autobatcher):
-    _ = stub_autobatcher
-    model = type("MockModel", (), {"device": "cpu"})()
-    config = AdsorptionConfig(device="cpu", autobatcher_max_atoms_to_try=123_456)
-    _, key = _cache._get_inflight_autobatcher(
-        model,
-        100,
-        config=config,
-        max_atoms_to_try=7_000,
-    )
-    assert key is not None
-    assert int(key[6]) == 7_000
-
-
-def test_get_inflight_autobatcher_scaler_ignores_probe_cap(stub_autobatcher):
-    """Known scaler must share one batcher across BO-sized probe caps."""
-    _ = stub_autobatcher
-    model = type("MockModel", (), {"device": "cpu"})()
-    config = AdsorptionConfig(device="cpu", autobatcher_max_memory_scaler=500.0)
-    ab1, key1 = _cache._get_inflight_autobatcher(
-        model,
-        100,
-        config=config,
-        max_atoms_to_try=5_000,
-    )
-    ab2, key2 = _cache._get_inflight_autobatcher(
-        model,
-        100,
-        config=config,
-        max_atoms_to_try=20_000,
-    )
-    assert ab1 is not None
-    assert ab2 is ab1
-    assert key1 == key2
-    assert key1 is not None
-    assert int(key1[6]) == 0
-
-
-def test_run_optimize_with_oom_retry_rebuilds_without_scaler(monkeypatch):
-    seen_scalers: list[float | None] = []
-
-    def _fake_get(ts_model, max_n_atoms, *, config, saturation_reuse, max_atoms_to_try):
-        seen_scalers.append(config.autobatcher_max_memory_scaler)
-        return object(), ("k",)
-
-    monkeypatch.setattr(_optimize, "_get_inflight_autobatcher", _fake_get)
-    monkeypatch.setattr(_optimize, "pop_autobatcher", lambda _k: None)
-    monkeypatch.setattr(_optimize, "_maybe_clear_cuda_cache", lambda _m: None)
-
-    calls = {"n": 0}
-
-    def _run_optimize(_ab, _systems):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise ValueError("State metric=12 is greater than max_metric 10")
-        return "ok"
-
-    config = AdsorptionConfig(autobatcher_max_memory_scaler=500.0)
-    result = _optimize._run_optimize_with_oom_retry(
-        _run_optimize,
-        build_systems=lambda: [object()],
-        initial_autobatcher=object(),
-        ts_model=object(),
-        max_n_atoms=10,
-        config=config,
-        cache_key=("k",),
-        resolved_max_atoms_to_try=1000,
-        context="test",
-    )
-    assert result == "ok"
-    # Retry pins an explicit scaler at max_n_atoms so single-system batches
-    # are admissible (torch-sim's auto-probe margin can undercut one system).
-    assert seen_scalers == [10]
-    assert config.autobatcher_max_memory_scaler == 500.0
-
-
-def test_estimate_parallel_relaxation_capacity_fallback_without_torchsim(
+def test_estimate_parallel_relaxation_capacity_caches_and_reuses_scaler(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
+    atoms = _make_atoms_with_cell()
+    config = AdsorptionConfig(autobatcher_max_memory_padding=0.5)
+
     monkeypatch.setattr(_deps, "ts", None)
-    monkeypatch.setattr(_deps, "determine_max_batch_size", None)
-    config = AdsorptionConfig()
-    atoms = _make_atoms_with_cell()
-    ts_model = object()
-    capacity = _optimize.estimate_parallel_relaxation_capacity(
-        ts_model=ts_model,
-        representative_atoms=atoms,
-        config=config,
-        frozen_indices=[],
+    cap_missing = estimate_parallel_relaxation_capacity(
+        object(), atoms, config, frozen_indices=[]
     )
-    assert capacity.n_systems == 1
-    assert capacity.max_memory_scaler is None
-    cache_key = _validation._parallel_capacity_cache_key(
-        ts_model, len(atoms), config, frozen_indices=[]
+    assert cap_missing == _optimize.ParallelCapacity(
+        n_systems=1, max_memory_scaler=None
     )
-    assert _cache.capacity_cache_get(cache_key) is None
+
+    probe_calls = {"n": 0}
+
+    def _fake_probe(*_args: Any, **_kwargs: Any) -> int:
+        probe_calls["n"] += 1
+        return 10
+
+    _patch_capacity_probe(
+        monkeypatch,
+        scalers_fn=lambda state, _metric: [float(len(state))],
+        probe_fn=_fake_probe,
+        patch_torch=True,
+    )
+
+    model = SimpleNamespace(device="cuda:0", dtype="float32")
+    cap1 = estimate_parallel_relaxation_capacity(
+        model, atoms, config, frozen_indices=[0, 1]
+    )
+    assert cap1 == _optimize.ParallelCapacity(
+        n_systems=5, max_memory_scaler=5.0 * len(atoms)
+    )
+    assert probe_calls["n"] == 1
+
+    # Larger system (e.g. next saturation step) reuses cached scaler without re-probing!
+    bigger = atoms.repeat((1, 1, 2))
+    bigger.set_pbc([True, True, True])
+    cap2 = estimate_parallel_relaxation_capacity(
+        model, bigger, config, frozen_indices=[0, 1]
+    )
+    assert probe_calls["n"] == 1
+    assert cap2.n_systems == 2
+    assert cap2.max_memory_scaler == cap1.max_memory_scaler
+
+    # Explicit config scaler overrides cached scaler without probing.
+    explicit_cfg = AdsorptionConfig(
+        autobatcher_max_memory_scaler=1200.0, autobatcher_max_memory_padding=0.5
+    )
+    cap_explicit = estimate_parallel_relaxation_capacity(
+        model, atoms, explicit_cfg, frozen_indices=[]
+    )
+    assert cap_explicit.n_systems == int(1200.0 // len(atoms))
+    assert cap_explicit.max_memory_scaler == 1200.0
 
 
-def test_estimate_parallel_relaxation_capacity_runtime_error_falls_back(
+def test_estimate_parallel_relaxation_capacity_error_branches(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-    monkeypatch.setattr(_deps, "ts", object())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
-    monkeypatch.setattr(
-        _optimize,
-        "_make_state_with_frozen_constraint",
-        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("probe failed")),
-    )
-    monkeypatch.setattr(
-        _deps,
-        "calculate_memory_scalers",
-        lambda *args, **kwargs: [100.0],
-    )
-    config = AdsorptionConfig(autobatcher_max_memory_scaler=1200.0)
     atoms = _make_atoms_with_cell()
-    ts_model = object()
-    capacity = _optimize.estimate_parallel_relaxation_capacity(
-        ts_model=ts_model,
-        representative_atoms=atoms,
-        config=config,
-        frozen_indices=[],
-    )
-    assert capacity.n_systems == 1
-    assert capacity.max_memory_scaler == float(max(1, len(atoms)))
-    cache_key = _validation._parallel_capacity_cache_key(
-        ts_model, len(atoms), config, frozen_indices=[]
-    )
-    assert _cache.capacity_cache_get(cache_key) is None
+    monkeypatch.setattr(_deps, "ts", SimpleNamespace())
+    monkeypatch.setattr(_deps, "ts_constraints", SimpleNamespace(FixAtoms=MagicMock()))
 
-
-def test_estimate_parallel_relaxation_capacity_invalid_metric_raises(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """Invalid probe metrics must not soft-fall back to serial capacity."""
-    from metalsurfer.exceptions import OptimizationError
-
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-    monkeypatch.setattr(_deps, "ts", object())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
-    monkeypatch.setattr(
-        _optimize,
-        "_make_state_with_frozen_constraint",
-        lambda *args, **kwargs: object(),
-    )
-    monkeypatch.setattr(
-        _deps,
-        "calculate_memory_scalers",
-        lambda *args, **kwargs: [0.0],
-    )
-    config = AdsorptionConfig(autobatcher_max_memory_scaler=1200.0)
-    atoms = _make_atoms_with_cell()
+    cuda_model = SimpleNamespace(device="cuda")
+    monkeypatch.setattr(_deps, "calculate_memory_scalers", lambda *_a: [0.0])
     with pytest.raises(OptimizationError, match="Invalid memory scaler metric"):
-        _optimize.estimate_parallel_relaxation_capacity(
-            ts_model=object(),
-            representative_atoms=atoms,
-            config=config,
+        estimate_parallel_relaxation_capacity(
+            cuda_model,
+            atoms,
+            AdsorptionConfig(autobatcher_max_memory_scaler=100.0),
             frozen_indices=[],
         )
 
-
-def test_estimate_parallel_relaxation_capacity_batch_size_probe_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """OOM in determine_max_batch_size keeps single-system capacity with scaler."""
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-    monkeypatch.setattr(_deps, "ts", object())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
-    monkeypatch.setattr(
-        _optimize,
-        "_make_state_with_frozen_constraint",
-        lambda *args, **kwargs: object(),
-    )
-    monkeypatch.setattr(
-        _deps,
-        "calculate_memory_scalers",
-        lambda *args, **kwargs: [100.0],
-    )
+    monkeypatch.setattr(_deps, "calculate_memory_scalers", lambda *_a: [100.0])
     monkeypatch.setattr(
         _deps,
         "determine_max_batch_size",
-        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("oom")),
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("probe OOM")),
     )
-    config = AdsorptionConfig()
-    atoms = _make_atoms_with_cell()
-    capacity = _optimize.estimate_parallel_relaxation_capacity(
-        ts_model=object(),
-        representative_atoms=atoms,
-        config=config,
-        frozen_indices=[],
+    fallback = estimate_parallel_relaxation_capacity(
+        cuda_model, atoms, AdsorptionConfig(), frozen_indices=[]
     )
-    assert capacity.n_systems == 1
-    assert capacity.max_memory_scaler == float(len(atoms))
+    assert fallback.n_systems == 1
+    assert fallback.max_memory_scaler == float(len(atoms))
 
-
-def test_estimate_parallel_relaxation_capacity_value_error_propagates(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-    monkeypatch.setattr(_deps, "ts", object())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
     monkeypatch.setattr(
         _optimize,
-        "_make_state_with_frozen_constraint",
-        lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("bad config")),
+        "_build_constrained_sim_state",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            DependencyMissingError("torch-sim", "capacity_probe")
+        ),
     )
-    monkeypatch.setattr(
-        _deps,
-        "calculate_memory_scalers",
-        lambda *args, **kwargs: [100.0],
-    )
-    config = AdsorptionConfig(autobatcher_max_memory_scaler=1200.0)
-    atoms = _make_atoms_with_cell()
-    with pytest.raises(ValueError, match="bad config"):
-        _optimize.estimate_parallel_relaxation_capacity(
-            ts_model=object(),
-            representative_atoms=atoms,
-            config=config,
-            frozen_indices=[],
+    with pytest.raises(DependencyMissingError, match="capacity_probe"):
+        estimate_parallel_relaxation_capacity(
+            cuda_model, atoms, AdsorptionConfig(), frozen_indices=[]
         )
 
 
-def test_estimate_parallel_relaxation_capacity_uses_memory_scaler(
+def test_unpack_per_system_forces_contiguous_unsorted_and_errors():
+    forces = np.arange(24, dtype=float).reshape(8, 3)
+    state_contig = SimpleNamespace(
+        forces=_FakeTensor(forces),
+        system_idx=_FakeTensor([0, 0, 0, 1, 1, 1, 1, 1]),
+    )
+    out = _optimize._unpack_per_system_forces(state_contig, [3, 5])
+    assert out[0] is not None and out[1] is not None
+    assert [out[0].shape, out[1].shape] == [(3, 3), (5, 3)]
+    np.testing.assert_allclose(out[0], forces[:3])
+    np.testing.assert_allclose(out[1], forces[3:])
+
+    # Unsorted system_idx is stably reordered per system.
+    perm = np.array([1, 0, 1, 0, 1, 0, 1, 1])
+    state_perm = SimpleNamespace(
+        forces=_FakeTensor(forces),
+        system_idx=_FakeTensor(perm),
+    )
+    out_perm = _optimize._unpack_per_system_forces(state_perm, [3, 5])
+    assert out_perm[0] is not None and out_perm[1] is not None
+    np.testing.assert_allclose(out_perm[0], forces[perm == 0])
+    np.testing.assert_allclose(out_perm[1], forces[perm == 1])
+
+    # Single system without system_idx works; multi-system without system_idx raises.
+    single = SimpleNamespace(forces=_FakeTensor(forces[:4]), system_idx=None)
+    assert _optimize._unpack_per_system_forces(single, [4])[0] is not None
+    multi_no_idx = SimpleNamespace(forces=_FakeTensor(forces), system_idx=None)
+    with pytest.raises(OptimizationError, match="no system_idx"):
+        _optimize._unpack_per_system_forces(multi_no_idx, [3, 5])
+
+    with pytest.raises(OptimizationError, match="do not match output atom counts"):
+        _optimize._unpack_per_system_forces(state_contig, [4, 4])
+
+
+@cpu_mlip_test
+def test_make_convergence_fn_retires_nonfinite_states_early(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-    monkeypatch.setattr(_deps, "ts", object())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(_deps, "torch", torch)
+
+    conv = _optimize._make_convergence_fn(
+        _make_fake_ts(
+            convergence_fn=lambda force_tol, include_cell_forces=False: (
+                lambda state, _last_e=None: torch.zeros(
+                    state.energy.shape, dtype=torch.bool, device=state.energy.device
+                )
+            )
+        ),
+        fmax=0.05,
+    )
+    state = SimpleNamespace(
+        energy=torch.tensor([-10.0, float("nan"), -12.0], dtype=torch.float64),
+        forces=torch.tensor(
+            [
+                [0.1, 0.0, 0.0],
+                [0.2, 0.0, 0.0],
+                [0.1, 0.0, 0.0],
+                [0.0, float("nan"), 0.0],
+                [0.1, 0.0, 0.0],
+            ],
+            dtype=torch.float64,
+        ),
+        system_idx=torch.tensor([0, 0, 1, 2, 2], dtype=torch.long),
+    )
+    res = conv(state, None)
+    # System 0 healthy, system 1 NaN energy, system 2 one atom NaN force.
+    assert res.tolist() == [False, True, True]
+
+
+def test_torchsim_calculator_pbc_check_state_and_atomic_results(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from metalsurfer.optimization._model import TorchSimCalculator
+
+    slab_xy = Atoms(
+        "Cu",
+        positions=[[0.0, 0.0, 0.0]],
+        cell=np.diag([5.0, 5.0, 10.0]),
+        pbc=[True, True, False],
+    )
+    slab_3d = slab_xy.copy()
+    slab_3d.set_pbc([True, True, True])
+    wire_z = slab_xy.copy()
+    wire_z.set_pbc([False, False, True])
+
+    calc = TorchSimCalculator(object())
+    calc.atoms = slab_xy.copy()
+    assert "pbc" not in calc.check_state(slab_3d)
+    assert "pbc" in calc.check_state(wire_z)
+
+    # Non-finite forces must not leave self.results["energy"] poisoned.
+    fake_ts = SimpleNamespace(
+        static=lambda **_k: [
+            {
+                "potential_energy": _FakeTensor([-1.5]),
+                "forces": _FakeTensor([[0.0, float("nan"), 0.0]]),
+            }
+        ]
+    )
+    monkeypatch.setattr(_deps, "ts", fake_ts)
     monkeypatch.setattr(
-        _optimize,
-        "_make_state_with_frozen_constraint",
-        lambda *args, **kwargs: object(),
+        "metalsurfer.optimization._model._atoms_to_sim_state",
+        lambda *_a, **_k: object(),
+    )
+    with pytest.raises(OptimizationError, match="non-finite forces"):
+        calc.calculate(slab_3d)
+    assert calc.results == {}
+    assert calc.atoms is None
+
+
+def test_optimize_adsorbate_slab_batched_oom_retry_and_fixatoms_restoration(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    seen_scalers: list[float | None] = []
+    state_refs: list[weakref.ref[Any]] = []
+    calls = {"n": 0}
+
+    def _fake_atoms_to_state(items: Any, **_kwargs: Any) -> _FakeSimState:
+        st = _FakeSimState([items] if isinstance(items, Atoms) else list(items))
+        state_refs.append(weakref.ref(st))
+        return st
+
+    def _optimize_oom(**kwargs: Any) -> _FakeFinalBatch:
+        calls["n"] += 1
+        st: _FakeSimState = kwargs["system"]
+        assert len(st.constraints) == 1
+        if calls["n"] == 1:
+            raise RuntimeError("CUDA out of memory")
+        return _FakeFinalBatch(
+            st.items, energies=[-12.0, float("nan")], clear_constraints=True
+        )
+
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(atoms_to_state=_fake_atoms_to_state, optimize_fn=_optimize_oom),
     )
     monkeypatch.setattr(
         _deps,
-        "calculate_memory_scalers",
-        lambda state, memory_scales_with: [100.0],
-    )
-    config = AdsorptionConfig(
-        autobatcher_max_memory_scaler=1200.0,
-        autobatcher_max_memory_padding=0.5,
-    )
-    atoms = _make_atoms_with_cell()
-    capacity = _optimize.estimate_parallel_relaxation_capacity(
-        ts_model=object(),
-        representative_atoms=atoms,
-        config=config,
-        frozen_indices=[],
-    )
-    assert capacity.n_systems == 6
-    assert capacity.max_memory_scaler == 1200.0
-
-
-def test_estimate_parallel_relaxation_capacity_records_probed_scaler(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-    monkeypatch.setattr(_deps, "ts", object())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
-    monkeypatch.setattr(_deps, "determine_max_batch_size", lambda *_a, **_k: 10)
-    monkeypatch.setattr(
-        _optimize,
-        "_make_state_with_frozen_constraint",
-        lambda *args, **kwargs: object(),
-    )
-    monkeypatch.setattr(
-        _deps,
-        "calculate_memory_scalers",
-        lambda state, memory_scales_with: [100.0],
-    )
-    config = AdsorptionConfig(autobatcher_max_memory_padding=0.5)
-    atoms = _make_atoms_with_cell()
-    ts_model = object()
-    capacity = _optimize.estimate_parallel_relaxation_capacity(
-        ts_model=ts_model,
-        representative_atoms=atoms,
-        config=config,
-        frozen_indices=[],
-    )
-    assert capacity.n_systems == 5
-    assert capacity.max_memory_scaler == 500.0
-    cache_key = _validation._parallel_capacity_cache_key(
-        ts_model, len(atoms), config, frozen_indices=[]
-    )
-    assert _cache.capacity_cache_get(cache_key) == capacity
-
-
-def test_resolve_autobatcher_max_atoms_to_try_is_conservative_vs_estimate():
-    config = AdsorptionConfig(autobatcher_max_atoms_to_try=None)
-    max_n_atoms = 333
-    n_systems = 9
-    cap, source = _validation._resolve_autobatcher_max_atoms_to_try(
-        max_n_atoms=max_n_atoms,
-        n_systems=n_systems,
-        config=config,
-    )
-    estimated = (
-        _validation._DYNAMIC_AUTOBATCHER_CAP_MULTIPLIER * max_n_atoms * n_systems
-    )
-    assert cap >= estimated
-    assert source == "dynamic"
-
-
-class _FakeBatch:
-    def __init__(self, forces, system_idx=None):
-        self.forces = _FakeTensor(forces)
-        if system_idx is None:
-            self.system_idx = None
-        else:
-            self.system_idx = _FakeTensor(system_idx)
-
-
-def test_split_forces_by_system_returns_per_system_arrays():
-    """``forces`` is an atom attribute; indexing it by system index is wrong.
-
-    Regression: ``forces_list[i]`` returned atom *i*'s ``(3,)`` force vector, so
-    the adsorbate force-convergence check downstream sliced an empty array and
-    never fired.
-    """
-    from metalsurfer.optimization._optimize import _split_forces_by_system
-
-    # Two systems: 3 atoms and 5 atoms.
-    atom_counts = [3, 5]
-    forces = np.arange(8 * 3, dtype=float).reshape(8, 3)
-    system_idx = np.array([0, 0, 0, 1, 1, 1, 1, 1])
-    batch = _FakeBatch(forces, system_idx)
-
-    per_system = _split_forces_by_system(batch, 2, atom_counts)
-
-    assert per_system is not None
-    assert [f.shape for f in per_system] == [(3, 3), (5, 3)]
-    np.testing.assert_allclose(per_system[0], forces[:3])
-    np.testing.assert_allclose(per_system[1], forces[3:])
-    # The pre-fix behaviour would have produced shape (3,) for system 1.
-    assert per_system[1].shape != (3,)
-
-
-def test_split_forces_by_system_raises_without_system_idx_for_multiple_systems():
-    from metalsurfer.optimization._optimize import _split_forces_by_system
-
-    atom_counts = [3, 5]
-    forces = np.arange(8 * 3, dtype=float).reshape(8, 3)
-    batch = _FakeBatch(forces, system_idx=None)
-    with pytest.raises(RuntimeError, match="system_idx"):
-        _split_forces_by_system(batch, 2, atom_counts)
-
-
-def test_split_forces_by_system_single_system_without_system_idx():
-    from metalsurfer.optimization._optimize import _split_forces_by_system
-
-    atom_counts = [4]
-    forces = np.arange(4 * 3, dtype=float).reshape(4, 3)
-    batch = _FakeBatch(forces, system_idx=None)
-    per_system = _split_forces_by_system(batch, 1, atom_counts)
-    assert per_system is not None
-    assert [f.shape for f in per_system] == [(4, 3)]
-    np.testing.assert_allclose(per_system[0], forces)
-
-
-def test_split_forces_by_system_raises_on_atom_count_mismatch():
-    from metalsurfer.optimization._optimize import _split_forces_by_system
-
-    batch = _FakeBatch(np.zeros((8, 3)), np.array([0, 0, 0, 1, 1, 1, 1, 1]))
-    with pytest.raises(RuntimeError, match="could not be split per system"):
-        _split_forces_by_system(batch, 2, [4, 4])
-
-
-def test_get_inflight_autobatcher_returns_pair_when_unavailable(monkeypatch):
-    """Regression: a bare ``None`` broke the unpacking call site.
-
-    ``optimize_isolated_molecules_batched`` does ``...[0]`` and
-    ``optimize_adsorbate_slab_batched`` does ``a, b = ...``; both must keep
-    working when the optional MLIP stack is partly unavailable.
-    """
-    from metalsurfer.optimization import _cache, _deps
-
-    monkeypatch.setattr(_deps, "InFlightAutoBatcher", None, raising=False)
-    result = _cache._get_inflight_autobatcher(object(), 100)
-
-    assert isinstance(result, tuple)
-    assert len(result) == 2
-    autobatcher, cache_key = result
-    assert autobatcher is None
-    assert cache_key is None
-    # Both call-site shapes must work.
-    assert result[0] is None
-    _a, _b = result
-
-
-def test_get_inflight_autobatcher_propagates_dependency_missing(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """DependencyMissingError must not be swallowed as a null batcher pair."""
-    from metalsurfer.exceptions import DependencyMissingError
-    from metalsurfer.optimization import _cache, _deps
-
-    _cache._AUTOBATCHER_CACHE.clear()
-    monkeypatch.setattr(_deps, "ts", object())
-
-    def _raise_dep(*_a, **_k):
-        raise DependencyMissingError("torch-sim", "InFlightAutoBatcher")
-
-    monkeypatch.setattr(_deps, "InFlightAutoBatcher", _raise_dep)
-    with pytest.raises(DependencyMissingError, match="InFlightAutoBatcher"):
-        _cache._get_inflight_autobatcher(object(), 100)
-    _cache._AUTOBATCHER_CACHE.clear()
-
-
-def test_get_inflight_autobatcher_construction_error_raises_on_cuda(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """CUDA construction RuntimeError must not soft-fall back to a null pair."""
-    from metalsurfer.exceptions import OptimizationError
-    from metalsurfer.optimization import _cache, _deps
-
-    _cache._AUTOBATCHER_CACHE.clear()
-    monkeypatch.setattr(_deps, "ts", object())
-
-    class _CudaModel:
-        device = "cuda:0"
-
-    def _raise_runtime(*_a, **_k):
-        raise RuntimeError("cuda allocator failed")
-
-    monkeypatch.setattr(_deps, "InFlightAutoBatcher", _raise_runtime)
-    with pytest.raises(OptimizationError, match="InFlightAutoBatcher on CUDA"):
-        _cache._get_inflight_autobatcher(_CudaModel(), 100)
-    _cache._AUTOBATCHER_CACHE.clear()
-
-
-def test_get_inflight_autobatcher_construction_error_soft_on_cpu(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """CPU construction RuntimeError keeps the null-pair contract."""
-    from metalsurfer.optimization import _cache, _deps
-
-    _cache._AUTOBATCHER_CACHE.clear()
-    monkeypatch.setattr(_deps, "ts", object())
-
-    class _CpuModel:
-        device = "cpu"
-
-    def _raise_runtime(*_a, **_k):
-        raise RuntimeError("allocator failed")
-
-    monkeypatch.setattr(_deps, "InFlightAutoBatcher", _raise_runtime)
-    ab, key = _cache._get_inflight_autobatcher(_CpuModel(), 100)
-    assert ab is None and key is None
-    _cache._AUTOBATCHER_CACHE.clear()
-
-
-def test_estimate_parallel_relaxation_capacity_propagates_dependency_missing(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """DependencyMissingError must not fall through to the capacity fallback."""
-    from metalsurfer.exceptions import DependencyMissingError
-
-    _cache._PARALLEL_CAPACITY_CACHE.clear()
-    monkeypatch.setattr(_deps, "ts", object())
-    monkeypatch.setattr(_deps, "ts_constraints", object())
-    monkeypatch.setattr(
-        _optimize,
-        "_make_state_with_frozen_constraint",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            DependencyMissingError("torch-sim", "capacity_probe")
+        "torch",
+        _fake_torch(
+            tensor_fn=lambda vals, dtype=None, device=None: (vals, dtype, device)
         ),
     )
     monkeypatch.setattr(
         _deps,
-        "calculate_memory_scalers",
-        lambda *args, **kwargs: [100.0],
+        "ts_constraints",
+        SimpleNamespace(FixAtoms=lambda atom_idx=None: ("FixAtoms", atom_idx)),
     )
-    config = AdsorptionConfig(autobatcher_max_memory_scaler=1200.0)
-    atoms = _make_atoms_with_cell()
-    with pytest.raises(DependencyMissingError, match="capacity_probe"):
-        _optimize.estimate_parallel_relaxation_capacity(
-            ts_model=object(),
-            representative_atoms=atoms,
-            config=config,
-            frozen_indices=[],
-        )
+    monkeypatch.setattr(
+        _deps,
+        "InFlightAutoBatcher",
+        _make_recording_batcher(seen_scalers=seen_scalers, default_scaler=320.0),
+    )
+
+    slab = _make_atoms_with_cell()
+    slab.set_constraint(FixAtoms(indices=[0, 2, 4]))
+    combined = [slab.copy(), slab.copy()]
+    cuda_model = SimpleNamespace(device="cuda:0", dtype="float32")
+    key = _optimize._scaler_key(cuda_model, device="cuda:0", padding=0.5)
+    _optimize._record_scaler(key, 999.0, ts_model=cuda_model)
+
+    out = optimize_adsorbate_slab_batched(
+        combined,
+        slab,
+        ts_model=cuda_model,
+        config=AdsorptionConfig(device="cuda", relaxation_steps=8),
+    )
+    gc.collect()
+    assert calls["n"] == 2
+    assert seen_scalers == [999.0, 499.5]
+    assert _cached_scaler(key) == pytest.approx(499.5)
+    assert state_refs[0]() is None
+    assert len(out) == 2
+    assert out[0] is not None and out[1] is None
+    assert frozen_indices_from_constraints(out[0]) == [0, 2, 4]
+    assert out[0].get_potential_energy() == pytest.approx(-12.0)
 
 
-def test_setup_torchsim_model_propagates_dependency_missing_from_load(
+def test_optimize_isolated_and_relax_structures_batched(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """A DependencyMissingError during FairChem load must not become RuntimeError."""
-    import sys
-    import types
+    captured_opt: dict[str, Any] = {}
 
-    from metalsurfer.exceptions import DependencyMissingError
-    from metalsurfer.optimization import _model
+    def _conv(force_tol: float, include_cell_forces: bool = False):
+        captured_opt["include_cell_forces"] = include_cell_forces
+        _ = force_tol
+        return lambda *_a: True
 
-    monkeypatch.setattr(_deps, "ts", object())
-    monkeypatch.setattr(_deps, "torch", MagicMock())
-    monkeypatch.setattr(_model, "_resolve_device", lambda d: "cpu")
-    monkeypatch.setattr(_model, "_ensure_torch_checkpoint_safe_globals", lambda: None)
-
-    class _FakeFairChem:
-        def __init__(self, *args, **kwargs):
-            raise DependencyMissingError("fairchem", "FairChemModel")
-
-    fake_mod = types.ModuleType("torch_sim.models.fairchem")
-    fake_mod.FairChemModel = _FakeFairChem
-    monkeypatch.setitem(sys.modules, "torch_sim.models.fairchem", fake_mod)
-    fake_models = types.ModuleType("torch_sim.models")
-    fake_models.fairchem = fake_mod
-    monkeypatch.setitem(sys.modules, "torch_sim.models", fake_models)
-    monkeypatch.setitem(sys.modules, "torch_sim", types.ModuleType("torch_sim"))
-
-    with pytest.raises(DependencyMissingError, match="FairChemModel"):
-        _model.setup_torchsim_model(model_name="uma-s-1p2", device="cpu")
-
-
-def test_optimize_and_evaluate_skips_preclear_when_saturation_reuse(monkeypatch):
-    """Reuse path must not wipe the autobatcher cache before each BO batch."""
-    from metalsurfer.workflow import shared as shared_mod
-
-    from .conftest import make_placement_descriptor
-
-    calls: list[dict] = []
-    evaluation_calls: list[dict] = []
-
-    def _fake_clear(*_a, **kwargs):
-        calls.append(dict(kwargs))
-
-    def _fake_evaluate(**kwargs):
-        evaluation_calls.append(dict(kwargs))
-        return None, shared_mod.PlacementFailureEvent(
-            placement_id=kwargs["placement_id"],
-            stage="optimization",
-            reason="optimizer_returned_none",
-            descriptor=kwargs["descriptor"],
+    def _opt(**kwargs: Any) -> _FakeFinalBatch:
+        captured_opt.update(kwargs)
+        items = kwargs["system"]
+        item_list = [items] if isinstance(items, Atoms) else list(items)
+        return _FakeFinalBatch(
+            item_list, energies=[-3.0 - i for i in range(len(item_list))]
         )
 
-    monkeypatch.setattr(shared_mod, "clear_autobatcher_cache", _fake_clear)
     monkeypatch.setattr(
-        shared_mod,
-        "optimize_adsorbate_slab_batched",
-        lambda *a, **k: [None],
+        _deps,
+        "ts",
+        _make_fake_ts(optimize_fn=_opt, convergence_fn=_conv, with_cell_filter=True),
     )
-    monkeypatch.setattr(shared_mod, "_evaluate_optimized_candidate", _fake_evaluate)
+    monkeypatch.setattr(_deps, "torch", None)
 
+    c1 = Atoms("H2", positions=[[0, 0, 0], [0.75, 0, 0]], pbc=False)
+    iso = optimize_isolated_molecules_batched(
+        [c1, c1.copy()],
+        ts_model=SimpleNamespace(device="cpu", dtype="float32"),
+        steps=5,
+        config=AdsorptionConfig(device="cpu"),
+    )
+    assert len(iso) == 2
+    assert captured_opt["include_cell_forces"] is False
+    assert "init_kwargs" not in captured_opt
+
+    slab3d = _make_atoms_with_cell()
+    relaxed = _optimize.relax_structures_batched(
+        [slab3d],
+        SimpleNamespace(device="cpu", dtype="float32"),
+        config=AdsorptionConfig(device="cpu"),
+        mode="full",
+        optimizer_name="lbfgs",
+        fmax=0.03,
+        steps=6,
+    )
+    assert len(relaxed) == 1 and relaxed[0] is not None
+    assert captured_opt["include_cell_forces"] is True
+    assert captured_opt["init_kwargs"] == {"cell_filter": "unit_cell_filter"}
+
+
+def test_torchsim_calculator_check_state_invalidates_on_charge_and_spin(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    atoms = _make_atoms_with_cell()[:4]
+    atoms.info["charge"] = 0
+    atoms.info["spin"] = 1
+    calls = {"n": 0}
+
+    def _static(system: Any, model: Any) -> list[dict[str, _FakeTensor]]:
+        _ = (system, model)
+        calls["n"] += 1
+        return _fake_ts_result(-10.0 - calls["n"], 4)
+
+    monkeypatch.setattr(_deps, "ts", _make_fake_ts(static_fn=_static))
+    calc = TorchSimCalculator(object())
+    atoms.calc = calc
+    assert atoms.get_potential_energy() == pytest.approx(-11.0)
+    assert calls["n"] == 1
+
+    # Unchanged charge/spin stays cached.
+    assert calc.check_state(atoms) == []
+    # Mutating charge or spin appends "info" and triggers recalculation.
+    atoms.info["charge"] = -1
+    assert "info" in calc.check_state(atoms)
+    assert atoms.get_potential_energy() == pytest.approx(-12.0)
+    assert calls["n"] == 2
+
+    atoms.info["spin"] = 3
+    assert "info" in calc.check_state(atoms)
+    assert atoms.get_potential_energy() == pytest.approx(-13.0)
+    assert calls["n"] == 3
+
+
+def test_batched_optimize_preserves_info_clamps_stale_scaler_and_validates_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    from metalsurfer.optimization import (
+        ParallelCapacity,
+        relax_structures_batched,
+        setup_single_model,
+    )
+
+    assert ParallelCapacity is _optimize.ParallelCapacity
+    assert relax_structures_batched is _optimize.relax_structures_batched
+    assert setup_single_model is _model.setup_single_model
+
+    seen_binning: dict[str, Any] = {}
+    seen_inflight: dict[str, Any] = {}
+    seen_constraints: list[Any] = []
+    nan_second_flag = {"on": False}
+
+    def _opt_info(**kwargs: Any) -> _FakeFinalBatch:
+        st: _FakeSimState = kwargs["system"]
+        seen_constraints.append(list(st.constraints))
+        energies = [-5.0 - i for i in range(len(st.items))]
+        if nan_second_flag["on"] and len(energies) > 1:
+            energies[1] = float("nan")
+        return _FakeFinalBatch(st.items, energies=energies, clear_info=True)
+
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            atoms_to_state=lambda items, **_kw: _FakeSimState(
+                [items] if isinstance(items, Atoms) else list(items)
+            ),
+            static_fn=lambda system, model, autobatcher=False: [
+                _fake_ts_result(-1.0, len(a))[0] for a in system.items
+            ],
+            optimize_fn=_opt_info,
+            with_cell_filter=True,
+        ),
+    )
+    monkeypatch.setattr(_deps, "torch", _fake_torch())
+    monkeypatch.setattr(
+        _deps,
+        "ts_constraints",
+        SimpleNamespace(FixAtoms=lambda atom_idx=None: ("FixAtoms", atom_idx)),
+    )
+    monkeypatch.setattr(
+        _deps, "BinningAutoBatcher", _make_recording_batcher(seen_kwargs=seen_binning)
+    )
+    monkeypatch.setattr(
+        _deps,
+        "InFlightAutoBatcher",
+        _make_recording_batcher(seen_kwargs=seen_inflight),
+    )
+
+    cuda_model = SimpleNamespace(device="cuda:0", dtype="float32")
+    slab = _make_atoms_with_cell()
+    slab.info["charge"] = -1
+    slab.info["spin"] = 2
+
+    # Stale cached scaler < len(slab) is clamped up to float(len(slab)) in batch_static,
+    # and bucketed max_atoms_to_try is passed to BinningAutoBatcher.
+    static_key = _optimize._scaler_key(
+        cuda_model,
+        device="cuda:0",
+        padding=0.5,
+        mode="static",
+        periodic_3d=True,
+        optimizer_name="none",
+    )
+    _optimize._record_scaler(static_key, 2.0, ts_model=cuda_model)
+    batch_static([slab, slab.copy()], cuda_model, max_memory_padding=0.5)
+    assert seen_binning["max_memory_scaler"] == float(len(slab))
+    assert seen_binning["max_atoms_to_try"] == 5_000
+
+    # Invalid mode raises ValueError immediately.
+    with pytest.raises(ValueError, match="Unknown relaxation mode"):
+        relax_structures_batched(
+            [slab],
+            cuda_model,
+            config=AdsorptionConfig(device="cuda"),
+            mode="bogus",  # type: ignore[arg-type]
+        )
+
+    # Stale cached optimize scaler is clamped; cell_only freezes all atoms; info restored;
+    # dropped non-finite systems emit warning.
+    opt_key = _optimize._scaler_key(
+        cuda_model,
+        device="cuda:0",
+        padding=0.5,
+        mode="optimize",
+        periodic_3d=True,
+        include_cell_forces=True,
+        optimizer_name="lbfgs",
+    )
+    _optimize._record_scaler(opt_key, 2.0, ts_model=cuda_model)
+    nan_second_flag["on"] = True
+    with caplog.at_level(logging.WARNING):
+        res = relax_structures_batched(
+            [slab, slab.copy()],
+            cuda_model,
+            config=AdsorptionConfig(device="cuda"),
+            mode="cell_only",
+            optimizer_name="lbfgs",
+            steps=4,
+            context="slab_cell",
+        )
+    assert seen_inflight["max_memory_scaler"] == float(len(slab))
+    assert seen_constraints[-1] == [("FixAtoms", list(range(2 * len(slab))))]
+    assert res[0] is not None and res[1] is None
+    assert res[0][0].info["charge"] == -1
+    assert res[0][0].info["spin"] == 2
+    assert "non-finite slab_cell energy" in caplog.text
+
+    # Duplicate frozen indices deduplicate cleanly; _device_key is case-insensitive;
+    # batch_static rejects ts_model=None; _filter_finite_batch drops non-finite positions.
+    assert _optimize._validate_frozen_indices([slab], [[0, 1, 0, 1]]) == [0, 1]
+    assert (
+        _model._device_key("CUDA:0") == "cuda:0" and _model._device_key("CPU") == "cpu"
+    )
+    with pytest.raises(ValueError, match="ts_model"):
+        batch_static([slab], None)
+    bad_pos = slab.copy()
+    bad_pos.positions[0, 0] = float("nan")
+    assert _optimize._filter_finite_batch([bad_pos], np.array([-1.0]), [None]) == [None]
+
+
+# ---------------------------------------------------------------------------
+# Live MLIP + TorchSim 0.7 CPU integration tests
+# ---------------------------------------------------------------------------
+
+
+@cpu_mlip_test
+@pytest.mark.hf_model
+def test_real_uma_torchsim_07_single_point_and_batched_optimize():
+    from scipy.spatial.transform import Rotation as _Rot
+
+    calculator, ts_model = load_uma("uma-s-1p1", "cpu", "oc20")
+    assert isinstance(calculator, TorchSimCalculator)
+
+    atoms = _make_atoms_with_cell()
+    atoms.calc = calculator
+    energy = atoms.get_potential_energy()
+    forces = atoms.get_forces()
+    assert np.isfinite(energy)
+    assert forces.shape == (len(atoms), 3)
+    assert np.linalg.norm(forces.sum(axis=0)) < 1e-2
+
+    rot = _Rot.from_euler("z", 30.0, degrees=True).as_matrix()
+    rotated = atoms.copy()
+    rotated.set_positions(rotated.get_positions() @ rot.T)
+    rotated.set_cell(np.asarray(rotated.get_cell(), dtype=float) @ rot.T)
+    rotated.calc = calculator
+    assert np.allclose(rotated.get_forces(), forces @ rot.T, atol=1e-2)
+
+    water = Atoms(
+        "OH2",
+        positions=[[0.0, 0.0, 0.0], [0.98, 0.0, 0.0], [-0.25, 0.95, 0.0]],
+        pbc=False,
+    )
+    out = optimize_isolated_molecules_batched(
+        [water],
+        ts_model,
+        fmax=0.1,
+        steps=3,
+        config=AdsorptionConfig(device="cpu"),
+    )
+    assert len(out) == 1 and out[0] is not None and np.isfinite(out[0][1])
+
+
+@gpu_mlip_test
+def test_real_uma_gpu_autobatching_and_adatom_prep(tmp_path):
+    from metalsurfer.surface_prep import Substrate
+    from metalsurfer.surface_prep._surfaces import deposit_adatoms
+
+    clear_autobatcher_cache(drain_cuda=True)
+    calculator, ts_model = load_uma("uma-s-1p1", "cuda", "oc20")
+    config = AdsorptionConfig(
+        model_name="uma-s-1p1",
+        task_name="oc20",
+        device="cuda",
+        relaxation_steps=6,
+        slab_relaxation_mode="ionic_only",
+        slab_relaxation_steps=4,
+    )
+
+    slab = make_slab(nx=2, ny=2, n_layers=2)
+    slab.set_pbc([True, True, False])
+    deposited = deposit_adatoms(
+        Substrate(slab, material_type="slab"),
+        "Cu",
+        coverage_fraction=0.25,
+        calculator=calculator,
+        n_variants=3,
+        results_dir=str(tmp_path / "gpu_adatoms"),
+        config=config,
+    )
+    assert list(deposited.atoms.get_pbc()) == [True, True, False]
+    assert "Cu" in deposited.atoms.get_chemical_symbols()
+
+    work = deposited.atoms.copy()
+    work.set_pbc([True, True, True])
+    static_out = batch_static([work, work.copy()], ts_model)
+    assert len(static_out) == 2
+    assert all(np.isfinite(e) for e, _ in static_out)
+
+    cap1 = estimate_parallel_relaxation_capacity(
+        ts_model, work, config, frozen_indices=[0, 1]
+    )
+    assert cap1.n_systems >= 1 and cap1.max_memory_scaler is not None
+    cap2 = estimate_parallel_relaxation_capacity(
+        ts_model, work, config, frozen_indices=[0, 1]
+    )
+    assert cap2 == cap1
+
+    relaxed = optimize_adsorbate_slab_batched(
+        [work, work.copy()],
+        work,
+        ts_model,
+        config=config,
+    )
+    assert len(relaxed) == 2
+    assert all(r is not None and np.isfinite(r.get_potential_energy()) for r in relaxed)
+
+
+# ---------------------------------------------------------------------------
+# Pre-v1.0.0 hardening regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_calculator_pbc_switch_nonfinite_stress_and_missing_torch(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    atoms = _make_atoms_with_cell()[:4]
+    atoms.set_pbc([True, True, True])
+    calc = TorchSimCalculator.from_precomputed(
+        object(), atoms, energy=-5.0, forces=np.zeros((4, 3))
+    )
+    # [T,T,T] -> [F,F,F] switches periodic <-> non-periodic -> invalidated.
+    atoms_nonpbc = atoms.copy()
+    atoms_nonpbc.set_pbc([False, False, False])
+    assert "pbc" in calc.check_state(atoms_nonpbc)
+
+    # Non-finite stress raises OptimizationError.
+    bad_s = np.eye(3)
+    bad_s[0, 0] = float("inf")
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda **_kw: [
+                {
+                    "potential_energy": _FakeTensor([[-5.0]]),
+                    "forces": _FakeTensor(np.zeros((4, 3))),
+                    "stress": _FakeTensor(bad_s),
+                }
+            ]
+        ),
+    )
+    with pytest.raises(OptimizationError, match="non-finite stress"):
+        TorchSimCalculator(object()).calculate(atoms)
+
+    # setup_torchsim_model raises DependencyMissingError when torch is None.
+    _ensure_torchsim_package(monkeypatch, "torch_sim")
+    _ensure_torchsim_package(monkeypatch, "torch_sim.models")
+    fairchem_mod: Any = types.ModuleType("torch_sim.models.fairchem")
+
+    class _DummyFC:
+        pass
+
+    _DummyFC.__module__ = "torch_sim.models.fairchem"
+    fairchem_mod.FairChemModel = _DummyFC
+    monkeypatch.setitem(sys.modules, "torch_sim.models.fairchem", fairchem_mod)
+    monkeypatch.setattr(_deps, "ts", object())
+    monkeypatch.setattr(_deps, "torch", None)
+    with pytest.raises(DependencyMissingError, match="torch"):
+        _model.setup_torchsim_model("uma-s-1p2", "cpu")
+
+    # TorchSimCalculator.check_state tracks normalized charge/spin and flags invalid values.
+    base = _make_atoms_with_cell()[:2]
+    calc = TorchSimCalculator.from_precomputed(
+        object(), base, energy=-1.0, forces=np.zeros((2, 3))
+    )
+    same_str = base.copy()
+    same_str.info["charge"] = "0"
+    assert calc.check_state(same_str) == []
+    for bad in ("", False, np.bool_(False), np.array([0, 1])):
+        bad_atoms = base.copy()
+        bad_atoms.info["charge"] = bad
+        assert "info" in calc.check_state(bad_atoms)
+
+
+def test_atoms_to_sim_state_none_extra_and_optimize_guards(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    seen_extras_maps: list[Any] = []
+
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            atoms_to_state=lambda items, **kw: (
+                seen_extras_maps.append(kw.get("system_extras_map"))
+                or _FakeSimState(
+                    [items] if isinstance(items, Atoms) else list(items), device="cpu"
+                )
+            )
+        ),
+    )
+    monkeypatch.setattr(_deps, "torch", _fake_torch())
+    monkeypatch.setattr(
+        _deps,
+        "ts_constraints",
+        SimpleNamespace(FixAtoms=lambda atom_idx=None: ("FixAtoms", atom_idx)),
+    )
+
+    a1, a2 = _make_atoms_with_cell()[:3], _make_atoms_with_cell()[:3]
+    a1.info["charge"] = None
+    a2.info["charge"] = 1
+    a1.info["spin"] = 2
+    a2.info["spin"] = 3
+    st = _model._atoms_to_sim_state([a1, a2], device="cpu", dtype="float32")
+    assert seen_extras_maps == [{"spin": "spin"}]
+    assert st._system_extras["charge"] == [0.0, 1.0]
+
+    # _build_constrained_sim_state rejects out-of-range frozen indices.
+    with pytest.raises(ValueError, match="out of range"):
+        _optimize._build_constrained_sim_state(
+            [a1, a2],
+            ts_model=SimpleNamespace(dtype="float32"),
+            device="cpu",
+            frozen_indices_per_system=[[0, 3], []],
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        _optimize._build_constrained_sim_state(
+            [a1],
+            ts_model=SimpleNamespace(dtype="float32"),
+            device="cpu",
+            frozen_indices_per_system=[[-1]],
+        )
+
+    # _clip_frozen_indices_to_slab warns with [0, slab_size) bounds.
+    with caplog.at_level(logging.WARNING):
+        assert _optimize._clip_frozen_indices_to_slab([-1, 0, 5], slab_size=3) == [0]
+    assert "[0, 3)" in caplog.text
+
+    # _unpack_per_system_forces warns on unexpected shape.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        bad = SimpleNamespace(forces=_FakeTensor(np.zeros((2, 3))), system_idx=None)
+        assert _optimize._unpack_per_system_forces(bad, [4]) == [None]
+    assert "Unexpected batched forces shape" in caplog.text
+
+    # _run_batched_optimize guards empty systems.
+    empty_res = _optimize._run_batched_optimize(
+        [],
+        ts_model=None,
+        config=AdsorptionConfig(device="cpu"),
+        fmax=0.05,
+        max_steps=5,
+        context="empty",
+    )
+    assert (
+        empty_res.atoms_list == []
+        and empty_res.energy_arr.size == 0
+        and empty_res.forces_list == []
+    )
+
+    # relax_structures_batched rejects non-periodic systems for cell_only/full.
+    mol = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], pbc=False)
+    for mode in ("cell_only", "full"):
+        with pytest.raises(ValueError, match="requires a periodic structure"):
+            _optimize.relax_structures_batched(
+                [mol],
+                SimpleNamespace(device="cpu", dtype="float32"),
+                config=AdsorptionConfig(device="cpu"),
+                mode=mode,
+            )
+
+
+def test_backoff_uncached_floor_and_capacity_drain_and_stress_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Backoff with failed=None records the max_n_atoms floor cap and scaler so
+    # subsequent batches do not repeatedly OOM.
+    key = _optimize._ScalerKey(model_id=999, device="cuda:0", padding=0.5)
+    calls = {"n": 0}
+
+    def _invoke(batcher: Any) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("CUDA out of memory")
+        return f"ok:{batcher.max_memory_scaler}"
+
+    try:
+        res = _optimize._invoke_with_autobatcher_backoff(
+            _invoke,
+            initial_batcher=SimpleNamespace(max_memory_scaler=None),
+            make_retry_batcher=lambda s: SimpleNamespace(max_memory_scaler=s),
+            key=key,
+            seeded_scaler=None,
+            max_n_atoms=12,
+            ts_model=None,
+            record_cache=True,
+            context="test_backoff",
+        )
+        assert res == "ok:12.0"
+        assert _cached_scaler(key) == pytest.approx(12.0)
+        assert _optimize._BACKOFF_SCALER_CAPS.get(key) == pytest.approx(12.0)
+    finally:
+        clear_autobatcher_cache()
+
+    # estimate_parallel_relaxation_capacity drains CUDA in finally.
+    drain_calls = {"n": 0}
+    monkeypatch.setattr(
+        _optimize,
+        "_drain_cuda",
+        lambda: drain_calls.__setitem__("n", drain_calls["n"] + 1),
+    )
+    _patch_capacity_probe(
+        monkeypatch,
+        scalers_fn=lambda *_a: [8.0],
+        probe_fn=lambda *_a, **_k: 4,
+    )
+    estimate_parallel_relaxation_capacity(
+        SimpleNamespace(device="cuda:0", dtype="float32"),
+        _make_atoms_with_cell(),
+        AdsorptionConfig(autobatcher_max_memory_padding=0.5),
+        frozen_indices=[],
+    )
+    assert drain_calls["n"] == 1
+
+    # optimize_adsorbate_slab_batched forwards ts_model.compute_stress to from_precomputed.
+    slab = _make_atoms_with_cell()
+    monkeypatch.setattr(
+        _optimize,
+        "_run_batched_optimize",
+        lambda items, **_kw: _optimize._BatchOptimizeResult(
+            [a.copy() for a in items],
+            np.array([-10.0]),
+            [np.zeros((len(items[0]), 3))],
+            "cpu",
+            converged=[True],
+        ),
+    )
+    model_with_stress = SimpleNamespace(
+        device="cpu", dtype="float32", compute_stress=True
+    )
+    relaxed = optimize_adsorbate_slab_batched(
+        [slab.copy()],
+        slab,
+        ts_model=model_with_stress,
+        config=AdsorptionConfig(device="cpu"),
+    )
+    assert relaxed[0] is not None
+    assert isinstance(relaxed[0].calc, TorchSimCalculator)
+    assert relaxed[0].calc._compute_stress is True
+
+
+def test_missing_torch_sim_cpu_capacity_backoff_cap_and_empty_static(monkeypatch):
+    err = _deps.missing_torch_sim("test_feature")
+    assert err.dependency == "torch-sim-atomistic"
+    assert "pip install torch-sim-atomistic" in str(err)
+
+    slab = _make_atoms_with_cell()
+    monkeypatch.setattr(_deps, "ts", SimpleNamespace())
+    monkeypatch.setattr(_deps, "ts_constraints", SimpleNamespace(FixAtoms=object))
+    monkeypatch.setattr(
+        _deps,
+        "determine_max_batch_size",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("no CPU probe")),
+    )
+    cap = estimate_parallel_relaxation_capacity(
+        SimpleNamespace(device="cpu"),
+        slab,
+        AdsorptionConfig(device="cpu"),
+        frozen_indices=[],
+    )
+    assert cap.n_systems == 1 and cap.max_memory_scaler is None
+
+    # Configured OOM backoff cap persists across subsequent batches.
+    model = SimpleNamespace(device="cuda")
+    cfg = AdsorptionConfig(autobatcher_max_memory_scaler=400.0)
+    seen_scalers: list[float | None] = []
+    fake_batcher = _make_recording_batcher(seen_scalers=seen_scalers)
+
+    def _invoke(batcher):
+        if batcher.max_memory_scaler > 250.0:
+            raise RuntimeError("CUDA out of memory")
+        return "ok"
+
+    for _ in range(2):
+        ab, make_ab, key, seeded, max_n = _optimize._prepare_autobatcher(
+            fake_batcher,
+            ts_model=model,
+            items=[slab, slab],
+            device="cuda",
+            padding=0.8,
+            mode="optimize",
+            context="test",
+            config=cfg,
+        )
+        assert (
+            _optimize._invoke_with_autobatcher_backoff(
+                _invoke,
+                initial_batcher=ab,
+                make_retry_batcher=make_ab,
+                key=key,
+                seeded_scaler=seeded,
+                max_n_atoms=max_n,
+                ts_model=model,
+                record_cache=False,
+                context="test",
+            )
+            == "ok"
+        )
+    assert seen_scalers == [400.0, 200.0, 200.0]
+
+    # Empty ts.static result leaves TorchSimCalculator.atoms=None and results={}.
+    monkeypatch.setattr(_deps, "ts", SimpleNamespace(static=lambda **_k: []))
+    monkeypatch.setattr(_model, "_atoms_to_sim_state", lambda *_a, **_k: object())
+    calc = TorchSimCalculator(SimpleNamespace(device="cpu"))
+    with pytest.raises(OptimizationError, match="empty result list"):
+        calc.calculate(slab, ["energy"], ["positions"])
+    assert calc.atoms is None and calc.results == {}
+
+
+def test_cuda_device_key_and_matches_setup_canonicalize_cuda_zero(monkeypatch):
+    """'cuda' and 'cuda:0' match across TorchSimCalculator.matches_setup and _scaler_key."""
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: True, current_device=lambda: 0)
+    )
+    monkeypatch.setattr(_deps, "torch", fake_torch)
+    assert _model._device_key("cuda") == "cuda:0"
+    assert _model._device_key("cuda:1") == "cuda:1"
+    calc = TorchSimCalculator(
+        SimpleNamespace(device="cuda:0"),
+        model_name="uma-s-1p1",
+        device="cuda:0",
+        task_name="oc20",
+    )
+    assert calc.matches_setup("uma-s-1p1", "cuda", "oc20")
+    assert not calc.matches_setup("uma-s-1p1", "cuda:1", "oc20")
+
+
+def test_estimate_parallel_capacity_rejects_non_positive_probe(monkeypatch):
+    """Non-positive determine_max_batch_size results fall back without polluting cache."""
+    _optimize.clear_autobatcher_cache(drain_cuda=False)
     slab = make_slab()
-    combined = [slab.copy()]
-    desc = make_placement_descriptor(placement_id=0)
-    config = AdsorptionConfig(saturation_autobatcher_reuse=True)
-    shared_mod._optimize_and_evaluate_placements(
-        combined,
-        [0],
-        [desc],
-        slab=slab,
-        ts_model=object(),
-        config=config,
-        energies=(-1.0, -1.0),
-        molecule_name="water",
-        surface_prefix_atoms=len(slab),
-        saturation_reuse=True,
-        material_type="slab",
+    slab.set_pbc([True, True, True])
+    model = SimpleNamespace(device="cuda:0", dtype=None)
+    _patch_capacity_probe(
+        monkeypatch,
+        scalers_fn=lambda *_a, **_k: [float(len(slab))],
+        probe_fn=lambda *_a, **_k: 0,
     )
-    assert calls == []
-    assert evaluation_calls[-1]["surface_prefix_atoms"] == len(slab)
+    monkeypatch.setattr(
+        _optimize, "_build_constrained_sim_state", lambda *_a, **_k: object()
+    )
+    monkeypatch.setattr(_optimize, "_drain_cuda", lambda: None)
 
-    shared_mod._optimize_and_evaluate_placements(
-        combined,
-        [0],
-        [desc],
-        slab=slab,
-        ts_model=object(),
-        config=config,
-        energies=(-1.0, -1.0),
-        molecule_name="water",
-        surface_prefix_atoms=len(slab),
-        saturation_reuse=False,
-        material_type="slab",
+    cap = _optimize.estimate_parallel_relaxation_capacity(
+        model, slab, AdsorptionConfig(device="cuda"), frozen_indices=()
     )
-    assert len(calls) == 1
-    assert "max_n_atoms_threshold" in calls[0]
-    assert calls[0].get("drain_cuda") in (None, False)
-    assert [call["surface_prefix_atoms"] for call in evaluation_calls] == [
-        len(slab),
-        len(slab),
+    assert cap.n_systems == 1
+    assert not _optimize._SCALER_CACHE
+
+    # _valid_positive_scaler accepts NumPy numeric scalars and rejects np.bool_.
+    assert _optimize._valid_positive_scaler(np.int64(12)) == 12.0
+    assert _optimize._valid_positive_scaler(np.float32(2.5)) == pytest.approx(2.5)
+    assert _optimize._valid_positive_scaler(np.bool_(True)) is None
+
+    # _batch_energies_to_numpy raises OptimizationError instead of returning None on failure.
+    class _BadTensor:
+        def detach(self):
+            raise RuntimeError("cuda device-side assert")
+
+    with pytest.raises(OptimizationError, match="cuda device-side assert"):
+        _optimize._batch_energies_to_numpy(_BadTensor())
+
+    # clear_autobatcher_cache detaches and clears weakref finalizers.
+    class _TrackedModel:
+        device = "cuda:0"
+        dtype = "float32"
+
+    tracked = _TrackedModel()
+    k_fin = _optimize._scaler_key(tracked, device="cuda:0", padding=0.5)
+    _optimize._record_scaler(k_fin, 256.0, ts_model=tracked)
+    assert id(tracked) in _optimize._MODEL_FINALIZERS
+    _optimize.clear_autobatcher_cache()
+    assert not _optimize._MODEL_FINALIZERS
+
+
+def test_capacity_probe_errors_cache_eviction_and_force_unpack_guards(monkeypatch):
+    """Cover _is_capacity_probe_error, bounded cache eviction, _pop_scaler, and force shape guard."""
+    assert _optimize._is_capacity_probe_error(MemoryError())
+    assert _optimize._is_capacity_probe_error(OSError("cannot allocate"))
+    assert _optimize._is_capacity_probe_error(RuntimeError("CUDA out of memory"))
+    assert _optimize._is_capacity_probe_error(RuntimeError("greater than max_metric"))
+    assert _optimize._is_capacity_probe_error(RuntimeError("hit oom during step"))
+    assert _optimize._is_capacity_probe_error(RuntimeError("OOM: cannot allocate"))
+    assert _optimize._is_capacity_probe_error(RuntimeError("GPU (OOM)"))
+    assert _optimize._is_capacity_probe_error(RuntimeError("alloc failed"))
+    assert not _optimize._is_capacity_probe_error(RuntimeError("unrelated failure"))
+    assert not _optimize._is_capacity_probe_error(ValueError("bad value"))
+
+    assert _optimize._pop_scaler(None) is None
+
+    # Eviction removes oldest entry and detaches finalizer when model has no remaining keys.
+    _optimize.clear_autobatcher_cache()
+    monkeypatch.setattr(_optimize, "_MAX_CACHE_ENTRIES", 2)
+
+    class _M:
+        pass
+
+    m1, m2, m3 = _M(), _M(), _M()
+    k1 = _optimize._scaler_key(m1, device="cpu", padding=0.5)
+    k2 = _optimize._scaler_key(m2, device="cpu", padding=0.5)
+    k3 = _optimize._scaler_key(m3, device="cpu", padding=0.5)
+    _optimize._record_scaler(k1, 100.0, ts_model=m1)
+    _optimize._record_scaler(k2, 200.0, ts_model=m2)
+    _optimize._record_scaler(k3, 300.0, ts_model=m3)
+    assert _cached_scaler(k1) is None
+    assert id(m1) not in _optimize._MODEL_FINALIZERS
+    assert _optimize._pop_scaler(k2) == 200.0
+
+    # _unpack_per_system_forces handles missing forces and shape mismatch gracefully.
+    assert _optimize._unpack_per_system_forces(
+        SimpleNamespace(forces=None), [2, 3]
+    ) == [None, None]
+    bad_state = SimpleNamespace(forces=np.zeros((2, 3), dtype=float))
+    assert _optimize._unpack_per_system_forces(bad_state, [2, 3]) == [None, None]
+
+    # _unpack_static_energy_forces returns float64 forces and rejects non-scalar energy.
+    e_ok, f_ok = _model._unpack_static_energy_forces(
+        {
+            "potential_energy": _FakeTensor(np.array([[-3.5]], dtype=np.float32)),
+            "forces": _FakeTensor(np.ones((2, 3), dtype=np.float32)),
+        }
+    )
+    assert e_ok == pytest.approx(-3.5)
+    assert f_ok is not None and f_ok.dtype == np.float64
+    with pytest.raises(OptimizationError, match="non-scalar energy"):
+        _model._unpack_static_energy_forces(
+            {"potential_energy": _FakeTensor(np.array([1.0, 2.0]))}
+        )
+
+    # batch_static pops cached scaler when len(atoms_list) > 1 and all energies are non-finite.
+    _optimize.clear_autobatcher_cache()
+    cuda_model = SimpleNamespace(device="cuda:0", dtype="float32")
+    slab = _make_atoms_with_cell()[:3]
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda system, model, autobatcher=False: [
+                {
+                    "potential_energy": _FakeTensor([[float("nan")]]),
+                    "forces": _FakeTensor(np.ones((len(a), 3), dtype=np.float32)),
+                }
+                for a in system
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        _deps, "BinningAutoBatcher", _make_recording_batcher(default_scaler=256.0)
+    )
+    static_key = _optimize._scaler_key(
+        cuda_model,
+        device="cuda:0",
+        padding=0.5,
+        mode="static",
+        periodic_3d=True,
+        optimizer_name="none",
+    )
+    out_nan = batch_static(
+        [slab, slab.copy()],
+        ts_model=cuda_model,
+        max_memory_padding=0.5,
+        require_energy=False,
+        require_finite_energy=False,
+    )
+    assert len(out_nan) == 2 and all(
+        np.isnan(e) and f is not None and f.dtype == np.float64 for e, f in out_nan
+    )
+    assert _cached_scaler(static_key) is None
+
+
+def test_calculator_stress_nonperiodic_zero_cell_and_malformed_shape(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Non-finite/malformed stress is ignored when unrequested on 0D/zero-cell systems."""
+    mol = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], pbc=False)
+    zero_cell_periodic = Atoms(
+        "H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], pbc=True
+    )
+    boxed = _make_atoms_with_cell()[:2]
+    boxed.set_pbc([True, True, True])
+
+    bad_stress = np.full((3, 3), float("nan"))
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda **_kw: [
+                {
+                    "potential_energy": _FakeTensor([[-2.5]]),
+                    "forces": _FakeTensor(np.zeros((2, 3))),
+                    "stress": _FakeTensor(bad_stress),
+                }
+            ]
+        ),
+    )
+
+    for atoms in (mol, zero_cell_periodic):
+        calc = TorchSimCalculator(object(), compute_stress=True)
+        atoms_copy = atoms.copy()
+        atoms_copy.calc = calc
+        assert atoms_copy.get_potential_energy() == pytest.approx(-2.5)
+        assert "stress" not in calc.results
+
+    # Explicitly requesting stress still raises OptimizationError on non-finite stress.
+    calc_req = TorchSimCalculator(object(), compute_stress=True)
+    with pytest.raises(OptimizationError, match="non-finite stress"):
+        calc_req.calculate(mol, properties=["energy", "forces", "stress"])
+
+    # Malformed stress shape: ignored on unrequested 0D, wrapped as OptimizationError when requested or boxed periodic.
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda **_kw: [
+                {
+                    "potential_energy": _FakeTensor([[-2.5]]),
+                    "forces": _FakeTensor(np.zeros((2, 3))),
+                    "stress": _FakeTensor(np.zeros((6,))),
+                }
+            ]
+        ),
+    )
+    calc_0d = TorchSimCalculator(object(), compute_stress=True)
+    calc_0d.calculate(mol, properties=["energy", "forces"])
+    assert calc_0d.results["energy"] == pytest.approx(-2.5)
+    assert "stress" not in calc_0d.results
+
+    with pytest.raises(OptimizationError, match="malformed stress tensor shape"):
+        TorchSimCalculator(object(), compute_stress=True).calculate(
+            mol, properties=["stress"]
+        )
+    with pytest.raises(OptimizationError, match="malformed stress tensor shape"):
+        TorchSimCalculator(object(), compute_stress=True).calculate(
+            boxed, properties=["energy", "forces"]
+        )
+
+
+def test_relax_structures_batched_validation_errors_and_cell_force_convergence(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Caller ValueErrors propagate cleanly; unconverged cell_forces emit warning."""
+    atoms = Atoms(
+        "Cu2", positions=[[0, 0, 0], [1.8, 1.8, 1.8]], cell=[3.6, 3.6, 20.0], pbc=True
+    )
+    cfg = AdsorptionConfig(device="cpu")
+
+    with pytest.raises(ValueError, match="Unknown ts_optimizer"):
+        _optimize.relax_structures_batched(
+            [atoms], object(), config=cfg, optimizer_name="bogus"
+        )
+    with pytest.raises(ValueError, match="ts_model must not be None"):
+        _optimize.relax_structures_batched([atoms], None, config=cfg)
+    with pytest.raises(ValueError, match="out of range"):
+        _optimize.relax_structures_batched(
+            [atoms],
+            object(),
+            config=cfg,
+            mode="ionic_only",
+            frozen_indices_per_system=[[99]],
+        )
+    with pytest.raises(ValueError, match="frozen_indices_per_system length"):
+        _optimize.relax_structures_batched(
+            [atoms],
+            object(),
+            config=cfg,
+            mode="ionic_only",
+            frozen_indices_per_system=[[], []],
+        )
+
+    # Cell-force convergence check in relax_structures_batched and _relax_structures_with_torchsim.
+    high_cf = np.zeros((1, 3, 3))
+    high_cf[0, 0, 0] = 0.25  # norm = 0.25 > fmax=0.05
+    fake_ts = _make_fake_ts(
+        optimize_fn=lambda **_kw: _CellForceBatch([atoms], high_cf),
+    )
+    fake_ts.CellFilter = SimpleNamespace(unit="unit")
+    monkeypatch.setattr(_deps, "ts", fake_ts)
+    monkeypatch.setattr(_deps, "torch", _fake_torch())
+    monkeypatch.setattr(
+        _deps,
+        "ts_constraints",
+        SimpleNamespace(FixAtoms=lambda atom_idx=None: ("FixAtoms", atom_idx)),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        _optimize.relax_structures_batched(
+            [atoms],
+            SimpleNamespace(device="cpu", dtype="float32", compute_stress=True),
+            config=cfg,
+            mode="cell_only",
+            fmax=0.05,
+            steps=5,
+            context="porous_cell",
+        )
+    assert "max cell force 0.2500 > fmax 0.0500" in caplog.text
+
+    from metalsurfer.surface_prep._surfaces import _relax_structures_with_torchsim
+
+    ts_calc = TorchSimCalculator(
+        SimpleNamespace(device="cpu", dtype="float32", compute_stress=True),
+        model_name="uma-s-1p1",
+        device="cpu",
+        task_name="oc20",
+        compute_stress=True,
+    )
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        _relax_structures_with_torchsim(
+            [atoms],
+            ts_calc,
+            mode="cell_only",
+            optimizer_name="lbfgs",
+            fmax=0.05,
+            steps=5,
+            config=cfg,
+            context="porous_ts",
+        )
+    assert "porous_ts TorchSim relaxation did not converge" in caplog.text
+    assert "max cell force 0.2500 > fmax 0.0500" in caplog.text
+
+
+def test_run_batched_optimize_deepcopies_info_and_batch_static_validation(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """_run_batched_optimize deep-copies Atoms.info; batch_static validates padding & device."""
+    atoms = _make_atoms_with_cell()[:2]
+    atoms.info["meta"] = {"tags": ["orig"]}
+
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            optimize_fn=lambda **_kw: _FakeFinalBatch([atoms], clear_info=True),
+            static_fn=lambda system, model, autobatcher=False: [
+                _fake_ts_result(-1.0, len(a))[0] for a in system
+            ],
+        ),
+    )
+    out_atoms = _optimize._run_batched_optimize(
+        [atoms],
+        ts_model=SimpleNamespace(device="cpu", dtype="float32"),
+        config=AdsorptionConfig(device="cpu"),
+        fmax=0.05,
+        max_steps=3,
+        context="deepcopy_test",
+    ).atoms_list
+    out_atoms[0].info["meta"]["tags"].append("mutated")
+    assert atoms.info["meta"]["tags"] == ["orig"]
+
+    # batch_static rejects invalid max_memory_padding.
+    for bad_pad in (0.0, -0.2, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="max_memory_padding"):
+            batch_static([atoms], object(), max_memory_padding=bad_pad)  # type: ignore[arg-type]
+
+    # batch_static resolves device via _resolve_model_device when config is None.
+    seen_dev: list[Any] = []
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            atoms_to_state=lambda items, **kw: (
+                seen_dev.append(kw.get("device")),
+                items,
+            )[1],
+            static_fn=lambda system, model, autobatcher=False: [
+                _fake_ts_result(-1.0, len(a))[0] for a in system
+            ],
+        ),
+    )
+    batch_static([atoms], SimpleNamespace(dtype="float32"), config=None)
+    assert seen_dev == ["cpu"]
+
+
+@pytest.mark.parametrize("mode", ["full", "cell_only"])
+def test_relax_structures_batched_drops_nonfinite_cell_forces(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+):
+    """Finite energy/forces/geometry with NaN cell_forces must be dropped to None."""
+    good = Atoms(
+        "Cu2", positions=[[0, 0, 0], [1.8, 1.8, 1.8]], cell=[3.6, 3.6, 20.0], pbc=True
+    )
+    bad = good.copy()
+
+    cf = np.zeros((2, 3, 3), dtype=float)
+    cf[0, 0, 0] = 0.01  # finite & converged
+    cf[1, 0, 0] = float("nan")  # non-finite cell force
+
+    fake_ts = _make_fake_ts(optimize_fn=lambda **_kw: _CellForceBatch([good, bad], cf))
+    fake_ts.CellFilter = SimpleNamespace(unit="unit")
+    monkeypatch.setattr(_deps, "ts", fake_ts)
+    monkeypatch.setattr(_deps, "torch", _fake_torch())
+    monkeypatch.setattr(
+        _deps,
+        "ts_constraints",
+        SimpleNamespace(FixAtoms=lambda atom_idx=None: ("FixAtoms", atom_idx)),
+    )
+
+    cfg = AdsorptionConfig(device="cpu")
+    model = SimpleNamespace(device="cpu", dtype="float32", compute_stress=True)
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        out = _optimize.relax_structures_batched(
+            [good, bad],
+            model,
+            config=cfg,
+            mode=mode,  # type: ignore[arg-type]
+            fmax=0.05,
+            steps=5,
+            context="slab_cf",
+        )
+    assert out[0] is not None
+    assert out[1] is None
+    assert "non-finite slab_cf cell forces" in caplog.text
+
+
+def test_atoms_to_sim_state_validates_charge_and_spin_consistently(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Invalid charge/spin values raise ValueError in both homogeneous and mixed batches."""
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            atoms_to_state=lambda items, **_kw: _FakeSimState(
+                [items] if isinstance(items, Atoms) else list(items), device="cpu"
+            )
+        ),
+    )
+    monkeypatch.setattr(_deps, "torch", _fake_torch())
+
+    invalid_values: list[Any] = [
+        True,
+        False,
+        np.bool_(True),
+        "",
+        "   ",
+        "not_a_number",
+        float("nan"),
+        float("inf"),
+        -float("inf"),
+        np.array([1.0, 2.0]),
     ]
+    for key in ("charge", "spin"):
+        for bad_val in invalid_values:
+            # Homogeneous batch: every system sets the key.
+            a1, a2 = _make_atoms_with_cell()[:2], _make_atoms_with_cell()[:2]
+            a1.info[key] = bad_val
+            a2.info[key] = 0
+            with pytest.raises(ValueError, match=key):
+                _model._atoms_to_sim_state([a1, a2], device="cpu", dtype="float32")
+
+            # Mixed batch: one system sets invalid value, other is None/absent.
+            b1, b2 = _make_atoms_with_cell()[:2], _make_atoms_with_cell()[:2]
+            b1.info[key] = bad_val
+            b2.info[key] = None
+            with pytest.raises(ValueError, match=key):
+                _model._atoms_to_sim_state([b1, b2], device="cpu", dtype="float32")
+
+    # Valid numeric values (int, float, numeric string, None -> 0.0) are normalized consistently.
+    c1, c2, c3 = (
+        _make_atoms_with_cell()[:2],
+        _make_atoms_with_cell()[:2],
+        _make_atoms_with_cell()[:2],
+    )
+    c1.info["charge"] = "-1.5"
+    c2.info["charge"] = None
+    c3.info["charge"] = 2
+    assert _model._extract_system_extra_values([c1, c2, c3], "charge") == [
+        -1.5,
+        0.0,
+        2.0,
+    ]
+    st = _model._atoms_to_sim_state([c1, c2, c3], device="cpu", dtype="float32")
+    assert st._system_extras["charge"] == [-1.5, 0.0, 2.0]
+    assert st._system_extras["spin"] == [0.0, 0.0, 0.0]
+
+
+def test_batched_optimize_tracks_per_system_convergence_and_warns(monkeypatch, caplog):
+    """optimize_adsorbate_slab_batched stamps atoms.info['converged'] and warns on non-convergence."""
+    slab = make_slab()
+    slab.set_constraint(FixAtoms(indices=[0, 1]))
+    s0 = slab.copy()
+    s1 = slab.copy()
+    s0.set_pbc([True, True, True])
+    s1.set_pbc([True, True, True])
+    n = len(slab)
+    f0 = np.zeros((n, 3), dtype=float)
+    f0[0] = [5.0, 0.0, 0.0]  # frozen atom force ignored
+    f0[2] = [0.01, 0.0, 0.0]  # below fmax=0.05 -> converged
+    f1 = np.zeros((n, 3), dtype=float)
+    f1[2] = [0.25, 0.0, 0.0]  # free atom above fmax=0.05 -> unconverged
+
+    fake_res = _optimize._BatchOptimizeResult(
+        atoms_list=[s0, s1],
+        energy_arr=np.array([-10.0, -9.5]),
+        forces_list=[f0, f1],
+        model_device="cpu",
+        converged=_optimize._compute_batch_converged(
+            np.array([-10.0, -9.5]),
+            [f0, f1],
+            fmax=0.05,
+            frozen_indices_per_system=[[0, 1], [0, 1]],
+        ),
+    )
+    assert fake_res.converged == [True, False]
+
+    monkeypatch.setattr(_optimize, "_run_batched_optimize", lambda *_a, **_k: fake_res)
+    cfg = AdsorptionConfig(fmax=0.05, relaxation_steps=10, device="cpu")
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.optimization._optimize"):
+        caplog.clear()
+        out = optimize_adsorbate_slab_batched([s0, s1], slab, object(), cfg)
+    assert out[0] is not None and out[0].info["converged"] is True
+    assert out[1] is not None and out[1].info["converged"] is False
+    assert "1/2 finite systems did not reach fmax" in caplog.text
+
+
+def test_atoms_to_sim_state_skips_non_numeric_ndarray_in_extras_map(monkeypatch):
+    from types import SimpleNamespace
+
+    from metalsurfer.optimization import _model
+
+    seen: dict = {}
+
+    def _fake_atoms_to_state(atoms, *, device, dtype, system_extras_map):
+        seen["extras_map"] = dict(system_extras_map)
+        return SimpleNamespace(_system_extras=None)
+
+    monkeypatch.setattr(
+        _model._deps,
+        "ts",
+        SimpleNamespace(io=SimpleNamespace(atoms_to_state=_fake_atoms_to_state)),
+    )
+    slab = make_slab()
+    slab.info["charge"] = np.array("1")
+    slab.info["spin"] = np.array(2)
+    _model._atoms_to_sim_state([slab], device="cpu", dtype=None)
+    assert seen["extras_map"] == {"spin": "spin"}
+
+
+def test_make_convergence_fn_nonfinite_and_cell_forces_quick(monkeypatch):
+    """Quick (no-torch) coverage of _or_bad and _make_convergence_fn branches."""
+    from types import SimpleNamespace
+
+    class _Arr:
+        def __init__(self, data, device="cpu"):
+            self.arr = np.asarray(data)
+            self.device = device
+            self.shape = self.arr.shape
+
+        def numel(self):
+            return int(self.arr.size)
+
+        def to(self, target=None, *, device=None, dtype=None):
+            if target in (bool, np.int32, int, float):
+                dtype = target
+            elif target is not None and device is None:
+                device = target
+            arr = self.arr.astype(dtype) if dtype is not None else self.arr
+            return _Arr(arr, device=device or self.device)
+
+        def reshape(self, *s):
+            return _Arr(self.arr.reshape(*s), self.device)
+
+        def any(self, dim=None):
+            return _Arr(np.any(self.arr, axis=dim), self.device)
+
+        def all(self, dim=None):
+            return _Arr(np.all(self.arr, axis=dim), self.device)
+
+        def expand_as(self, other):
+            return _Arr(np.broadcast_to(self.arr, other.shape).copy(), self.device)
+
+        def __invert__(self):
+            return _Arr(~self.arr, self.device)
+
+        def __or__(self, other):
+            o = other.arr if isinstance(other, _Arr) else other
+            return _Arr(self.arr | o, self.device)
+
+        def __gt__(self, other):
+            o = other.arr if isinstance(other, _Arr) else other
+            return _Arr(self.arr > o, self.device)
+
+        def index_add_(self, _dim, index, source):
+            idx = index.arr if isinstance(index, _Arr) else index
+            src = source.arr if isinstance(source, _Arr) else source
+            np.add.at(self.arr, idx, src)
+            return self
+
+        def tolist(self):
+            return self.arr.tolist()
+
+    fake_torch = SimpleNamespace(
+        bool=bool,
+        int32=np.int32,
+        isfinite=lambda t: _Arr(np.isfinite(t.arr), t.device),
+        zeros=lambda shape, dtype=bool, device="cpu": _Arr(
+            np.zeros(shape, dtype=dtype), device
+        ),
+    )
+    fake_ts = SimpleNamespace(
+        generate_force_convergence_fn=lambda **_k: (
+            lambda state, _lp: _Arr([False] * state.energy.numel(), device="cpu")
+        ),
+    )
+    monkeypatch.setattr(_optimize._deps, "torch", fake_torch)
+
+    fn = _optimize._make_convergence_fn(fake_ts, fmax=0.05, include_cell_forces=True)
+    zero_cf = np.zeros((3, 3))
+    bad_cf = np.array([[0, 0, 0], [0, 0, 0], [float("nan"), 0, 0]])
+    state = SimpleNamespace(
+        energy=_Arr([float("nan"), -1.0, -1.0, -1.0], device="cuda:0"),
+        forces=_Arr(
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, float("inf"), 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+            device="cpu",
+        ),
+        system_idx=_Arr([0, 1, 2, 3], device="cpu"),
+        cell_forces=_Arr([zero_cf, zero_cf, bad_cf, zero_cf], device="cpu"),
+    )
+    assert fn(state, None).tolist() == [True, True, True, False]
+
+    # Single-system fallback when system_idx is None.
+    fn_no_cell = _optimize._make_convergence_fn(
+        fake_ts, fmax=0.05, include_cell_forces=False
+    )
+    st_single = SimpleNamespace(
+        energy=_Arr([-1.0]),
+        forces=_Arr([[0.0, float("nan"), 0.0]]),
+        system_idx=None,
+    )
+    assert fn_no_cell(st_single, None).tolist() == [True]
+
+
+def test_optimize_cell_forces_copy_info_zero_steps_and_probe_fallbacks(
+    monkeypatch, caplog
+):
+    """Cover _unpack_per_system_cell_forces, _copy_atoms_info fallback, max_steps=0, and probe edge paths."""
+    from types import SimpleNamespace
+
+    # 1. _unpack_per_system_cell_forces: None, (n,3,3), (3,3) for n=1, and bad shape warning.
+    assert _optimize._unpack_per_system_cell_forces(SimpleNamespace(), 2) == [
+        None,
+        None,
+    ]
+    cf2 = np.ones((2, 3, 3))
+    assert (
+        len(
+            _optimize._unpack_per_system_cell_forces(
+                SimpleNamespace(cell_forces=cf2), 2
+            )
+        )
+        == 2
+    )
+    cf1 = np.eye(3)
+    assert (
+        len(
+            _optimize._unpack_per_system_cell_forces(
+                SimpleNamespace(cell_forces=cf1), 1
+            )
+        )
+        == 1
+    )
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.optimization._optimize"):
+        caplog.clear()
+        bad_cf = _optimize._unpack_per_system_cell_forces(
+            SimpleNamespace(cell_forces=np.ones((4, 3))), 2
+        )
+    assert bad_cf == [None, None]
+    assert "Unexpected batched cell_forces shape" in caplog.text
+
+    # 2. _copy_atoms_info falls back to per-key shallow copy for un-deepcopyable values.
+    class _NoDeepCopy:
+        def __deepcopy__(self, _memo):
+            raise TypeError("cannot deepcopy")
+
+    sentinel = _NoDeepCopy()
+    copied = _optimize._copy_atoms_info({"ok": [1, 2], "raw": sentinel})
+    assert copied["ok"] == [1, 2] and copied["raw"] is sentinel
+
+    # 3. _run_batched_optimize with max_steps=0 routes to batch_static; ts_model=None raises.
+    slab = make_slab()
+    slab.set_pbc([True, True, True])
+    monkeypatch.setattr(_optimize._deps, "ts", SimpleNamespace())
+    monkeypatch.setattr(_optimize._deps, "ts_constraints", SimpleNamespace())
+    monkeypatch.setattr(_optimize._deps, "torch", SimpleNamespace())
+    with pytest.raises(ValueError, match="ts_model must not be None"):
+        _optimize._run_batched_optimize(
+            [slab],
+            ts_model=None,
+            fmax=0.05,
+            max_steps=0,
+            context="test",
+            config=AdsorptionConfig(device="cpu"),
+        )
+    monkeypatch.setattr(
+        _optimize,
+        "batch_static",
+        lambda items, *_a, **_k: [(-5.0, np.zeros((len(a), 3))) for a in items],
+    )
+    res0 = _optimize._run_batched_optimize(
+        [slab],
+        ts_model=SimpleNamespace(device="cpu"),
+        fmax=0.05,
+        max_steps=0,
+        context="test",
+        config=AdsorptionConfig(device="cpu"),
+    )
+    assert res0.converged == [True] and float(res0.energy_arr[0]) == pytest.approx(-5.0)
+
+    # 4. estimate_parallel_relaxation_capacity: non-positive metric raises; missing determine_max_batch_size falls back.
+    monkeypatch.setattr(
+        _optimize, "_build_constrained_sim_state", lambda *_a, **_k: SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        _optimize._deps, "calculate_memory_scalers", lambda *_a, **_k: [0.0]
+    )
+    with pytest.raises(OptimizationError, match="Invalid memory scaler metric"):
+        _optimize.estimate_parallel_relaxation_capacity(
+            SimpleNamespace(device="cuda:0"),
+            slab,
+            frozen_indices=[],
+            config=AdsorptionConfig(device="cuda"),
+        )
+    monkeypatch.setattr(
+        _optimize._deps, "calculate_memory_scalers", lambda *_a, **_k: [4.0]
+    )
+    monkeypatch.setattr(_optimize._deps, "determine_max_batch_size", None)
+    cap = _optimize.estimate_parallel_relaxation_capacity(
+        SimpleNamespace(device="cuda:0"),
+        slab,
+        frozen_indices=[],
+        config=AdsorptionConfig(device="cuda"),
+    )
+    assert cap.n_systems == 1
+
+
+def test_relax_structures_batched_full_mode_reports_both_ionic_and_cell_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """mode='full' reports both ionic and cell unconverged terms per system."""
+    a0 = Atoms(
+        "Cu2", positions=[[0, 0, 0], [1.8, 1.8, 1.8]], cell=[3.6, 3.6, 20.0], pbc=True
+    )
+    a1 = a0.copy()
+    f_ionic_bad = np.array([[0.30, 0.0, 0.0], [0.01, 0.0, 0.0]], dtype=float)
+    f_ionic_ok = np.array([[0.01, 0.0, 0.0], [0.01, 0.0, 0.0]], dtype=float)
+    cf_bad = np.zeros((3, 3), dtype=float)
+    cf_bad[0, 0] = 0.20
+
+    fake_res = _optimize._BatchOptimizeResult(
+        atoms_list=[a0, a1],
+        energy_arr=np.array([-10.0, -9.8]),
+        forces_list=[f_ionic_bad, f_ionic_ok],
+        model_device="cpu",
+        converged=[False, False],
+        cell_forces_list=[cf_bad, cf_bad],
+    )
+    monkeypatch.setattr(_optimize, "_run_batched_optimize", lambda *_a, **_k: fake_res)
+    monkeypatch.setattr(
+        _deps, "ts", SimpleNamespace(CellFilter=SimpleNamespace(unit="u"))
+    )
+
+    cfg = AdsorptionConfig(device="cpu")
+    model = SimpleNamespace(device="cpu", dtype="float32", compute_stress=True)
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.optimization._optimize"):
+        caplog.clear()
+        _optimize.relax_structures_batched(
+            [a0, a1],
+            model,
+            config=cfg,
+            mode="full",
+            fmax=0.05,
+            steps=7,
+            context="full_pool",
+        )
+    # System 0 failed BOTH ionic and cell; system 1 failed cell only.
+    assert "max force 0.3000, max cell force 0.2000 > fmax 0.0500" in caplog.text
+    assert "max cell force 0.2000 > fmax 0.0500" in caplog.text
+    assert len(caplog.records) == 2
+
+    # OOM backoff must not retry the identical floor scaler when already at floor.
+    attempts: list[object] = []
+
+    def _always_oom(batcher: object) -> None:
+        attempts.append(batcher)
+        raise RuntimeError("CUDA out of memory")
+
+    with pytest.raises(RuntimeError, match="out of memory"):
+        _optimize._invoke_with_autobatcher_backoff(
+            _always_oom,
+            initial_batcher=SimpleNamespace(max_memory_scaler=10.0),
+            make_retry_batcher=lambda s: SimpleNamespace(max_memory_scaler=s),
+            key=None,
+            seeded_scaler=10.0,
+            max_n_atoms=10,
+            ts_model=model,
+            record_cache=False,
+            context="floor_oom",
+        )
+    assert len(attempts) == 1
+
+    # Invalid autobatcher_max_atoms_to_try overrides raise ValueError.
+    for bad_override in (0, -5, True):
+        bad_cfg = SimpleNamespace(autobatcher_max_atoms_to_try=bad_override)
+        with pytest.raises(ValueError, match="autobatcher_max_atoms_to_try"):
+            _optimize._resolve_autobatcher_max_atoms_to_try(
+                max_n_atoms=10, n_systems=2, config=bad_cfg
+            )
+
+    # Capacity error with max_memory_scaler shrunk below floor still retries at floor.
+    cap_scalers: list[float] = []
+
+    def _cap_then_ok(batcher: Any) -> str:
+        cap_scalers.append(float(batcher.max_memory_scaler))
+        if len(cap_scalers) == 1:
+            batcher.max_memory_scaler = 4.0
+            raise ValueError("system metric 10 is greater than max_metric 4")
+        return "ok"
+
+    assert (
+        _optimize._invoke_with_autobatcher_backoff(
+            _cap_then_ok,
+            initial_batcher=SimpleNamespace(max_memory_scaler=20.0),
+            make_retry_batcher=lambda s: SimpleNamespace(max_memory_scaler=s),
+            key=None,
+            seeded_scaler=None,
+            max_n_atoms=10,
+            ts_model=model,
+            record_cache=False,
+            context="cap_floor",
+        )
+        == "ok"
+    )
+    assert cap_scalers == [20.0, 10.0]
+
+    # Bare MemoryError is recognized as OOM and triggers backoff.
+    mem_scalers: list[float] = []
+
+    def _mem_then_ok(batcher: Any) -> str:
+        mem_scalers.append(float(batcher.max_memory_scaler))
+        if len(mem_scalers) == 1:
+            raise MemoryError()
+        return "recovered"
+
+    assert (
+        _optimize._invoke_with_autobatcher_backoff(
+            _mem_then_ok,
+            initial_batcher=SimpleNamespace(max_memory_scaler=20.0),
+            make_retry_batcher=lambda s: SimpleNamespace(max_memory_scaler=s),
+            key=None,
+            seeded_scaler=20.0,
+            max_n_atoms=10,
+            ts_model=model,
+            record_cache=False,
+            context="bare_mem",
+        )
+        == "recovered"
+    )
+    assert mem_scalers == [20.0, 10.0]

@@ -8,7 +8,7 @@ Purpose:
 - Build a pristine Ag(111) slab (no adatoms).
 - Run saturation screening with BO disabled so each step is sampled without BO bias.
 - Tag the carbene carbon ``[C-:1]`` so EN-down sampling prioritizes C–surface bonds.
-- Write ``results_<surface>/`` per ``AdsorptionConfig`` (README, saturation).
+- Write ``results_<surface>/`` per ``AdsorptionConfig`` (see ``docs/guides/architecture.rst``).
 """
 
 import logging
@@ -30,7 +30,7 @@ def main():
     config = AdsorptionConfig(
         num_conformers=20,
         num_placements=1000,
-        stage1_steps=80,
+        relaxation_steps=230,
         slab_relaxation_steps=250,
         save_benchmark_dataset=True,
     )

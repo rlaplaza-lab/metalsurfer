@@ -6,16 +6,17 @@ import pytest
 
 from metalsurfer.models import (
     BindingCampaignResult,
+    BOStepMemory,
     MoleculeCampaignSummary,
     MoleculeSummary,
     PlacementDescriptor,
     ReferenceEnergies,
     SaturationCampaignResult,
-    SaturationRunResult,
     SaturationStepResult,
-    ScreeningResult,
     ScreeningRunResult,
     build_molecule_summary,
+    merge_bo_step_memories,
+    windowed_bo_step_memories,
 )
 from metalsurfer.reporting import ConformerFailure
 
@@ -23,9 +24,7 @@ from .conftest import (
     assert_lines_contain,
     make_h2,
     make_placement_descriptor,
-    make_slab,
-    make_water,
-    place_molecule_on_slab,
+    make_screening_result,
 )
 from .factories import make_multi_mol_saturation_run, make_saturation_run
 
@@ -39,26 +38,20 @@ def test_reference_energies():
     assert ref.get_molecule_energy("water") == -10.0
     assert ref.get_molecule_energy("missing") is None
 
-
-def test_reference_energies_empty():
-    ref = ReferenceEnergies(slab_energy=-50.0)
-    assert ref.molecule_energies == {}
-    assert ref.get_molecule_energy("any") is None
+    empty = ReferenceEnergies(slab_energy=-50.0)
+    assert empty.molecule_energies == {}
+    assert empty.get_molecule_energy("any") is None
 
 
 def test_screening_result():
-    atoms = make_h2()
-    sr = ScreeningResult(
+    sr = make_screening_result(
         molecule="water",
         placement_id=5,
-        energy_adslab=-110.0,
-        energy_slab=-100.0,
-        energy_adsorbate=-10.0,
         energy_adsorption=-0.5,
-        atoms=atoms,
+        energy_slab=-100.0,
+        atoms=make_h2(),
         slab_size=0,
         distance=2.3,
-        placement_descriptor=make_placement_descriptor(placement_id=5),
     )
     assert sr.molecule == "water"
     assert sr.placement_id == 5
@@ -87,22 +80,6 @@ def test_screening_result():
     assert rich["initial_z_fraction"] == sr.placement_descriptor.z_fraction
 
 
-def test_molecule_summary():
-    s = MoleculeSummary(
-        molecule="water",
-        n_configurations=5,
-        e_ads_min=-2.0,
-        e_ads_max=-0.5,
-        e_ads_mean=-1.2,
-        e_ads_std=0.5,
-        e_ads_median=-1.1,
-        best_placement_id=3,
-        e_ads_best=-2.0,
-    )
-    assert s.molecule == "water"
-    assert s.e_ads_best == -2.0
-
-
 def test_build_molecule_summary_empty_raises():
     """build_molecule_summary raises ValueError for empty results."""
     with pytest.raises(
@@ -113,45 +90,37 @@ def test_build_molecule_summary_empty_raises():
 
 def test_build_molecule_summary():
     """build_molecule_summary computes aggregate statistics from results."""
-    slab = make_slab()
-    combined = place_molecule_on_slab(slab, make_water())
     results = [
-        ScreeningResult(
+        make_screening_result(
             molecule="water",
             placement_id=i,
-            energy_adslab=-190.0 - i * 0.1,
-            energy_slab=-200.0,
-            energy_adsorbate=-10.0,
             energy_adsorption=-1.5 - i * 0.1,
-            atoms=combined,
-            slab_size=len(slab),
-            distance=2.5,
-            placement_descriptor=make_placement_descriptor(placement_id=i),
         )
         for i in range(3)
     ]
     summary = build_molecule_summary("water", results)
     assert summary.molecule == "water"
     assert summary.n_configurations == 3
-    assert summary.e_ads_min == -1.7  # -1.5 - 0.2
-    assert summary.e_ads_max == -1.5
+    assert summary.e_ads_min == pytest.approx(-1.7)
+    assert summary.e_ads_max == pytest.approx(-1.5)
+    assert summary.e_ads_mean == pytest.approx(-1.6)
+    assert summary.e_ads_median == pytest.approx(-1.6)
+    assert summary.e_ads_std == pytest.approx((2.0 / 3.0) ** 0.5 * 0.1)
     assert summary.best_placement_id == 2
-    assert summary.e_ads_best == -1.7
+    assert summary.e_ads_best == pytest.approx(-1.7)
 
 
 def test_screening_run_result():
     atoms = make_h2()
-    sr = ScreeningResult(
+    atoms.set_cell([10.0, 10.0, 10.0])
+    sr = make_screening_result(
         molecule="water",
         placement_id=0,
-        energy_adslab=-110.0,
-        energy_slab=-100.0,
-        energy_adsorbate=-10.0,
         energy_adsorption=-0.5,
+        energy_slab=-100.0,
         atoms=atoms,
         slab_size=0,
         distance=2.3,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
     )
     summary = MoleculeSummary(
         molecule="water",
@@ -185,8 +154,6 @@ def test_screening_run_result():
 
 def test_screening_run_result_uses_run_level_molecule_in_to_rows():
     """Flattened exports must use ScreeningRunResult.molecule, not inner placement names."""
-    from tests.conftest import make_screening_result
-
     inner = make_screening_result(
         molecule="demo", placement_id=0, energy_adsorption=-1.0
     )
@@ -203,19 +170,8 @@ def test_screening_run_result_uses_run_level_molecule_in_to_rows():
 
 def test_saturation_step_result():
     """SaturationStepResult holds step metadata and best result."""
-    slab = make_slab()
-    combined = place_molecule_on_slab(slab, make_water())
-    best = ScreeningResult(
-        molecule="water",
-        placement_id=0,
-        energy_adslab=-190.0,
-        energy_slab=-200.0,
-        energy_adsorbate=-10.0,
-        energy_adsorption=-1.0,
-        atoms=combined,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
+    best = make_screening_result(
+        molecule="water", placement_id=0, energy_adsorption=-1.0
     )
     step = SaturationStepResult(
         step=1,
@@ -262,18 +218,8 @@ def test_multi_mol_saturation_step_to_detail_row():
 
 def test_saturation_step_result_n_added_defaults_and_committed():
     """Legacy steps default to one committed placement; unbound steps to none."""
-    slab = make_slab()
-    bound = ScreeningResult(
-        molecule="water",
-        placement_id=0,
-        energy_adslab=-190.0,
-        energy_slab=-200.0,
-        energy_adsorbate=-10.0,
-        energy_adsorption=-1.0,
-        atoms=place_molecule_on_slab(slab, make_water()),
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
+    bound = make_screening_result(
+        molecule="water", placement_id=0, energy_adsorption=-1.0
     )
     legacy = SaturationStepResult(
         step=1,
@@ -286,17 +232,8 @@ def test_saturation_step_result_n_added_defaults_and_committed():
     assert legacy.committed_results == []
     assert legacy.committed() == [bound]
 
-    unbound_best = ScreeningResult(
-        molecule="water",
-        placement_id=1,
-        energy_adslab=-199.0,
-        energy_slab=-200.0,
-        energy_adsorbate=-10.0,
-        energy_adsorption=1.0,
-        atoms=place_molecule_on_slab(slab, make_water()),
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=1),
+    unbound_best = make_screening_result(
+        molecule="water", placement_id=1, energy_adsorption=1.0
     )
     unbound = SaturationStepResult(
         step=2,
@@ -333,36 +270,26 @@ def test_saturation_step_result_n_added_defaults_and_committed():
     )
     assert multi.committed() == explicit
 
+    # Positive-E_ads reservoir-bound step (n_added > 0, empty committed_results)
+    # must NOT be dropped by the E_ads < 0 fallback.
+    reservoir_bound = make_screening_result(
+        molecule="water", placement_id=2, energy_adsorption=0.25
+    )
+    pos_step = SaturationStepResult(
+        step=2,
+        molecule="water",
+        n_molecules_on_slab=1,
+        best_result=reservoir_bound,
+        all_results=[reservoir_bound],
+        n_added=1,
+        committed_results=[],
+    )
+    assert pos_step.committed() == [reservoir_bound]
+
 
 def test_saturation_run_result():
     """SaturationRunResult holds steps and saturation count."""
-    slab = make_slab()
-    combined = place_molecule_on_slab(slab, make_water())
-    best = ScreeningResult(
-        molecule="water",
-        placement_id=0,
-        energy_adslab=-190.0,
-        energy_slab=-200.0,
-        energy_adsorbate=-10.0,
-        energy_adsorption=-1.0,
-        atoms=combined,
-        slab_size=len(slab),
-        distance=2.5,
-        placement_descriptor=make_placement_descriptor(placement_id=0),
-    )
-    step = SaturationStepResult(
-        step=1,
-        molecule="water",
-        n_molecules_on_slab=0,
-        best_result=best,
-        all_results=[best],
-    )
-    sr = SaturationRunResult(
-        molecule="water",
-        steps=[step],
-        n_molecules_at_saturation=1,
-        final_slab_atoms=combined.copy(),
-    )
+    sr = make_saturation_run(molecule="water")
     assert sr.molecule == "water"
     assert len(sr.steps) == 1
     assert sr.n_molecules_at_saturation == 1
@@ -418,110 +345,81 @@ def test_saturation_campaign_result_format_completion():
     assert "(XYZ, POSCAR, CSV)" in multi_text
 
 
+def _make_binding_campaign(
+    summaries: list[MoleculeCampaignSummary],
+    *,
+    total_configurations: int = 0,
+    failure_summary: dict | None = None,
+) -> BindingCampaignResult:
+    kwargs: dict = {
+        "mode": "non_bo",
+        "surface_type": "manual",
+        "run_results": [],
+        "molecule_summaries": summaries,
+        "total_configurations": total_configurations,
+        "n_molecules": len(summaries),
+        "t_ref_s": 0.0,
+        "t_total_s": 0.0,
+    }
+    if failure_summary is not None:
+        kwargs["failure_summary"] = failure_summary
+    return BindingCampaignResult(**kwargs)
+
+
 def test_binding_campaign_result_formatters():
-    campaign = BindingCampaignResult(
-        mode="non_bo",
-        surface_type="manual",
-        run_results=[],
-        molecule_summaries=[
+    campaign = _make_binding_campaign(
+        [
             MoleculeCampaignSummary(
-                molecule="water",
-                n_valid_placements=3,
-                best_adsorption_energy=-1.23,
+                "water", n_valid_placements=3, best_adsorption_energy=-1.23
             )
         ],
         total_configurations=42,
-        n_molecules=1,
-        t_ref_s=0.1,
-        t_total_s=0.2,
     )
-    assert campaign.format_results_saved_line(results_dir="results_manual").startswith(
-        "Results saved to results_manual/"
-    )
-    assert "(XYZ, CSV)" in campaign.format_results_saved_line(
-        results_dir="results_manual"
-    )
-    assert "POSCAR" not in campaign.format_results_saved_line(
-        results_dir="results_manual"
-    )
+    saved_line = campaign.format_results_saved_line(results_dir="results_manual")
+    assert saved_line.startswith("Results saved to results_manual/")
+    assert "(XYZ, CSV)" in saved_line and "POSCAR" not in saved_line
     assert "POSCAR" in campaign.format_results_saved_line(
-        results_dir="results_manual",
-        write_vasp_inputs=True,
+        results_dir="results_manual", write_vasp_inputs=True
     )
     summary = campaign.format_summary(
-        title="Binding summary",
-        results_dir="results_manual",
+        title="Binding summary", results_dir="results_manual"
     )
-    assert "Binding summary" in summary
-    assert "water" in summary
+    assert "Binding summary" in summary and "water" in summary
     assert "(3 unique relaxed structures)" in summary
 
-
-def test_binding_campaign_format_summary_default_title():
-    campaign = BindingCampaignResult(
-        mode="non_bo",
-        surface_type="manual",
-        run_results=[],
-        molecule_summaries=[
+    default_summary = _make_binding_campaign(
+        [
             MoleculeCampaignSummary(
-                molecule="H2",
-                n_valid_placements=1,
-                best_adsorption_energy=-0.5,
+                "H2", n_valid_placements=1, best_adsorption_energy=-0.5
             )
         ],
         total_configurations=1,
-        n_molecules=1,
-        t_ref_s=0.0,
-        t_total_s=0.0,
+    ).format_summary(results_dir="results_manual")
+    assert "Binding energy summary" in default_summary and "H2" in default_summary
+
+    empty_summary = _make_binding_campaign([]).format_summary(
+        results_dir="results_manual"
     )
-    summary = campaign.format_summary(results_dir="results_manual")
-    assert "Binding energy summary" in summary
-    assert "H2" in summary
+    assert "No molecules processed" in empty_summary and "(XYZ, CSV)" in empty_summary
 
 
 def test_binding_campaign_format_summary_includes_failures():
-    campaign = BindingCampaignResult(
-        mode="non_bo",
-        surface_type="manual",
-        run_results=[],
-        molecule_summaries=[
+    campaign = _make_binding_campaign(
+        [
             MoleculeCampaignSummary(
-                molecule="bad",
-                n_valid_placements=0,
-                best_adsorption_energy=None,
+                "bad", n_valid_placements=0, best_adsorption_energy=None
             )
         ],
-        total_configurations=0,
-        n_molecules=1,
-        t_ref_s=0.0,
-        t_total_s=0.0,
-        failure_summaries={
+        failure_summary={
             "bad": ConformerFailure(reason="could not generate conformers")
         },
     )
     summary = campaign.format_summary(
-        title="Binding summary",
-        results_dir="results_manual",
+        title="Binding summary", results_dir="results_manual"
     )
     assert "(no unique relaxed structures)" in summary
-    assert "Failures for bad" in summary
-    assert "conformers" in summary
-
-
-def test_binding_campaign_format_summary_empty_run():
-    campaign = BindingCampaignResult(
-        mode="non_bo",
-        surface_type="manual",
-        run_results=[],
-        molecule_summaries=[],
-        total_configurations=0,
-        n_molecules=0,
-        t_ref_s=0.0,
-        t_total_s=0.0,
-    )
-    summary = campaign.format_summary(results_dir="results_manual")
-    assert "No molecules processed" in summary
-    assert "(XYZ, CSV)" in summary
+    assert "Failures for bad" in summary and "conformers" in summary
+    assert "Failures for bad" in campaign.format_failure_summary()
 
 
 # ---------------------------------------------------------------------------
@@ -630,3 +528,249 @@ class TestPlacementDescriptorRow:
         assert restored.site_xy_frac_b is None
         assert restored.slab_indices is None
         assert restored.fragment_positions is None
+
+    def test_from_row_pandas_float_coercion_and_tuple_slab_indices(self):
+        import io
+
+        import pandas as pd
+
+        row_a = make_placement_descriptor(
+            placement_id=0,
+            en_atom_index=2,
+            site_index=4,
+            slab_indices=(5,),
+        ).to_row(include_provenance=True)
+        row_b = make_placement_descriptor(
+            placement_id=1,
+            en_atom_index=None,
+            site_index=-1,
+            slab_indices=None,
+        ).to_row(include_provenance=True)
+        csv_text = pd.DataFrame([row_a, row_b]).to_csv(index=False)
+        df = pd.read_csv(io.StringIO(csv_text))
+        restored_a = PlacementDescriptor.from_row(
+            df.iloc[0].to_dict(), placement_index=0
+        )
+        restored_b = PlacementDescriptor.from_row(
+            df.iloc[1].to_dict(), placement_index=1
+        )
+        assert restored_a.en_atom_index == 2
+        assert restored_a.site_index == 4
+        assert restored_a.slab_indices == (5,)
+        assert restored_b.en_atom_index is None
+        assert restored_b.site_index == -1
+        assert restored_b.slab_indices is None
+
+        row_tuple = dict(row_a)
+        row_tuple["initial_slab_indices"] = (3, 7)
+        assert PlacementDescriptor.from_row(
+            row_tuple, placement_index=0
+        ).slab_indices == (3, 7)
+
+
+def test_windowed_and_merge_bo_step_memories_preserve_raw_step_ages():
+    row1 = {"x": 1.0, "y": 2.0}
+    row3 = {"x": 3.0, "y": 4.0}
+    mem1 = BOStepMemory(
+        observed_X_rows=[row1],
+        observed_y=[-1.2],
+        best_X_row=row1,
+        best_energy=-1.2,
+        molecule="CO",
+        smiles="[C-]#[O+]",
+    )
+    mem3 = BOStepMemory(
+        observed_X_rows=[row3],
+        observed_y=[-1.8],
+        best_X_row=row3,
+        best_energy=-1.8,
+        molecule="CO",
+        smiles="[C-]#[O+]",
+    )
+    empty = BOStepMemory(observed_X_rows=[], observed_y=[])
+    history = [mem1, None, empty, mem3]
+
+    # Raw offsets from end of history: mem1 is 3 steps older than mem3 (age 0).
+    windowed = windowed_bo_step_memories(history, window=2)
+    assert windowed is not None
+    assert len(windowed.observed_X_rows) == 1
+    assert windowed.step_ages == [0]
+
+    merged = merge_bo_step_memories(history)
+    assert merged is not None
+    assert merged.step_ages == [3, 0]
+    assert merged.best_energy == pytest.approx(-1.8)
+    assert merged.best_X_row == row3
+    assert merged.molecule == "CO"
+
+    bad = BOStepMemory(observed_X_rows=[row1], observed_y=[-1.0, -2.0])
+    with pytest.raises(ValueError, match="length mismatch"):
+        merge_bo_step_memories([bad])
+
+    mixed_kind = [
+        BOStepMemory(observed_X_rows=[row1], observed_y=[-1.0], label_kind="e_ads"),
+        BOStepMemory(
+            observed_X_rows=[row3], observed_y=[-1.5], label_kind="omega_per_mol"
+        ),
+    ]
+    with pytest.raises(ValueError, match="mixed label_kind"):
+        merge_bo_step_memories(mixed_kind)
+
+    bad_pen = BOStepMemory(
+        observed_X_rows=[row1], observed_y=[-1.0], observed_is_penalty=[True, False]
+    )
+    with pytest.raises(ValueError, match="observed_is_penalty"):
+        merge_bo_step_memories([bad_pen])
+
+
+def test_models_hardening_nonfinite_summary_lean_merged_row_and_poscar_cell():
+    """Reject non-finite summary energies, parse merged lean rows, gate poscar_path on cell."""
+    import numpy as np
+
+    zero_cell = make_h2()
+    lh_cell = make_h2()
+    lh_cell.set_cell(np.diag([5.0, 5.0, -5.0]))
+    sr_nan = make_screening_result(
+        molecule="water",
+        placement_id=0,
+        energy_adsorption=float("nan"),
+        energy_slab=-100.0,
+        atoms=zero_cell,
+        slab_size=0,
+        distance=2.0,
+    )
+    with pytest.raises(ValueError, match="finite"):
+        build_molecule_summary("water", [sr_nan])
+
+    # Zero-volume and left-handed cells omit poscar_path even when write_vasp_inputs=True.
+    for bad_atoms in (zero_cell, lh_cell):
+        sr_bad = dataclasses.replace(sr_nan, energy_adsorption=-0.5, atoms=bad_atoms)
+        rr = ScreeningRunResult(molecule="water", results=[sr_bad])
+        rows = rr.to_rows(results_dir="results_test", write_vasp_inputs=True)
+        assert "poscar_path" not in rows[0]
+
+    # Lean row inside a merged lean+rich CSV (all initial_* columns NaN/empty).
+    lean = make_placement_descriptor(placement_id=2).to_row(include_provenance=False)
+    lean["initial_orientation_type"] = float("nan")
+    lean["initial_x"] = ""
+    restored = PlacementDescriptor.from_row(lean, placement_index=2)
+    assert restored.placement_index == 2
+    assert restored.conformer_index == 0
+
+    # Unrelated user columns starting with "initial_" must not trigger rich-row parsing.
+    lean_extra = make_placement_descriptor(placement_id=3).to_row(
+        include_provenance=False
+    )
+    lean_extra["initial_user_note"] = "custom"
+    restored_extra = PlacementDescriptor.from_row(lean_extra, placement_index=3)
+    assert restored_extra.placement_index == 3
+    assert restored_extra.conformer_index == 0
+
+    # Empty slab_indices=() round-trips cleanly via "[]" without collapsing to None.
+    import io
+
+    import pandas as pd
+
+    empty_desc = make_placement_descriptor(placement_id=4, slab_indices=())
+    empty_row = empty_desc.to_row(include_provenance=True)
+    assert empty_row["initial_slab_indices"] == "[]"
+    assert PlacementDescriptor.from_row(empty_row, placement_index=4).slab_indices == ()
+    csv_buf = pd.DataFrame([empty_row]).to_csv(index=False)
+    df_empty = pd.read_csv(io.StringIO(csv_buf))
+    assert (
+        PlacementDescriptor.from_row(
+            df_empty.iloc[0].to_dict(), placement_index=4
+        ).slab_indices
+        == ()
+    )
+
+    # MoleculeCampaignSummary.from_results counts only finite adsorption energies.
+    sr_ok = dataclasses.replace(sr_nan, energy_adsorption=-0.8)
+    mcs = MoleculeCampaignSummary.from_results("water", [sr_nan, sr_ok])
+    assert mcs.n_valid_placements == 1
+    assert mcs.best_adsorption_energy == pytest.approx(-0.8)
+
+
+def test_multi_mol_to_flattened_runs_preserves_species_and_merge_memory_clones_rows():
+    from metalsurfer.models import (
+        MultiMolSaturationRunResult,
+        MultiMolSaturationStepResult,
+    )
+
+    r_a = make_screening_result(molecule="CO", placement_id=0, energy_adsorption=-1.2)
+    r_b = make_screening_result(molecule="H2O", placement_id=0, energy_adsorption=-0.6)
+    step = MultiMolSaturationStepResult(
+        step=1,
+        winning_molecule="CO",
+        n_molecules_on_slab=0,
+        best_result=r_a,
+        per_molecule_results={"CO": [r_a], "H2O": [r_b]},
+        per_molecule_budgets={"CO": 10, "H2O": 10},
+    )
+    multi = MultiMolSaturationRunResult(
+        molecules=["CO", "H2O"],
+        steps=[step],
+        n_molecules_at_saturation=1,
+        final_slab_atoms=r_a.atoms.copy(),
+    )
+    flattened = multi.to_flattened_runs()
+    assert [rr.molecule for rr in flattened] == [
+        "CO_H2O_step_001_CO",
+        "CO_H2O_step_001_H2O",
+    ]
+    assert all(len(rr.results) == 1 for rr in flattened)
+
+    src_row = {"x": 1.0}
+    mem = BOStepMemory(observed_X_rows=[src_row], observed_y=[-1.0])
+    merged = merge_bo_step_memories([mem])
+    assert merged is not None
+    merged.observed_X_rows[0]["x"] = 99.0
+    assert src_row["x"] == 1.0
+
+
+def test_converged_transfer_cols_orientation_validation_and_label_escaping():
+    from metalsurfer.ml.schema import PlacementRecord
+    from metalsurfer.models import (
+        BOTransferInfo,
+        PlacementDescriptor,
+        SaturationStepResult,
+        saturation_molecule_label,
+    )
+
+    sr = make_screening_result(molecule="water", placement_id=0, energy_adsorption=-1.0)
+    sr_unconv = dataclasses.replace(sr, converged=False)
+    assert sr.to_row()["converged"] is True
+    assert sr_unconv.to_row()["converged"] is False
+    rec = PlacementRecord.from_screening_result(
+        sr_unconv, "O", "cu111", material_type="slab"
+    )
+    assert rec.converged is False
+
+    # SaturationStepResult.to_rows includes bo_transfer_* columns matching multi-mol.
+    step = SaturationStepResult(
+        step=1,
+        molecule="water",
+        n_molecules_on_slab=0,
+        best_result=sr,
+        all_results=[sr],
+        bo_transfer_enabled=True,
+        transfer=BOTransferInfo(transfer_used=True, transfer_weight_share=0.25),
+    )
+    rows = step.to_rows(results_dir="results_test", saturation_molecule="water")
+    assert rows[0]["bo_transfer_enabled"] is True
+    assert rows[0]["bo_transfer_used"] is True
+    assert rows[0]["bo_transfer_weight_share"] == pytest.approx(0.25)
+
+    # CSV replay validates orientation_type instead of blindly casting unknown strings.
+    bad_row = sr.to_row(include_provenance=True)
+    bad_row["initial_orientation_type"] = "upside_down"
+    with pytest.raises(ValueError, match="Unknown orientation_type"):
+        PlacementDescriptor.from_row(bad_row)
+
+    # saturation_molecule_label is order-independent and collision-free.
+    assert saturation_molecule_label(["water", "CO2"]) == saturation_molecule_label(
+        ["CO2", "water"]
+    )
+    assert saturation_molecule_label(["a_b", "c"]) != saturation_molecule_label(
+        ["a", "b_c"]
+    )

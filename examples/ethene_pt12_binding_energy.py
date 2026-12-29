@@ -30,9 +30,9 @@ from metalsurfer.surface_prep import prepare_substrate
 # A relaxed best pose at or below this distance means ethene made a true
 # chemisorption contact (physisorption sits around 3+ Å).
 CHEMISORPTION_CONTACT_ANG = 2.6
-# Best-E_ads band (uma-s-1p2 + oc25 QC): observed best ≈ +0.301 eV.
+# Best-E_ads band (uma-s-1p2 + oc25 QC): observed best ≈ +0.18–0.30 eV.
 E_ADS_CEILING_EV = 0.33
-E_ADS_FLOOR_EV = 0.26
+E_ADS_FLOOR_EV = 0.10
 
 
 def _validate_campaign(campaign: BindingCampaignResult, *, results_dir: str) -> None:

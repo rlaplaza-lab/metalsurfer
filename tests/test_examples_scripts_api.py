@@ -9,34 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from metalsurfer.campaign_schema import load_campaign_yaml
-from metalsurfer.campaigns import (
-    run_adsorption,
-    run_adsorption_bo,
-    run_campaign,
-    run_saturation,
-    run_saturation_bo,
-)
 from metalsurfer.config import AdsorptionConfig, BOConfig, BOTransferConfig
-from metalsurfer.conformers import create_conformers_from_smiles
-from metalsurfer.ml.bayesian import (
-    build_transfer_surrogate,
-    score_and_select,
-    select_initial_bo_indices,
-    splice_exploration_picks,
-    train_surrogate,
-)
-from metalsurfer.ml.features import extract_features_from_dataset
-from metalsurfer.models import windowed_bo_step_memories
-from metalsurfer.placement.generators import (
-    enumerate_placement_specs,
-    generate_placement_from_spec_with_reason,
-)
-from metalsurfer.placement.site_enumeration import get_unified_sites
-from metalsurfer.surface_prep.prep import (
-    finalize_substrate,
-    prepare_substrate,
-    resize_substrate_for_molecule,
-)
 
 _ROOT = Path(__file__).resolve().parents[1]
 _PYTHON_DIRS = (
@@ -45,32 +18,10 @@ _PYTHON_DIRS = (
     _ROOT / ".github" / "scripts",
 )
 _YAML_DIRS = (_ROOT / "examples", _ROOT / "scripts")
-_CONFIG_CALLS = frozenset({"AdsorptionConfig", "BOConfig", "BOTransferConfig"})
-_TRACKED: dict[str, Any] = {
+_CONFIG_CTORS: dict[str, Any] = {
     "AdsorptionConfig": AdsorptionConfig,
     "BOConfig": BOConfig,
     "BOTransferConfig": BOTransferConfig,
-    "prepare_substrate": prepare_substrate,
-    "finalize_substrate": finalize_substrate,
-    "resize_substrate_for_molecule": resize_substrate_for_molecule,
-    "run_adsorption": run_adsorption,
-    "run_adsorption_bo": run_adsorption_bo,
-    "run_saturation": run_saturation,
-    "run_saturation_bo": run_saturation_bo,
-    "run_campaign": run_campaign,
-    "enumerate_placement_specs": enumerate_placement_specs,
-    "generate_placement_from_spec_with_reason": (
-        generate_placement_from_spec_with_reason
-    ),
-    "get_unified_sites": get_unified_sites,
-    "create_conformers_from_smiles": create_conformers_from_smiles,
-    "train_surrogate": train_surrogate,
-    "build_transfer_surrogate": build_transfer_surrogate,
-    "score_and_select": score_and_select,
-    "select_initial_bo_indices": select_initial_bo_indices,
-    "splice_exploration_picks": splice_exploration_picks,
-    "extract_features_from_dataset": extract_features_from_dataset,
-    "windowed_bo_step_memories": windowed_bo_step_memories,
 }
 _KEYWORD_KINDS = frozenset(
     {
@@ -78,11 +29,26 @@ _KEYWORD_KINDS = frozenset(
         inspect.Parameter.KEYWORD_ONLY,
     }
 )
+_CALLABLE_CACHE: dict[tuple[str, str], Any] = {}
+
+
+def _resolve_metalsurfer_callable(module_name: str, attr_name: str) -> Any:
+    key = (module_name, attr_name)
+    if key in _CALLABLE_CACHE:
+        return _CALLABLE_CACHE[key]
+    try:
+        mod = importlib.import_module(module_name)
+        obj = getattr(mod, attr_name, None)
+    except Exception:
+        obj = None
+    resolved = obj if callable(obj) else None
+    _CALLABLE_CACHE[key] = resolved
+    return resolved
 
 
 class _Scope:
     def __init__(self, tree: ast.Module) -> None:
-        self.symbols: dict[str, str] = {}
+        self.symbols: dict[str, tuple[str, Any]] = {}
         self.modules: dict[str, str] = {}
         self.local_defs = {
             node.name
@@ -100,18 +66,28 @@ class _Scope:
             self._bind_import(node)
 
     def _bind_from(self, node: ast.ImportFrom) -> None:
-        if node.level != 0 or not _is_metalsurfer_module(node.module):
+        if (
+            node.level != 0
+            or node.module is None
+            or not _is_metalsurfer_module(node.module)
+        ):
             return
         for alias in node.names:
-            if alias.name in _TRACKED:
-                self.symbols[alias.asname or alias.name] = alias.name
+            if alias.name == "*":
+                continue
+            fn = _resolve_metalsurfer_callable(node.module, alias.name)
+            if fn is not None:
+                self.symbols[alias.asname or alias.name] = (alias.name, fn)
 
     def _bind_import(self, node: ast.Import) -> None:
         for alias in node.names:
             if not _is_metalsurfer_module(alias.name):
                 continue
-            local = alias.asname or alias.name.split(".")[-1]
-            self.modules[local] = alias.name
+            if alias.asname is not None:
+                self.modules[alias.asname] = alias.name
+            else:
+                root = alias.name.split(".")[0]
+                self.modules[root] = root
 
 
 class _NotLiteral(Exception):
@@ -123,21 +99,25 @@ def _rel(path: Path) -> str:
 
 
 def _python_files() -> list[Path]:
-    return sorted(
+    files = sorted(
         path
         for directory in _PYTHON_DIRS
         for path in directory.rglob("*.py")
         if "__pycache__" not in path.parts
     )
+    assert files, f"No shipped Python files found under {_PYTHON_DIRS}"
+    return files
 
 
 def _yaml_files() -> list[Path]:
-    return sorted(
+    files = sorted(
         path
         for directory in _YAML_DIRS
         for pattern in ("*.yaml", "*.yml")
         for path in directory.rglob(pattern)
     )
+    assert files, f"No shipped YAML files found under {_YAML_DIRS}"
+    return files
 
 
 def _is_metalsurfer_module(name: str | None) -> bool:
@@ -146,27 +126,37 @@ def _is_metalsurfer_module(name: str | None) -> bool:
     )
 
 
-def _root_name(expr: ast.expr) -> str | None:
-    current = expr
+def _attr_chain(expr: ast.expr) -> list[str] | None:
+    parts: list[str] = []
+    current: ast.expr = expr
     while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
         current = current.value
-    if isinstance(current, ast.Name):
-        return current.id
-    return None
+    if not isinstance(current, ast.Name):
+        return None
+    parts.append(current.id)
+    parts.reverse()
+    return parts
 
 
-def _call_target(func: ast.expr, scope: _Scope) -> str | None:
+def _call_target(func: ast.expr, scope: _Scope) -> tuple[str, Any] | None:
     if isinstance(func, ast.Name):
         if func.id in scope.local_defs:
             return None
         return scope.symbols.get(func.id)
-    if not isinstance(func, ast.Attribute) or func.attr not in _TRACKED:
+    if not isinstance(func, ast.Attribute):
         return None
-    root = _root_name(func.value)
-    module_name = None if root is None else scope.modules.get(root)
-    if _is_metalsurfer_module(module_name):
-        return func.attr
-    return None
+    chain = _attr_chain(func)
+    if chain is None or len(chain) < 2:
+        return None
+    base_mod = scope.modules.get(chain[0])
+    if not _is_metalsurfer_module(base_mod):
+        return None
+    mod_path = ".".join([base_mod, *chain[1:-1]])
+    fn = _resolve_metalsurfer_callable(mod_path, chain[-1])
+    if fn is None:
+        return None
+    return chain[-1], fn
 
 
 def _allowed_keywords(fn: Any) -> set[str] | None:
@@ -227,15 +217,16 @@ def _eval_literal(node: ast.expr, scope: _Scope) -> Any:
 
 
 def _construct_literal_call(node: ast.Call, scope: _Scope) -> Any:
-    target = _call_target(node.func, scope)
-    if target not in _CONFIG_CALLS or node.args:
+    resolved = _call_target(node.func, scope)
+    if resolved is None or resolved[0] not in _CONFIG_CTORS or node.args:
         raise _NotLiteral
+    target_name, _fn = resolved
     kwargs: dict[str, Any] = {}
     for kw in node.keywords:
         if kw.arg is None:
             raise _NotLiteral
         kwargs[kw.arg] = _eval_literal(kw.value, scope)
-    return _TRACKED[target](**kwargs)
+    return _CONFIG_CTORS[target_name](**kwargs)
 
 
 def _parsed_modules() -> list[tuple[Path, ast.Module]]:
@@ -332,16 +323,47 @@ def test_shipped_metalsurfer_imports_exist() -> None:
     _assert_clean(errors)
 
 
+def _unresolved_metalsurfer_call(func: ast.expr, scope: _Scope) -> str | None:
+    """Return dotted target if *func* calls an unresolvable ``metalsurfer`` attribute."""
+    if not isinstance(func, ast.Attribute):
+        return None
+    chain = _attr_chain(func)
+    if chain is None or len(chain) < 2:
+        return None
+    base_mod = scope.modules.get(chain[0])
+    if not _is_metalsurfer_module(base_mod):
+        return None
+    if _call_target(func, scope) is not None:
+        return None
+    try:
+        obj: Any = importlib.import_module(base_mod)
+        for part in chain[1:]:
+            obj = getattr(obj, part)
+    except Exception:
+        return ".".join([base_mod, *chain[1:]])
+    return None if callable(obj) else ".".join([base_mod, *chain[1:]])
+
+
 def test_shipped_call_keywords_match_signatures() -> None:
     errors: list[str] = []
-    allowed_by_name = {name: _allowed_keywords(fn) for name, fn in _TRACKED.items()}
+    checked_calls = 0
     for path, tree in _parsed_modules():
         scope = _Scope(tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
-            target = _call_target(node.func, scope)
-            allowed = None if target is None else allowed_by_name[target]
+            unresolved = _unresolved_metalsurfer_call(node.func, scope)
+            if unresolved is not None:
+                errors.append(
+                    f"{_rel(path)}:{node.lineno}: unresolved metalsurfer callable {unresolved}()"
+                )
+                continue
+            resolved = _call_target(node.func, scope)
+            if resolved is None:
+                continue
+            checked_calls += 1
+            target, fn = resolved
+            allowed = _allowed_keywords(fn)
             if allowed is None:
                 continue
             errors.extend(
@@ -349,6 +371,35 @@ def test_shipped_call_keywords_match_signatures() -> None:
                 for kw in node.keywords
                 if kw.arg is not None and kw.arg not in allowed
             )
+    assert checked_calls > 0, (
+        "Expected at least one metalsurfer call in shipped scripts"
+    )
+    _assert_clean(errors)
+
+
+def test_shipped_calls_have_required_arguments() -> None:
+    errors: list[str] = []
+    for path, tree in _parsed_modules():
+        scope = _Scope(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            resolved = _call_target(node.func, scope)
+            if resolved is None:
+                continue
+            target, fn = resolved
+            if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+                kw.arg is None for kw in node.keywords
+            ):
+                continue
+            kwargs: dict[str, object] = {}
+            for kw in node.keywords:
+                if kw.arg is not None:
+                    kwargs[kw.arg] = object()
+            try:
+                inspect.signature(fn).bind(*(object() for _ in node.args), **kwargs)
+            except TypeError as exc:
+                errors.append(f"{_rel(path)}:{node.lineno}: {target}() {exc}")
     _assert_clean(errors)
 
 
@@ -359,9 +410,10 @@ def test_shipped_literal_configs_construct() -> None:
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
-            target = _call_target(node.func, scope)
-            if target not in _CONFIG_CALLS:
+            resolved = _call_target(node.func, scope)
+            if resolved is None or resolved[0] not in _CONFIG_CTORS:
                 continue
+            target, _fn = resolved
             try:
                 _construct_literal_call(node, scope)
             except _NotLiteral:
@@ -382,3 +434,112 @@ def test_shipped_campaign_yaml_loads() -> None:
         except Exception as exc:
             errors.append(f"{_rel(path)}: {type(exc).__name__}: {exc}")
     _assert_clean(errors)
+
+
+def _load_script_module(rel_path: str, module_name: str) -> Any:
+    import importlib.util
+    import sys
+
+    path = _ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(module_name, None)
+    return mod
+
+
+def test_iro2_rutile_110_substrate_validates_for_water_and_hydrogen() -> None:
+    from metalsurfer.conformers import create_conformers_from_smiles
+    from metalsurfer.surface_prep import finalize_substrate, validate_substrate
+
+    mod = _load_script_module(
+        "scripts/iro2_rutile_h2o_h_saturation.py",
+        "iro2_rutile_h2o_h_saturation_test",
+    )
+    slab_atoms = mod.build_iro2_rutile_110()
+    assert len(slab_atoms) == 192
+
+    config = AdsorptionConfig(num_conformers=2)
+    substrate = finalize_substrate(slab_atoms, config, material_type="slab")
+    for smiles in ("O", "[H]"):
+        pack = create_conformers_from_smiles(smiles, config=config)
+        assert pack is not None
+        conformers, _energies = pack
+        assert conformers
+        validate_substrate(
+            substrate.atoms,
+            material_type="slab",
+            config=config,
+            conformers=conformers,
+        )
+
+
+def test_camphor_urlopen_bytes_retries_transient_transport_errors(
+    monkeypatch, capsys
+) -> None:
+    import http.client
+    import urllib.error
+
+    import pytest
+
+    mod = _load_script_module(
+        "examples/camphor_cu111_binding_energy.py",
+        "camphor_cu111_binding_energy_test",
+    )
+
+    class _DummyResponse:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> _DummyResponse:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self._payload
+
+    outcomes: list[object] = [
+        http.client.IncompleteRead(b"partial"),
+        TimeoutError("timed out"),
+        ConnectionResetError("peer reset"),
+        urllib.error.URLError("temporary dns failure"),
+        _DummyResponse(b"ok-bytes"),
+    ]
+    slept: list[float] = []
+    monkeypatch.setattr(mod, "HTTP_MAX_ATTEMPTS", 5)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: slept.append(s))
+
+    def _fake_urlopen(_req: object, timeout: float = 120.0) -> _DummyResponse:
+        assert timeout > 0
+        item = outcomes.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item  # type: ignore[return-value]
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", _fake_urlopen)
+    assert mod._urlopen_bytes("https://example.invalid/asset") == b"ok-bytes"
+    assert len(slept) == 4
+    err_out = capsys.readouterr().err
+    for exc_name in (
+        "IncompleteRead",
+        "TimeoutError",
+        "ConnectionResetError",
+        "URLError",
+    ):
+        assert exc_name in err_out
+
+    # Exhausting retries re-raises the underlying transport exception.
+    monkeypatch.setattr(mod, "HTTP_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(
+        mod.urllib.request,
+        "urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(http.client.RemoteDisconnected("gone")),
+    )
+    with pytest.raises(http.client.RemoteDisconnected):
+        mod._urlopen_bytes("https://example.invalid/asset")

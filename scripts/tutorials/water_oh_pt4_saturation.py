@@ -70,7 +70,7 @@ CLUSTER_XYZ: str | None = None
 DEVICE = "cpu"
 
 # Boltzmann constant and SATP pressure used in Ω (same values as metalsurfer).
-K_B_EV_PER_K = 8.617e-5
+K_B_EV_PER_K = 8.617333262e-5
 STANDARD_PRESSURE_BAR = 1.0
 TEMPERATURE_K = 298.15
 
@@ -201,9 +201,8 @@ def make_config(ph: float) -> AdsorptionConfig:
         device=DEVICE,
         num_conformers=1,
         num_placements=12,
-        stage2_steps=80,
+        relaxation_steps=130,
         reference_optimization_steps=50,
-        optimize_isolated_sequentially=True,
         max_force_convergence=0.15,
         multi_molecule_saturation=True,
         saturation_max_steps=2,

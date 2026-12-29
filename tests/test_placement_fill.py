@@ -1,14 +1,32 @@
-"""Unit tests for the one-shot placement fill helpers."""
+"""Unit tests for :mod:`metalsurfer.workflow.placement_fill`."""
+
+from collections.abc import Callable
+from typing import Any
 
 import pytest
+from ase import Atoms
 
 from metalsurfer.config import AdsorptionConfig
+from metalsurfer.models import PlacementSpec
+from metalsurfer.placement.site_context import SiteContext
+from metalsurfer.placement.site_types import Site
+from metalsurfer.workflow import placement_fill as fill_mod
 from metalsurfer.workflow.placement_fill import (
     _clamp_target_to_capacity,
     _pool_request_count,
 )
+from metalsurfer.workflow.shared import PlacementFailureEvent
 
-from .conftest import make_slab, make_water
+from .conftest import (
+    make_placement_descriptor,
+    make_placement_spec,
+    make_slab,
+    make_water,
+)
+from .placement._helpers import _make_site
+
+_SpecFilter = Callable[[PlacementSpec], bool] | None
+_SpecFactory = Callable[[int, _SpecFilter], list[PlacementSpec]]
 
 
 @pytest.mark.parametrize(
@@ -27,263 +45,699 @@ def test_pool_request_count(n_target, oversample_max, capacity, expected):
 
 
 def test_clamp_target_to_capacity_disabled_passthrough():
-    slab = make_slab(nx=1, ny=1)
     config = AdsorptionConfig(
         placement_fill_clamp_to_capacity=False,
     )
     assert (
         _clamp_target_to_capacity(
             n_target=10_000,
-            conformers=[],
-            slab_for_sites=slab,
             config=config,
-            smiles="O",
-            site_context=None,
-            slab_atoms=slab,
             material_type="slab",
+            capacity=None,
         )
         == 10_000
     )
 
 
-def test_clamp_target_to_capacity_caps_at_enumerable_capacity(monkeypatch):
-    from metalsurfer.workflow import placement_fill as fill_mod
+def test_clamp_target_to_capacity_caps_at_enumerable_capacity(caplog):
+    import logging
 
-    slab = make_slab()
-    water = make_water()
-    monkeypatch.setattr(
-        fill_mod,
-        "estimate_placement_spec_capacity",
-        lambda conformers, *a, **k: len(conformers) * 21,
-    )
-    kwargs = dict(
-        conformers=[water, water],
-        slab_for_sites=slab,
-        config=AdsorptionConfig(),
-        smiles="O",
-        site_context=None,
-        slab_atoms=slab,
-    )
-    assert (
-        _clamp_target_to_capacity(n_target=10_000, **kwargs, material_type="slab") == 42
-    )
-    assert _clamp_target_to_capacity(n_target=42, **kwargs, material_type="slab") == 42
-    # Precomputed capacity skips a second estimate.
+    cfg = AdsorptionConfig()
+    with caplog.at_level(logging.WARNING):
+        assert (
+            _clamp_target_to_capacity(
+                n_target=10_000, config=cfg, material_type="slab", capacity=42
+            )
+            == 42
+        )
+    assert any("clamped from" in r.message for r in caplog.records)
     assert (
         _clamp_target_to_capacity(
-            n_target=10_000, capacity=7, **kwargs, material_type="slab"
+            n_target=42, config=cfg, material_type="slab", capacity=42
+        )
+        == 42
+    )
+    assert (
+        _clamp_target_to_capacity(
+            n_target=10_000, config=cfg, material_type="slab", capacity=7
         )
         == 7
     )
-
-
-def test_materialize_specs_uses_supplied_capacity_without_estimating(monkeypatch):
-    from metalsurfer.workflow import placement_fill as fill_mod
-
-    slab = make_slab()
-    water = make_water()
-    estimator_called = False
-
-    def fail_if_estimated(*_args, **_kwargs):
-        nonlocal estimator_called
-        estimator_called = True
-        raise AssertionError("capacity was estimated")
-
-    def materialize_all(*, specs, **_kwargs):
-        count = len(specs)
-        return (
-            [water.copy() for _ in range(count)],
-            list(range(count)),
-            [],
-            [],
+    with pytest.raises(ValueError, match="capacity must be precomputed"):
+        _clamp_target_to_capacity(
+            n_target=10, config=cfg, material_type="slab", capacity=None
         )
 
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", fail_if_estimated)
-    monkeypatch.setattr(fill_mod, "_materialize_spec_placements", materialize_all)
 
-    result = fill_mod.materialize_specs(
-        specs=[object() for _ in range(10)],
-        n_target=10,
-        conformers=[water],
-        slab_atoms=slab,
-        calculator=None,
-        config=AdsorptionConfig(),
+# ---------------------------------------------------------------------------
+# Fill oversampling, retry, chunking, and logging helpers & tests
+# ---------------------------------------------------------------------------
+
+
+def _filter_specs(
+    specs: list[PlacementSpec], filter_spec: _SpecFilter
+) -> list[PlacementSpec]:
+    if filter_spec is None:
+        return specs
+    return [s for s in specs if filter_spec(s)]
+
+
+def _atop_specs(n_desired: int, filter_spec: _SpecFilter) -> list[PlacementSpec]:
+    return _filter_specs(
+        [make_placement_spec(i) for i in range(n_desired)], filter_spec
+    )
+
+
+def _enumerate_from(make_specs: _SpecFactory) -> Callable[..., list[PlacementSpec]]:
+    def fake_enumerate(
+        conformers,
+        slab_for_sites,
+        config,
+        smiles,
+        n_desired,
+        filter_spec=None,
+        site_context=None,
+        seed=None,
+        full_slab=None,
+        conformer_energies=None,
+        grid_info=None,
+        *,
+        material_type="slab",
+    ):
+        del conformer_energies, grid_info, material_type
+        return make_specs(n_desired, filter_spec)
+
+    return fake_enumerate
+
+
+def _patch_fill(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    enumerate_fn: Callable[..., list[PlacementSpec]] | None = None,
+    materialize_fn: Callable[..., tuple] | None = None,
+) -> None:
+    if enumerate_fn is not None:
+        monkeypatch.setattr(fill_mod, "enumerate_placement_specs", enumerate_fn)
+    if materialize_fn is not None:
+        monkeypatch.setattr(fill_mod, "_materialize_spec_placements", materialize_fn)
+
+
+def _materialize_all_succeed() -> Callable[..., tuple]:
+    def fake_materialize(**kwargs: Any) -> tuple:
+        combined, ids, descs = [], [], []
+        for spec in kwargs["specs"]:
+            combined.append(Atoms("H"))
+            ids.append(spec.placement_index)
+            descs.append(make_placement_descriptor(placement_id=spec.placement_index))
+        return combined, ids, descs, []
+
+    return fake_materialize
+
+
+def _materialize_all_fail(reason: str = "too_close") -> Callable[..., tuple]:
+    def fake_materialize(**kwargs: Any) -> tuple:
+        return (
+            [],
+            [],
+            [],
+            [
+                PlacementFailureEvent(
+                    placement_id=spec.placement_index,
+                    stage="generation",
+                    reason=reason,
+                    descriptor=None,
+                )
+                for spec in kwargs["specs"]
+            ],
+        )
+
+    return fake_materialize
+
+
+def _materialize_every_other() -> Callable[..., tuple]:
+    succeed = _materialize_all_succeed()
+
+    def fake_materialize(**kwargs: Any) -> tuple:
+        specs = kwargs["specs"]
+        keep = [s for i, s in enumerate(specs) if i % 2 == 0]
+        fail = [s for i, s in enumerate(specs) if i % 2 == 1]
+        combined, ids, descs, _ = succeed(specs=keep)
+        _, _, _, failures = _materialize_all_fail()(specs=fail)
+        return combined, ids, descs, failures
+
+    return fake_materialize
+
+
+def _test_site(
+    x: float,
+    indices: tuple[int, ...],
+    fingerprint: tuple,
+    *,
+    site_type: str = "atop",
+) -> Site:
+    return _make_site(
+        [x, 0.0, 5.0],
+        site_type=site_type,
+        source="test",
+        slab_indices=indices,
+        env_fingerprint=fingerprint,
+    )
+
+
+def _run_fill(config: AdsorptionConfig, *, slab: Atoms | None = None):
+    slab_atoms = make_slab() if slab is None else slab
+    return fill_mod.fill_materialized_placements(
+        conformers=[make_water()],
+        slab_for_sites=slab_atoms,
+        config=config,
         smiles="O",
         site_context=None,
-        capacity=7,
+        slab_atoms=slab_atoms,
+        calculator=None,
         material_type="slab",
     )
 
-    assert not estimator_called
-    assert len(result.combined) == 7
-    assert result.placement_ids == list(range(7))
-    assert result.n_attempts == 1
 
+def _run_two_round_fill(
+    monkeypatch: pytest.MonkeyPatch,
+    ctx: SiteContext,
+    rounds: list[list[PlacementSpec]],
+    *,
+    reason: str,
+    n_conformers: int = 1,
+):
+    seen: list[list[PlacementSpec]] = []
+    round_id = {"n": 0}
 
-def test_materialize_specs_without_capacity_estimates_capacity(monkeypatch):
-    from metalsurfer.workflow import placement_fill as fill_mod
+    def make_specs(n_desired, filter_spec):
+        round_id["n"] += 1
+        filtered = _filter_specs(list(rounds[round_id["n"] - 1]), filter_spec)
+        seen.append(filtered)
+        return filtered[:n_desired]
 
-    slab = make_slab()
-    water = make_water()
-    calls = []
+    def fake_materialize(**kwargs):
+        specs = kwargs["specs"]
+        if round_id["n"] == 1:
+            return _materialize_all_fail(reason)(specs=specs)
+        return _materialize_all_succeed()(specs=specs)
 
-    def estimate_capacity(*_args, **_kwargs):
-        calls.append(1)
-        return 3
-
-    def materialize_all(*, specs, **_kwargs):
-        count = len(specs)
-        return (
-            [water.copy() for _ in range(count)],
-            list(range(count)),
-            [],
-            [],
-        )
-
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", estimate_capacity)
-    monkeypatch.setattr(fill_mod, "_materialize_spec_placements", materialize_all)
-
-    result = fill_mod.materialize_specs(
-        specs=[object() for _ in range(10)],
-        n_target=10,
-        conformers=[water],
-        slab_atoms=slab,
-        calculator=None,
-        config=AdsorptionConfig(),
-        smiles="O",
-        site_context=None,
-        material_type="slab",
+    _patch_fill(
+        monkeypatch,
+        enumerate_fn=_enumerate_from(make_specs),
+        materialize_fn=fake_materialize,
     )
-
-    assert calls == [1]
-    assert len(result.combined) == 3
-    assert result.n_attempts == 1
-
-
-def test_materialize_specs_disabled_clamping_ignores_capacity(monkeypatch):
-    from metalsurfer.workflow import placement_fill as fill_mod
-
     slab = make_slab()
-    water = make_water()
-    estimator_called = False
-
-    def fail_if_estimated(*_args, **_kwargs):
-        nonlocal estimator_called
-        estimator_called = True
-        raise AssertionError("capacity was estimated")
-
-    def materialize_all(*, specs, **_kwargs):
-        count = len(specs)
-        return (
-            [water.copy() for _ in range(count)],
-            list(range(count)),
-            [],
-            [],
-        )
-
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", fail_if_estimated)
-    monkeypatch.setattr(fill_mod, "_materialize_spec_placements", materialize_all)
-
-    result = fill_mod.materialize_specs(
-        specs=[object() for _ in range(10)],
-        n_target=10,
-        conformers=[water],
-        slab_atoms=slab,
-        calculator=None,
+    result = fill_mod.fill_materialized_placements(
+        conformers=[make_water() for _ in range(n_conformers)],
+        slab_for_sites=slab,
         config=AdsorptionConfig(
+            num_placements=1,
+            placement_retry_enabled=True,
+            placement_retry_oversample_max=2.0,
+            seed=0,
             placement_fill_clamp_to_capacity=False,
         ),
         smiles="O",
-        site_context=None,
-        capacity=7,
+        site_context=ctx,
+        slab_atoms=slab,
+        calculator=None,
         material_type="slab",
     )
+    return result, seen
 
-    assert not estimator_called
-    assert len(result.combined) == 10
+
+def test_fill_oversamples_to_meet_num_placements(monkeypatch):
+    """50% materialization yield still fills n_target via one-shot oversampling."""
+    requested: list[int] = []
+
+    def make_specs(n_desired, filter_spec):
+        requested.append(n_desired)
+        return _atop_specs(n_desired, filter_spec)
+
+    _patch_fill(
+        monkeypatch,
+        enumerate_fn=_enumerate_from(make_specs),
+        materialize_fn=_materialize_every_other(),
+    )
+    result = _run_fill(
+        AdsorptionConfig(
+            num_placements=4,
+            placement_retry_enabled=False,
+            placement_retry_oversample_max=4.0,
+            seed=0,
+        )
+    )
+    assert len(result.combined) == 4
+    assert requested[0] >= 4
     assert result.n_attempts == 1
 
 
-@pytest.mark.parametrize("capacity", [0, -1])
-def test_materialize_specs_nonpositive_capacity_returns_empty(monkeypatch, capacity):
-    from metalsurfer.workflow import placement_fill as fill_mod
+def test_fill_diversity_retry(monkeypatch):
+    """Short first pass triggers one failed-key retry with fresh indices."""
+    from metalsurfer.workflow.placement_fill import placement_spec_key
 
-    slab = make_slab()
-    water = make_water()
-    estimator_called = False
-    materializer_called = False
+    seen_keys: list[set[tuple]] = []
+    attempt_indices: list[list[int]] = []
+    round_id = {"n": 0}
 
-    def fail_if_estimated(*_args, **_kwargs):
-        nonlocal estimator_called
-        estimator_called = True
-        raise AssertionError("capacity was estimated")
+    def make_specs(n_desired, filter_spec):
+        base = 1000 * round_id["n"]
+        round_id["n"] += 1
+        specs = [make_placement_spec(i, site_index=base + i) for i in range(n_desired)]
+        filtered = _filter_specs(specs, filter_spec)
+        seen_keys.append({placement_spec_key(s) for s in filtered})
+        return filtered
 
-    def fail_if_materialized(**_kwargs):
-        nonlocal materializer_called
-        materializer_called = True
-        raise AssertionError("materialization ran")
+    def fake_materialize(**kwargs):
+        specs = kwargs["specs"]
+        attempt_indices.append([s.placement_index for s in specs])
+        if any(int(s.site_index) < 1000 for s in specs):
+            return _materialize_all_fail()(specs=specs)
+        return _materialize_all_succeed()(specs=specs)
 
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", fail_if_estimated)
-    monkeypatch.setattr(fill_mod, "_materialize_spec_placements", fail_if_materialized)
-
-    result = fill_mod.materialize_specs(
-        specs=[object()],
-        n_target=10,
-        conformers=[water],
-        slab_atoms=slab,
-        calculator=None,
-        config=AdsorptionConfig(),
-        smiles="O",
-        site_context=None,
-        capacity=capacity,
-        material_type="slab",
+    _patch_fill(
+        monkeypatch,
+        enumerate_fn=_enumerate_from(make_specs),
+        materialize_fn=fake_materialize,
     )
+    result = _run_fill(
+        AdsorptionConfig(
+            num_placements=4,
+            placement_retry_enabled=True,
+            placement_retry_oversample_max=2.0,
+            seed=0,
+        )
+    )
+    assert len(result.combined) == 4
+    assert result.n_attempts == 2
+    assert seen_keys[0].isdisjoint(seen_keys[1])
+    flat = [i for batch in attempt_indices for i in batch]
+    assert len(flat) == len(set(flat))
 
-    assert not estimator_called
-    assert not materializer_called
-    assert result.combined == []
-    assert result.placement_ids == []
-    assert result.descriptors == []
-    assert result.failures == []
-    assert result.n_attempts == 0
+
+_SHARED_FP = (("Ru",), (0,), 1)
+_BRIDGE_FP = (("Ru", "Ru"), (0, 0), 1)
 
 
-@pytest.mark.parametrize("estimated_capacity", [0, -1])
-def test_materialize_specs_nonpositive_estimated_capacity_returns_empty(
-    monkeypatch, estimated_capacity
+@pytest.mark.parametrize(
+    (
+        "sites",
+        "round1",
+        "round2",
+        "reason",
+        "n_conformers",
+        "extract",
+        "expected_r1",
+        "expected_kept",
+        "expected_dropped",
+    ),
+    [
+        pytest.param(
+            [
+                _test_site(0.0, (0,), _SHARED_FP),
+                _test_site(1.0, (1,), _SHARED_FP),
+                _test_site(2.0, (0, 1), _BRIDGE_FP, site_type="bridge"),
+            ],
+            [make_placement_spec(0, site_index=0)],
+            [
+                make_placement_spec(0, site_index=1),
+                make_placement_spec(1, site_index=2),
+            ],
+            "too_close",
+            1,
+            lambda s: int(s.site_index),
+            [0],
+            [1, 2],
+            [],
+            id="keeps_same_fingerprint_on_too_close",
+        ),
+        pytest.param(
+            [_test_site(0.0, (0,), _SHARED_FP), _test_site(2.0, (1,), _SHARED_FP)],
+            [make_placement_spec(0, site_index=0, z_fraction=0.3)],
+            [
+                make_placement_spec(0, site_index=0, z_fraction=0.1),
+                make_placement_spec(0, site_index=0, z_fraction=0.3),
+                make_placement_spec(0, site_index=0, z_fraction=0.7),
+                make_placement_spec(0, site_index=1, z_fraction=0.5),
+            ],
+            "too_close",
+            1,
+            lambda s: (int(s.conformer_index), int(s.site_index), float(s.z_fraction)),
+            [(0, 0, 0.3)],
+            [(0, 0, 0.7), (0, 1, 0.5)],
+            [(0, 0, 0.1), (0, 0, 0.3)],
+            id="bans_pose_family_after_too_close",
+        ),
+        pytest.param(
+            [_test_site(0.0, (0,), _SHARED_FP)],
+            [make_placement_spec(0, site_index=0, azimuth_deg=0.0, z_fraction=0.5)],
+            [
+                make_placement_spec(0, site_index=0, azimuth_deg=0.0, z_fraction=0.5),
+                make_placement_spec(0, site_index=0, azimuth_deg=90.0, z_fraction=0.5),
+            ],
+            "insufficient_contact_atoms",
+            1,
+            lambda s: float(s.azimuth_deg),
+            [0.0],
+            [90.0],
+            [0.0],
+            id="bans_azimuth_family_after_insufficient_contact",
+        ),
+        pytest.param(
+            [_test_site(0.0, (0,), _SHARED_FP), _test_site(1.0, (1,), _SHARED_FP)],
+            [make_placement_spec(0, site_index=0)],
+            [
+                make_placement_spec(0, site_index=0),
+                make_placement_spec(1, site_index=0, conformer_index=1),
+                make_placement_spec(2, site_index=1, conformer_index=0),
+            ],
+            "adsorbate_overlap",
+            2,
+            lambda s: (int(s.conformer_index), int(s.site_index)),
+            [(0, 0)],
+            [(1, 0), (0, 1)],
+            [(0, 0)],
+            id="bans_site_on_adsorbate_overlap",
+        ),
+    ],
+)
+def test_fill_retry_ban_policies(
+    monkeypatch,
+    sites,
+    round1,
+    round2,
+    reason,
+    n_conformers,
+    extract,
+    expected_r1,
+    expected_kept,
+    expected_dropped,
 ):
-    from metalsurfer.workflow import placement_fill as fill_mod
+    ctx = SiteContext(sites=sites, use_sites=True, source="test")
+    result, seen = _run_two_round_fill(
+        monkeypatch,
+        ctx,
+        [round1, round2],
+        reason=reason,
+        n_conformers=n_conformers,
+    )
+    assert len(result.combined) == 1
+    assert result.n_attempts == 2
+    r1_vals = [extract(s) for s in seen[0]]
+    r2_vals = [extract(s) for s in seen[1]]
+    assert r1_vals == expected_r1
+    for item in expected_kept:
+        assert item in r2_vals
+    for item in expected_dropped:
+        assert item not in r2_vals
 
+
+def test_fill_chunked_stops_early(monkeypatch):
+    """Chunked materialize does not process the oversampled tail once full."""
+    materialized_counts: list[int] = []
+
+    def fake_materialize(**kwargs):
+        specs = kwargs["specs"]
+        materialized_counts.append(len(specs))
+        return _materialize_all_succeed()(specs=specs)
+
+    _patch_fill(
+        monkeypatch,
+        enumerate_fn=_enumerate_from(_atop_specs),
+        materialize_fn=fake_materialize,
+    )
+    result = _run_fill(
+        AdsorptionConfig(
+            num_placements=2,
+            placement_retry_enabled=False,
+            placement_retry_oversample_max=6.0,
+            seed=0,
+            placement_fill_clamp_to_capacity=False,
+        )
+    )
+    assert len(result.combined) == 2
+    assert result.n_attempts == 1
+    assert materialized_counts == [2]
+
+
+def test_fill_failure_sets_are_per_call(monkeypatch):
+    """Two fill calls with a shared catalog do not leak failed-spec bans."""
+    ctx = SiteContext(
+        sites=[
+            _test_site(0.0, (0,), (("Ru",), (0,), 1)),
+            _test_site(1.0, (1,), (("Ru",), (0,), 1)),
+        ],
+        use_sites=True,
+        source="test",
+    )
+    seen: list[list[int]] = []
+    call_n = {"n": 0}
+
+    def make_specs(n_desired, filter_spec):
+        call_n["n"] += 1
+        filtered = _filter_specs(
+            [
+                make_placement_spec(0, site_index=0),
+                make_placement_spec(1, site_index=1),
+            ],
+            filter_spec,
+        )
+        seen.append([s.site_index for s in filtered])
+        return filtered[:n_desired]
+
+    def fake_materialize(**kwargs):
+        specs = kwargs["specs"]
+        if call_n["n"] <= 1:
+            return _materialize_all_fail("too_close")(specs=specs)
+        return _materialize_all_succeed()(specs=specs)
+
+    _patch_fill(
+        monkeypatch,
+        enumerate_fn=_enumerate_from(make_specs),
+        materialize_fn=fake_materialize,
+    )
     slab = make_slab()
-    water = make_water()
-    calls = []
-    materializer_called = False
-
-    def estimate_capacity(*_args, **_kwargs):
-        calls.append(1)
-        return estimated_capacity
-
-    def fail_if_materialized(**_kwargs):
-        nonlocal materializer_called
-        materializer_called = True
-        raise AssertionError("materialization ran")
-
-    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", estimate_capacity)
-    monkeypatch.setattr(fill_mod, "_materialize_spec_placements", fail_if_materialized)
-
-    result = fill_mod.materialize_specs(
-        specs=[object()],
-        n_target=10,
-        conformers=[water],
+    cfg = AdsorptionConfig(
+        num_placements=1,
+        placement_retry_enabled=False,
+        placement_retry_oversample_max=1.0,
+        seed=0,
+        placement_fill_clamp_to_capacity=False,
+    )
+    first = fill_mod.fill_materialized_placements(
+        conformers=[make_water()],
+        slab_for_sites=slab,
+        config=cfg,
+        smiles="O",
+        site_context=ctx,
         slab_atoms=slab,
         calculator=None,
-        config=AdsorptionConfig(),
-        smiles="O",
-        site_context=None,
         material_type="slab",
     )
+    assert first.combined == []
+    second = fill_mod.fill_materialized_placements(
+        conformers=[make_water()],
+        slab_for_sites=slab,
+        config=cfg,
+        smiles="O",
+        site_context=ctx,
+        slab_atoms=slab,
+        calculator=None,
+        material_type="slab",
+    )
+    assert len(second.combined) == 1
+    assert 0 in seen[1]
 
-    assert calls == [1]
-    assert not materializer_called
+
+def test_fill_empty_enumeration(monkeypatch):
+    calls = {"n": 0}
+
+    def make_specs(_n_desired, _filter_spec):
+        calls["n"] += 1
+        return []
+
+    _patch_fill(monkeypatch, enumerate_fn=_enumerate_from(make_specs))
+    result = _run_fill(AdsorptionConfig(num_placements=5, seed=0))
     assert result.combined == []
+    assert calls["n"] == 1
     assert result.n_attempts == 0
+
+
+def test_fill_computes_grid_info_and_capacity_once(monkeypatch):
+    """Estimate + enumerate share one _spec_grid_info and one capacity probe."""
+    slab = make_slab()
+    water = make_water()
+    grid_calls = 0
+    cap_calls = 0
+    real_grid = fill_mod._spec_grid_info
+
+    def _counting_grid(*args, **kwargs):
+        nonlocal grid_calls
+        grid_calls += 1
+        return real_grid(*args, **kwargs)
+
+    def _counting_cap(*_args, **_kwargs):
+        nonlocal cap_calls
+        cap_calls += 1
+        return 2
+
+    monkeypatch.setattr(fill_mod, "_spec_grid_info", _counting_grid)
+    monkeypatch.setattr(fill_mod, "estimate_placement_spec_capacity", _counting_cap)
+    monkeypatch.setattr(
+        fill_mod, "_materialize_spec_placements", _materialize_all_succeed()
+    )
+
+    result = fill_mod.fill_materialized_placements(
+        conformers=[water],
+        slab_for_sites=slab,
+        config=AdsorptionConfig(num_placements=10, placement_retry_enabled=False),
+        smiles="O",
+        site_context=None,
+        slab_atoms=slab,
+        calculator=None,
+        material_type="slab",
+    )
+    assert grid_calls == 1
+    assert cap_calls == 1
+    assert len(result.combined) == 2
+    assert result.n_attempts == 1
+
+
+def test_fill_logs_site_sample_once(monkeypatch, caplog) -> None:
+    """One INFO line per draw, including when a diversity retry enumerates again."""
+    import logging
+
+    monkeypatch.setattr(
+        fill_mod, "estimate_placement_spec_capacity", lambda *a, **k: 100
+    )
+    calls = {"n": 0}
+
+    def _enumerate_two_waves(
+        conformers,
+        slab_for_sites,
+        config,
+        smiles,
+        n_desired,
+        filter_spec=None,
+        site_context=None,
+        seed=None,
+        full_slab=None,
+        conformer_energies=None,
+        grid_info=None,
+        *,
+        material_type="slab",
+    ):
+        del conformer_energies, grid_info, material_type
+        calls["n"] += 1
+        origin = 0 if calls["n"] == 1 else 100
+        specs = [
+            make_placement_spec(i, site_index=origin + i) for i in range(n_desired)
+        ]
+        return _filter_specs(specs, filter_spec)
+
+    _patch_fill(
+        monkeypatch,
+        enumerate_fn=_enumerate_two_waves,
+        materialize_fn=_materialize_all_fail(),
+    )
+    with caplog.at_level(logging.INFO):
+        result = _run_fill(
+            AdsorptionConfig(
+                num_placements=4,
+                placement_retry_enabled=True,
+                placement_fill_clamp_to_capacity=False,
+                seed=0,
+            )
+        )
+    assert calls["n"] == 2
+    assert result.n_attempts == 2
+    messages = [
+        record.message
+        for record in caplog.records
+        if record.name == "metalsurfer.placement.generators"
+        and record.message.startswith("Site sample:")
+    ]
+    assert len(messages) == 1
+    assert messages[0].startswith("Site sample: 4 placements, ")
+    assert " sites" in messages[0]
+
+
+def test_retry_bans_adsorbate_overlap_requires_repeated_failures_before_site_ban():
+    """Single adsorbate_overlap does not ban other orientations/azimuths at the same site."""
+    bans = fill_mod._RetryBans()
+    s0 = make_placement_spec(0, site_index=0, conformer_index=0, azimuth_deg=0.0)
+    s1 = make_placement_spec(1, site_index=0, conformer_index=0, azimuth_deg=90.0)
+    s2 = make_placement_spec(2, site_index=0, conformer_index=0, azimuth_deg=180.0)
+    s3 = make_placement_spec(
+        3,
+        site_index=0,
+        conformer_index=0,
+        orientation_type="vertical",
+        azimuth_deg=270.0,
+    )
+    other_conf = make_placement_spec(
+        4, site_index=0, conformer_index=1, azimuth_deg=0.0
+    )
+    other_site = make_placement_spec(
+        5, site_index=1, conformer_index=0, azimuth_deg=0.0
+    )
+
+    # First overlap bans that pose/same-height key, NOT other orientations/azimuths.
+    bans.record(s0, "adsorbate_overlap")
+    assert not bans.allows(s0)
+    assert bans.allows(s1)
+    assert bans.allows(s3)
+
+    # Second overlap still allows remaining orientations; accepting resets counter.
+    bans.record(s1, "adsorbate_overlap")
+    assert bans.allows(s2)
+    bans.record_accepted(s2)
+    assert bans.overlap_counts.get((0, 0), 0) == 0
+
+    # Three consecutive overlaps ban (conformer=0, site=0) for all untried poses,
+    # while leaving other conformers and other sites allowed.
+    bans.record(
+        make_placement_spec(10, site_index=0, conformer_index=0, azimuth_deg=30.0),
+        "adsorbate_overlap",
+    )
+    bans.record(
+        make_placement_spec(11, site_index=0, conformer_index=0, azimuth_deg=60.0),
+        "adsorbate_overlap",
+    )
+    bans.record(
+        make_placement_spec(12, site_index=0, conformer_index=0, azimuth_deg=120.0),
+        "adsorbate_overlap",
+    )
+    assert (0, 0) in bans.crowded_conformer_sites
+    assert not bans.allows(s3)
+    assert bans.allows(other_conf)
+    assert bans.allows(other_site)
+
+
+def test_retry_bans_record_accepted_bans_wall_same_height_siblings():
+    """Accepting a wall contact-shell spec excludes same-height contact siblings on retry."""
+    bans = fill_mod._RetryBans(site_is_void=lambda idx: idx == 1)
+    accepted_wall = make_placement_spec(
+        0, site_index=0, conformer_index=0, z_fraction=0.25, azimuth_deg=0.0
+    )
+    contact_sibling = make_placement_spec(
+        1, site_index=0, conformer_index=0, z_fraction=0.0, azimuth_deg=0.0
+    )
+    higher_shell = make_placement_spec(
+        2, site_index=0, conformer_index=0, z_fraction=0.8, azimuth_deg=0.0
+    )
+    bans.record_accepted(accepted_wall)
+    assert not bans.allows(accepted_wall)
+    assert not bans.allows(contact_sibling)
+    assert bans.allows(higher_shell)
+
+    # On void sites, distinct z_fractions stay distinct.
+    accepted_void = make_placement_spec(
+        3, site_index=1, conformer_index=0, z_fraction=0.25, azimuth_deg=0.0
+    )
+    other_void_z = make_placement_spec(
+        4, site_index=1, conformer_index=0, z_fraction=0.0, azimuth_deg=0.0
+    )
+    bans.record_accepted(accepted_void)
+    assert not bans.allows(accepted_void)
+    assert bans.allows(other_void_z)

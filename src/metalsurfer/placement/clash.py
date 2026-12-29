@@ -14,30 +14,34 @@ import numpy as np
 from ase import Atoms
 from scipy.optimize import minimize
 
+from .._geom_pbc import (
+    apply_reduced_basis_mic,
+    project_out_normal,
+    resolve_reduced_periodic_basis,
+)
+from .._utils import check_positive
 from ..config import AdsorptionConfig
 from . import geometry as geom
 from ._constants import (
     _CLASH_AZIMUTH_DELTA_EPS_DEG,
+    _CLASH_AZIMUTH_MIN_LEVER_ARM_ANGSTROM,
     _CLASH_DESCENT_AZIMUTH_BOUND_DEG,
+    _CLASH_DESCENT_MAXFUN,
     _CLASH_DESCENT_MAXITER,
     _CLASH_LATERAL_FOOTPRINT_SCALE,
+    _CLASH_LATERAL_MIN_HALF_ANGSTROM,
     _DISTANCE_ZERO_EPS,
+    _MERIT_CLEARANCE_PAD_ANGSTROM,
     _TUPLET_CLASH_RESCUE_COVALENT_SCALE,
-    _VECTOR_NORM_EPS,
 )
-from .cutoffs import clear_of_cutoff, tabulated_radii
+from .cutoffs import pair_thresholds, tabulated_radii
 
 logger = logging.getLogger(__name__)
-
-# Merit target sits this far outside the acceptance cutoff so a zero merit
-# is strictly clear. The accept/reject predicate uses the unpadded threshold.
-_MERIT_CLEARANCE_PAD_ANGSTROM: float = 1e-4
 
 __all__ = [
     "atom_radii_for_symbols",
     "clash_bounds_for_adsorbate",
     "compose_quaternion_with_azimuth",
-    "overlap_penalty",
     "resolve_rigid_clash",
     "tuplet_clash_rescue_floor",
 ]
@@ -58,6 +62,17 @@ def atom_radii_for_symbols(
         If True, use van der Waals radii; otherwise covalent.
     """
     return tabulated_radii(symbols, kind="vdw" if use_vdw else "covalent")
+
+
+def _axis_range(
+    configured: tuple[float, float] | None,
+    auto_half: float,
+) -> tuple[float, float]:
+    """Return configured lateral bounds (zero-width stays disabled) or symmetric auto bounds."""
+    if configured is None:
+        return (-auto_half, auto_half)
+    lo, hi = (float(v) for v in configured)
+    return (0.0, 0.0) if abs(hi - lo) <= _DISTANCE_ZERO_EPS else (lo, hi)
 
 
 def clash_bounds_for_adsorbate(
@@ -93,16 +108,9 @@ def clash_bounds_for_adsorbate(
             r_char = float(np.mean(radii))
 
     lat = float(_CLASH_LATERAL_FOOTPRINT_SCALE) * r_char
-    x_lo, x_hi = (float(v) for v in config.placement_x_range)
-    y_lo, y_hi = (float(v) for v in config.placement_y_range)
-    if (
-        abs(x_hi - x_lo) <= _DISTANCE_ZERO_EPS
-        and abs(y_hi - y_lo) <= _DISTANCE_ZERO_EPS
-    ):
-        x_range, y_range = (x_lo, x_hi), (y_lo, y_hi)
-    else:
-        x_range = (min(x_lo, -lat), max(x_hi, lat))
-        y_range = (min(y_lo, -lat), max(y_hi, lat))
+    auto_half = max(_CLASH_LATERAL_MIN_HALF_ANGSTROM, lat)
+    x_range = _axis_range(config.placement_x_range, auto_half)
+    y_range = _axis_range(config.placement_y_range, auto_half)
     dz_bound = (
         float(z_window)
         if z_window is not None and float(z_window) > _DISTANCE_ZERO_EPS
@@ -125,7 +133,7 @@ def tuplet_clash_rescue_floor(
         )
     mov_r = atom_radii_for_symbols(moving_symbols)
     fix_r = atom_radii_for_symbols(fixed_symbols)
-    pair_min = float(np.min(mov_r[:, None] + fix_r[None, :]))
+    pair_min = float(np.min(mov_r)) + float(np.min(fix_r))
     return float(_TUPLET_CLASH_RESCUE_COVALENT_SCALE) * pair_min
 
 
@@ -135,7 +143,9 @@ def compose_quaternion_with_azimuth(
     normal: np.ndarray,
 ) -> tuple[float, float, float, float]:
     """Left-compose a surface-normal azimuth into a ``(w, x, y, z)`` quaternion."""
-    q = np.asarray(quat_wxyz, dtype=float).reshape(4)
+    if az_delta_deg is not None and not np.isfinite(float(az_delta_deg)):
+        raise ValueError(f"az_delta_deg must be finite, got {az_delta_deg!r}")
+    q = geom.normalize_quaternion(np.asarray(quat_wxyz, dtype=float))
     if az_delta_deg is None or abs(float(az_delta_deg)) <= float(
         _CLASH_AZIMUTH_DELTA_EPS_DEG
     ):
@@ -147,45 +157,30 @@ def compose_quaternion_with_azimuth(
 
 
 def _normalize_pair_scales(
-    pair_scales: np.ndarray | float | None,
+    pair_scales: np.ndarray | Sequence[float] | float | None,
     n_fixed: int,
 ) -> np.ndarray | None:
     """Broadcast a scalar / per-fixed scale array, or return ``None``."""
     if pair_scales is None:
         return None
-    if isinstance(pair_scales, np.ndarray):
-        scales = np.asarray(pair_scales, dtype=float).reshape(-1)
-        if scales.shape[0] != n_fixed:
-            raise ValueError(
-                f"pair_scales length ({scales.shape[0]}) must match n_fixed ({n_fixed})"
-            )
-        return scales
-    scale = float(pair_scales)
-    if not np.isfinite(scale) or scale <= 0.0:
-        raise ValueError(f"pair_scales must be positive and finite, got {scale!r}")
-    return np.full(n_fixed, scale, dtype=float)
-
-
-def _pair_thresholds(
-    moving_radii: np.ndarray,
-    fixed_radii: np.ndarray,
-    pair_scales: np.ndarray | None,
-) -> np.ndarray:
-    """Pairwise separation thresholds ``(n_moving, n_fixed)``.
-
-    Base gap is ``r_i + r_j``. When *pair_scales* is set, column *j* uses
-    ``pair_scales[j] * (r_i + r_j)``.
-    """
-    thresh = moving_radii[:, None] + fixed_radii[None, :]
-    if pair_scales is not None:
-        thresh = thresh * pair_scales[None, :]
-    return thresh
+    if isinstance(pair_scales, (bool, np.bool_, str, bytes)):
+        raise ValueError(f"pair_scales must be numeric, got {pair_scales!r}")
+    arr = np.asarray(pair_scales, dtype=float)
+    if arr.ndim == 0:
+        return np.full(n_fixed, check_positive("pair_scales", float(arr.item())))
+    if arr.ndim != 1 or arr.shape[0] != n_fixed:
+        raise ValueError(
+            f"pair_scales length ({arr.size}) must match n_fixed ({n_fixed})"
+        )
+    if n_fixed > 0 and (not bool(np.all(np.isfinite(arr))) or bool(np.any(arr <= 0.0))):
+        raise ValueError("pair_scales entries must be positive and finite")
+    return arr
 
 
 def _acceptance_thresholds(
     moving_radii: np.ndarray,
     fixed_radii: np.ndarray,
-    pair_scales: np.ndarray | float | None,
+    pair_scales: np.ndarray | Sequence[float] | float | None,
     thresholds: np.ndarray | None,
 ) -> np.ndarray:
     """Return acceptance thresholds. Explicit *thresholds* win over *pair_scales*."""
@@ -198,189 +193,70 @@ def _acceptance_thresholds(
             )
         return acc
     scales = _normalize_pair_scales(pair_scales, int(fixed_radii.shape[0]))
-    return _pair_thresholds(moving_radii, fixed_radii, scales)
+    thresh = pair_thresholds(moving_radii, fixed_radii, 1.0)
+    return thresh if scales is None else thresh * scales[None, :]
 
 
-def overlap_penalty(
-    moving_pos: np.ndarray,
-    moving_radii: np.ndarray,
-    fixed_pos: np.ndarray,
-    fixed_radii: np.ndarray,
-    *,
-    cell: np.ndarray,
-    pbc: list[bool],
-    pair_scales: np.ndarray | float | None = None,
-    thresholds: np.ndarray | None = None,
-) -> float:
-    """Packmol distance-term merit: sum of squared positive overlaps.
-
-    ``f = sum_ij [max(0, merit_ij^2 - d_ij^2)]^2``. Acceptance thresholds are
-    ``scale_j * (r_i + r_j)`` or an explicit matrix. The merit target is those
-    thresholds plus :data:`_MERIT_CLEARANCE_PAD_ANGSTROM`, so a zero merit is
-    strictly outside the closed cutoff.
-
-    Parameters
-    ----------
-    moving_pos
-        Moving atom positions ``(n, 3)``.
-    moving_radii
-        Radii for moving atoms ``(n,)``.
-    fixed_pos
-        Fixed atom positions ``(m, 3)``.
-    fixed_radii
-        Radii for fixed atoms ``(m,)``.
-    cell
-        Unit cell matrix.
-    pbc
-        Periodic boundary flags.
-    pair_scales
-        Optional per-fixed-atom (or scalar) multiplier on ``r_i + r_j``.
-    """
-    f, _grad = _overlap_penalty_and_pos_grad(
-        moving_pos,
-        moving_radii,
-        fixed_pos,
-        fixed_radii,
-        cell=cell,
-        pbc=pbc,
-        pair_scales=pair_scales,
-        thresholds=thresholds,
-    )
-    return f
+def _pairwise_mic_vectors_with_basis(
+    mov: np.ndarray,
+    fix: np.ndarray,
+    basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+) -> np.ndarray:
+    """Compute ``mov[:, None, :] - fix[None, :, :]`` under a precomputed reduced basis."""
+    deltas = mov[:, None, :] - fix[None, :, :]
+    if basis is None or deltas.size == 0:
+        return deltas
+    return apply_reduced_basis_mic(deltas.reshape(-1, 3), basis).reshape(deltas.shape)
 
 
-def _overlap_penalty_and_pos_grad(
-    moving_pos: np.ndarray,
-    moving_radii: np.ndarray,
-    fixed_pos: np.ndarray,
-    fixed_radii: np.ndarray,
-    *,
-    cell: np.ndarray,
-    pbc: list[bool],
-    pair_scales: np.ndarray | float | None,
-    thresholds: np.ndarray | None = None,
+def _merit_and_grad_from_vecs(
+    mic_vecs: np.ndarray,
+    dists_sq: np.ndarray,
+    merit_sq: np.ndarray,
+    n_mov: int,
 ) -> tuple[float, np.ndarray]:
-    """Return ``(f, df/dp)`` with ``df/dp`` shape ``(n_moving, 3)``."""
-    mov = np.asarray(moving_pos, dtype=float)
-    fix = np.asarray(fixed_pos, dtype=float)
-    if mov.size == 0 or fix.size == 0:
-        return 0.0, np.zeros_like(mov)
-    r_m = np.asarray(moving_radii, dtype=float).reshape(-1)
-    r_f = np.asarray(fixed_radii, dtype=float).reshape(-1)
-    if r_m.shape[0] != mov.shape[0] or r_f.shape[0] != fix.shape[0]:
-        raise ValueError(
-            "radii length must match positions: "
-            f"moving {r_m.shape[0]} vs {mov.shape[0]}, "
-            f"fixed {r_f.shape[0]} vs {fix.shape[0]}"
-        )
-    mic_vecs, dists = geom._mol_slab_pairwise_mic(mov, fix, cell, pbc)
-    acceptance = _acceptance_thresholds(r_m, r_f, pair_scales, thresholds)
-    thresh = acceptance + _MERIT_CLEARANCE_PAD_ANGSTROM
-    overlap = np.maximum(0.0, thresh * thresh - dists * dists)
-    f = float(np.sum(overlap * overlap))
-    # df/dp_i = sum_j -4 * o_ij * mic_vec_ij  for overlapping pairs.
-    weights = -4.0 * overlap  # (n, m)
-    grad = np.einsum("ij,ijk->ik", weights, mic_vecs)
+    """Compute Packmol ``(merit_f, df/dmov)`` from precomputed MIC vectors/distances."""
+    overlap = merit_sq - dists_sq
+    active = overlap > 0.0
+    if not np.any(active):
+        return 0.0, np.zeros((n_mov, 3), dtype=float)
+    overlap_pos = np.where(active, overlap, 0.0)
+    f = float(np.sum(overlap_pos * overlap_pos))
+    grad = np.einsum("ij,ijk->ik", -4.0 * overlap_pos, mic_vecs)
     return f, grad
 
 
-def _overlap_f_and_max_violation(
-    moving_pos: np.ndarray,
-    moving_radii: np.ndarray,
-    fixed_pos: np.ndarray,
-    fixed_radii: np.ndarray,
-    *,
-    cell: np.ndarray,
-    pbc: list[bool],
-    pair_scales: np.ndarray | float | None = None,
-    thresholds: np.ndarray | None = None,
-) -> tuple[float, float]:
-    """Return ``(overlap_penalty_f, max_pair_violation)`` from one MIC.
-
-    Violation is measured against the unpadded acceptance threshold.
-    """
-    mov = np.asarray(moving_pos, dtype=float)
-    fix = np.asarray(fixed_pos, dtype=float)
-    if mov.size == 0 or fix.size == 0:
-        return 0.0, 0.0
-    r_m = np.asarray(moving_radii, dtype=float).reshape(-1)
-    r_f = np.asarray(fixed_radii, dtype=float).reshape(-1)
-    _, dists = geom._mol_slab_pairwise_mic(mov, fix, cell, pbc)
-    acceptance = _acceptance_thresholds(r_m, r_f, pair_scales, thresholds)
-    merit = acceptance + _MERIT_CLEARANCE_PAD_ANGSTROM
-    overlap = np.maximum(0.0, merit * merit - dists * dists)
-    f = float(np.sum(overlap * overlap))
-    viol = float(np.max(np.maximum(0.0, acceptance - dists)))
-    return f, viol
-
-
-def _apply_rigid_state(
-    base_pos: np.ndarray,
-    origin: np.ndarray,
-    site_frame: np.ndarray,
-    normal: np.ndarray,
-    state: np.ndarray,
-) -> np.ndarray:
-    """Map ``[dx, dy, dz, d_az_deg]`` to world-frame positions."""
-    dx, dy, dz, d_az = (
-        float(state[0]),
-        float(state[1]),
-        float(state[2]),
-        float(state[3]),
-    )
-    centered = np.asarray(base_pos, dtype=float) - origin
-    if abs(d_az) > float(_CLASH_AZIMUTH_DELTA_EPS_DEG):
-        R = geom._rotation_around_axis(normal, d_az)
-        centered = (R @ centered.T).T
-    shift = site_frame @ np.array([dx, dy, dz], dtype=float)
-    return centered + origin + shift
-
-
-def _rigid_state_objective_and_jac(
-    state: np.ndarray,
-    *,
-    base_pos: np.ndarray,
-    origin: np.ndarray,
-    site_frame: np.ndarray,
-    normal: np.ndarray,
-    moving_radii: np.ndarray,
-    fixed_pos: np.ndarray,
-    fixed_radii: np.ndarray,
-    cell: np.ndarray,
-    pbc: list[bool],
-    pair_scales: np.ndarray | float | None,
-    thresholds: np.ndarray | None,
+def _overlap_merit_and_grad(
+    mov: np.ndarray,
+    fix: np.ndarray,
+    merit_sq: np.ndarray,
+    basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
 ) -> tuple[float, np.ndarray]:
-    """Value and analytic Jacobian of the Packmol merit wrt rigid state."""
-    pos = _apply_rigid_state(base_pos, origin, site_frame, normal, state)
-    f, pos_grad = _overlap_penalty_and_pos_grad(
-        pos,
-        moving_radii,
-        fixed_pos,
-        fixed_radii,
-        cell=cell,
-        pbc=pbc,
-        pair_scales=pair_scales,
-        thresholds=thresholds,
-    )
-    # d(pos)/d(local translation k) equals the k-th site-frame basis vector.
-    jac = np.zeros(4, dtype=float)
-    for k in range(3):
-        jac[k] = float(np.sum(pos_grad * site_frame[:, k]))
-    # Azimuth in degrees: rotate the COM-centred base positions about *normal*.
-    d_az = float(state[3])
-    centered0 = np.asarray(base_pos, dtype=float) - origin
-    theta = np.radians(d_az)
-    # Rodrigues derivative: dR/dθ = cosθ K + sinθ K² for skew-symmetric K(n).
-    nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
-    K = np.array(
-        [[0.0, -nz, ny], [nz, 0.0, -nx], [-ny, nx, 0.0]],
-        dtype=float,
-    )
-    dR_dtheta = np.cos(theta) * K + np.sin(theta) * (K @ K)
-    dpos_daz = (dR_dtheta @ centered0.T).T * (np.pi / 180.0)
-    jac[3] = float(np.sum(pos_grad * dpos_daz))
-    return f, jac
+    """Return Packmol ``(merit_f, df/dmov)`` for squared target matrix *merit_sq*."""
+    mic_vecs = _pairwise_mic_vectors_with_basis(mov, fix, basis)
+    dists_sq = np.einsum("ijk,ijk->ij", mic_vecs, mic_vecs)
+    return _merit_and_grad_from_vecs(mic_vecs, dists_sq, merit_sq, len(mov))
+
+
+def _overlap_f_and_max_violation(
+    mov: np.ndarray,
+    fix: np.ndarray,
+    acceptance: np.ndarray,
+    acceptance_sq: np.ndarray,
+    merit_sq: np.ndarray,
+    basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+) -> tuple[float, float, bool]:
+    """Return ``(overlap_penalty_f, max_pair_violation, all_clear)`` from one MIC."""
+    if mov.size == 0 or fix.size == 0:
+        return 0.0, 0.0, True
+    mic_vecs = _pairwise_mic_vectors_with_basis(mov, fix, basis)
+    dists_sq = np.einsum("ijk,ijk->ij", mic_vecs, mic_vecs)
+    overlap = np.maximum(0.0, merit_sq - dists_sq)
+    f = float(np.sum(overlap * overlap))
+    if bool(np.all(dists_sq > acceptance_sq)):
+        return f, 0.0, True
+    viol = float(np.max(np.maximum(0.0, acceptance - np.sqrt(dists_sq))))
+    return f, viol, False
 
 
 def resolve_rigid_clash(
@@ -394,16 +270,20 @@ def resolve_rigid_clash(
     pbc: list[bool],
     config: AdsorptionConfig,
     rotate_azimuth: bool = True,
-    fixed_pair_scales: np.ndarray | float | None = None,
+    fixed_pair_scales: np.ndarray | Sequence[float] | float | None = None,
     thresholds: np.ndarray | None = None,
-    use_vdw_moving: bool = False,
-    bounds: tuple[tuple[float, float], tuple[float, float], float] | None = None,
+    bounds: (
+        tuple[tuple[float, float], tuple[float, float], float | tuple[float, float]]
+        | None
+    ) = None,
     moving_radii: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float | None, bool]:
     """Bounded L-BFGS-B rigid-body descent to clear overlaps with *fixed* atoms.
 
-    State is ``[dx, dy, dz, d_az_deg]`` in the local site frame. Bounds default to
-    :func:`clash_bounds_for_adsorbate`, or pass ``(x_range, y_range, dz_bound)``.
+    State is ``[dx, dy, dz, s_az]`` (arc length ``r_scale * theta_rad`` in Å)
+    in the local site frame. Bounds default to :func:`clash_bounds_for_adsorbate`,
+    or pass ``(x_range, y_range, dz_bound)`` where ``dz_bound`` may be a
+    symmetric float or an asymmetric ``(lo, hi)`` tuple.
 
     *thresholds* are the acceptance cutoffs ``(n_moving, n_fixed)``. When
     omitted, *fixed_pair_scales* multiplies ``r_i + r_j`` per fixed atom.
@@ -413,57 +293,129 @@ def resolve_rigid_clash(
     base_pos = np.asarray(adsorbate.get_positions(), dtype=float)
     origin_arr = np.asarray(origin, dtype=float).reshape(3)
     frame = np.asarray(site_frame, dtype=float).reshape(3, 3)
-    normal = frame[:, 2].copy()
-    nrm = float(np.linalg.norm(normal))
-    if nrm > _VECTOR_NORM_EPS:
-        normal = normal / nrm
+    normal = geom.unit_normal(frame[:, 2])
 
+    fix = np.asarray(fixed_pos, dtype=float)
+    if fix.size == 0:
+        fix = fix.reshape(0, 3)
+    elif fix.ndim != 2 or fix.shape[1] != 3:
+        raise ValueError(f"fixed_pos must have shape (n_fixed, 3), got {fix.shape}")
+    fix_r = np.asarray(fixed_radii, dtype=float).reshape(-1)
+    if fix.shape[0] != fix_r.shape[0]:
+        raise ValueError(
+            f"fixed_pos ({fix.shape[0]}) and fixed_radii ({fix_r.shape[0]}) "
+            "must have matching lengths"
+        )
     if moving_radii is None:
-        moving_radii = atom_radii_for_symbols(
-            list(adsorbate.get_chemical_symbols()),
-            use_vdw=use_vdw_moving,
+        moving_radii = (
+            np.zeros(len(base_pos), dtype=float)
+            if thresholds is not None and bounds is not None
+            else atom_radii_for_symbols(
+                list(adsorbate.get_chemical_symbols()),
+                use_vdw=False,
+            )
         )
     else:
         moving_radii = np.asarray(moving_radii, dtype=float).reshape(-1)
-    fix = np.asarray(fixed_pos, dtype=float)
-    fix_r = np.asarray(fixed_radii, dtype=float).reshape(-1)
+        if moving_radii.shape[0] != len(base_pos):
+            raise ValueError(
+                f"moving_radii ({moving_radii.shape[0]}) must match adsorbate "
+                f"atom count ({len(base_pos)})"
+            )
     acceptance = _acceptance_thresholds(
         moving_radii, fix_r, fixed_pair_scales, thresholds
     )
+    acceptance_sq = acceptance * acceptance
+    periodic_basis = resolve_reduced_periodic_basis(cell, pbc)
 
-    def _pairs_clear(pos: np.ndarray) -> bool:
-        if pos.size == 0 or fix.size == 0:
-            return True
-        _, dists = geom._mol_slab_pairwise_mic(pos, fix, cell, pbc)
-        return bool(np.all(clear_of_cutoff(dists, acceptance)))
+    merit = acceptance + _MERIT_CLEARANCE_PAD_ANGSTROM
+    merit_sq = merit * merit
 
-    if _pairs_clear(base_pos):
+    # Compute initial merit+grad once: reuse for iteration 0 if clashing.
+    init_vecs = _pairwise_mic_vectors_with_basis(base_pos, fix, periodic_basis)
+    init_d_sq = np.einsum("ijk,ijk->ij", init_vecs, init_vecs)
+    if bool(np.all(init_d_sq > acceptance_sq)):
         return base_pos.copy(), 0.0 if rotate_azimuth else None, True
+    init_f, init_pos_grad = _merit_and_grad_from_vecs(
+        init_vecs, init_d_sq, merit_sq, len(base_pos)
+    )
 
-    x_range, y_range, dz_b = bounds or clash_bounds_for_adsorbate(adsorbate, config)
-    az_b = float(_CLASH_DESCENT_AZIMUTH_BOUND_DEG) if rotate_azimuth else 0.0
+    x_range, y_range, dz_b = bounds or clash_bounds_for_adsorbate(
+        adsorbate, config, moving_radii=moving_radii
+    )
+    z_range = (
+        (float(dz_b[0]), float(dz_b[1]))
+        if isinstance(dz_b, tuple)
+        else (-float(dz_b), float(dz_b))
+    )
+    centered0 = base_pos - origin_arr
+    perp0 = project_out_normal(centered0, normal)
+    r_gyr = (
+        float(np.sqrt(np.mean(np.einsum("ij,ij->i", perp0, perp0))))
+        if centered0.size > 0
+        else 0.0
+    )
+    can_rotate = bool(rotate_azimuth and r_gyr > _DISTANCE_ZERO_EPS)
+    r_scale = max(r_gyr, _CLASH_AZIMUTH_MIN_LEVER_ARM_ANGSTROM) if can_rotate else 1.0
+    arc_b = (
+        r_scale * float(np.radians(_CLASH_DESCENT_AZIMUTH_BOUND_DEG))
+        if can_rotate
+        else 0.0
+    )
     bounds_list = [
         (float(x_range[0]), float(x_range[1])),
         (float(y_range[0]), float(y_range[1])),
-        (-float(dz_b), float(dz_b)),
-        (-az_b, az_b),
+        z_range,
+        (-arc_b, arc_b),
     ]
+    nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
+    K = np.array(
+        [[0.0, -nz, ny], [nz, 0.0, -nx], [-ny, nx, 0.0]],
+        dtype=float,
+    )
+    K2 = K @ K
+
+    def _positions_for_state(
+        state: np.ndarray,
+    ) -> tuple[np.ndarray, float, float]:
+        dx, dy, dz, s_az = (
+            float(state[0]),
+            float(state[1]),
+            float(state[2]),
+            float(state[3]),
+        )
+        if can_rotate:
+            theta = s_az / r_scale
+            c_t, s_t = float(np.cos(theta)), float(np.sin(theta))
+            R_az = np.eye(3, dtype=float) + s_t * K + (1.0 - c_t) * K2
+            rotated = (R_az @ centered0.T).T
+        else:
+            c_t, s_t = 1.0, 0.0
+            rotated = centered0
+        pos = rotated + (origin_arr + frame @ np.array([dx, dy, dz], dtype=float))
+        return pos, c_t, s_t
+
+    init_used = False
 
     def objective(state: np.ndarray) -> tuple[float, np.ndarray]:
-        return _rigid_state_objective_and_jac(
-            state,
-            base_pos=base_pos,
-            origin=origin_arr,
-            site_frame=frame,
-            normal=normal,
-            moving_radii=moving_radii,
-            fixed_pos=fix,
-            fixed_radii=fix_r,
-            cell=cell,
-            pbc=pbc,
-            pair_scales=None,
-            thresholds=acceptance,
-        )
+        nonlocal init_used
+        if not init_used and not bool(np.any(state)):
+            init_used = True
+            f_val, pos_grad, c_t, s_t = init_f, init_pos_grad, 1.0, 0.0
+        else:
+            pos, c_t, s_t = _positions_for_state(state)
+            f_val, pos_grad = _overlap_merit_and_grad(
+                pos, fix, merit_sq, periodic_basis
+            )
+        if f_val == 0.0:
+            return 0.0, np.zeros(4, dtype=float)
+        jac = np.zeros(4, dtype=float)
+        jac[:3] = pos_grad.sum(axis=0) @ frame
+        if can_rotate:
+            dR_dtheta = c_t * K + s_t * K2
+            dpos_ds = ((dR_dtheta @ centered0.T).T) / r_scale
+            jac[3] = float(np.sum(pos_grad * dpos_ds))
+        return f_val, jac
 
     result = minimize(
         objective,
@@ -471,21 +423,25 @@ def resolve_rigid_clash(
         method="L-BFGS-B",
         jac=True,
         bounds=bounds_list,
-        options={"maxiter": int(_CLASH_DESCENT_MAXITER)},
+        options={
+            "maxiter": int(_CLASH_DESCENT_MAXITER),
+            "maxfun": int(_CLASH_DESCENT_MAXFUN),
+        },
     )
     best_state = np.asarray(result.x, dtype=float)
-    best_pos = _apply_rigid_state(base_pos, origin_arr, frame, normal, best_state)
-    f_best, viol = _overlap_f_and_max_violation(
-        best_pos,
-        moving_radii,
-        fix,
-        fix_r,
-        cell=cell,
-        pbc=pbc,
-        thresholds=acceptance,
+    best_az_deg = (
+        float(np.degrees(float(best_state[3]) / r_scale)) if can_rotate else 0.0
     )
-    ok = _pairs_clear(best_pos)
-    az_delta = float(best_state[3]) if rotate_azimuth else None
+    best_pos, _, _ = _positions_for_state(best_state)
+    f_best, viol, ok = _overlap_f_and_max_violation(
+        best_pos,
+        fix,
+        acceptance,
+        acceptance_sq,
+        merit_sq,
+        periodic_basis,
+    )
+    az_delta = best_az_deg if rotate_azimuth else None
     if not ok:
         logger.debug(
             "clash descent failed: f=%.3e violation=%.4f A",

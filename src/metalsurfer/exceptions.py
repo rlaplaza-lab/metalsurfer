@@ -18,10 +18,15 @@ class DependencyMissingError(RuntimeError):
         """
         self.dependency = dependency
         self.feature = feature
+        self.hint = hint
         msg = f"{feature} requires '{dependency}'"
         if hint:
             msg += f". {hint}"
         super().__init__(msg)
+
+    def __reduce__(self) -> tuple[type, tuple[str, str, str]]:
+        """Preserve constructor arguments across pickle round-trips."""
+        return (type(self), (self.dependency, self.feature, self.hint))
 
 
 class GeometryValidationError(ValueError):
@@ -38,6 +43,10 @@ class GeometryValidationError(ValueError):
         self.reason = reason
         super().__init__(f"Geometry validation failed: {reason}")
 
+    def __reduce__(self) -> tuple[type, tuple[str]]:
+        """Preserve raw reason across pickle round-trips without prefix doubling."""
+        return (type(self), (self.reason,))
+
 
 class OptimizationError(RuntimeError):
     """A geometry optimisation did not converge or encountered a fatal error."""
@@ -52,3 +61,7 @@ class OptimizationError(RuntimeError):
         """
         self.reason = reason
         super().__init__(f"Optimization failed: {reason}")
+
+    def __reduce__(self) -> tuple[type, tuple[str]]:
+        """Preserve raw reason across pickle round-trips without prefix doubling."""
+        return (type(self), (self.reason,))

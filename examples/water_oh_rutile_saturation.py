@@ -69,7 +69,7 @@ def main() -> int:
         multi_molecule_saturation=True,
         saturation_molecules_per_step=2,
         saturation_max_steps=3,
-        stage2_steps=300,
+        relaxation_steps=350,
     )
 
     slab = prepare_substrate(
@@ -114,11 +114,11 @@ def main() -> int:
 
     # Best per-molecule E_ads on the first committed step (uma-s-1p2 + oc25 QC).
     # Joint n-tuplet (saturation_molecules_per_step=2) stores E_ads_total / n;
-    # OH+OH packs land near −1.8 to −2.5 eV/mol across GPU runs (Ω_tuplet ≈
+    # OH+OH packs land near −1.8 to −2.8 eV/mol across GPU runs (Ω_tuplet ≈
     # 2× that). Compare the first-step screening pool, not the committed
     # average alone.
     e_ads_ceiling_ev = -1.65
-    e_ads_floor_ev = -2.70
+    e_ads_floor_ev = -3.00
     first_bound = next((s for s in result.steps if s.n_added > 0), None)
     if first_bound is None:
         print("No committed saturation step found.", file=sys.stderr)

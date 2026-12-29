@@ -1,14 +1,43 @@
 """Shared CSV cell coercion helpers for result rows."""
 
 import json
+from math import isfinite, isnan
 from typing import Any
 
-from ._messages import missing_required_column
+import numpy as np
 
-# Case-insensitive missing tokens after strip; empty string is always missing.
-_MISSING_TOKENS = frozenset({"", "nan", "none", "null", "n/a"})
-_BOOL_TRUE_TOKENS = frozenset({"true", "1", "yes", "y", "t"})
-_BOOL_FALSE_TOKENS = frozenset({"false", "0", "no", "n", "f"})
+from ._messages import missing_required_column
+from ._utils import _try_parse_finite_float
+
+# Canonical pandas NA strings (case-preserved for pandas ``na_values=...``).
+PANDAS_NA_VALUES: tuple[str, ...] = (
+    "",
+    "#N/A",
+    "#N/A N/A",
+    "#NA",
+    "-1.#IND",
+    "-1.#QNAN",
+    "-NaN",
+    "-nan",
+    "+NaN",
+    "+nan",
+    "1.#IND",
+    "1.#QNAN",
+    "<NA>",
+    "N/A",
+    "NA",
+    "NULL",
+    "NaN",
+    "None",
+    "n/a",
+    "nan",
+    "null",
+)
+# Exact-case missing tokens after strip so element symbols like "Na" (sodium)
+# are never mistaken for "NA".
+_MISSING_TOKENS: frozenset[str] = frozenset(PANDAS_NA_VALUES)
+_BOOL_TRUE_TOKENS = frozenset({"true", "1", "1.0", "yes", "y", "t"})
+_BOOL_FALSE_TOKENS = frozenset({"false", "0", "0.0", "no", "n", "f"})
 
 
 def _normalized_cell_text(value: Any) -> str:
@@ -25,7 +54,72 @@ def is_missing(value: Any) -> bool:
     """
     if value is None:
         return True
-    return _normalized_cell_text(value) in _MISSING_TOKENS
+    if isinstance(value, (bool, np.bool_, int, np.integer, list, tuple, np.ndarray)):
+        return False
+    if isinstance(value, (float, np.floating)):
+        return bool(isnan(value))
+    return str(value).strip() in _MISSING_TOKENS
+
+
+def _parse_int_nonmissing(value: Any) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"integer value must not be bool, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        fval = float(value)
+        if not isfinite(fval) or not fval.is_integer():
+            raise ValueError(f"expected exact integer, got {value!r}")
+        return int(fval)
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return int(text)
+        except ValueError:
+            try:
+                fval = float(text)
+            except (ValueError, OverflowError) as exc:
+                raise ValueError(f"invalid integer literal: {value!r}") from exc
+            if not isfinite(fval) or not fval.is_integer():
+                raise ValueError(f"expected exact integer, got {value!r}") from None
+            return int(fval)
+    raise ValueError(f"invalid integer value: {value!r}")
+
+
+def parse_int_strict(value: Any) -> int:
+    """Coerce a required CSV/dict cell to an exact integer, rejecting bool/fractions.
+
+    Accepts exact ``int``, integral finite ``float`` (e.g. ``2.0`` emitted by
+    pandas for nullable integer columns), and integer/integral-float strings.
+    """
+    if is_missing(value):
+        raise ValueError(f"missing integer value: {value!r}")
+    return _parse_int_nonmissing(value)
+
+
+def _parse_float_nonmissing(value: Any) -> float:
+    parsed = _try_parse_finite_float(value)
+    if parsed is not None:
+        return parsed
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"float value must not be bool, got {value!r}")
+    if isinstance(value, (float, np.floating)):
+        raise ValueError(f"float value must be finite, got {value!r}")
+    if isinstance(value, str):
+        try:
+            float(value)
+        except (ValueError, OverflowError):
+            pass
+        else:
+            raise ValueError(f"float value must be finite, got {value!r}")
+    raise ValueError(f"invalid float value: {value!r}")
+
+
+def parse_float_strict(value: Any) -> float:
+    """Coerce a required CSV/dict cell to a finite float, rejecting bool."""
+    if is_missing(value):
+        raise ValueError(f"missing float value: {value!r}")
+    return _parse_float_nonmissing(value)
 
 
 def int_or_none(value: Any) -> int | None:
@@ -38,7 +132,7 @@ def int_or_none(value: Any) -> int | None:
     """
     if is_missing(value):
         return None
-    return int(value)
+    return _parse_int_nonmissing(value)
 
 
 def float_or_none(value: Any) -> float | None:
@@ -51,7 +145,7 @@ def float_or_none(value: Any) -> float | None:
     """
     if is_missing(value):
         return None
-    return float(value)
+    return _parse_float_nonmissing(value)
 
 
 def require_key(row: Any, key: str) -> Any:
@@ -69,87 +163,36 @@ def require_key(row: Any, key: str) -> Any:
     return row[key]
 
 
-def parse_bool(value: Any, default: bool = False) -> bool:
-    """Parse a CSV cell as a boolean.
-
-    Parameters
-    ----------
-    value
-        Cell value to parse.
-    default
-        Fallback when *value* is missing or unrecognised.
-    """
+def require_row_value(row: Any, key: str) -> Any:
+    """Return a required, non-missing CSV cell from *row*."""
+    value = require_key(row, key)
     if is_missing(value):
-        return default
-    if isinstance(value, (int, float)):
-        return bool(value)
-    text = _normalized_cell_text(value)
-    if text in _BOOL_TRUE_TOKENS:
-        return True
-    if text in _BOOL_FALSE_TOKENS:
-        return False
-    return default
+        raise ValueError(missing_required_column(key))
+    return value
 
 
 def parse_bool_strict(value: Any) -> bool:
     """Parse a required CSV boolean cell; raise on missing or unrecognised tokens."""
     if is_missing(value):
         raise ValueError(f"missing boolean value: {value!r}")
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        if value not in (0, 1, 0.0, 1.0):
-            raise ValueError(f"unrecognised boolean value: {value!r}")
+    if isinstance(value, (bool, np.bool_)):
         return bool(value)
-    text = _normalized_cell_text(value)
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        try:
+            fval = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"unrecognised boolean value: {value!r}") from exc
+        if not isfinite(fval) or fval not in (0.0, 1.0):
+            raise ValueError(f"unrecognised boolean value: {value!r}")
+        return bool(int(fval))
+    if not isinstance(value, str):
+        raise ValueError(f"unrecognised boolean value: {value!r}")
+    text = value.strip().lower()
     if text in _BOOL_TRUE_TOKENS:
         return True
     if text in _BOOL_FALSE_TOKENS:
         return False
     raise ValueError(f"unrecognised boolean value: {value!r}")
-
-
-def _try_parse_float_pair(value: Any) -> tuple[float, float] | None:
-    """Return a float pair when *value* parses, else ``None``."""
-    if isinstance(value, (list, tuple)) and len(value) == 2:
-        try:
-            return float(value[0]), float(value[1])
-        except (TypeError, ValueError):
-            return None
-    text = str(value).strip().strip("[]()")
-    parts = [p.strip() for p in text.split(",") if p.strip()]
-    if len(parts) != 2:
-        return None
-    try:
-        return float(parts[0]), float(parts[1])
-    except ValueError:
-        return None
-
-
-def parse_float_pair(value: Any, default: tuple[float, float]) -> tuple[float, float]:
-    """Parse a CSV cell as a pair of floats.
-
-    Parameters
-    ----------
-    value
-        Cell value to parse.
-    default
-        Fallback when *value* is missing or malformed.
-    """
-    if is_missing(value):
-        return default
-    parsed = _try_parse_float_pair(value)
-    return default if parsed is None else parsed
-
-
-def parse_float_pair_strict(value: Any) -> tuple[float, float]:
-    """Parse a required CSV float pair; raise on missing or malformed cells."""
-    if is_missing(value):
-        raise ValueError(f"missing float pair: {value!r}")
-    parsed = _try_parse_float_pair(value)
-    if parsed is None:
-        raise ValueError(f"malformed float pair: {value!r}")
-    return parsed
 
 
 def parse_fragment_positions(
@@ -166,8 +209,22 @@ def parse_fragment_positions(
         return None
     if isinstance(value, str):
         value = json.loads(value)
-    if not isinstance(value, (list, tuple)):
+    if not isinstance(value, (list, tuple, np.ndarray)):
         raise TypeError(
             f"fragment_positions must be a sequence or JSON list, got {type(value)!r}"
         )
-    return tuple((float(p[0]), float(p[1]), float(p[2])) for p in value)
+    parsed: list[tuple[float, float, float]] = []
+    for index, point in enumerate(value):
+        if not isinstance(point, (list, tuple, np.ndarray)) or len(point) != 3:
+            raise ValueError(
+                f"fragment_positions[{index}] must be a 3-element coordinate sequence, "
+                f"got {point!r}"
+            )
+        parsed.append(
+            (
+                parse_float_strict(point[0]),
+                parse_float_strict(point[1]),
+                parse_float_strict(point[2]),
+            )
+        )
+    return tuple(parsed)

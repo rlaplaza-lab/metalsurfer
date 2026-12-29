@@ -7,42 +7,52 @@ atom inside the neighbour window.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from itertools import compress
+from typing import cast
+
 import numpy as np
 from ase import Atoms
+from scipy.spatial import KDTree
 
-from .._utils import cell_has_volume
+from .._geom_pbc import project_out_normal
+from .._numeric_defaults import CONTACT_COVALENT_SCALE_DEFAULT
 from ._constants import (
-    _NP_NN_BOND_MAX_SCALE,
-    _NP_NN_BOND_MIN_SCALE,
+    _DISTANCE_ZERO_EPS,
+    _MIC_NN_DIRECT_MAX_POINTS,
+    _NP_BOND_MIN_COVALENT_SCALE,
+    _SITE_DEDUP_TOLERANCE_ANG,
+    _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
     _SURFACE_NORMAL_FALLBACK_NORM_EPS,
-    _VORONOI_DEDUP_TOLERANCE,
 )
 from ._material import material_aware_pbc
-from .geometry import framework_radii_from_symbols, tangent_basis_from_normal
-from .site_classify import site_env_fingerprint
+from .geometry import (
+    _normalize_rows,
+    framework_radii_from_symbols,
+    tangent_basis_from_normal,
+    unit_normal,
+)
+from .site_classify import _side_label_from_normal, site_env_fingerprint
 from .site_coords import (
-    _periodic_delta,
+    SidePolicy,
+    _as_pts64,
+    _first_shell_outward_deltas,
+    _normals_distinct,
+    _ray_exposure_tree_margin,
+    _require_side_policy,
     _slab_outward_normal,
-    median_nn_or_fallback,
+    _slab_side_policy_mask,
+    dedup_normals_for_sites,
+    deduplicate_points_hemisphere_aware,
     periodic_accessibility_tree,
     ray_exposure_mask,
+    wrap_if_periodic,
 )
 from .site_types import Site
 
 _LIGAND_ATOP_SOURCE = "ligand_atop"
 _LIGAND_BRIDGE_SOURCE = "ligand_bridge"
-
-
-def _unit(vec: np.ndarray, fallback: np.ndarray) -> np.ndarray:
-    arr = np.asarray(vec, dtype=float).reshape(3)
-    nrm = float(np.linalg.norm(arr))
-    if nrm <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
-        fb = np.asarray(fallback, dtype=float).reshape(3)
-        fb_nrm = float(np.linalg.norm(fb))
-        if fb_nrm <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
-            return np.array([0.0, 0.0, 1.0], dtype=float)
-        return fb / fb_nrm
-    return arr / nrm
+_VERTICAL_BOND_DOT_MAX = 0.98
 
 
 def ligand_local_sites(
@@ -50,8 +60,10 @@ def ligand_local_sites(
     full_slab: Atoms,
     *,
     material_type: str,
+    side_policy: SidePolicy = "all",
 ) -> list[Site]:
     """Atop sites on exposed ligand atoms and bridges to nearby substrate atoms."""
+    _require_side_policy(side_policy)
     n_sub = len(substrate)
     if len(full_slab) <= n_sub or n_sub == 0:
         return []
@@ -59,37 +71,40 @@ def ligand_local_sites(
     symbols = list(full_slab.get_chemical_symbols())
     cell = np.asarray(full_slab.get_cell(), dtype=float)
     pbc = np.asarray(material_aware_pbc(material_type), dtype=bool)
+    positions = wrap_if_periodic(positions, cell, pbc)
     lig_idx = np.arange(n_sub, len(full_slab), dtype=int)
     sub_pos = positions[:n_sub]
-    median_nn = median_nn_or_fallback(
-        np.empty(0, dtype=float),
-        reference_positions=sub_pos,
+    radii = framework_radii_from_symbols(symbols)
+    max_bond = CONTACT_COVALENT_SCALE_DEFAULT * float(
+        np.max(radii[:n_sub]) + np.max(radii[n_sub:])
+    )
+    sub_tree = periodic_accessibility_tree(sub_pos, cell, pbc, float(max_bond))
+    sub_tree_data = np.asarray(sub_tree.data, dtype=float)
+    raw_deltas = _first_shell_outward_deltas(
+        positions[lig_idx],
+        sub_tree,
+        shell_tol=_SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
+        max_tree_radius=float(max_bond),
+        fallback_positions=sub_pos,
         cell=cell,
         pbc=pbc,
     )
-    min_bond = _NP_NN_BOND_MIN_SCALE * float(median_nn)
-    max_bond = _NP_NN_BOND_MAX_SCALE * float(median_nn)
-    margin = float(max_bond)
-    if cell_has_volume(cell):
-        margin = max(margin, float(np.max(np.linalg.norm(cell, axis=1))))
-    sub_tree = periodic_accessibility_tree(sub_pos, cell, pbc, margin)
-    _, nearest_hits = sub_tree.query(positions[lig_idx], k=1)
-    nearest_j = np.asarray(nearest_hits, dtype=int).ravel() % n_sub
-    fallback = (
+
+    fallback = unit_normal(
         _slab_outward_normal(sub_pos, cell)
         if material_type == "slab"
-        else np.array([0.0, 0.0, 1.0])
+        else np.array([0.0, 0.0, 1.0]),
+        eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS,
     )
-    normals = np.vstack(
-        [
-            _unit(
-                _periodic_delta(positions[int(ai)] - sub_pos[int(j)], cell, pbc),
-                fallback,
-            )
-            for ai, j in zip(lig_idx, nearest_j, strict=True)
-        ]
-    )
-    radii = framework_radii_from_symbols(symbols)
+    sub_com = np.mean(sub_pos, axis=0)
+    normals = _normalize_rows(raw_deltas, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS)
+    normals[np.linalg.norm(normals, axis=1) == 0.0] = fallback
+
+    full_tree: KDTree | None = None
+    full_tree_margin: float | None = None
+    if len(positions) > _MIC_NN_DIRECT_MAX_POINTS:
+        full_tree_margin = _ray_exposure_tree_margin(radii)
+        full_tree = periodic_accessibility_tree(positions, cell, pbc, full_tree_margin)
     exposed = ray_exposure_mask(
         positions[lig_idx],
         normals,
@@ -98,51 +113,166 @@ def ligand_local_sites(
         exclude_indices=lig_idx,
         cell=cell,
         pbc=pbc,
+        tree=full_tree,
+        tree_margin=full_tree_margin,
     )
     if not np.any(exposed):
         return []
     sites: list[Site] = []
-    for local_i, ai in enumerate(lig_idx):
-        if not bool(exposed[local_i]):
-            continue
-        atom_pos = positions[int(ai)]
-        normal = normals[local_i]
+    bridge_mids: list[np.ndarray] = []
+    bridge_candidates: list[list[np.ndarray]] = []
+    bridge_meta: list[tuple[int, int, float]] = []
+
+    for exp_i in np.flatnonzero(exposed).tolist():
+        ai_i = int(lig_idx[exp_i])
+        atom_pos, normal = positions[ai_i], normals[exp_i]
         sites.append(
             _make_ligand_site(
                 atom_pos,
                 normal,
-                (int(ai),),
+                (ai_i,),
                 (0.0,),
                 symbols,
                 material_type,
                 _LIGAND_ATOP_SOURCE,
                 "atop",
+                cell=cell,
+                nn_distance=0.0,
             )
         )
-        neighbor_hits = sub_tree.query_ball_point(atom_pos, r=max_bond)
-        seen: set[int] = set()
-        for hit in neighbor_hits:
-            j = int(hit) % n_sub
-            if j in seen:
-                continue
-            seen.add(j)
-            delta = _periodic_delta(atom_pos - sub_pos[int(j)], cell, pbc)
+        for hit_idx in sorted(sub_tree.query_ball_point(atom_pos, r=max_bond)):
+            j = hit_idx % n_sub
+            delta = atom_pos - sub_tree_data[hit_idx]
             dist = float(np.linalg.norm(delta))
-            if dist < min_bond or dist > max_bond:
+            cov_sum = float(radii[ai_i] + radii[j])
+            min_pair_bond = _NP_BOND_MIN_COVALENT_SCALE * cov_sum
+            max_pair_bond = CONTACT_COVALENT_SCALE_DEFAULT * cov_sum
+            if dist <= _DISTANCE_ZERO_EPS or not (
+                min_pair_bond <= dist <= max_pair_bond
+            ):
                 continue
-            mid = sub_pos[int(j)] + 0.5 * delta
-            sites.append(
-                _make_ligand_site(
-                    mid,
-                    normal,
-                    (int(ai), int(j)),
-                    (dist, dist),
-                    symbols,
-                    material_type,
-                    _LIGAND_BRIDGE_SOURCE,
-                    "bridge",
+            bond_hat = delta / dist
+            if material_type == "slab":
+                ref_n = -fallback if float(np.dot(normal, fallback)) < 0.0 else fallback
+            elif material_type == "nanoparticle":
+                ref_n = unit_normal(
+                    sub_pos[j] - sub_com,
+                    fallback=normal,
+                    eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS,
                 )
+            else:
+                ref_n = normal
+            if abs(float(np.dot(bond_hat, ref_n))) <= _VERTICAL_BOND_DOT_MAX:
+                perp = project_out_normal(ref_n, bond_hat)
+                cand_norms = [
+                    unit_normal(
+                        perp, fallback=ref_n, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS
+                    ),
+                    ref_n,
+                ]
+            elif material_type == "porous":
+                # On porous frameworks, primary M-L bonds have bond_hat == normal.
+                # Sum actual KDTree image vectors so small-cell periodic images
+                # preserve symmetry, then try canonical tangent directions.
+                vecs = (
+                    sub_tree_data[sub_tree.query_ball_point(sub_pos[j], r=max_bond)]
+                    - sub_pos[j]
+                )
+                far = np.linalg.norm(vecs, axis=1) > _SURFACE_NORMAL_FALLBACK_NORM_EPS
+                away = -np.sum(vecs[far], axis=0)
+                perp_away = project_out_normal(away, bond_hat)
+                t1, t2 = tangent_basis_from_normal(bond_hat)
+                cand_norms = [t1, -t1, t2, -t2]
+                if float(np.linalg.norm(perp_away)) > _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+                    cand_norms.insert(
+                        0, unit_normal(perp_away, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS)
+                    )
+            else:
+                continue
+            mid = wrap_if_periodic((atom_pos - 0.5 * delta).reshape(1, 3), cell, pbc)[0]
+            bridge_mids.append(mid)
+            bridge_candidates.append(cand_norms)
+            bridge_meta.append((ai_i, j, 0.5 * dist))
+
+    if bridge_mids:
+        mids_arr = np.asarray(bridge_mids, dtype=float)
+        excl = np.asarray([(ai_i, j) for ai_i, j, _ in bridge_meta], dtype=int)
+        chosen_norms: list[np.ndarray | None] = [None] * len(mids_arr)
+        for r_idx in range(max(len(cands) for cands in bridge_candidates)):
+            pending = [
+                idx
+                for idx, cands in enumerate(bridge_candidates)
+                if chosen_norms[idx] is None and r_idx < len(cands)
+            ]
+            if not pending:
+                break
+            p_arr = np.asarray(pending, dtype=int)
+            ray_norms = np.asarray(
+                [bridge_candidates[idx][r_idx] for idx in pending], dtype=float
             )
+            exp_round = ray_exposure_mask(
+                mids_arr[p_arr],
+                ray_norms,
+                positions,
+                radii,
+                exclude_indices=excl[p_arr],
+                cell=cell,
+                pbc=pbc,
+                tree=full_tree,
+                tree_margin=full_tree_margin,
+            )
+            for local_pos in np.flatnonzero(exp_round):
+                chosen_norms[pending[int(local_pos)]] = ray_norms[int(local_pos)]
+        accepted_idx = [
+            idx for idx, chosen_n in enumerate(chosen_norms) if chosen_n is not None
+        ]
+        if accepted_idx:
+            acc_mids = mids_arr[accepted_idx]
+            max_half = max(bridge_meta[idx][2] for idx in accepted_idx)
+            if (
+                full_tree is not None
+                and full_tree_margin is not None
+                and max_half <= full_tree_margin
+            ):
+                acc_nn = np.asarray(
+                    full_tree.query(_as_pts64(acc_mids), k=1)[0], dtype=float
+                ).ravel()
+            else:
+                nn_tree = periodic_accessibility_tree(
+                    positions, cell, pbc, float(max_half)
+                )
+                acc_nn = np.asarray(
+                    nn_tree.query(_as_pts64(acc_mids), k=1)[0], dtype=float
+                ).ravel()
+            for pos_k, idx in enumerate(accepted_idx):
+                chosen_n = chosen_norms[idx]
+                assert chosen_n is not None
+                ai_i, j, half_dist = bridge_meta[idx]
+                sites.append(
+                    _make_ligand_site(
+                        mids_arr[idx],
+                        chosen_n,
+                        (ai_i, j),
+                        (half_dist, half_dist),
+                        symbols,
+                        material_type,
+                        _LIGAND_BRIDGE_SOURCE,
+                        "bridge",
+                        cell=cell,
+                        nn_distance=min(float(acc_nn[pos_k]), half_dist),
+                    )
+                )
+    if sites and material_type == "slab" and side_policy != "all":
+        site_norms = np.asarray([s.normal for s in sites], dtype=float).reshape(-1, 3)
+        keep_side = _slab_side_policy_mask(
+            site_norms,
+            np.ones(len(sites), dtype=bool),
+            positions=sub_pos,
+            cell=cell,
+            pbc=pbc,
+            side_policy=side_policy,
+        )
+        sites = list(compress(sites, keep_side))
     return sites
 
 
@@ -155,8 +285,12 @@ def _make_ligand_site(
     material_type: str,
     source: str,
     site_type: str,
+    *,
+    cell: np.ndarray,
+    nn_distance: float | None = None,
 ) -> Site:
-    n_hat = _unit(normal, np.array([0.0, 0.0, 1.0]))
+    n_hat = unit_normal(normal, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS)
+    side = _side_label_from_normal(n_hat, material_type=material_type, cell=cell)
     return Site(
         xyz=np.asarray(xyz, dtype=float),
         normal=n_hat,
@@ -164,7 +298,11 @@ def _make_ligand_site(
         slab_indices=support,
         material_type=material_type,
         site_source=source,
-        env_fingerprint=site_env_fingerprint(support, symbols, distances),
+        env_fingerprint=site_env_fingerprint(
+            support, symbols, distances, side_label=side
+        ),
+        nn_distance=nn_distance,
+        clearance=None,
         tangent_basis=tangent_basis_from_normal(n_hat),
     )
 
@@ -175,22 +313,58 @@ def drop_sites_near_catalog(
     *,
     cell: np.ndarray,
     pbc: np.ndarray,
-    tolerance: float = _VORONOI_DEDUP_TOLERANCE,
 ) -> list[Site]:
-    """Drop *extra* sites within *tolerance* of an existing catalog anchor."""
-    if not extra or not existing:
+    """Drop *extra* sites within ``_SITE_DEDUP_TOLERANCE_ANG`` of an existing anchor."""
+    if not extra:
+        return []
+    tol = float(_SITE_DEDUP_TOLERANCE_ANG)
+    cell_arr = np.asarray(cell, dtype=float)
+    pbc_arr = np.asarray(pbc, dtype=bool)
+    extra_xyz = wrap_if_periodic(
+        np.asarray([site.xyz for site in extra], dtype=float).reshape(-1, 3),
+        cell_arr,
+        pbc_arr,
+    )
+    extra_norms = dedup_normals_for_sites(extra)
+    if existing:
+        exist_xyz = wrap_if_periodic(
+            np.asarray([site.xyz for site in existing], dtype=float).reshape(-1, 3),
+            cell_arr,
+            pbc_arr,
+        )
+        exist_norms = dedup_normals_for_sites(existing)
+        exist_kinds = [site.kind for site in existing]
+        exist_tree = periodic_accessibility_tree(exist_xyz, cell_arr, pbc_arr, tol)
+        n_exist = len(exist_xyz)
+        hits = cast(
+            Sequence[Sequence[int]],
+            exist_tree.query_ball_point(_as_pts64(extra_xyz), r=tol),
+        )
+        survive_idx: list[int] = []
+        for idx, nbrs in enumerate(hits):
+            e_nrm = extra_norms[idx]
+            e_kind = extra[idx].kind
+            blocked = any(
+                exist_kinds[int(h) % n_exist] == e_kind
+                and not _normals_distinct(e_nrm, exist_norms[int(h) % n_exist])
+                for h in nbrs
+            )
+            if not blocked:
+                survive_idx.append(idx)
+        if not survive_idx:
+            return []
+        survive = np.asarray(survive_idx, dtype=int)
+        extra = [extra[int(i)] for i in survive]
+        extra_xyz = extra_xyz[survive]
+        extra_norms = extra_norms[survive]
+
+    if len(extra) <= 1:
         return list(extra)
-    kept: list[Site] = []
-    anchors = [np.asarray(site.xyz, dtype=float) for site in existing]
-    for site in extra:
-        xyz = np.asarray(site.xyz, dtype=float)
-        too_close = False
-        for anchor in anchors:
-            delta = _periodic_delta(xyz - anchor, cell, pbc)
-            if float(np.linalg.norm(delta)) <= float(tolerance):
-                too_close = True
-                break
-        if not too_close:
-            kept.append(site)
-            anchors.append(xyz)
-    return kept
+    keep = deduplicate_points_hemisphere_aware(
+        extra_xyz,
+        tol,
+        cell=cell_arr,
+        pbc=pbc_arr,
+        normals=extra_norms,
+    )
+    return [extra[int(i)] for i in np.flatnonzero(keep)]
