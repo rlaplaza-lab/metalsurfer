@@ -19,6 +19,7 @@ from typing import Protocol
 import numpy as np
 from scipy.spatial import KDTree
 
+from .._geom_pbc import slab_vacuum_face_sign
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
     DEFAULT_N_JOBS,
@@ -40,7 +41,6 @@ from .geometry import framework_radii_from_symbols
 from .site_coords import (
     SidePolicy,
     _require_side_policy,
-    _slab_vacuum_face_sign,
     exposed_lower_band_indices,
     framework_median_nn,
     periodic_accessibility_tree,
@@ -261,15 +261,12 @@ class TopologyGenerator:
         )
         effective_margin = tree_margin + _PERIODIC_IMAGE_MARGIN_PAD_ANG
 
-        vac_sign = float(_slab_vacuum_face_sign(positions, cell))
-        if policy == "positive":
-            face_signs: tuple[float, ...] = (vac_sign,)
-        elif policy == "negative":
-            face_signs = (-vac_sign,)
-        elif policy == "all":
-            face_signs = (vac_sign, -vac_sign)
-        else:  # pragma: no cover - guarded by _require_side_policy
-            raise ValueError(f"Unknown side_policy {policy!r}")
+        vac_sign = float(slab_vacuum_face_sign(positions, cell))
+        face_signs: tuple[float, ...] = {
+            "positive": (vac_sign,),
+            "negative": (-vac_sign,),
+            "all": (vac_sign, -vac_sign),
+        }[policy]
 
         all_nn = framework_median_nn(positions, cell, pbc)
         face_batches: list[SiteCandidateBatch] = []

@@ -5,14 +5,12 @@ top-level sibling of :mod:`metalsurfer.symmetry` on purpose. Importing any
 ``metalsurfer.placement`` submodule executes ``placement/__init__.py``, which loads
 ``placement.site_enumeration`` and therefore ``metalsurfer.symmetry``; hosting these
 helpers under ``placement`` would make a module-scope import from ``symmetry`` a
-circular import. ``metalsurfer.placement.site_coords`` re-exports selected helpers from here
-under their historical underscore aliases.
+circular import.
 
 All routines use the ASE row-vector cell convention: ``r_cart = r_frac @ cell``,
 with ``cell[0]``/``cell[1]``/``cell[2]`` the lattice vectors a/b/c as rows.
 """
 
-import logging
 import threading
 from collections.abc import Sequence
 from itertools import product
@@ -20,7 +18,6 @@ from itertools import product
 import numpy as np
 
 from ._numeric_defaults import (
-    AXIS_ALIGNMENT_SWITCH_DOT,
     CELL_DET_EPS,
     FRAC_WRAP_EPS,
     SLAB_VACUUM_FACE_MARGIN_ANG,
@@ -28,8 +25,6 @@ from ._numeric_defaults import (
 )
 from ._utils import cell_has_volume
 from .exceptions import GeometryValidationError
-
-logger = logging.getLogger(__name__)
 
 
 # Precomputed read-only {-1, 0, 1}^d shifts keyed by periodic dimension (1..3).
@@ -485,33 +480,23 @@ def reciprocal_plane_spacings(cell: np.ndarray) -> np.ndarray:
 
 def _slab_ortho_basis(cell: np.ndarray) -> np.ndarray:
     """Return a (2, 3) orthonormal basis spanning cell[0] and cell[1]."""
-    a = np.asarray(cell[0], dtype=float)
-    b = np.asarray(cell[1], dtype=float)
+    cell_arr = _require_finite_cell(cell, "_slab_ortho_basis")
+    a = cell_arr[0]
+    b = cell_arr[1]
     norm_a = float(np.linalg.norm(a))
     if not np.isfinite(norm_a) or norm_a < SURFACE_NORMAL_FALLBACK_NORM_EPS:
-        logger.warning(
-            "_slab_ortho_basis: degenerate or non-finite cell[0] (norm=%s); "
-            "falling back to [1, 0, 0]",
-            norm_a,
+        raise GeometryValidationError(
+            f"_slab_ortho_basis: degenerate or non-finite cell[0] (norm={norm_a})"
         )
-        e1 = np.array([1.0, 0.0, 0.0])
-    else:
-        e1 = a / norm_a
+    e1 = a / norm_a
 
     b_perp = b - np.dot(b, e1) * e1
     norm_b_perp = float(np.linalg.norm(b_perp))
     if not np.isfinite(norm_b_perp) or norm_b_perp < SURFACE_NORMAL_FALLBACK_NORM_EPS:
-        logger.warning(
-            "_slab_ortho_basis: degenerate or collinear cell[1] (perp norm=%s); "
-            "falling back to orthogonal Cartesian trial axis",
-            norm_b_perp,
+        raise GeometryValidationError(
+            f"_slab_ortho_basis: degenerate or collinear cell[1] (perp norm={norm_b_perp})"
         )
-        trial = np.array([0.0, 0.0, 1.0])
-        if abs(np.dot(trial, e1)) > AXIS_ALIGNMENT_SWITCH_DOT:
-            trial = np.array([0.0, 1.0, 0.0])
-        b_perp = trial - np.dot(trial, e1) * e1
-        norm_b_perp = float(np.linalg.norm(b_perp))
-    e2 = b_perp / max(norm_b_perp, SURFACE_NORMAL_FALLBACK_NORM_EPS)
+    e2 = b_perp / norm_b_perp
     return np.vstack([e1, e2])
 
 
@@ -548,17 +533,13 @@ def slab_normal(cell: np.ndarray) -> np.ndarray:
     cell
         3x3 cell matrix.
     """
-    a = np.asarray(cell[0], dtype=float)
-    b = np.asarray(cell[1], dtype=float)
-    n = np.cross(a, b)
+    cell_arr = _require_finite_cell(cell, "slab_normal")
+    n = np.cross(cell_arr[0], cell_arr[1])
     norm_n = float(np.linalg.norm(n))
     if not np.isfinite(norm_n) or norm_n < SURFACE_NORMAL_FALLBACK_NORM_EPS:
-        logger.warning(
-            "slab_normal: degenerate or non-finite cell a x b (norm=%s); "
-            "falling back to [0, 0, 1]",
-            norm_n,
+        raise GeometryValidationError(
+            f"slab_normal: degenerate or non-finite cell a x b (norm={norm_n})"
         )
-        return np.array([0.0, 0.0, 1.0])
     return n / norm_n
 
 

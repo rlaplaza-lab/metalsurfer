@@ -32,7 +32,7 @@ from .._csv_coerce import (
 )
 from .._utils import require_finite_float as _as_finite_float
 from ..models import (
-    OrientationType,
+    MolecularOrientationType,
     PlacementDescriptor,
     PlacementPose,
     _coerce_orientation_type,
@@ -140,18 +140,19 @@ def placement_pose_from_features(
     placement_index
         Placement index stored on the pose.
     """
-    orientation_type: OrientationType | None = None
+    orientation_type: MolecularOrientationType | None = None
     raw_orient = row.get("orientation_type")
     if _is_missing(raw_orient):
         raw_orient = row.get("initial_orientation_type")
     if not _is_missing(raw_orient):
-        orientation_type = _coerce_orientation_type(str(raw_orient).strip())
-        if orientation_type == "dissociative":
+        coerced_orient = _coerce_orientation_type(str(raw_orient).strip())
+        if coerced_orient == "dissociative":
             raise ValueError(
                 "Cannot build a molecular PlacementPose from a 'dissociative' row; "
                 "replay dissociative placements via PlacementRecord.to_placement_descriptor() "
                 "and fragment_positions instead"
             )
+        orientation_type = coerced_orient
     quat = require_unit_quaternion(
         row.get("quat_w"),
         row.get("quat_x"),

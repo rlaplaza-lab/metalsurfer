@@ -108,6 +108,91 @@ def test_load_campaign_yaml_unreadable_directory(tmp_path):
             {"molecules": [{"smiles": "C", "name": "methane", "activity": 1.0}]},
             "unknown keys",
         ),
+        ({"surface_type": "../escape"}, "surface_type"),
+        (
+            {"molecules": [{"smiles": "C", "name": "bad/name"}]},
+            r"molecules\[0\]\.name",
+        ),
+        (
+            {
+                "substrate": {"slab_file": "mof.cif", "material_type": "porous"},
+                "config": {"site_generator": "topology"},
+            },
+            "incompatible",
+        ),
+        ({"config": {"saturation_activities": [1.0, 0.5]}}, "saturation_activities"),
+        (
+            {
+                "campaign": "saturation_bo",
+                "molecules": [
+                    {"smiles": "O", "name": "water"},
+                    {"smiles": "C", "name": "methane"},
+                ],
+                "config": {
+                    "multi_molecule_saturation": True,
+                    "saturation_molecules_per_step": 2,
+                },
+            },
+            "multi_molecule_saturation with saturation_molecules_per_step > 1",
+        ),
+        (
+            {
+                "substrate": {
+                    "slab_file": "slab.cif",
+                    "material_type": "slab",
+                    "supercell": [2, 2, 1],
+                }
+            },
+            "can only be used with substrate.bulk_id",
+        ),
+        (
+            {
+                "substrate": {
+                    "slab_file": "slab.cif",
+                    "material_type": "slab",
+                    "miller_indices": [1, 1, 1],
+                }
+            },
+            "can only be used with substrate.bulk_id",
+        ),
+        (
+            {
+                "substrate": {
+                    "slab_file": "slab.xyz",
+                    "material_type": "slab",
+                    "termination_index": 1,
+                }
+            },
+            "termination_index.*can only be used with",
+        ),
+        (
+            {
+                "substrate": {
+                    **_VALID_BASE["substrate"],
+                    "alloy_fraction": 0.0,
+                    "enforce_top_layer_fraction": True,
+                }
+            },
+            "enforce_top_layer_fraction",
+        ),
+        (
+            {
+                "substrate": {
+                    **_VALID_BASE["substrate"],
+                    "freeze_symbols": ["Cu"],
+                    "relax_top_layer": True,
+                }
+            },
+            "freeze_symbols.*relax_top_layer",
+        ),
+        (
+            {"substrate": {**_VALID_BASE["substrate"], "termination_index": -1}},
+            "termination_index.*non-negative integer",
+        ),
+        (
+            {"substrate": {**_VALID_BASE["substrate"], "termination_index": True}},
+            "termination_index.*non-negative integer",
+        ),
     ],
 )
 def test_parse_campaign_rejects_invalid_payloads(patch, match):
@@ -289,60 +374,6 @@ def test_substrate_keys_match_prepare_substrate_signature():
     assert expected == _SUBSTRATE_KEYS
 
 
-def test_parse_campaign_rejects_path_traversal_and_cross_field_mismatches():
-    with pytest.raises(ValueError, match="surface_type"):
-        parse_campaign_dict({**_VALID_BASE, "surface_type": "../escape"})
-    with pytest.raises(ValueError, match="molecules\\[0\\]\\.name"):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "molecules": [{"smiles": "C", "name": "bad/name"}],
-            }
-        )
-    with pytest.raises(ValueError, match="incompatible"):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "substrate": {"slab_file": "mof.cif", "material_type": "porous"},
-                "config": {"site_generator": "topology"},
-            }
-        )
-    with pytest.raises(ValueError, match="saturation_activities"):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "config": {"saturation_activities": [1.0, 0.5]},
-            }
-        )
-    with pytest.raises(
-        ValueError,
-        match="multi_molecule_saturation with saturation_molecules_per_step > 1",
-    ):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "campaign": "saturation_bo",
-                "molecules": [
-                    {"smiles": "O", "name": "water"},
-                    {"smiles": "C", "name": "methane"},
-                ],
-                "config": {
-                    "multi_molecule_saturation": True,
-                    "saturation_molecules_per_step": 2,
-                },
-            }
-        )
-
-
-def test_results_dir_or_manual_only_maps_none():
-    from metalsurfer.result_paths import results_dir_or_manual
-
-    assert results_dir_or_manual(None) == Path("results_manual")
-    assert results_dir_or_manual("cu111") == Path("results_cu111")
-    with pytest.raises(ValueError, match="non-empty string"):
-        results_dir_or_manual("")
-
-
 @pytest.mark.parametrize(
     ("sub_patch", "match"),
     [
@@ -376,7 +407,7 @@ def test_parse_campaign_validates_substrate_options_early(sub_patch, match):
         )
 
 
-def test_parse_campaign_accepts_zero_alloy_and_adatom_coverage():
+def test_parse_campaign_accepts_valid_substrate_options():
     parsed = parse_campaign_dict(
         {
             **_VALID_BASE,
@@ -384,6 +415,7 @@ def test_parse_campaign_accepts_zero_alloy_and_adatom_coverage():
                 **_VALID_BASE["substrate"],
                 "miller_indices": None,
                 "supercell": None,
+                "termination_index": 2,
                 "alloy_fraction": 0.0,
                 "adatom_coverage": 0.0,
                 "freeze_symbols": [" Pt ", " Cu "],
@@ -392,42 +424,11 @@ def test_parse_campaign_accepts_zero_alloy_and_adatom_coverage():
     )
     assert "miller_indices" not in parsed.substrate
     assert "supercell" not in parsed.substrate
+    assert parsed.substrate["termination_index"] == 2
     assert parsed.substrate["alloy_fraction"] == 0.0
     assert parsed.substrate["adatom_coverage"] == 0.0
     assert parsed.substrate["freeze_symbols"] == ["Pt", "Cu"]
 
-
-@pytest.mark.parametrize(
-    "extra",
-    [{"supercell": [2, 2, 1]}, {"miller_indices": [1, 1, 1]}],
-)
-def test_parse_campaign_rejects_bulk_only_keys_with_slab_file(extra):
-    with pytest.raises(ValueError, match="can only be used with substrate.bulk_id"):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "substrate": {
-                    "slab_file": "slab.cif",
-                    "material_type": "slab",
-                    **extra,
-                },
-            }
-        )
-
-
-def test_parse_campaign_rejects_enforce_top_layer_fraction_without_alloy_and_freeze_conflict():
-    """enforce_top_layer_fraction requires alloy_fraction>0 (#53); freeze_symbols conflicts with relax_top_layer (#58)."""
-    with pytest.raises(ValueError, match="enforce_top_layer_fraction"):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "substrate": {
-                    **_VALID_BASE["substrate"],
-                    "alloy_fraction": 0.0,
-                    "enforce_top_layer_fraction": True,
-                },
-            }
-        )
     alloy_doc = parse_campaign_dict(
         {
             **_VALID_BASE,
@@ -436,39 +437,19 @@ def test_parse_campaign_rejects_enforce_top_layer_fraction_without_alloy_and_fre
                 "alloy_fraction": 0.25,
                 "alloy_guest": "Cu",
                 "enforce_top_layer_fraction": True,
-            },
-        }
-    )
-    assert alloy_doc.substrate["alloy_fraction"] == pytest.approx(0.25)
-    assert alloy_doc.substrate["enforce_top_layer_fraction"] is True
-    with pytest.raises(ValueError, match="freeze_symbols.*relax_top_layer"):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "substrate": {
-                    **_VALID_BASE["substrate"],
-                    "freeze_symbols": ["Cu"],
-                    "relax_top_layer": True,
-                },
-            }
-        )
-    # Empty freeze_symbols list with relax_top_layer=True remains allowed.
-    parsed = parse_campaign_dict(
-        {
-            **_VALID_BASE,
-            "substrate": {
-                **_VALID_BASE["substrate"],
                 "freeze_symbols": [],
                 "relax_top_layer": True,
             },
         }
     )
-    assert parsed.substrate["freeze_symbols"] == []
-    assert parsed.substrate["relax_top_layer"] is True
+    assert alloy_doc.substrate["alloy_fraction"] == pytest.approx(0.25)
+    assert alloy_doc.substrate["enforce_top_layer_fraction"] is True
+    assert alloy_doc.substrate["freeze_symbols"] == []
+    assert alloy_doc.substrate["relax_top_layer"] is True
 
 
 def test_run_campaign_forwards_optional_runner_kwargs(monkeypatch):
-    """run_campaign forwards save_results, write_settings, run_metadata_out, process_kwargs, system_name (#54)."""
+    """run_campaign forwards save_results, write_settings, run_metadata_out, process_kwargs, system_name."""
     import metalsurfer.campaigns as campaigns_module
 
     doc = load_campaign_yaml(FIXTURES / "smoke_saturation.yaml")
@@ -501,40 +482,3 @@ def test_run_campaign_forwards_optional_runner_kwargs(monkeypatch):
     assert captured["run_metadata_out"] is meta
     assert captured["process_kwargs"] is proc_kw
     assert captured["system_name"] == "Cu111_yaml"
-
-
-def test_parse_campaign_termination_index_validation_and_forwarding():
-    """#26: substrate.termination_index is accepted with bulk_id and validated."""
-    doc = parse_campaign_dict(
-        {
-            **_VALID_BASE,
-            "substrate": {**_VALID_BASE["substrate"], "termination_index": 2},
-        }
-    )
-    assert doc.substrate["termination_index"] == 2
-
-    with pytest.raises(ValueError, match="termination_index.*non-negative integer"):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "substrate": {**_VALID_BASE["substrate"], "termination_index": -1},
-            }
-        )
-    with pytest.raises(ValueError, match="termination_index.*non-negative integer"):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "substrate": {**_VALID_BASE["substrate"], "termination_index": True},
-            }
-        )
-    with pytest.raises(ValueError, match="termination_index.*can only be used with"):
-        parse_campaign_dict(
-            {
-                **_VALID_BASE,
-                "substrate": {
-                    "slab_file": "slab.xyz",
-                    "material_type": "slab",
-                    "termination_index": 1,
-                },
-            }
-        )

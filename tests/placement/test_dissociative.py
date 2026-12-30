@@ -441,11 +441,11 @@ def test_dissociative_placement_on_slab_separates_and_clears_surface():
     assert ok, (min_d, dist_reason)
     # Each H must sit above a distinct hollow: same in-plane column as the site,
     # at surface_ref + z_offset (Voronoi vertices may sit above the metal).
-    from metalsurfer.placement.site_coords import _slab_normal
+    from metalsurfer._geom_pbc import slab_normal
 
     site_a = np.asarray(pair.xyz1, dtype=float)
     site_b = np.asarray(pair.xyz2, dtype=float)
-    n_hat = _slab_normal(cell)
+    n_hat = slab_normal(cell)
     n_hat = n_hat / float(np.linalg.norm(n_hat))
     surface_ref = float(descriptor.surface_ref_z_abs)
     z_off = float(descriptor.z_offset)

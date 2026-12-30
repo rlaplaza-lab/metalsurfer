@@ -239,7 +239,8 @@ def test_run_saturation_write_settings_persists_json(workdir, monkeypatch):
     with open(path) as f:
         meta = json.load(f)
     assert meta["campaign"] == "saturation"
-    assert meta["mode"] == "non_bo"
+    assert "mode" not in meta
+    assert "campaign_kind" not in meta
     assert meta["input"]["n_molecules"] == 2
     assert meta["molecules"] == ["demo", "other"]
     assert meta["results"]["total_configurations"] == 7
@@ -259,9 +260,7 @@ def _patch_binding_campaign(
     _patch_binding_bootstrap(monkeypatch, slab_container)
     monkeypatch.setattr("metalsurfer.campaigns.process_molecule", process_fn)
     if save_single is not None:
-        monkeypatch.setattr(
-            "metalsurfer.campaigns.save_single_molecule_results", save_single
-        )
+        monkeypatch.setattr("metalsurfer.campaigns.save_molecule_results", save_single)
     if save_summary is not None:
         monkeypatch.setattr("metalsurfer.campaigns.save_summary_results", save_summary)
     if patch_setup:
@@ -616,7 +615,9 @@ def test_write_settings_alone_writes_timing_metadata(workdir, monkeypatch):
     assert path.exists()
     with open(path) as f:
         meta = json.load(f)
-    assert meta["campaign"] == "multi_molecule_binding"
+    assert meta["campaign"] == "adsorption"
+    assert "mode" not in meta
+    assert "campaign_kind" not in meta
     assert "timing" in meta
     assert "config" in meta
 
@@ -827,7 +828,7 @@ def test_empty_inline_molecules_list_uses_early_exit(workdir):
 def test_run_saturation_campaign_preserves_authored_config_and_json_metadata(
     workdir, monkeypatch
 ):
-    """run_saturation records as-authored config + resolved_configs + campaign_kind, never popping caller dict (#1,#2,#4,#55)."""
+    """run_saturation records as-authored config, canonical campaign, and shallow-merged resolved_configs."""
     import json
     from dataclasses import replace
 
@@ -848,7 +849,6 @@ def test_run_saturation_campaign_preserves_authored_config_and_json_metadata(
                 "water": resolved_a.to_dict(),
                 "methane": resolved_b.to_dict(),
             },
-            _internal_only=object(),
         )
         return [
             make_saturation_run(molecule="water", steps=[]),
@@ -872,21 +872,20 @@ def test_run_saturation_campaign_preserves_authored_config_and_json_metadata(
         write_settings=True,
         run_metadata_out=caller_meta,
     )
-    # Caller's dict was not popped and has no non-JSON-serializable values.
+    # Caller's dict was not popped and remains JSON-serializable.
     assert caller_meta["resolved_config"] == "caller_sentinel"
-    assert "_internal_only" not in caller_meta
     json.dumps(caller_meta)
 
     meta_path = workdir / "results_sat_authored_meta" / "run_metadata.json"
     written = json.loads(meta_path.read_text(encoding="utf-8"))
     assert written["campaign"] == "saturation"
-    assert written["mode"] == "non_bo"
-    assert written["campaign_kind"] == "saturation"
+    assert "mode" not in written
+    assert "campaign_kind" not in written
     assert written["config"]["num_placements"] is None
     assert written["resolved_configs"]["water"]["num_placements"] == 12
     assert written["resolved_configs"]["methane"]["num_placements"] == 20
 
-    # Re-running with new molecules replaces stale resolved_configs; explicit num_placements clears it.
+    # Re-running with new molecules shallow-merges resolved_configs; explicit num_placements clears it.
     for mols, run_cfg, resolved_map in (
         (
             [("CCO", "ethanol")],
@@ -923,13 +922,19 @@ def test_run_saturation_campaign_preserves_authored_config_and_json_metadata(
         )
         rerun_meta = json.loads(meta_path.read_text(encoding="utf-8"))
         if resolved_map is not None:
-            assert set(rerun_meta["resolved_configs"]) == {"ethanol"}
+            assert set(rerun_meta["resolved_configs"]) == {
+                "water",
+                "methane",
+                "ethanol",
+            }
         else:
             assert "resolved_configs" not in rerun_meta
 
 
-def test_campaign_metadata_includes_campaign_kind_for_all_runners(workdir, monkeypatch):
-    """All four campaign runners write campaign_kind alongside campaign and mode (#55)."""
+def test_campaign_metadata_writes_canonical_campaign_for_all_runners(
+    workdir, monkeypatch
+):
+    """All four campaign runners write the single canonical 'campaign' key."""
     import json
 
     from metalsurfer.campaigns import run_adsorption_bo
@@ -942,16 +947,16 @@ def test_campaign_metadata_includes_campaign_kind_for_all_runners(workdir, monke
         )
 
     sub = make_substrate()
-    for runner, expected_kind, expected_campaign, expected_mode in (
-        (run_adsorption, "adsorption", "multi_molecule_binding", "non_bo"),
-        (run_adsorption_bo, "adsorption_bo", "multi_molecule_binding", "bo"),
+    for runner, expected_campaign in (
+        (run_adsorption, "adsorption"),
+        (run_adsorption_bo, "adsorption_bo"),
     ):
         monkeypatch.setattr("metalsurfer.campaigns.process_molecule", _fake_process)
         monkeypatch.setattr(
             "metalsurfer.campaigns.process_molecule_bayesian", _fake_process
         )
         _patch_binding_bootstrap(monkeypatch, sub)
-        st = f"kind_{expected_kind}"
+        st = f"kind_{expected_campaign}"
         runner(
             substrate=sub,
             molecules=[("O", "water")],
@@ -967,35 +972,40 @@ def test_campaign_metadata_includes_campaign_kind_for_all_runners(workdir, monke
             )
         )
         assert written["campaign"] == expected_campaign
-        assert written["mode"] == expected_mode
-        assert written["campaign_kind"] == expected_kind
+        assert "mode" not in written
+        assert "campaign_kind" not in written
 
     _patch_saturation_campaign(
         monkeypatch,
         screening_fn=lambda **_k: [make_saturation_run(molecule="water", steps=[])],
         save_fn=lambda *_a, **_k: None,
     )
-    run_saturation_bo(
-        substrate=sub,
-        molecules=[("O", "water")],
-        config=AdsorptionConfig(num_placements=1),
-        surface_type="kind_saturation_bo",
-        skip_existing=False,
-        save_results=False,
-        write_settings=True,
-    )
-    written_bo = json.loads(
-        (workdir / "results_kind_saturation_bo" / "run_metadata.json").read_text(
-            encoding="utf-8"
+    for sat_runner, expected_sat_campaign in (
+        (run_saturation, "saturation"),
+        (run_saturation_bo, "saturation_bo"),
+    ):
+        st = f"kind_{expected_sat_campaign}"
+        sat_runner(
+            substrate=sub,
+            molecules=[("O", "water")],
+            config=AdsorptionConfig(num_placements=1),
+            surface_type=st,
+            skip_existing=False,
+            save_results=False,
+            write_settings=True,
         )
-    )
-    assert written_bo["campaign"] == "saturation"
-    assert written_bo["mode"] == "bo"
-    assert written_bo["campaign_kind"] == "saturation_bo"
+        written_sat = json.loads(
+            (workdir / f"results_{st}" / "run_metadata.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert written_sat["campaign"] == expected_sat_campaign
+        assert "mode" not in written_sat
+        assert "campaign_kind" not in written_sat
 
 
 def test_run_campaign_rejects_missing_or_invalid_material_type():
-    """run_campaign validates document.substrate['material_type'] before preflight (#24)."""
+    """run_campaign validates document.substrate['material_type'] before preflight."""
     from metalsurfer.campaign_schema import CampaignDocument
     from metalsurfer.campaigns import run_campaign
 
@@ -1014,7 +1024,7 @@ def test_run_campaign_rejects_missing_or_invalid_material_type():
 def test_run_saturation_skip_existing_preserves_prior_resolved_configs(
     workdir, monkeypatch
 ):
-    """skip_existing=True subset resume preserves prior molecules' resolved_configs; skip_existing=False replaces (#17)."""
+    """Subset saturation runs (direct and via YAML run_campaign) preserve prior molecules' resolved_configs."""
     import json
     from dataclasses import replace
 
@@ -1110,13 +1120,3 @@ def test_run_saturation_skip_existing_preserves_prior_resolved_configs(
         "methanol",
     }
     assert resumed_yaml["resolved_configs"]["methanol"]["num_placements"] == 14
-
-    # Fresh run with skip_existing=False replaces resolved_configs wholesale.
-    _run_with(
-        [("N", "ammonia")],
-        {"ammonia": replace(cfg, num_placements=8).to_dict()},
-        skip_existing=False,
-    )
-    replaced = json.loads(meta_path.read_text(encoding="utf-8"))
-    assert set(replaced["resolved_configs"]) == {"ammonia"}
-    assert replaced["resolved_configs"]["ammonia"]["num_placements"] == 8

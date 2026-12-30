@@ -20,7 +20,6 @@ from metalsurfer.placement.clash import (
     _MERIT_CLEARANCE_PAD_ANGSTROM,
     _acceptance_thresholds,
     _overlap_merit_and_grad,
-    atom_radii_for_symbols,
     compose_quaternion_with_azimuth,
     resolve_rigid_clash,
     tuplet_clash_rescue_floor,
@@ -31,6 +30,7 @@ from metalsurfer.placement.cutoffs import (
     mixed_covalent_vdw_thresholds,
     radii_or_cached,
     radius_for_symbol,
+    tabulated_radii,
 )
 from metalsurfer.placement.geometry import compute_surface_site_frame
 
@@ -98,7 +98,7 @@ def _water_clash_setup(
     fixed_pos = pos + np.array([dx, 0.0, 0.0], dtype=float)
     moving = water.copy()
     moving.set_positions(pos)
-    fixed_radii = atom_radii_for_symbols(list(water.get_chemical_symbols()))
+    fixed_radii = tabulated_radii(list(water.get_chemical_symbols()), kind="covalent")
     frame = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
     cell = np.eye(3) * 20.0
     pbc = [False, False, False]
@@ -277,13 +277,13 @@ def test_clash_bounds_uses_supplied_moving_radii_for_zero_footprint(monkeypatch)
     cfg = AdsorptionConfig()
     supplied = np.array([1.25], dtype=float)
     calls: list[int] = []
-    orig = clash_mod.atom_radii_for_symbols
+    orig = clash_mod.tabulated_radii
 
     def counting(*a, **k):
         calls.append(1)
         return orig(*a, **k)
 
-    monkeypatch.setattr(clash_mod, "atom_radii_for_symbols", counting)
+    monkeypatch.setattr(clash_mod, "tabulated_radii", counting)
     x_range, y_range, dz = clash_bounds_for_adsorbate(
         mono,
         cfg,
@@ -305,9 +305,9 @@ def test_tuplet_clash_rescue_floor_scales_with_radii():
     assert floor_oo == pytest.approx(0.5 * 2.0 * r_o)
 
 
-def test_atom_radii_for_symbols_fails_loud_on_unknown_symbol():
+def test_tabulated_radii_fails_loud_on_unknown_symbol():
     with pytest.raises(ValueError, match="no positive covalent radius.*Xx"):
-        atom_radii_for_symbols(["C", "Xx"])
+        tabulated_radii(["C", "Xx"], kind="covalent")
 
 
 def test_vdw_hole_is_interpolated_once(caplog):
@@ -409,8 +409,8 @@ def test_resolve_rigid_clash_final_coords_use_one_mic(monkeypatch):
         pbc=pbc,
         config=config,
         fixed_pair_scales=float(config.connectivity_multiplier),
-        moving_radii=atom_radii_for_symbols(
-            list(moving.get_chemical_symbols()),
+        moving_radii=tabulated_radii(
+            list(moving.get_chemical_symbols()), kind="covalent"
         ),
     )
     # Initial check reuses the iteration-0 combined merit+gradient call, so only
@@ -514,7 +514,7 @@ def test_resolve_rigid_clash_azimuth_only_and_pose_replay():
     new_pos, az_delta, ok = resolve_rigid_clash(
         moving,
         obstacle_pos.reshape(1, 3),
-        atom_radii_for_symbols(["O"]),
+        tabulated_radii(["O"], kind="covalent"),
         origin=origin,
         site_frame=frame,
         cell=np.asarray(slab.get_cell(), dtype=float),
@@ -567,7 +567,7 @@ def test_resolve_rigid_clash_across_periodic_boundary():
     pbc = [True, True, False]
     moving = Atoms("O", positions=[[0.2, 5.0, 5.0]])
     fixed = np.array([[9.5, 5.0, 5.0]], dtype=float)
-    r_o = atom_radii_for_symbols(["O"])
+    r_o = tabulated_radii(["O"], kind="covalent")
     scale = 1.3
     # Euclidean separation is 9.3 Å, but MIC distance across the x seam is 0.7 Å.
     assert geom.calculate_min_distance(
@@ -612,7 +612,7 @@ def test_cutoffs_radii_or_cached_fallbacks(cached, expect_cached):
     if expect_cached:
         np.testing.assert_allclose(out, cached)
     else:
-        np.testing.assert_allclose(out, atom_radii_for_symbols(["C", "O"]))
+        np.testing.assert_allclose(out, tabulated_radii(["C", "O"], kind="covalent"))
 
 
 @pytest.mark.parametrize("enforce_vdw", [False, True])
@@ -899,4 +899,48 @@ def test_solver_validator_lower_bound_parity(reject_vdw: bool, covered: bool):
         assert fail_clear is None, (
             f"Expected acceptance at d={thresh + eps:.4f} > {thresh:.4f} "
             f"(col={j}, reject_vdw={reject_vdw}, covered={covered}), got {fail_clear}"
+        )
+
+
+def test_max_pair_gate_accepts_none_symbols_with_precomputed_radii():
+    mov_cov = tabulated_radii(["O", "H"], kind="covalent")
+    fix_cov = tabulated_radii(["Cu", "C"], kind="covalent")
+    mov_vdw = tabulated_radii(["O", "H"], kind="vdw")
+    fix_vdw = tabulated_radii(["Cu", "C"], kind="vdw")
+
+    kwargs = dict(
+        min_distance=1.5,
+        min_contact_ratio=0.8,
+        connectivity_multiplier=1.3,
+        n_substrate=1,
+        include_vdw=True,
+        vdw_overlap_scale=0.9,
+        moving_cov_radii=mov_cov,
+        fixed_cov_radii=fix_cov,
+        moving_vdw_radii=mov_vdw,
+        fixed_vdw_radii=fix_vdw,
+    )
+    expected = max_pair_gate(["O", "H"], ["Cu", "C"], **kwargs)
+    assert max_pair_gate(None, None, **kwargs) == pytest.approx(expected)
+
+    with pytest.raises(ValueError, match="cannot both be None"):
+        max_pair_gate(
+            None,
+            ["Cu"],
+            min_distance=1.5,
+            min_contact_ratio=0.8,
+            connectivity_multiplier=1.3,
+        )
+    with pytest.raises(ValueError, match="cannot both be None"):
+        max_pair_gate(
+            None,
+            None,
+            min_distance=1.5,
+            min_contact_ratio=0.8,
+            connectivity_multiplier=1.3,
+            include_vdw=True,
+            moving_cov_radii=mov_cov,
+            fixed_cov_radii=fix_cov,
+            moving_vdw_radii=None,
+            fixed_vdw_radii=fix_vdw,
         )

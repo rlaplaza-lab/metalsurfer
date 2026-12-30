@@ -12,7 +12,6 @@ from metalsurfer.config import (
     BOConfig,
     BOTransferConfig,
     bo_eval_schedule,
-    fold_bo_config,
     resolved_bo_eval_budget,
     validate_site_generator_for_material,
 )
@@ -890,9 +889,12 @@ def test_bo_custom_config_and_transfer_validation():
         "num_conformers": 3,
         "bo": {"initial_random": 4, "batch_size": 2},
     }
-    bo = fold_bo_config(payload)
-    assert isinstance(bo, BOConfig) and bo.initial_random == 4 and bo.batch_size == 2
-    assert payload == {"num_conformers": 3}
+    cfg_from_dict = AdsorptionConfig.from_dict(payload)
+    assert isinstance(cfg_from_dict.bo, BOConfig)
+    assert cfg_from_dict.num_conformers == 3
+    assert cfg_from_dict.bo.initial_random == 4
+    assert cfg_from_dict.bo.batch_size == 2
+    assert "bo" in payload
 
 
 @pytest.mark.parametrize(
@@ -904,9 +906,9 @@ def test_bo_custom_config_and_transfer_validation():
         ({"bo": 123}, "bo must be a mapping"),
     ],
 )
-def test_fold_bo_config_errors(payload, match):
+def test_from_dict_bo_config_errors(payload, match):
     with pytest.raises(ValueError, match=match):
-        fold_bo_config(payload)
+        AdsorptionConfig.from_dict(payload)
 
 
 def test_bo_transfer_requires_weighted_surrogate():
@@ -935,10 +937,10 @@ def test_bo_transfer_requires_weighted_surrogate():
     assert gp_auto.transfer.enabled is False
     assert AdsorptionConfig(bo=gp_auto).bo.transfer.enabled is False
 
-    # Same through fold_bo_config and YAML campaign parsing.
-    folded_gp = fold_bo_config({"bo": {"surrogate": "gaussian_process"}})
-    assert folded_gp.surrogate == "gaussian_process"
-    assert folded_gp.transfer.enabled is False
+    # Same through AdsorptionConfig.from_dict and YAML campaign parsing.
+    from_dict_gp = AdsorptionConfig.from_dict({"bo": {"surrogate": "gaussian_process"}})
+    assert from_dict_gp.bo.surrogate == "gaussian_process"
+    assert from_dict_gp.bo.transfer.enabled is False
 
     from metalsurfer.campaign_schema import parse_campaign_dict
 
@@ -1104,7 +1106,7 @@ def test_bo_penalty_reason_tokens_default_transfer_and_unhashable_campaign_doc()
 
 
 def test_fmax_must_not_exceed_max_force_convergence():
-    """AdsorptionConfig rejects fmax > max_force_convergence (#26)."""
+    """AdsorptionConfig rejects fmax > max_force_convergence."""
     with pytest.raises(ValueError, match="fmax must be <= max_force_convergence"):
         AdsorptionConfig(fmax=0.1)
     cfg = AdsorptionConfig(fmax=0.1, max_force_convergence=0.1)
@@ -1113,13 +1115,13 @@ def test_fmax_must_not_exceed_max_force_convergence():
 
 
 def test_from_dict_rejects_non_string_unknown_keys_cleanly():
-    """Non-string unknown keys raise ValueError instead of TypeError (#50)."""
+    """Non-string unknown keys raise ValueError instead of TypeError."""
     with pytest.raises(ValueError, match="unknown keys"):
         AdsorptionConfig.from_dict(cast(Any, {1: "bad", "z_unknown": 2}))
 
 
 @pytest.mark.parametrize("bad_device", ["cuda:00", "cuda:007", "cuda:01"])
 def test_cuda_device_rejects_leading_zeros(bad_device: str):
-    """Non-canonical leading-zero CUDA device indices are rejected (#51)."""
+    """Non-canonical leading-zero CUDA device indices are rejected."""
     with pytest.raises(ValueError, match="device must be"):
         AdsorptionConfig(device=bad_device)

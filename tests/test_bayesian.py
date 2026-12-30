@@ -1,5 +1,6 @@
 """Tests for Bayesian optimisation placement selection pipeline."""
 
+import logging
 from typing import Any, cast
 
 import numpy as np
@@ -20,12 +21,8 @@ from metalsurfer.ml.bayesian import (
     build_transfer_surrogate,
     ei_scores,
     lcb_scores,
-    matern_length_scale_for_n_features,
     pi_scores,
     predict_with_uncertainty,
-    prior_proximity_weights,
-    prior_recency_weights,
-    prior_similarity_to_current,
     score_and_select,
     select_candidates,
     select_candidates_batch_diverse,
@@ -33,7 +30,16 @@ from metalsurfer.ml.bayesian import (
     splice_exploration_picks,
     train_surrogate,
 )
-from metalsurfer.ml.bayesian.transfer import _capped_prior_weights
+from metalsurfer.ml.bayesian import surrogate as sur_mod
+from metalsurfer.ml.bayesian import transfer as transfer_mod
+from metalsurfer.ml.bayesian.surrogate import matern_length_scale_for_n_features
+from metalsurfer.ml.bayesian.transfer import (
+    _align_to_columns,
+    _capped_prior_weights,
+    prior_proximity_weights,
+    prior_recency_weights,
+    prior_similarity_to_current,
+)
 from metalsurfer.ml.features import FEATURE_NAMES, extract_features
 from metalsurfer.models import (
     BOStepMemory,
@@ -47,6 +53,7 @@ from metalsurfer.placement import (
 from metalsurfer.workflow.bayesian import (
     _BOAcquisitionState,
     _build_round_surrogate,
+    _pack_bo_outputs,
     _TransferRoundState,
     run_bo_acquisition_loop,
 )
@@ -1940,14 +1947,14 @@ def test_transfer_validation_min_distances_column_alignment_and_patience():
     X_all_nan = _feature_frame([_feature_row(x=float("nan"), z=2.0)])
     assert np.all(np.isnan(_min_feature_distances(X_a, X_all_nan)))
 
-    # _align_to_columns aligns prior columns to current columns without NaNs.
-    from metalsurfer.ml.bayesian.transfer import _align_to_columns
-
+    # _align_to_columns aligns non-pose columns neutrally and rejects missing pose columns.
     X_p = pd.DataFrame({"x": [0.0, 1.0], "extra": [9.0, 9.0]})
-    X_c = pd.DataFrame({"x": [2.0, 3.0], "y": [1.0, 2.0]})
+    X_c = pd.DataFrame({"x": [2.0, 3.0], "feat_b": [1.0, 2.0]})
     X_aligned = _align_to_columns(X_p, X_c)
-    assert list(X_aligned.columns) == ["x", "y"]
+    assert list(X_aligned.columns) == ["x", "feat_b"]
     assert not X_aligned.isna().any().any()
+    with pytest.raises(ValueError, match="pose/quaternion"):
+        _align_to_columns(X_p, pd.DataFrame({"x": [2.0, 3.0], "y": [1.0, 2.0]}))
 
     # trust_patience <= 0 disables transfer immediately without running OOF CV.
     X_full, y_full = _make_synthetic_training_data(12)
@@ -3234,19 +3241,66 @@ def test_surrogate_drop_zero_weights_checks_length_and_threads_groups(
     assert np.array_equal(seen_groups[0], groups)
 
 
+def _run_trust_gate_capture_groups(
+    monkeypatch: pytest.MonkeyPatch,
+    X_cur: pd.DataFrame,
+    y_cur: np.ndarray,
+    X_prev: pd.DataFrame,
+    y_prev: np.ndarray,
+    cur_groups: np.ndarray,
+) -> tuple[dict[str, Any], np.ndarray | None]:
+    """Run ``_transfer_trust_gate`` forcing acceptance and return the full-fit call."""
+    captured: list[dict[str, Any]] = []
+    real_train = transfer_mod.train_surrogate
+
+    def _spy_train(*args: Any, **kwargs: Any) -> Pipeline:
+        if kwargs.get("attach_uncertainty", True):
+            captured.append(
+                {
+                    "n_y": len(args[1]),
+                    "groups": kwargs.get("groups"),
+                    "oof": kwargs.get("precomputed_oof_residuals"),
+                }
+            )
+        return real_train(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(transfer_mod, "train_surrogate", _spy_train)
+        _, _, t_model, base_oof, evaluated = transfer_mod._transfer_trust_gate(
+            X_cur,
+            y_cur,
+            X_prev,
+            y_prev,
+            np.full(len(y_prev), 0.25, dtype=float),
+            surrogate="ridge",
+            n_estimators=5,
+            random_state=0,
+            mae_tolerance=1e6,
+            n_jobs=1,
+            build_fold_transfer_weights=lambda xp, yp, *_a: (
+                xp,
+                yp,
+                np.full(len(yp), 0.25, dtype=float),
+                0.2,
+                None,
+            ),
+            X_prev_raw=X_prev,
+            y_prev_raw=y_prev,
+            groups=cur_groups,
+        )
+    assert evaluated is True and t_model is not None
+    assert len(captured) == 1
+    return captured[0], base_oof
+
+
 def test_surrogate_oof_and_transfer_alignment_regressions(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ):
     """Cover surrogate OOF residuals, failure flags, and transfer feature alignment."""
-    import logging
-
-    from metalsurfer.ml.bayesian import surrogate as sur_mod
-    from metalsurfer.ml.bayesian import transfer as transfer_mod
-
     X, y = _make_synthetic_training_data(20)
 
-    # #86: EnsembleRegressor rejects negative random_state and wraps at 2**32 - 1.
+    # EnsembleRegressor rejects negative random_state and wraps at 2**32 - 1.
     with pytest.raises(ValueError, match="non-negative"):
         train_surrogate(
             X,
@@ -3266,33 +3320,34 @@ def test_surrogate_oof_and_transfer_alignment_regressions(
     mu_w, sig_w = predict_with_uncertainty(ens_wrap, X.iloc[:3])
     assert np.all(np.isfinite(mu_w)) and np.all(np.isfinite(sig_w))
 
-    # #87: OOF CV failure logs at WARNING and sets bo_oof_failed_=True.
-    ok_ridge = train_surrogate(X, y, surrogate="ridge", random_state=0)
-    assert ok_ridge.bo_oof_failed_ is False
-    assert ok_ridge.named_steps["regressor"].bo_oof_failed_ is False
-
-    # #18: Tree surrogates set bo_oof_failed_ on both pipeline and regressor.
-    for tree_kind in ("random_forest", "extra_trees"):
-        ok_tree = train_surrogate(
-            X, y, surrogate=tree_kind, n_estimators=5, random_state=0
+    # OOF CV failure logs at WARNING and sets pipeline.bo_oof_failed_=True.
+    for surr_kind in ("ridge", "random_forest", "extra_trees"):
+        ok_model = train_surrogate(
+            X,
+            y,
+            surrogate=cast(SurrogateType, surr_kind),
+            n_estimators=5,
+            random_state=0,
         )
-        assert ok_tree.bo_oof_failed_ is False
-        assert ok_tree.named_steps["regressor"].bo_oof_failed_ is False
+        assert ok_model.bo_oof_failed_ is False
 
-    monkeypatch.setattr(
-        sur_mod,
-        "_oof_splits",
-        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("synthetic fold failure")),
-    )
-    with caplog.at_level(logging.WARNING, logger="metalsurfer.ml.bayesian.surrogate"):
-        caplog.clear()
-        failed_ridge = train_surrogate(X, y, surrogate="ridge", random_state=0)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            sur_mod,
+            "_oof_splits",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                RuntimeError("synthetic fold failure")
+            ),
+        )
+        with caplog.at_level(
+            logging.WARNING, logger="metalsurfer.ml.bayesian.surrogate"
+        ):
+            caplog.clear()
+            failed_ridge = train_surrogate(X, y, surrogate="ridge", random_state=0)
     assert failed_ridge.bo_oof_failed_ is True
-    assert failed_ridge.named_steps["regressor"].bo_oof_failed_ is True
     assert "Out-of-fold residual estimation failed" in caplog.text
-    monkeypatch.undo()
 
-    # #27: Weighted masked OOF aligns weights row-for-row with finite eval residuals.
+    # Weighted masked OOF aligns weights row-for-row with finite eval residuals.
     w = np.ones(len(y), dtype=float)
     w[0] = 1.0
     w[1] = 100.0  # masked out via NaN
@@ -3315,7 +3370,7 @@ def test_surrogate_oof_and_transfer_alignment_regressions(
         expected_wrms, rel=1e-6
     )
 
-    # #27: Mismatched-length precomputed_oof_residuals rejected across surrogates.
+    # Mismatched-length precomputed_oof_residuals rejected across surrogates.
     for surr in ("ridge", "ensemble", "random_forest"):
         with pytest.raises(ValueError, match="precomputed_oof_residuals length"):
             train_surrogate(
@@ -3327,7 +3382,7 @@ def test_surrogate_oof_and_transfer_alignment_regressions(
                 precomputed_oof_residuals=np.ones(len(y) - 1),
             )
 
-    # #22: _min_feature_distances uses shared columns (no zero-fill distortion) and
+    # _min_feature_distances uses shared columns (no zero-fill distortion) and
     # returns NaN when no shared non-conformer columns exist; _align_to_columns fills
     # missing non-pose columns with reference medians.
     X_cur_extra = X.iloc[:4].copy()
@@ -3343,16 +3398,16 @@ def test_surrogate_oof_and_transfer_alignment_regressions(
     )
     assert np.all(np.isnan(no_overlap))
 
-    aligned = transfer_mod._align_to_columns(X_prior_base, X_cur_extra)
+    aligned = _align_to_columns(X_prior_base, X_cur_extra)
     assert list(aligned.columns) == list(X_cur_extra.columns)
     assert np.allclose(aligned["extra_feat"].to_numpy(dtype=float), 103.0)
     # All-NaN reference non-pose column falls back to 0.0.
     X_cur_nan_extra = X.iloc[:4].copy()
     X_cur_nan_extra["extra_feat"] = np.nan
-    aligned_nan = transfer_mod._align_to_columns(X_prior_base, X_cur_nan_extra)
+    aligned_nan = _align_to_columns(X_prior_base, X_cur_nan_extra)
     assert np.allclose(aligned_nan["extra_feat"].to_numpy(dtype=float), 0.0)
 
-    # #20 & #27: _fit_full_transfer forwards non-overlapping combined groups and
+    # _fit_full_transfer forwards non-overlapping combined groups and
     # full-length NaN-padded transfer OOF residuals into train_surrogate.
     X_cur = X.iloc[:8].reset_index(drop=True)
     y_cur = y.iloc[:8].to_numpy(dtype=float)
@@ -3360,52 +3415,20 @@ def test_surrogate_oof_and_transfer_alignment_regressions(
     y_prev = y.iloc[8:14].to_numpy(dtype=float)
     cur_groups = np.array([10, 10, 11, 11, 12, 12, 13, 13], dtype=int)
 
-    captured_full_calls: list[dict[str, Any]] = []
-    real_train = transfer_mod.train_surrogate
-
-    def _spy_train(*args, **kwargs):
-        if kwargs.get("attach_uncertainty", True):
-            captured_full_calls.append(
-                {
-                    "n_y": len(args[1]),
-                    "groups": kwargs.get("groups"),
-                    "oof": kwargs.get("precomputed_oof_residuals"),
-                }
-            )
-        return real_train(*args, **kwargs)
-
-    monkeypatch.setattr(transfer_mod, "train_surrogate", _spy_train)
-    b_mae, t_mae, t_model, base_oof, evaluated = transfer_mod._transfer_trust_gate(
-        X_cur,
-        y_cur,
-        X_prev,
-        y_prev,
-        np.full(len(y_prev), 0.25, dtype=float),
-        surrogate="ridge",
-        n_estimators=5,
-        random_state=0,
-        mae_tolerance=1e6,  # force acceptance to inspect _fit_full_transfer
-        n_jobs=1,
-        build_fold_transfer_weights=lambda xp, yp, *_a: (
-            xp,
-            yp,
-            np.full(len(yp), 0.25, dtype=float),
-            0.2,
-            None,
-        ),
-        X_prev_raw=X_prev,
-        y_prev_raw=y_prev,
-        groups=cur_groups,
+    call, base_oof = _run_trust_gate_capture_groups(
+        monkeypatch, X_cur, y_cur, X_prev, y_prev, cur_groups
     )
-    assert evaluated is True and t_model is not None
     assert base_oof is not None and len(base_oof) == len(y_cur)
-    assert len(captured_full_calls) == 1
-    call = captured_full_calls[0]
     assert call["n_y"] == len(y_cur) + len(y_prev)
     combined_g = call["groups"]
     assert combined_g is not None and len(combined_g) == len(y_cur) + len(y_prev)
-    assert np.array_equal(combined_g[: len(y_cur)], cur_groups)
-    assert set(combined_g[: len(y_cur)]).isdisjoint(set(combined_g[len(y_cur) :]))
+    assert np.array_equal(
+        combined_g[: len(y_cur)], pd.factorize(cur_groups, sort=False)[0]
+    )
+    assert len(set(combined_g[len(y_cur) :].tolist())) == len(y_prev)
+    assert set(combined_g[: len(y_cur)].tolist()).isdisjoint(
+        set(combined_g[len(y_cur) :].tolist())
+    )
     transfer_oof = call["oof"]
     assert transfer_oof is not None and len(transfer_oof) == len(y_cur) + len(y_prev)
     assert np.all(np.isfinite(transfer_oof[: len(y_cur)]))
@@ -3416,39 +3439,24 @@ def test_transfer_conformer_fill_group_overflow_gp_warning_and_oof_rounds(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ):
-    """Cover #8 (conformer_index integer fill), #9 (int64/uint64 group overflow),
-    #18 (EnsembleRegressor GP exclusion warning), and #61 (oof_failed_rounds tracking).
+    """Cover conformer_index integer fill, int64/uint64 group overflow,
+    EnsembleRegressor GP exclusion warning, and oof_failed_rounds tracking.
     """
-    import logging
-
-    from metalsurfer.config import AdsorptionConfig, BOConfig
-    from metalsurfer.ml.bayesian import surrogate as sur_mod
-    from metalsurfer.ml.bayesian import transfer as transfer_mod
-    from metalsurfer.ml.bayesian.surrogate import EnsembleRegressor
-    from metalsurfer.workflow.bayesian import (
-        _BOAcquisitionState,
-        _build_round_surrogate,
-        _pack_bo_outputs,
-        _TransferRoundState,
-    )
-
     X, y = _make_synthetic_training_data(20)
 
-    # #8: Even-length ref["conformer_index"]=[4, 5] fills an observed integer, not 4.5.
+    # Even-length ref["conformer_index"]=[4, 5] fills an observed integer, not 4.5.
     ref_df = X.iloc[:2].copy()
     ref_df["conformer_index"] = [4, 5]
     prior_no_conf = X.iloc[2:4].drop(columns=["conformer_index"], errors="ignore")
-    aligned = transfer_mod._align_to_columns(prior_no_conf, ref_df)
-    filled = aligned["conformer_index"].to_numpy(dtype=float)
-    assert np.all(filled == 4.0)
-    assert all(v in (4.0, 5.0) for v in filled)
+    aligned = _align_to_columns(prior_no_conf, ref_df)
+    assert np.all(aligned["conformer_index"].to_numpy(dtype=float) == 4.0)
 
     ref_nan_conf = X.iloc[:2].copy()
     ref_nan_conf["conformer_index"] = [np.nan, np.nan]
-    aligned_empty = transfer_mod._align_to_columns(prior_no_conf, ref_nan_conf)
+    aligned_empty = _align_to_columns(prior_no_conf, ref_nan_conf)
     assert np.all(aligned_empty["conformer_index"].to_numpy(dtype=float) == 0.0)
 
-    # #9: int64.min and uint64 (> int64.max) group IDs combine without overflow/wraparound.
+    # int64.min and uint64 (> int64.max) group IDs combine without overflow/wraparound.
     X_cur = X.iloc[:8].reset_index(drop=True)
     y_cur = y.iloc[:8].to_numpy(dtype=float)
     X_prev = X.iloc[8:14].reset_index(drop=True)
@@ -3472,74 +3480,38 @@ def test_transfer_conformer_fill_group_overflow_gp_warning_and_oof_rounds(
             dtype=np.uint64,
         ),
     ]
-    real_train = transfer_mod.train_surrogate
     for cur_groups in boundary_group_cases:
-        seen_combined: list[np.ndarray] = []
-
-        def _capture_train(*args, _seen=seen_combined, **kwargs):
-            if kwargs.get("attach_uncertainty", True):
-                _seen.append(kwargs["groups"])
-            return real_train(*args, **kwargs)
-
-        monkeypatch.setattr(transfer_mod, "train_surrogate", _capture_train)
-        _, _, t_model, _, evaluated = transfer_mod._transfer_trust_gate(
-            X_cur,
-            y_cur,
-            X_prev,
-            y_prev,
-            np.full(len(y_prev), 0.25, dtype=float),
-            surrogate="ridge",
-            n_estimators=5,
-            random_state=0,
-            mae_tolerance=1e6,
-            n_jobs=1,
-            build_fold_transfer_weights=lambda xp, yp, *_a: (
-                xp,
-                yp,
-                np.full(len(yp), 0.25, dtype=float),
-                0.2,
-                None,
-            ),
-            X_prev_raw=X_prev,
-            y_prev_raw=y_prev,
-            groups=cur_groups,
+        call, _ = _run_trust_gate_capture_groups(
+            monkeypatch, X_cur, y_cur, X_prev, y_prev, cur_groups
         )
-        assert evaluated is True and t_model is not None
-        assert len(seen_combined) == 1
-        comb = seen_combined[0]
-        assert comb.dtype == object
-        cur_part = [int(v) for v in comb[: len(y_cur)]]
-        prev_part = [int(v) for v in comb[len(y_cur) :]]
-        assert cur_part == [int(g) for g in cur_groups]
-        assert len(set(prev_part)) == len(y_prev)
-        assert set(cur_part).isdisjoint(set(prev_part))
-        assert all(p < min(cur_part) for p in prev_part)
-    monkeypatch.undo()
+        comb = call["groups"]
+        assert comb.dtype == np.int64
+        cur_part = comb[: len(y_cur)]
+        prev_part = comb[len(y_cur) :]
+        assert np.array_equal(cur_part, pd.factorize(cur_groups, sort=False)[0])
+        assert len(set(prev_part.tolist())) == len(y_prev)
+        assert set(cur_part.tolist()).isdisjoint(set(prev_part.tolist()))
 
-    # #18: EnsembleRegressor logs WARNING when excluding GP with attach_uncertainty=True,
+    # EnsembleRegressor logs WARNING when excluding GP with attach_uncertainty=True,
     # and only DEBUG when attach_uncertainty=False.
     weights = np.ones(len(X), dtype=float)
     with caplog.at_level(logging.DEBUG, logger="metalsurfer.ml.bayesian.surrogate"):
-        caplog.clear()
-        EnsembleRegressor(
-            member_surrogates=("ridge", "gaussian_process"),
-            n_estimators=5,
-            random_state=0,
-        ).fit(X, y, sample_weight=weights, attach_uncertainty=True)
-        warn_recs = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert any("gaussian_process" in r.getMessage() for r in warn_recs)
+        for attach_unc, expected_level in (
+            (True, logging.WARNING),
+            (False, logging.DEBUG),
+        ):
+            caplog.clear()
+            EnsembleRegressor(
+                member_surrogates=("ridge", "gaussian_process"),
+                n_estimators=5,
+                random_state=0,
+            ).fit(X, y, sample_weight=weights, attach_uncertainty=attach_unc)
+            if not attach_unc:
+                assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+            matched = [r for r in caplog.records if r.levelno == expected_level]
+            assert any("gaussian_process" in r.getMessage() for r in matched)
 
-        caplog.clear()
-        EnsembleRegressor(
-            member_surrogates=("ridge", "gaussian_process"),
-            n_estimators=5,
-            random_state=0,
-        ).fit(X, y, sample_weight=weights, attach_uncertainty=False)
-        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
-        debug_recs = [r for r in caplog.records if r.levelno == logging.DEBUG]
-        assert any("gaussian_process" in r.getMessage() for r in debug_recs)
-
-    # #61: _TransferRoundState tracks oof_failed_rounds and forwards it to BOTransferInfo.
+    # _TransferRoundState tracks oof_failed_rounds and forwards it to BOTransferInfo.
     monkeypatch.setattr(
         sur_mod,
         "_oof_splits",

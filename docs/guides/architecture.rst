@@ -72,7 +72,7 @@ Import from :mod:`metalsurfer.workflow` (not the package root):
   ``format_failure_summary()``.
 - :func:`~metalsurfer.workflow.run_saturation_screening` (pass
   ``bo_enabled=True`` for BO steps; campaign APIs set this for you)
-- ``calculate_reference_energies``, ``load_molecules``
+- ``calculate_reference_energies``
 
 Internal helpers (``_bootstrap_screening_run``, ``_normalize_molecules_input``,
 …) live in ``workflow/shared.py`` and are not part of the stable public
@@ -434,9 +434,8 @@ mask; voids and higher-coordination sites come first when clearances tie
 (sampling policy, not a separate uniqueness pass). Dissociative pairing reads
 ``SiteContext.clustered_sites`` (wall hollow/bridge subset) and shares occupancy
 helpers in ``placement/occupancy.py``. Empty available sites yield no specs (no
-random-XY fallback). Multi-molecule saturation recomputes
-``estimate_conformer_count`` each step and weights species budgets by conformer
-count in ``distribute_placement_budget`` (species are only skipped when
+random-XY fallback). Multi-molecule saturation weights species budgets by conformer count in
+``distribute_placement_budget`` (species are only skipped when
 ``num_placements < len(active_molecules)``).
 
 Enumeration / materialization
@@ -812,15 +811,16 @@ Root: ``results_{surface_type}/`` (see :func:`~metalsurfer.results_dir_for`).
   and its parent directory before/after ``os.replace``.
 - ``run_metadata.json`` records top-level ``timestamp``, ``surface_type``,
   as-authored ``config`` (callables omitted), ``placement_filter_set``,
-  optional campaign keys (``campaign``, ``campaign_kind``, ``mode``,
-  ``molecules``, ``n_molecules``, ``resolved_configs`` for per-run/molecule
-  autotuned saturation configs), and ``input`` / ``results`` / ``timing``
-  blocks. Repeated writes merge nested dicts recursively, whereas ``config``
-  and ``resolved_configs`` use atomic-replace/delete semantics (a non-``None``
-  value replaces wholesale; ``None`` deletes the key; saturation resumes with
-  ``skip_existing=True`` shallow-merge top-level molecule keys in
-  ``resolved_configs`` so prior molecules are preserved while updated molecules
-  replace wholesale).
+  optional campaign keys (``campaign`` using the canonical campaign kind
+  ``"adsorption"`` / ``"adsorption_bo"`` / ``"saturation"`` /
+  ``"saturation_bo"``, ``molecules``, ``n_molecules``, ``resolved_configs``
+  for per-run/molecule autotuned saturation configs), and ``input`` /
+  ``results`` / ``timing`` blocks. Repeated writes merge nested dicts
+  recursively, whereas ``config`` uses atomic-replace/delete semantics (a
+  non-``None`` value replaces wholesale; ``None`` deletes the key) and
+  ``resolved_configs`` shallow-merges top-level molecule keys (replacing each
+  updated molecule's config wholesale while preserving untouched molecules, or
+  deleting the key when ``None``).
 
 Writers and CSV row builders share path layout via :mod:`metalsurfer.result_paths`
 (directory helpers such as ``molecule_all_xyz_dir`` / ``saturation_xyz_dir``,
@@ -847,12 +847,12 @@ Utilities: ``extract_features``, ``extract_features_from_dataset``,
 ``placement_pose_from_features``, ``PlacementRecord.to_placement_descriptor`` /
 ``to_config``. Schema versioning in ``ml/schema.py`` (``SCHEMA_VERSION``
 **4.0**) is validated both on ``PlacementRecord.from_flat_dict`` and on
-``extract_features_from_dataset`` when a ``schema_version`` column is
-present. Dissociative poses (which store a hollow-pair ``site_index``) are
-skipped cleanly by single-site ``generate_placement_from_pose`` replay. Shared
-numerics in ``_numeric_defaults.py``.
-Lean reload requires pose, energies, and identity columns; rich reload
-requires the full ``ctx_*`` and ``initial_*`` sets.
+``extract_features_from_dataset`` when a ``schema_version`` column is present. ``PlacementPose`` rejects
+``orientation_type="dissociative"`` at construction time. Shared numerics live
+in ``_numeric_defaults.py``. Lean reload requires pose, energies, identity
+columns, and an explicit ``context: ComputationContext`` whose
+``settings_hash()`` matches ``context_hash``; rich reload requires the full
+``ctx_*`` and ``initial_*`` sets.
 
 
 Comparison with AdsorbML and BOSS

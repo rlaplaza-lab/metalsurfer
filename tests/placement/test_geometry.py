@@ -577,15 +577,15 @@ def test_negative_exclude_slab_atoms_cache_keys_and_parallel_guards() -> None:
 
 def test_geometry_empty_and_zero_normal_guards():
     """Empty arrays and degenerate normals return safe values instead of crashing."""
+    from metalsurfer._geom_pbc import inertia_principal_axes
     from metalsurfer.placement.cutoffs import tabulated_radii
     from metalsurfer.placement.geometry import (
-        _compute_inertia_tensor,
         _principal_axis_rotation,
         calculate_min_distance,
     )
 
     assert calculate_min_distance(np.empty((0, 3)), np.zeros((2, 3))) == float("inf")
-    eigvals, eigvecs = _compute_inertia_tensor(np.empty((0, 3)))
+    eigvals, eigvecs = inertia_principal_axes(np.empty((0, 3)))
     assert np.allclose(eigvals, 0.0)
     assert np.allclose(eigvecs, np.eye(3))
     pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])

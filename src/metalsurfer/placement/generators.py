@@ -1254,24 +1254,6 @@ def estimate_placement_spec_capacity(
     )
 
 
-def estimate_conformer_count(conformers: list[Atoms]) -> float:
-    """Conformer count for budget distribution.
-
-    Returns the conformer count (with a floor of 1),
-    directly reflecting the number of conformer-based placement
-    enumerations that must be evaluated. Unlike
-    :func:`estimate_placement_spec_capacity`, this does not query the
-    policy grid and is safe to use for budget allocation without
-    affecting capacity clamping.
-
-    Parameters
-    ----------
-    conformers
-        List of adsorbate conformers (already deduplicated).
-    """
-    return float(max(1, len(conformers)))
-
-
 def distribute_placement_budget(
     complexities: dict[str, float],
     total_budget: int,
@@ -1493,7 +1475,6 @@ def generate_placement_from_spec_with_reason(
 __all__ = [
     "distribute_placement_budget",
     "enumerate_placement_specs",
-    "estimate_conformer_count",
     "estimate_placement_spec_capacity",
     "generate_placement_from_spec",
     "generate_placement_from_spec_with_reason",

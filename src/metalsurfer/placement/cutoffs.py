@@ -291,9 +291,34 @@ def mixed_covalent_vdw_thresholds(
     return thresholds
 
 
+def _resolve_gate_radii(
+    symbols: Sequence[str] | None,
+    cached: np.ndarray | None,
+    *,
+    kind: RadiusKind,
+    label: str,
+) -> np.ndarray:
+    """Resolve *kind* radii from *symbols* or validate precomputed *cached*."""
+    if symbols is not None:
+        return radii_or_cached(symbols, cached, kind=kind)
+    if cached is None:
+        raise ValueError(
+            f"{label} symbols and precomputed {kind} radii cannot both be None"
+        )
+    arr = np.asarray(cached, dtype=float).reshape(-1)
+    if arr.size == 0:
+        return arr
+    valid = valid_radii_array(arr, arr.shape[0])
+    if valid is None:
+        raise ValueError(
+            f"{label} precomputed {kind} radii must be positive and finite"
+        )
+    return valid
+
+
 def max_pair_gate(
-    moving_symbols: Sequence[str],
-    fixed_symbols: Sequence[str],
+    moving_symbols: Sequence[str] | None,
+    fixed_symbols: Sequence[str] | None,
     *,
     min_distance: float,
     min_contact_ratio: float,
@@ -317,26 +342,50 @@ def max_pair_gate(
         else check_positive("contact_covalent_scale", contact_covalent_scale)
     )
     vdw_scale = check_positive("vdw_overlap_scale", vdw_overlap_scale)
-    if not moving_symbols or not fixed_symbols:
+    if (moving_symbols is None and moving_cov_radii is None) or (
+        fixed_symbols is None and fixed_cov_radii is None
+    ):
+        raise ValueError(
+            "moving_symbols/fixed_symbols and corresponding precomputed covalent "
+            "radii cannot both be None"
+        )
+    if (moving_symbols is not None and not moving_symbols) or (
+        fixed_symbols is not None and not fixed_symbols
+    ):
         return float(gate)
-    mov_cov = radii_or_cached(moving_symbols, moving_cov_radii, kind="covalent")
-    fix_cov = radii_or_cached(fixed_symbols, fixed_cov_radii, kind="covalent")
+    mov_cov = _resolve_gate_radii(
+        moving_symbols, moving_cov_radii, kind="covalent", label="moving"
+    )
+    fix_cov = _resolve_gate_radii(
+        fixed_symbols, fixed_cov_radii, kind="covalent", label="fixed"
+    )
+    if len(mov_cov) == 0 or len(fix_cov) == 0:
+        return float(gate)
     max_mov_cov = float(np.max(mov_cov))
-    n_sub = len(fixed_symbols) if n_substrate is None else int(n_substrate)
-    if n_sub < 0 or n_sub > len(fixed_symbols):
-        raise ValueError(f"n_substrate ({n_sub}) must be in [0, {len(fixed_symbols)}]")
+    n_fixed = len(fix_cov)
+    n_sub = n_fixed if n_substrate is None else int(n_substrate)
+    if n_sub < 0 or n_sub > n_fixed:
+        raise ValueError(f"n_substrate ({n_sub}) must be in [0, {n_fixed}]")
     if n_sub > 0:
         max_sub_cov = float(np.max(fix_cov[:n_sub]))
         sub_scale = contact_ratio
         if contact_scale is not None:
             sub_scale = max(sub_scale, contact_scale)
         gate = max(gate, sub_scale * (max_mov_cov + max_sub_cov))
-    if n_sub < len(fixed_symbols):
+    if n_sub < n_fixed:
         max_ads_cov = float(np.max(fix_cov[n_sub:]))
         gate = max(gate, conn_mult * (max_mov_cov + max_ads_cov))
     if include_vdw:
-        mov_vdw = radii_or_cached(moving_symbols, moving_vdw_radii, kind="vdw")
-        fix_vdw = radii_or_cached(fixed_symbols, fixed_vdw_radii, kind="vdw")
+        mov_vdw = _resolve_gate_radii(
+            moving_symbols, moving_vdw_radii, kind="vdw", label="moving"
+        )
+        fix_vdw = _resolve_gate_radii(
+            fixed_symbols, fixed_vdw_radii, kind="vdw", label="fixed"
+        )
+        if len(mov_vdw) != len(mov_cov) or len(fix_vdw) != n_fixed:
+            raise ValueError(
+                "precomputed vdw radii lengths must match covalent radii lengths"
+            )
         gate = max(
             gate,
             vdw_scale * (float(np.max(mov_vdw)) + float(np.max(fix_vdw))),

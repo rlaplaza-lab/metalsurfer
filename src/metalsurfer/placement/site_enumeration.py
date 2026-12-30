@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from dataclasses import dataclass
 
 import numpy as np
 from ase import Atoms
 
-from .._geom_pbc import _wrap_unit_interval, slab_plane_projectors
+from .._geom_pbc import (
+    _wrap_unit_interval,
+    cart_to_frac,
+    height_along_slab_normal,
+    slab_plane_projectors,
+    wrap_cartesian,
+    wrap_fractional,
+)
 from .._messages import no_accessible_sites_message
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
@@ -33,11 +41,7 @@ from ._material import (
 from .site_classify import build_site_records
 from .site_coords import (
     SidePolicy,
-    _cart_to_frac,
-    _height_along_slab_normal,
     _require_side_policy,
-    _wrap_cartesian,
-    _wrap_fractional,
     dedup_normals_for_sites,
     deduplicate_points_hemisphere_aware,
     periodic_accessibility_tree,
@@ -124,6 +128,35 @@ def enumeration_options_from_config(
     )
 
 
+def _build_options(
+    material_type: str,
+    site_generator: str,
+    probe_radius: float,
+    contact_tolerance: float,
+    include_voids: bool,
+    void_min_clearance: float,
+    void_max_distance: float | None,
+    top_layer_tolerance: float,
+    equivalence_tolerance: float,
+    n_jobs: int,
+    side_policy: SidePolicy,
+) -> _EnumerationOptions:
+    """Construct :class:`_EnumerationOptions` from explicit public-API parameters."""
+    return _EnumerationOptions(
+        material_type=material_type,
+        site_generator=site_generator,
+        probe_radius=probe_radius,
+        contact_tolerance=contact_tolerance,
+        include_voids=include_voids,
+        void_min_clearance=void_min_clearance,
+        void_max_distance=void_max_distance,
+        top_layer_tolerance=top_layer_tolerance,
+        equivalence_tolerance=equivalence_tolerance,
+        n_jobs=n_jobs,
+        side_policy=side_policy,
+    )
+
+
 def get_unified_sites(
     atoms: Atoms,
     *,
@@ -148,18 +181,18 @@ def get_unified_sites(
     - **voronoi**: 3D periodic free-volume pore centres only (``porous``).
     - **topology**: fast Delaunay / covalent-hull motifs (``slab`` / ``nanoparticle``).
     """
-    opts = _EnumerationOptions(
-        material_type=material_type,
-        site_generator=site_generator,
-        probe_radius=probe_radius,
-        contact_tolerance=contact_tolerance,
-        include_voids=include_voids,
-        void_min_clearance=void_min_clearance,
-        void_max_distance=void_max_distance,
-        top_layer_tolerance=top_layer_tolerance,
-        equivalence_tolerance=equivalence_tolerance,
-        n_jobs=n_jobs,
-        side_policy=side_policy,
+    opts = _build_options(
+        material_type,
+        site_generator,
+        probe_radius,
+        contact_tolerance,
+        include_voids,
+        void_min_clearance,
+        void_max_distance,
+        top_layer_tolerance,
+        equivalence_tolerance,
+        n_jobs,
+        side_policy,
     )
     sites, _ = _get_unified_sites_with_plugin_vertices(atoms, opts)
     return sites
@@ -197,7 +230,7 @@ def _get_unified_sites_with_plugin_vertices(
             )
         cell = _bounding_box_cell(positions)
     elif np.any(pbc_for_sites):
-        positions = _wrap_cartesian(positions, cell, pbc_for_sites)
+        positions = wrap_cartesian(positions, cell, pbc_for_sites)
 
     symbols = list(atoms.get_chemical_symbols())
     ctx = SiteGenerationContext(
@@ -266,7 +299,7 @@ def _get_unified_sites_with_plugin_vertices(
     )
     if sort_output and cell_has_volume(cell) and sites:
         all_xyz = np.asarray([s.xyz for s in sites], dtype=float).reshape(-1, 3)
-        all_frac = _wrap_fractional(_cart_to_frac(all_xyz, cell), pbc_for_sites)
+        all_frac = wrap_fractional(cart_to_frac(all_xyz, cell), pbc_for_sites)
 
         def _site_frac_key(i: int) -> tuple:
             frac = all_frac[i]
@@ -296,35 +329,17 @@ def _get_clustered_sites(slab: Atoms, opts: _EnumerationOptions) -> list[Site]:
     )
 
 
-def get_hollow_sites_for_adatoms(
+def _get_hollow_sites_for_adatoms(
     slab: Atoms,
-    top_layer_tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE,
+    config: AdsorptionConfig,
     *,
     material_type: str,
-    site_generator: str = "auto",
-    probe_radius: float = DEFAULT_SITE_PROBE_RADIUS,
-    contact_tolerance: float = DEFAULT_SITE_CONTACT_TOLERANCE,
-    include_voids: bool = True,
-    void_min_clearance: float = DEFAULT_SITE_VOID_MIN_CLEARANCE,
-    void_max_distance: float | None = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
-    site_equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
-    side_policy: SidePolicy = "positive",
-    n_jobs: int = DEFAULT_N_JOBS,
+    top_layer_tolerance: float | None = None,
 ) -> list[Site]:
     """Return hollow/pore sites for adatom placement from the clustered catalog."""
-    opts = _EnumerationOptions(
-        material_type=material_type,
-        site_generator=site_generator,
-        probe_radius=probe_radius,
-        contact_tolerance=contact_tolerance,
-        include_voids=include_voids,
-        void_min_clearance=void_min_clearance,
-        void_max_distance=void_max_distance,
-        top_layer_tolerance=top_layer_tolerance,
-        equivalence_tolerance=site_equivalence_tolerance,
-        n_jobs=n_jobs,
-        side_policy=side_policy,
-    )
+    opts = enumeration_options_from_config(config, material_type=material_type)
+    if top_layer_tolerance is not None:
+        opts = dataclasses.replace(opts, top_layer_tolerance=float(top_layer_tolerance))
     clustered = _get_clustered_sites(slab, opts)
     return [s for s in clustered if s.site_type in ("hollow", "pore")]
 
@@ -421,7 +436,7 @@ def _cluster_equivalent_sites(
 
     pinv_ab_T, _ = slab_plane_projectors(cell)
     rep_xyz = np.asarray([s.xyz for s in result], dtype=float).reshape(-1, 3)
-    rep_heights = _height_along_slab_normal(rep_xyz, cell)
+    rep_heights = height_along_slab_normal(rep_xyz, cell)
     rep_frac2 = _wrap_unit_interval(rep_xyz @ pinv_ab_T)
 
     def _slab_key(i: int) -> tuple:
@@ -455,29 +470,25 @@ def get_symmetry_aware_sites(
     n_jobs: int = DEFAULT_N_JOBS,
 ) -> list[Site]:
     """Return symmetry-reduced adsorption sites using spglib."""
-    validate_material_type(material_type)
-    _require_side_policy(side_policy)
+    opts = _build_options(
+        material_type,
+        site_generator,
+        probe_radius,
+        contact_tolerance,
+        include_voids,
+        void_min_clearance,
+        void_max_distance,
+        top_layer_tolerance,
+        equivalence_tolerance,
+        n_jobs,
+        side_policy,
+    )
+    validated_side_policy = opts.validate()
 
     if len(slab) == 0 or (raw_sites is not None and not raw_sites):
         return []
 
-    if raw_sites is not None:
-        site_list = raw_sites
-    else:
-        opts = _EnumerationOptions(
-            material_type=material_type,
-            site_generator=site_generator,
-            probe_radius=probe_radius,
-            contact_tolerance=contact_tolerance,
-            include_voids=include_voids,
-            void_min_clearance=void_min_clearance,
-            void_max_distance=void_max_distance,
-            top_layer_tolerance=top_layer_tolerance,
-            equivalence_tolerance=equivalence_tolerance,
-            n_jobs=n_jobs,
-            side_policy=side_policy,
-        )
-        site_list = _get_clustered_sites(slab, opts)
+    site_list = raw_sites if raw_sites is not None else _get_clustered_sites(slab, opts)
     if not site_list:
         return []
 
@@ -485,7 +496,7 @@ def get_symmetry_aware_sites(
     # Slabs auto-detect planarity from actual site heights inside SymmetryAnalyzer.
     planar_for_symmetry: bool | None = (
         None
-        if material_type == "slab" and side_policy in ("positive", "negative")
+        if material_type == "slab" and validated_side_policy in ("positive", "negative")
         else False
     )
 

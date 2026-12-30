@@ -20,7 +20,7 @@ from metalsurfer.filters import min_interadsorbate_covalent_ratio
 from metalsurfer.models import ScreeningResult
 from metalsurfer.placement.geometry import occupied_neighbor_counts
 from metalsurfer.placement.occupancy import lateral_contact_shell
-from metalsurfer.workflow.composite import assemble_joint_config_groups
+from metalsurfer.workflow.composite import assemble_quota_joint_configs
 from tests.edge_chemistry_helpers import (
     _OLEIC_FORMULA,
     _PME3_FORMULA,
@@ -50,7 +50,7 @@ def _catalog_positions(snapshot: dict[str, Any]) -> dict[int, np.ndarray]:
 
 
 def _joint_groups(snapshot: dict[str, Any]) -> list[list[ScreeningResult]]:
-    """Groups ``assemble_joint_config_groups`` would hand to relaxation."""
+    """Groups ``assemble_quota_joint_configs`` would hand to relaxation."""
     n_per = int(snapshot["n_per_config"])
     n_configs = int(snapshot["n_configs"])
     placements = _placements(snapshot)
@@ -62,9 +62,9 @@ def _joint_groups(snapshot: dict[str, Any]) -> list[list[ScreeningResult]]:
         num_placements=len(placements),
         saturation_molecules_per_step=n_per,
     )
-    groups = assemble_joint_config_groups(
-        poses,
-        n_per_config=n_per,
+    groups = assemble_quota_joint_configs(
+        {"_single": poses},
+        quotas={"_single": n_per},
         n_configs=n_configs,
         slab_atoms=slab,
         config=config,

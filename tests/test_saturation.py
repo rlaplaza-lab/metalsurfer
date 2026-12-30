@@ -33,12 +33,9 @@ from metalsurfer.models import (
 )
 from metalsurfer.placement import (
     distribute_placement_budget,
-    get_hollow_sites_for_adatoms,
+    get_unified_sites,
 )
-from metalsurfer.placement.generators import (
-    estimate_conformer_count,
-    estimate_placement_spec_capacity,
-)
+from metalsurfer.placement.generators import estimate_placement_spec_capacity
 from metalsurfer.reporting import (
     BOPlacementFailure,
     ConformerFailure,
@@ -49,8 +46,11 @@ from metalsurfer.surface_prep import (
     auto_resize_substrate_for_molecule,
     prepare_substrate,
 )
-from metalsurfer.workflow import load_molecules, run_saturation_screening
-from metalsurfer.workflow.joint_tuplet import JointTupletScreenOutcome
+from metalsurfer.workflow import run_saturation_screening
+from metalsurfer.workflow.joint_tuplet import (
+    JointTupletScreenOutcome,
+    _build_joint_topology_check,
+)
 from metalsurfer.workflow.saturation import (
     _n_at_saturation_from_steps,
     _reference_smiles_units_multi_molecule,
@@ -61,6 +61,7 @@ from metalsurfer.workflow.shared import (
     ScreeningRunBootstrap,
     _adsorbate_unit_count_ok,
     _filter_adsorbate_unit_count,
+    _normalize_molecules_input,
     adsorption_ranking_energy,
     resolve_saturation_activities,
     tuplet_ranking_energy,
@@ -258,7 +259,7 @@ def _make_recording_bo_fn(
 
 
 # ---------------------------------------------------------------------------
-# load_molecules skip_saturation_file
+# _normalize_molecules_input saturation skip handling
 # ---------------------------------------------------------------------------
 
 
@@ -268,7 +269,7 @@ def _make_recording_bo_fn(
         "summary_file",
         "summary_data",
         "skip_existing",
-        "skip_saturation_file",
+        "is_saturation",
         "expected_mols",
         "expected_smiles",
         "expected_status",
@@ -278,7 +279,7 @@ def _make_recording_bo_fn(
             "O,water\nCCO,ethanol\n",
             "saturation_summary.csv",
             {"molecule": ["water"], "n_molecules_at_saturation": [3]},
-            False,
+            True,
             True,
             ["ethanol"],
             ["CCO"],
@@ -367,21 +368,21 @@ def _make_recording_bo_fn(
             "saturation_summary.csv",
             {"molecules": ["water"]},
             False,
-            False,
+            True,
             ["water", "ethanol"],
             ["O", "CCO"],
             "ok",
-            id="skip_flags_disabled_ignores_summary",
+            id="skip_existing_disabled_ignores_summary",
         ),
     ],
 )
-def test_load_molecules_skip_saturation_file_cases(
+def test_normalize_molecules_input_saturation_skip_cases(
     workdir,
     smiles_csv,
     summary_file,
     summary_data,
     skip_existing,
-    skip_saturation_file,
+    is_saturation,
     expected_mols,
     expected_smiles,
     expected_status,
@@ -392,28 +393,24 @@ def test_load_molecules_skip_saturation_file_cases(
     results_dir.mkdir(exist_ok=True)
     pd.DataFrame(summary_data).to_csv(results_dir / summary_file, index=False)
 
-    molecules, smiles, status = load_molecules(
+    pairs, status, _ = _normalize_molecules_input(
         str(csv_path),
         skip_existing=skip_existing,
-        skip_saturation_file=skip_saturation_file,
+        is_saturation=is_saturation,
         surface_type="manual",
     )
 
-    assert molecules == expected_mols
-    assert smiles == expected_smiles
+    assert [name for _, name in pairs] == expected_mols
+    assert [smi for smi, _ in pairs] == expected_smiles
     assert status == expected_status
 
 
 @pytest.mark.parametrize(
-    ("break_summary", "skip_existing"),
-    [
-        ("truncated", False),
-        ("directory", False),
-        ("invalid_utf8", True),
-    ],
+    "break_summary",
+    ["truncated", "directory", "invalid_utf8"],
 )
-def test_load_molecules_broken_saturation_summary_raises(
-    workdir, break_summary, skip_existing
+def test_normalize_molecules_input_broken_saturation_summary_raises(
+    workdir, break_summary
 ):
     csv_path = workdir / "smiles.csv"
     csv_path.write_text("O,water\nCCO,ethanol\n")
@@ -428,10 +425,10 @@ def test_load_molecules_broken_saturation_summary_raises(
         summary.mkdir()
 
     with pytest.raises(OSError, match="unreadable"):
-        load_molecules(
+        _normalize_molecules_input(
             str(csv_path),
-            skip_existing=skip_existing,
-            skip_saturation_file=True,
+            skip_existing=True,
+            is_saturation=True,
             surface_type="manual",
         )
 
@@ -601,10 +598,10 @@ def test_saturation_slab_for_sites_uses_resized_slab():
     assert was_resized, (
         "Slab must be resized for this test; check auto_resize_substrate_for_molecule logic"
     )
-    sites_original = get_hollow_sites_for_adatoms(slab.atoms, material_type="slab")
-    sites_resized = get_hollow_sites_for_adatoms(resized.atoms, material_type="slab")
+    sites_original = get_unified_sites(slab.atoms, material_type="slab")
+    sites_resized = get_unified_sites(resized.atoms, material_type="slab")
     assert len(sites_resized) > len(sites_original), (
-        "Resized slab should have more hollow sites than original"
+        "Resized slab should have more adsorption sites than original"
     )
 
 
@@ -837,15 +834,6 @@ def test_estimate_placement_spec_capacity_scales_with_conformers():
     )
     assert score_one >= 1.0
     assert score_three == pytest.approx(3.0 * score_one)
-
-
-def test_estimate_conformer_count_returns_conformer_count():
-    """Conformer count equals the number of conformers (floor 1)."""
-    mol = make_h2()
-    assert estimate_conformer_count([mol]) == 1.0
-    assert estimate_conformer_count([mol, mol]) == 2.0
-    assert estimate_conformer_count([mol, mol, mol]) == 3.0
-    assert estimate_conformer_count([]) == 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -1950,12 +1938,9 @@ def _patch_joint_screen(
             slots_by_molecule=slots,
         )
 
-    name = (
-        "screen_joint_tuplet_homogeneous"
-        if homogeneous
-        else "screen_joint_tuplet_multi"
+    monkeypatch.setattr(
+        "metalsurfer.workflow.saturation.screen_joint_tuplet_multi", _fake
     )
-    monkeypatch.setattr(f"metalsurfer.workflow.saturation.{name}", _fake)
 
 
 def _run_mocked_tuplet(
@@ -2043,7 +2028,7 @@ def test_run_saturation_screening_n_tuplet_commits_two_winners_per_step(
 
 def test_run_saturation_screening_n_tuplet_rejects_clashing_second_winner():
     """Real overlapping poses fail exact n=2 packing when clash descent is disabled."""
-    from metalsurfer.workflow.composite import pack_exact_tuplet
+    from metalsurfer.workflow.composite import assemble_quota_joint_configs
 
     slab = make_slab(nx=4, ny=4)
 
@@ -2061,15 +2046,25 @@ def test_run_saturation_screening_n_tuplet_rejects_clashing_second_winner():
         placement_clash_descent=False,
     )
     assert (
-        pack_exact_tuplet(
-            [_pose(0, 2.5), _pose(1, 2.5)], slab, cfg, material_type="slab"
+        assemble_quota_joint_configs(
+            {"water": [_pose(0, 2.5), _pose(1, 2.5)]},
+            quotas={"water": 2},
+            n_configs=1,
+            slab_atoms=slab,
+            config=cfg,
+            material_type="slab",
         )
-        is None
+        == []
     )
-    packed = pack_exact_tuplet(
-        [_pose(0, 2.5), _pose(1, 7.5)], slab, cfg, material_type="slab"
+    packed = assemble_quota_joint_configs(
+        {"water": [_pose(0, 2.5), _pose(1, 7.5)]},
+        quotas={"water": 2},
+        n_configs=1,
+        slab_atoms=slab,
+        config=cfg,
+        material_type="slab",
     )
-    assert packed is not None and len(packed) == 2
+    assert len(packed) == 1 and len(packed[0]) == 2
 
 
 def test_run_saturation_screening_n_tuplet_single_molecule_path(monkeypatch, workdir):
@@ -2143,7 +2138,7 @@ def test_n_tuplet_no_binders_stops_despite_negative_pool_best(monkeypatch, workd
         process_molecule=lambda *_a, **_kw: MoleculeScreenOutcome(results=[]),
     )
     monkeypatch.setattr(
-        "metalsurfer.workflow.saturation.screen_joint_tuplet_homogeneous",
+        "metalsurfer.workflow.saturation.screen_joint_tuplet_multi",
         _counting_joint,
     )
 
@@ -2251,11 +2246,9 @@ def test_saturation_bo_n_tuplet_keeps_single_site_memory_labels(monkeypatch, wor
 
 
 def test_joint_topology_check_returns_none_when_skip_topology_check_enabled():
-    """skip_topology_check=True short-circuits _joint_topology_check to None."""
-    from metalsurfer.workflow.saturation import _joint_topology_check
-
+    """skip_topology_check=True short-circuits _build_joint_topology_check to None."""
     assert (
-        _joint_topology_check(
+        _build_joint_topology_check(
             base_slab=make_slab(),
             reference_unit_smiles=[],
             smiles_by_molecule={"water": "O"},
@@ -2813,10 +2806,8 @@ def test_multi_mol_joint_bo_preflight(monkeypatch):
 
 def test_joint_topology_check_validates_per_unit_when_rearrange_disabled():
     """Per-unit check_decomposition still runs when discard_rearrangements=False."""
-    from metalsurfer.workflow.saturation import _joint_topology_check
-
     slab = make_slab(nx=3, ny=3, n_layers=2)
-    check = _joint_topology_check(
+    check = _build_joint_topology_check(
         base_slab=slab,
         reference_unit_smiles=[],
         smiles_by_molecule={"water": "O"},
@@ -2956,7 +2947,7 @@ def test_joint_tuplet_saturation_passes_debug_sites_step_per_step(monkeypatch, w
         ref=DummyReferenceEnergies(constant_energy=REF_CONSTANT),
         process_molecule=lambda *_a, **_kw: MoleculeScreenOutcome(results=[]),
     )
-    monkeypatch.setattr(sat_mod, "screen_joint_tuplet_homogeneous", _fake_homogeneous)
+    monkeypatch.setattr(sat_mod, "screen_joint_tuplet_multi", _fake_homogeneous)
 
     runs = run_saturation_screening(
         Substrate(slab, material_type="slab"),
@@ -3157,7 +3148,7 @@ def test_multimol_bo_large_num_placements_does_not_inflate_bo_budget(monkeypatch
 def test_singles_saturation_records_per_molecule_json_resolved_configs_and_debug_sites(
     workdir, monkeypatch
 ):
-    """Singles-mode saturation keeps per-molecule resolved_configs (JSON-safe) and non-overlapping debug site files (#1,#3,#37)."""
+    """Singles-mode saturation keeps per-molecule resolved_configs (JSON-safe) and non-overlapping debug site files."""
     import json
 
     from metalsurfer.workflow import saturation as sat_mod
@@ -3206,7 +3197,7 @@ def test_singles_saturation_records_per_molecule_json_resolved_configs_and_debug
 
 
 def test_multi_mol_saturation_debug_write_sites_uses_combo_label(workdir, monkeypatch):
-    """Multi-molecule saturation debug site overlays include combo_label to avoid collisions (#26)."""
+    """Multi-molecule saturation debug site overlays include combo_label to avoid collisions."""
     slab = make_substrate()
     _patch_saturation_mocks(
         monkeypatch,

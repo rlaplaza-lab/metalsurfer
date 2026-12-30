@@ -83,7 +83,6 @@ from ..result_paths import (
     SATURATION_SUMMARY_CSV,
     molecule_all_xyz_dir,
     results_dir_for,
-    results_dir_or_manual,
     validate_safe_path_label,
 )
 from ..surface_prep import Substrate, accept_substrate_for_api, apply_material_pbc
@@ -1599,7 +1598,7 @@ def empty_worklist_early_exit(
     if load_status == "all_skipped":
         logger.warning(
             "No molecules to process: all inputs already listed in %s. "
-            "Set skip_existing=False (or skip_saturation_file=False) to rerun.",
+            "Set skip_existing=False to rerun.",
             listed_csv,
         )
     elif load_status == "empty_file":
@@ -1615,7 +1614,7 @@ def _normalize_molecules_input(
     *,
     skip_existing: bool,
     surface_type: str,
-    skip_saturation_file: bool = False,
+    is_saturation: bool = False,
     multi_molecule_saturation: bool = False,
     warn_skipped: bool = True,
     all_names_out: list[str] | None = None,
@@ -1642,8 +1641,8 @@ def _normalize_molecules_input(
         all_molecules=all_molecules,
         all_smiles=all_smiles,
         skip_existing=skip_existing,
-        skip_saturation_file=skip_saturation_file,
-        results_dir=results_dir_or_manual(surface_type),
+        is_saturation=is_saturation,
+        results_dir=results_dir_for(surface_type),
         multi_molecule_saturation=multi_molecule_saturation,
         warn_skipped=warn_skipped,
         config=config,
@@ -1684,59 +1683,6 @@ def _read_molecules_csv(csv_file: str) -> tuple[list[str], list[str]]:
         return [], []
     normalized = _normalize_molecule_pairs(raw_pairs)
     return [smi for smi, _ in normalized], [name for _, name in normalized]
-
-
-def load_molecules(
-    csv_file: str = "smiles.csv",
-    skip_existing: bool = True,
-    surface_type: str | None = None,
-    skip_saturation_file: bool = False,
-    *,
-    multi_molecule_saturation: bool = False,
-    warn_skipped: bool = True,
-    config: AdsorptionConfig | None = None,
-    material_type: str | None = None,
-) -> tuple[list[str], list[str], str]:
-    """Load molecules from a two-column (smiles, name) CSV.
-
-    Parameters
-    ----------
-    csv_file
-        Path to the CSV file.
-    skip_existing
-        Whether to skip molecules already listed in
-        ``ADSORPTION_ENERGIES_DETAILED_CSV``. Ignored when
-        ``skip_saturation_file=True`` (saturation skips consult
-        ``SATURATION_SUMMARY_CSV`` only).
-    surface_type
-        Surface type label.
-    skip_saturation_file
-        Whether to skip based on ``SATURATION_SUMMARY_CSV`` (takes precedence
-        over ``skip_existing``).
-    multi_molecule_saturation
-        When True with multiple molecules, match the combined saturation label.
-    warn_skipped
-        Log a warning when existing entries are skipped.
-    config
-        Optional configuration used to verify existing ``context_hash`` rows
-        match when ``skip_existing=True``.
-    material_type
-        Optional substrate material type paired with *config*.
-    """
-    results_dir = results_dir_or_manual(surface_type)
-    all_smiles, all_molecules = _read_molecules_csv(csv_file)
-
-    return _select_molecules_for_processing(
-        all_molecules=all_molecules,
-        all_smiles=all_smiles,
-        skip_existing=skip_existing,
-        skip_saturation_file=skip_saturation_file,
-        results_dir=results_dir,
-        multi_molecule_saturation=multi_molecule_saturation,
-        warn_skipped=warn_skipped,
-        config=config,
-        material_type=material_type,
-    )
 
 
 def _normalize_molecule_pairs(
@@ -1784,8 +1730,8 @@ def _select_molecules_for_processing(
     all_molecules: list[str],
     all_smiles: list[str],
     skip_existing: bool,
-    skip_saturation_file: bool,
     results_dir: Path | str,
+    is_saturation: bool = False,
     multi_molecule_saturation: bool = False,
     warn_skipped: bool = True,
     config: AdsorptionConfig | None = None,
@@ -1793,11 +1739,11 @@ def _select_molecules_for_processing(
 ) -> tuple[list[str], list[str], str]:
     if not all_molecules:
         return [], [], "empty_file"
-    if not (skip_existing or skip_saturation_file):
+    if not skip_existing:
         return all_molecules, all_smiles, "ok"
 
     results_path = Path(results_dir)
-    if skip_saturation_file:
+    if is_saturation:
         summary = results_path / SATURATION_SUMMARY_CSV
         summary_columns: tuple[str, ...] = SATURATION_KEY_COLUMNS
     else:
@@ -1844,22 +1790,15 @@ def _select_molecules_for_processing(
             if pd.notna(v)
         }
 
-    if skip_existing and skip_saturation_file:
-        skip_flag = "skip_existing=False, skip_saturation_file=False"
-    elif skip_saturation_file:
-        skip_flag = "skip_saturation_file=False"
-    else:
-        skip_flag = "skip_existing=False"
-    if skip_saturation_file and multi_molecule_saturation and len(all_molecules) > 1:
+    if is_saturation and multi_molecule_saturation and len(all_molecules) > 1:
         combo_label = saturation_molecule_label(all_molecules)
         if combo_label in existing_molecules:
             if warn_skipped:
                 logger.warning(
                     "Skipped already-processed multi-molecule saturation %r "
-                    "listed in %s. Set %s to force a fresh run",
+                    "listed in %s. Set skip_existing=False to force a fresh run",
                     combo_label,
                     summary,
-                    skip_flag,
                 )
             return [], [], "all_skipped"
         return all_molecules, all_smiles, "ok"
@@ -1873,10 +1812,9 @@ def _select_molecules_for_processing(
     if skipped > 0 and warn_skipped:
         logger.warning(
             "Skipped %d already-processed molecule(s) listed in %s. "
-            "Set %s to force a fresh run",
+            "Set skip_existing=False to force a fresh run",
             skipped,
             summary,
-            skip_flag,
         )
     if not kept:
         return [], [], "all_skipped"

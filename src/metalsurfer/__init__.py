@@ -15,7 +15,6 @@ from .config import (
     BOConfig,
     BOTransferConfig,
     bo_eval_schedule,
-    fold_bo_config,
     resolved_bo_eval_budget,
 )
 from .exceptions import (
@@ -59,7 +58,6 @@ __all__ = [
     "BOTransferConfig",
     "resolved_bo_eval_budget",
     "bo_eval_schedule",
-    "fold_bo_config",
     "run_adsorption",
     "run_adsorption_bo",
     "run_saturation",

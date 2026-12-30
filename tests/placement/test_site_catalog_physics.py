@@ -10,13 +10,15 @@ from ase import Atoms
 from ase.data import atomic_numbers, covalent_radii
 from scipy.spatial import ConvexHull, KDTree
 
+from metalsurfer._geom_pbc import (
+    cart_to_frac,
+    height_along_slab_normal,
+    slab_normal,
+    wrap_cartesian,
+)
 from metalsurfer._numeric_defaults import DEFAULT_SITE_VOID_MIN_CLEARANCE
 from metalsurfer.placement._material import material_aware_pbc
 from metalsurfer.placement.site_coords import (
-    _cart_to_frac,
-    _height_along_slab_normal,
-    _slab_normal,
-    _wrap_cartesian,
     periodic_accessibility_tree,
     top_layer_mask_by_normal,
 )
@@ -144,15 +146,15 @@ def _assert_slab(
     label = _label(system, plugin, sites)
     cell = np.asarray(atoms.get_cell(), dtype=float)
     pos = np.asarray(atoms.get_positions(), dtype=float)
-    n_hat = _slab_normal(cell)
-    heights = _height_along_slab_normal(pos, cell)
+    n_hat = slab_normal(cell)
+    heights = height_along_slab_normal(pos, cell)
     h_min, h_max = float(np.min(heights)), float(np.max(heights))
     wall = [s for s in sites if str(s.site_type) != "pore"]
     pores = [s for s in sites if str(s.site_type) == "pore"]
     assert wall, label
     assert not pores, f"{label}: unexpected pores on a metal slab"
     wall_h = np.asarray(
-        [_height_along_slab_normal(np.asarray(s.xyz, dtype=float), cell) for s in wall]
+        [height_along_slab_normal(np.asarray(s.xyz, dtype=float), cell) for s in wall]
     ).ravel()
     depth = max(2.5, 0.45 * (h_max - h_min))
     near_face = (np.abs(wall_h - h_max) <= depth) | (np.abs(wall_h - h_min) <= depth)
@@ -245,8 +247,8 @@ def _assert_porous(
     tree = _tree(atoms, system.material_type)
     for s in sites:
         xyz = np.asarray(s.xyz, dtype=float)
-        wrapped = _wrap_cartesian(xyz.reshape(1, 3), cell, pbc)[0]
-        assert np.all(np.abs(_cart_to_frac(xyz - wrapped, cell)) < 1.5 + 1e-6), label
+        wrapped = wrap_cartesian(xyz.reshape(1, 3), cell, pbc)[0]
+        assert np.all(np.abs(cart_to_frac(xyz - wrapped, cell)) < 1.5 + 1e-6), label
     wall = [s for s in sites if str(s.site_type) != "pore"]
     pores = [s for s in sites if str(s.site_type) == "pore"]
     if plugin == "rolling_probe":

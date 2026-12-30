@@ -1,5 +1,6 @@
 """Tests for workflow validators, process_molecule branches, and I/O helpers."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -11,7 +12,6 @@ from scipy.spatial.distance import pdist
 from metalsurfer.config import AdsorptionConfig, BOConfig
 from metalsurfer.io_results import (
     save_molecule_results,
-    save_single_molecule_results,
     save_summary_results,
     screening_run_result,
 )
@@ -33,7 +33,6 @@ from metalsurfer.reporting import (
 )
 from metalsurfer.surface_prep import Substrate, apply_surface_constraints
 from metalsurfer.workflow import (
-    load_molecules,
     process_molecule,
     process_molecule_bayesian,
 )
@@ -41,6 +40,7 @@ from metalsurfer.workflow.placement_fill import placement_spec_key
 from metalsurfer.workflow.shared import (
     PlacementFailureEvent,
     _build_surface_reference_slab,
+    _normalize_molecules_input,
     _validate_adsorption,
     _validate_geometry,
 )
@@ -628,11 +628,11 @@ class TestFormatFailureSummary:
 
 
 # ---------------------------------------------------------------------------
-# load_molecules
+# _normalize_molecules_input / _select_molecules_for_processing
 # ---------------------------------------------------------------------------
 
 
-class TestLoadMolecules:
+class TestNormalizeMoleculesInput:
     @pytest.mark.parametrize(
         (
             "csv_text",
@@ -689,7 +689,7 @@ class TestLoadMolecules:
             "missing_column_fallback",
         ],
     )
-    def test_load_molecules_cases(
+    def test_normalize_molecules_input_csv_cases(
         self,
         workdir,
         csv_text,
@@ -705,11 +705,11 @@ class TestLoadMolecules:
             results_dir = workdir / "results_manual"
             results_dir.mkdir(exist_ok=True)
             (results_dir / "adsorption_energies_detailed.csv").write_text(summary_text)
-        molecules, smiles, status = load_molecules(
+        pairs, status, _ = _normalize_molecules_input(
             str(csv_path), skip_existing=skip_existing, surface_type="manual"
         )
-        assert molecules == expected_mols
-        assert smiles == expected_smiles
+        assert [name for _, name in pairs] == expected_mols
+        assert [smi for smi, _ in pairs] == expected_smiles
         assert status == expected_status
 
     def test_duplicate_names_unreadable_summary_and_single_read(
@@ -718,7 +718,9 @@ class TestLoadMolecules:
         dup_csv = workdir / "dup.csv"
         dup_csv.write_text("C,methane\nCC,methane\n")
         with pytest.raises(ValueError, match="duplicate name"):
-            load_molecules(str(dup_csv), skip_existing=False)
+            _normalize_molecules_input(
+                str(dup_csv), skip_existing=False, surface_type="manual"
+            )
 
         csv_path = workdir / "smiles.csv"
         csv_path.write_text("O,water\nCCO,ethanol\nCO,methanol\n")
@@ -737,18 +739,28 @@ class TestLoadMolecules:
             return orig_read_csv(*args, **kwargs)
 
         monkeypatch.setattr(pd, "read_csv", _counting_read_csv)
-        molecules, smiles, _ = load_molecules(
+        pairs, _, _ = _normalize_molecules_input(
             str(csv_path), skip_existing=True, surface_type="manual"
         )
         assert read_calls == 1
-        assert set(molecules) == {"ethanol", "methanol"}
-        assert len(smiles) == 2
+        assert {name for _, name in pairs} == {"ethanol", "methanol"}
+        assert len(pairs) == 2
 
         # Genuinely unreadable (malformed) summary CSV fails loudly with OSError.
         monkeypatch.setattr(pd, "read_csv", orig_read_csv)
         summary_path.write_text('a,b\n"unterminated,water\n')
         with pytest.raises(OSError, match="unreadable"):
-            load_molecules(str(csv_path), skip_existing=True, surface_type="manual")
+            _normalize_molecules_input(
+                str(csv_path), skip_existing=True, surface_type="manual"
+            )
+
+    def test_rejects_path_traversal_name_in_csv(self, workdir):
+        csv_path = workdir / "smiles.csv"
+        csv_path.write_text("O,../escape\n")
+        with pytest.raises(ValueError, match="molecule_name"):
+            _normalize_molecules_input(
+                str(csv_path), skip_existing=False, surface_type="manual"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -791,9 +803,6 @@ class TestSaveSummaryResults:
     def test_empty_results_no_crash(self, workdir):
         cfg = AdsorptionConfig()
         save_summary_results([], surface_type="empty", config=cfg, material_type="slab")
-        save_single_molecule_results(
-            "water", [], surface_type="empty", config=cfg, material_type="slab"
-        )
         assert not (
             workdir / "results_empty" / "adsorption_energies_detailed.csv"
         ).exists()
@@ -851,81 +860,6 @@ class TestSaveSummaryResults:
 
 
 # ---------------------------------------------------------------------------
-# save_single_molecule_results
-# ---------------------------------------------------------------------------
-
-
-class TestSaveSingleMoleculeResults:
-    @pytest.mark.parametrize(
-        ("surface_type", "write_vasp", "write_csv", "expect_poscar", "expect_csv"),
-        [
-            ("single_test", False, True, False, True),
-            ("vasp_test", True, True, True, True),
-            ("no_csv_test", False, False, False, False),
-        ],
-    )
-    def test_save_single_molecule_outputs(
-        self, workdir, surface_type, write_vasp, write_csv, expect_poscar, expect_csv
-    ):
-        results = [make_screening_result(energy_adsorption=-1.5, distance=2.5)]
-        save_single_molecule_results(
-            "water",
-            results,
-            surface_type=surface_type,
-            write_csv=write_csv,
-            config=AdsorptionConfig(write_vasp_inputs=write_vasp),
-            material_type="slab",
-        )
-        base = workdir / f"results_{surface_type}"
-        assert (base / "xyz_structures/water_all/conformer_000.xyz").exists()
-        assert (
-            base / "vasp_inputs/water_all/conformer_000/POSCAR"
-        ).exists() is expect_poscar
-        assert (base / "adsorption_energies_detailed.csv").exists() is expect_csv
-        assert (base / "adsorption_energy_summary.csv").exists() is expect_csv
-
-    def test_campaign_two_molecules_combined_csv(self, workdir):
-        water_results = [make_screening_result(energy_adsorption=-1.5)]
-        other_results = [
-            make_screening_result(
-                molecule="other", energy_adsorption=-1.0, distance=2.6
-            )
-        ]
-        st = "campaign_test"
-        config = AdsorptionConfig()
-        save_single_molecule_results(
-            "water",
-            water_results,
-            surface_type=st,
-            write_csv=False,
-            config=config,
-            material_type="slab",
-        )
-        save_single_molecule_results(
-            "other",
-            other_results,
-            surface_type=st,
-            write_csv=False,
-            config=config,
-            material_type="slab",
-        )
-        combined = [
-            screening_run_result("water", water_results),
-            screening_run_result("other", other_results),
-        ]
-        save_summary_results(
-            combined, surface_type=st, config=config, material_type="slab"
-        )
-        detailed_csv = workdir / f"results_{st}" / "adsorption_energies_detailed.csv"
-        summary_csv = workdir / f"results_{st}" / "adsorption_energy_summary.csv"
-        df = pd.read_csv(detailed_csv)
-        sdf = pd.read_csv(summary_csv)
-        assert set(df["molecule"].unique()) == {"water", "other"}
-        assert len(sdf) == 2
-        assert set(sdf["molecule"]) == {"water", "other"}
-
-
-# ---------------------------------------------------------------------------
 # save_molecule_results
 # ---------------------------------------------------------------------------
 
@@ -952,6 +886,33 @@ class TestSaveMoleculeResults:
             assert (vasp_dir / "KPOINTS").exists()
         else:
             assert not vasp_dir.exists()
+
+    def test_campaign_two_molecules_combined_csv(self, workdir):
+        water_results = [make_screening_result(energy_adsorption=-1.5)]
+        other_results = [
+            make_screening_result(
+                molecule="other", energy_adsorption=-1.0, distance=2.6
+            )
+        ]
+        st = "campaign_test"
+        config = AdsorptionConfig()
+        save_molecule_results("water", water_results, surface_type=st, config=config)
+        save_molecule_results("other", other_results, surface_type=st, config=config)
+        combined = [
+            screening_run_result("water", water_results),
+            screening_run_result("other", other_results),
+        ]
+        save_summary_results(
+            combined, surface_type=st, config=config, material_type="slab"
+        )
+        base = workdir / f"results_{st}"
+        assert (base / "xyz_structures/water_all/conformer_000.xyz").exists()
+        assert (base / "xyz_structures/other_all/conformer_000.xyz").exists()
+        df = pd.read_csv(base / "adsorption_energies_detailed.csv")
+        sdf = pd.read_csv(base / "adsorption_energy_summary.csv")
+        assert set(df["molecule"].unique()) == {"water", "other"}
+        assert len(sdf) == 2
+        assert set(sdf["molecule"]) == {"water", "other"}
 
 
 # ---------------------------------------------------------------------------
@@ -1044,7 +1005,7 @@ def test_select_molecules_skips_nan_avoids_zero_warning_and_checks_multi_mol_com
             all_molecules=["ethanol"],
             all_smiles=["CCO"],
             skip_existing=True,
-            skip_saturation_file=True,
+            is_saturation=True,
             results_dir=results_dir,
         )
     assert mols == ["ethanol"] and status == "ok"
@@ -1053,19 +1014,12 @@ def test_select_molecules_skips_nan_avoids_zero_warning_and_checks_multi_mol_com
     # Multi-molecule combo label is skipped when present.
     pairs, status, _ = _normalize_molecules_input(
         [("O", "water"), ("O=C=O", "CO2")],
-        skip_existing=False,
+        skip_existing=True,
         surface_type="sel_test",
-        skip_saturation_file=True,
+        is_saturation=True,
         multi_molecule_saturation=True,
     )
     assert pairs == [] and status == "all_skipped"
-
-
-def test_load_molecules_rejects_path_traversal_name(workdir):
-    csv_path = workdir / "smiles.csv"
-    csv_path.write_text("O,../escape\n")
-    with pytest.raises(ValueError, match="molecule_name"):
-        load_molecules(str(csv_path), skip_existing=False)
 
 
 def test_compute_slab_energy_does_not_reuse_torchsim_cache_for_ase_calc():
@@ -1458,7 +1412,7 @@ def test_maybe_write_initial_placements_step_prefix_and_shared_polish(workdir, c
             all_molecules=["water"],
             all_smiles=["O"],
             skip_existing=True,
-            skip_saturation_file=False,
+            is_saturation=False,
             results_dir=res_dir,
         )
     assert mols == ["water"] and status == "ok"
@@ -1568,7 +1522,7 @@ def test_bo_acquisition_state_tracks_observed_trial_ids_and_passes_groups(
     def _fake_transfer(*_args, **kwargs):
         captured_groups.append(kwargs.get("groups"))
         return TransferSurrogateResult(
-            surrogate=MagicMock(),
+            surrogate=SimpleNamespace(bo_oof_failed_=False),
             transfer_used_this_round=True,
             transfer_disabled=False,
             transfer_disabled_reason=None,
@@ -1649,7 +1603,7 @@ def test_optimize_isolated_conformers_ase_error_and_fallback_paths():
 
 
 def test_fit_round_surrogate_forwards_groups_without_transfer(monkeypatch):
-    """Non-transfer surrogate fit forwards current_groups to train_surrogate (#20)."""
+    """Non-transfer surrogate fit forwards current_groups to train_surrogate."""
     import metalsurfer.workflow.bayesian as bo_mod
     from metalsurfer.config import BOTransferConfig
 
@@ -1657,7 +1611,7 @@ def test_fit_round_surrogate_forwards_groups_without_transfer(monkeypatch):
 
     def _spy_train(X, y, **kwargs):
         captured["groups"] = kwargs.get("groups")
-        return object()
+        return SimpleNamespace(bo_oof_failed_=False)
 
     monkeypatch.setattr(bo_mod, "train_surrogate", _spy_train)
     cfg = AdsorptionConfig(bo=BOConfig(transfer=BOTransferConfig(enabled=False)))
@@ -1676,7 +1630,7 @@ def test_fit_round_surrogate_forwards_groups_without_transfer(monkeypatch):
 
 
 def test_screening_entry_points_preserve_prepare_request_parameter_parity():
-    """process_molecule, process_molecule_bayesian, and process_joint_tuplet_bayesian share all ScreeningPrepareRequest params (#108)."""
+    """process_molecule, process_molecule_bayesian, and process_joint_tuplet_bayesian share all ScreeningPrepareRequest params."""
     import inspect
     from dataclasses import fields
 

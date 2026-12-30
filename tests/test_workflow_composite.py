@@ -4,16 +4,16 @@ import numpy as np
 import pytest
 from ase import Atoms
 
+from metalsurfer._geom_pbc import slab_normal
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.filters import adsorbates_mutually_disconnected
 from metalsurfer.models import PlacementDescriptor, ScreeningResult
-from metalsurfer.placement.site_coords import _slab_normal
 from metalsurfer.workflow.composite import (
     _apply_suffix_to_result,
     _per_unit_surface_distances,
+    assemble_quota_joint_configs,
     build_composite_candidate,
     evaluate_composite_batch,
-    pack_exact_tuplet,
 )
 
 from .conftest import (
@@ -107,11 +107,32 @@ class TestBuildCompositeCandidate:
 
 
 # ---------------------------------------------------------------------------
-# pack_exact_tuplet
+# assemble_quota_joint_configs
 # ---------------------------------------------------------------------------
 
 
-class TestPackExactTuplet:
+def _pack_single_water_group(
+    winners: list[ScreeningResult],
+    slab: Atoms,
+    config: AdsorptionConfig,
+    *,
+    n_substrate: int | None = None,
+) -> list[ScreeningResult] | None:
+    if not winners:
+        return None
+    groups = assemble_quota_joint_configs(
+        {"water": winners},
+        quotas={"water": len(winners)},
+        n_configs=1,
+        slab_atoms=slab,
+        config=config,
+        material_type="slab",
+        n_substrate=n_substrate,
+    )
+    return groups[0] if groups else None
+
+
+class TestAssembleQuotaJointConfigs:
     def test_clear_pair_kept_unchanged(self):
         slab = make_slab()
         winners = [
@@ -122,7 +143,7 @@ class TestPackExactTuplet:
             placement_clash_descent=True,
             min_adsorbate_separation=1.5,
         )
-        packed = pack_exact_tuplet(winners, slab, config, material_type="slab")
+        packed = _pack_single_water_group(winners, slab, config)
         assert packed is not None
         assert [w.placement_id for w in packed] == [0, 1]
         for orig, out in zip(winners, packed, strict=True):
@@ -142,24 +163,30 @@ class TestPackExactTuplet:
     def test_edge_cases_empty_single_and_overlapping_no_descent(self):
         slab = make_slab()
         assert (
-            pack_exact_tuplet([], slab, AdsorptionConfig(), material_type="slab")
-            is None
+            assemble_quota_joint_configs(
+                {"water": []},
+                quotas={"water": 0},
+                n_configs=1,
+                slab_atoms=slab,
+                config=AdsorptionConfig(),
+                material_type="slab",
+            )
+            == []
         )
         w = _winner(slab, pid=0, e_ads=-1.0)
-        packed = pack_exact_tuplet([w], slab, AdsorptionConfig(), material_type="slab")
+        packed = _pack_single_water_group([w], slab, AdsorptionConfig())
         assert packed is not None and packed[0] is w
         overlap = [
             _winner(slab, pid=0, e_ads=-1.0, x_shift=5.0),
             _winner(slab, pid=1, e_ads=-0.9, x_shift=5.1),
         ]
         assert (
-            pack_exact_tuplet(
+            _pack_single_water_group(
                 overlap,
                 slab,
                 AdsorptionConfig(
                     placement_clash_descent=False, min_adsorbate_separation=1.5
                 ),
-                material_type="slab",
             )
             is None
         )
@@ -179,20 +206,25 @@ class TestPackExactTuplet:
             min_adsorbate_separation=1.5,
         )
         assert (
-            pack_exact_tuplet(
+            _pack_single_water_group(
                 winners,
                 slab,
                 AdsorptionConfig(
                     placement_clash_descent=False,
                     min_adsorbate_separation=1.5,
                 ),
-                material_type="slab",
             )
             is None
         )
-        packed = pack_exact_tuplet(winners, slab, config, material_type="slab")
+        com1_before = winners[0].atoms.get_positions()[winners[0].slab_size :].copy()
+        packed = _pack_single_water_group(winners, slab, config)
         assert packed is not None
         assert [w.placement_id for w in packed] == [0, 1]
+        np.testing.assert_allclose(
+            packed[0].atoms.get_positions()[packed[0].slab_size :],
+            com1_before,
+            atol=1e-6,
+        )
         assert not np.allclose(
             packed[1].atoms.positions[packed[1].slab_size :],
             winners[1].atoms.positions[winners[1].slab_size :],
@@ -206,23 +238,6 @@ class TestPackExactTuplet:
             material_type="slab",
         )
 
-    def test_anchor_pose_unchanged_on_clear_or_rescue(self):
-        slab = make_slab()
-        w1 = _winner(slab, pid=0, e_ads=-1.0, x_shift=5.0)
-        w2 = _winner(slab, pid=1, e_ads=-0.9, x_shift=6.55)
-        config = AdsorptionConfig(
-            placement_clash_descent=True,
-            placement_x_range=(-1.5, 1.5),
-            placement_y_range=(-1.5, 1.5),
-            min_adsorbate_separation=1.5,
-        )
-        com1_before = w1.atoms.get_positions()[w1.slab_size :].copy()
-        packed = pack_exact_tuplet([w1, w2], slab, config, material_type="slab")
-        assert packed is not None
-        assert packed[0].placement_id == 0
-        com1_after = packed[0].atoms.get_positions()[packed[0].slab_size :]
-        np.testing.assert_allclose(com1_after, com1_before, atol=1e-6)
-
 
 def test_apply_suffix_to_result_recomputes_z_offset():
     """Suffix rewrite must keep z_offset consistent with COM and surface_ref."""
@@ -230,7 +245,7 @@ def test_apply_suffix_to_result_recomputes_z_offset():
 
     slab = make_slab()
     cell = np.asarray(slab.get_cell(), dtype=float)
-    n_hat = _slab_normal(cell)
+    n_hat = slab_normal(cell)
     surface_ref = 5.0
     original_z_offset = 2.5
     winner = _winner(slab, pid=0, e_ads=-1.0, x_shift=5.0, z_offset=3.0)
@@ -537,10 +552,6 @@ class TestEvaluateCompositeBatch:
 def test_assemblers_try_all_seeds_past_halfway_misses(monkeypatch):
     """Regression: misses counter must not stop assembly after half the queue fails."""
     from metalsurfer.workflow import composite as composite_mod
-    from metalsurfer.workflow.composite import (
-        assemble_joint_config_groups,
-        assemble_quota_joint_configs,
-    )
 
     slab = make_slab(nx=8)
     config = AdsorptionConfig(placement_clash_descent=False)
@@ -561,17 +572,17 @@ def test_assemblers_try_all_seeds_past_halfway_misses(monkeypatch):
 
     monkeypatch.setattr(composite_mod, "_accept_packed_pose", _accept)
 
-    exact = assemble_joint_config_groups(
-        poses_a,
-        n_per_config=2,
+    homogeneous = assemble_quota_joint_configs(
+        {"A": poses_a},
+        quotas={"A": 2},
         n_configs=1,
         slab_atoms=slab,
         config=config,
         material_type="slab",
         n_substrate=len(slab),
     )
-    assert len(exact) == 1
-    assert {r.placement_id for r in exact[0]} == {4, 5}
+    assert len(homogeneous) == 1
+    assert {r.placement_id for r in homogeneous[0]} == {4, 5}
 
     quota = assemble_quota_joint_configs(
         {"A": poses_a, "B": poses_b},
@@ -838,9 +849,9 @@ def test_unwrapped_com_frag_cache_identity_and_incomplete_pack_phase(monkeypatch
         return [*group, poses[2]], [0], kwargs["count_phase"] + 1
 
     monkeypatch.setattr(comp, "_grow_packed_group", _fake_grow)
-    groups = comp.assemble_joint_config_groups(
-        poses,
-        n_per_config=2,
+    groups = comp.assemble_quota_joint_configs(
+        {"H": poses},
+        quotas={"H": 2},
         n_configs=1,
         slab_atoms=slab,
         config=AdsorptionConfig(),
@@ -1147,8 +1158,8 @@ def test_grow_packed_group_advances_phase_between_members(monkeypatch):
     assert final_phase == 8
 
 
-def test_pack_exact_tuplet_enforces_reject_vdw_overlaps_on_copacked_and_preads():
-    """#6: _is_clear rejects co-packed and pre-adsorbate pairs inside vdw_overlap_scale."""
+def test_assemble_quota_joint_configs_enforces_reject_vdw_overlaps_on_copacked_and_preads():
+    """_is_clear rejects co-packed and pre-adsorbate pairs inside vdw_overlap_scale."""
     slab = make_slab(nx=5, ny=5)
     # Two waters separated by Δx = 2.6 Å: O-O covalent threshold ~1.58 Å (covalently
     # clear!), while O-O vdW sum is ~3.04 Å (at scale=1.0 -> 3.04 Å > 2.6 Å -> overlap!).
@@ -1164,10 +1175,8 @@ def test_pack_exact_tuplet_enforces_reject_vdw_overlaps_on_copacked_and_preads()
         reject_vdw_overlaps=True,
         vdw_overlap_scale=1.0,
     )
-    assert (
-        pack_exact_tuplet([w1, w2], slab, cfg_no_vdw, material_type="slab") is not None
-    )
-    assert pack_exact_tuplet([w1, w2], slab, cfg_vdw, material_type="slab") is None
+    assert _pack_single_water_group([w1, w2], slab, cfg_no_vdw) is not None
+    assert _pack_single_water_group([w1, w2], slab, cfg_vdw) is None
 
     # Pre-adsorbate vdW overlap is also rejected consistently when n_substrate < len(slab).
     pre_slab = w1.atoms.copy()
@@ -1195,21 +1204,19 @@ def test_pack_exact_tuplet_enforces_reject_vdw_overlaps_on_copacked_and_preads()
         distance=2.5,
     )
     assert (
-        pack_exact_tuplet(
+        _pack_single_water_group(
             [w_far, w_near_pre],
             pre_slab,
             cfg_no_vdw,
-            material_type="slab",
             n_substrate=len(slab),
         )
         is not None
     )
     assert (
-        pack_exact_tuplet(
+        _pack_single_water_group(
             [w_far, w_near_pre],
             pre_slab,
             cfg_vdw,
-            material_type="slab",
             n_substrate=len(slab),
         )
         is None
@@ -1217,7 +1224,7 @@ def test_pack_exact_tuplet_enforces_reject_vdw_overlaps_on_copacked_and_preads()
 
 
 def test_cull_fixed_cloud_within_radius_updates_n_substrate():
-    """#58: Shared MIC neighbor culling filters distant atoms and updates n_substrate."""
+    """Shared MIC neighbor culling filters distant atoms and updates n_substrate."""
     from metalsurfer.placement.pose.recovery import cull_fixed_cloud_within_radius
 
     pos = np.array(

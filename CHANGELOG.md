@@ -111,9 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and `c`-face-straddling slabs, clarified left-handed diagnostics in
     `validate_substrate`, preserved attached calculators across z-shifts in
     `_anchor_atoms_bottom`, fixed `slab_vacuum_face_sign` /
-    `identify_relaxable_surface_indices` / `top_layer_indices_by_height` on
-    decorated/adatom slabs, applied MIC displacements and `[min, max]` overflow
-    logging in `freeze.py`, and fixed porous `SymmetryAnalysisError` orbit
+    `identify_relaxable_surface_indices` on decorated/adatom slabs, applied MIC
+    displacements and `[min, max]` overflow logging in `freeze.py`, and fixed porous `SymmetryAnalysisError` orbit
     merging, cluster-mode symmetry unwrapping, and rotated `O_h`/C1 cluster box
     alignment.
 - **Site detection, pose height, recovery & dissociative placement**:
@@ -185,10 +184,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `site_adaptive_grid.py`, and the 10-file `site_plugins/` package consolidated
   into `site_plugins.py`, `site_topology.py`, `site_coords.py`, and
   `site_rolling_probe.py`), `examples/compare_adaptive_grid_ab.py`, and
-  dead internal wrappers/fallbacks across placement, optimization, ML, and
-  workflow (`already_topology_filtered`, `capacity is None` fallback,
-  `_positive_scale`/`_non_negative_distance`, uncalled `site_voronoi` wrapper,
-  and unused parameters).
+  redundant public exports, shims, and internal fallbacks (`fold_bo_config`,
+  `top_layer_indices_by_height`, `substrate_indices`, `load_molecules`,
+  `results_dir_or_manual`, `save_single_molecule_results`, `pack_exact_tuplet`,
+  `screen_joint_tuplet_homogeneous`, `assemble_joint_config_groups`,
+  `estimate_conformer_count`, `atom_radii_for_symbols`, `_compute_inertia_tensor`,
+  historical `site_coords` `_geom_pbc` underscore aliases, de-exported
+  `get_hollow_sites_for_adatoms`, `_PoseMetricScaler` unnamed 8-D `ndarray`
+  pose heuristic, `_LEAN_DEFAULT_HASH_TO_MATERIAL` fallback, duplicate
+  `initial_surface_ref_z_abs` / `placement_index` CSV aliases, and overlapping
+  `run_metadata.json` `campaign_kind`/`mode` keys).
 
 ## [0.11.0] - 2026-12-01
 

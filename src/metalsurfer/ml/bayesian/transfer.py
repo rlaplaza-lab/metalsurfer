@@ -178,15 +178,22 @@ def _align_to_columns(
     (or the nearest observed integer conformer index to the median for
     ``conformer_index``, falling back to ``0.0`` when no finite values exist)
     so prior rows stay neutral after downstream z-scoring. Missing required
-    pose/quaternion columns remain zero-filled so pose validation never
-    synthesizes fake orientations.
+    pose/quaternion columns raise :class:`ValueError` so fake orientations or
+    coordinates are never synthesized.
     """
+    missing_pose = sorted(
+        col
+        for col in ref.columns
+        if col in _POSE_REQUIRED_COLUMNS and col not in df.columns
+    )
+    if missing_pose:
+        raise ValueError(
+            "Prior feature columns missing required pose/quaternion columns: "
+            + ", ".join(missing_pose)
+        )
     out = df.reindex(columns=ref.columns)
     for col in ref.columns:
         if col in df.columns:
-            continue
-        if col in _POSE_REQUIRED_COLUMNS:
-            out[col] = 0.0
             continue
         ref_vals = pd.to_numeric(ref[col], errors="coerce").to_numpy(dtype=float)
         finite_vals = ref_vals[np.isfinite(ref_vals)]
@@ -341,29 +348,13 @@ def _transfer_trust_gate(
         combined_groups: np.ndarray | None = None
         cur_groups = _sanitize_groups(groups, n_current, target_name="y_current")
         if cur_groups is not None:
-            n_prev = len(y_prev)
-            if np.issubdtype(cur_groups.dtype, np.integer):
-                i64 = np.iinfo(np.int64)
-                min_g = int(cur_groups.min()) if cur_groups.size else 0
-                max_g = int(cur_groups.max()) if cur_groups.size else 0
-                if min_g >= int(i64.min) + n_prev and max_g <= int(i64.max):
-                    cur_int = cur_groups.astype(np.int64, copy=False)
-                    if n_prev > 0:
-                        base = np.int64(min_g - 1)
-                        prev_groups = base - np.arange(n_prev, dtype=np.int64)
-                        combined_groups = np.concatenate([cur_int, prev_groups], axis=0)
-                    else:
-                        combined_groups = cur_int
-                else:
-                    combined_groups = np.array(
-                        [int(g) for g in cur_groups]
-                        + [min_g - 1 - i for i in range(n_prev)],
-                        dtype=object,
-                    )
-            else:
-                cur_obj = np.array([f"cur:{g}" for g in cur_groups], dtype=object)
-                prev_obj = np.array([f"prior:{i}" for i in range(n_prev)], dtype=object)
-                combined_groups = np.concatenate([cur_obj, prev_obj], axis=0)
+            cur_codes, uniques = pd.factorize(cur_groups, sort=False)
+            prev_codes = np.arange(
+                len(uniques), len(uniques) + len(y_prev), dtype=np.int64
+            )
+            combined_groups = np.concatenate(
+                [cur_codes.astype(np.int64, copy=False), prev_codes], axis=0
+            )
         return train_surrogate(
             pd.concat([X_current, X_prev], ignore_index=True),
             np.concatenate([y_current, y_prev], axis=0),
@@ -876,7 +867,7 @@ def build_transfer_surrogate(
     transfer_bad_rounds: int = 0,
     trust_patience: int = BO_TRANSFER_TRUST_PATIENCE_DEFAULT,
     prior_step_ages: list[int] | None = None,
-    recency_lengthscale: float | None = BO_TRANSFER_RECENCY_LENGTHSCALE_DEFAULT,
+    recency_lengthscale: float = BO_TRANSFER_RECENCY_LENGTHSCALE_DEFAULT,
     n_jobs: int = DEFAULT_N_JOBS,
     current_is_penalty: Sequence[bool] | np.ndarray | None = None,
     prior_is_penalty: Sequence[bool] | np.ndarray | None = None,
@@ -937,8 +928,7 @@ def build_transfer_surrogate(
     )
     check_positive("lengthscale", similarity_lengthscale)
     check_in_range("min_similarity", min_similarity, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS)
-    if recency_lengthscale is not None:
-        check_positive("lengthscale", recency_lengthscale)
+    recency_ls = check_positive("lengthscale", recency_lengthscale)
     precomputed_recency: np.ndarray | None = None
     if prior_step_ages is not None:
         if len(prior_step_ages) != len(observed_X_prev):
@@ -946,11 +936,6 @@ def build_transfer_surrogate(
                 f"prior_step_ages length ({len(prior_step_ages)}) must match "
                 f"observed_X_prev ({len(observed_X_prev)})"
             )
-        recency_ls = (
-            similarity_lengthscale
-            if recency_lengthscale is None
-            else recency_lengthscale
-        )
         precomputed_recency = prior_recency_weights(
             prior_step_ages, lengthscale=recency_ls
         )

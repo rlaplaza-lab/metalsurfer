@@ -732,19 +732,19 @@ def test_compute_frozen_indices_rejects_bare_string_freeze_symbols():
             )
 
 
-def test_prepare_substrate_bulk_id_clears_fairchem_partial_constraints_while_slab_preserves_caller(
+def test_prepare_substrate_bulk_id_applies_default_freeze_while_slab_preserves_caller(
     monkeypatch,
 ):
     from ase.constraints import FixAtoms
 
     from metalsurfer.surface_prep import frozen_indices_from_constraints
 
-    def _fake_create_with_partial_fix(**_kwargs):
+    def _fake_create_unconstrained(**_kwargs):
         atoms = make_slab(symbol="Ru", n_layers=3)
-        atoms.set_constraint(FixAtoms(indices=[0, 1, 2]))
+        atoms.set_constraint()
         return Substrate(atoms, material_type="slab")
 
-    _patch_prepare_substrate(monkeypatch, create=_fake_create_with_partial_fix)
+    _patch_prepare_substrate(monkeypatch, create=_fake_create_unconstrained)
     cfg = AdsorptionConfig(device="cpu", slab_relaxation_mode="none")
 
     from_bulk = prepare_substrate(
@@ -822,14 +822,9 @@ def test_anchor_atoms_bottom_rejects_empty_atoms():
 def test_prepare_substrate_rejects_miller_or_supercell_without_bulk_id():
     cfg = AdsorptionConfig(slab_relaxation_mode="none")
     slab = make_slab(symbol="Ru", n_layers=2)
-    with pytest.raises(ValueError, match="bulk_id"):
-        prepare_substrate(
-            slab=slab, material_type="slab", config=cfg, supercell=(3, 3, 1)
-        )
-    with pytest.raises(ValueError, match="bulk_id"):
-        prepare_substrate(
-            slab=slab, material_type="slab", config=cfg, miller_indices=(1, 1, 1)
-        )
+    for extra in ({"supercell": (3, 3, 1)}, {"miller_indices": (1, 1, 1)}):
+        with pytest.raises(ValueError, match="bulk_id"):
+            prepare_substrate(slab=slab, material_type="slab", config=cfg, **extra)
 
 
 def test_step_by_step_apis_normalize_pbc_and_guard_cell_relax(monkeypatch, tmp_path):
@@ -1151,7 +1146,7 @@ def test_prepare_substrate_validates_inputs_before_loading_mlip(monkeypatch, tmp
 
 
 def test_prepare_substrate_rejects_invalid_option_combos_before_mlip(monkeypatch):
-    """Invalid enforce_top_layer_fraction and freeze combos fail fast before MLIP load (#7)."""
+    """Invalid enforce_top_layer_fraction and freeze combos fail fast before MLIP load."""
     import metalsurfer.optimization as opt_mod
 
     monkeypatch.setattr(
@@ -1164,23 +1159,15 @@ def test_prepare_substrate_rejects_invalid_option_combos_before_mlip(monkeypatch
     cfg = AdsorptionConfig(device="cpu", slab_relaxation_mode="ionic_only")
     slab = make_slab()
 
-    with pytest.raises(ValueError, match="enforce_top_layer_fraction"):
-        prepare_substrate(
-            slab=slab,
-            material_type="slab",
-            config=cfg,
-            enforce_top_layer_fraction=True,
-        )
-    with pytest.raises(
-        ValueError, match="Cannot combine freeze_symbols with relax_top_layer=True"
+    for extra, match in (
+        ({"enforce_top_layer_fraction": True}, "enforce_top_layer_fraction"),
+        (
+            {"freeze_symbols": ["Cu"], "relax_top_layer": True},
+            "Cannot combine freeze_symbols with relax_top_layer=True",
+        ),
     ):
-        prepare_substrate(
-            slab=slab,
-            material_type="slab",
-            config=cfg,
-            freeze_symbols=["Cu"],
-            relax_top_layer=True,
-        )
+        with pytest.raises(ValueError, match=match):
+            prepare_substrate(slab=slab, material_type="slab", config=cfg, **extra)
 
 
 @pytest.mark.parametrize("vac", [0.5, 1.0])
@@ -1188,7 +1175,7 @@ def test_prepare_substrate_rejects_invalid_option_combos_before_mlip(monkeypatch
 def test_ensure_slab_z_alignment_does_not_scramble_thin_vacuum_slabs(
     vac: float, pbc_z: bool
 ):
-    """Thin-vacuum slabs must not wrap across bulk interlayer spacing (#42)."""
+    """Thin-vacuum slabs must not wrap across bulk interlayer spacing."""
     import numpy as np
     from ase.build import fcc111
 
@@ -1207,7 +1194,7 @@ def test_ensure_slab_z_alignment_does_not_scramble_thin_vacuum_slabs(
 
 
 def test_ensure_slab_z_alignment_never_wraps_nonperiodic_c():
-    """A pbc=[True, True, False] slab must never be wrapped modulo c (#42)."""
+    """A pbc=[True, True, False] slab must never be wrapped modulo c."""
     from ase import Atoms
 
     from metalsurfer.surface_prep import _surfaces as surf_mod
@@ -1230,7 +1217,7 @@ def test_ensure_slab_z_alignment_never_wraps_nonperiodic_c():
 
 
 def test_prepare_substrate_termination_index_forwarding_and_validation(monkeypatch):
-    """#26: prepare_substrate forwards termination_index and rejects invalid values."""
+    """prepare_substrate forwards termination_index and rejects invalid values."""
     shared, _ = _patch_prepare_substrate(monkeypatch)
     cfg = AdsorptionConfig(device="cpu", slab_relaxation_mode="none")
 
@@ -1242,20 +1229,14 @@ def test_prepare_substrate_termination_index_forwarding_and_validation(monkeypat
     )
     assert shared["create_kwargs"]["termination_index"] == 2
 
-    with pytest.raises(ValueError, match="termination_index.*non-negative integer"):
-        prepare_substrate(
-            bulk_id="mp-33",
-            termination_index=-1,
-            material_type="slab",
-            config=cfg,
-        )
-    with pytest.raises(ValueError, match="termination_index.*non-negative integer"):
-        prepare_substrate(
-            bulk_id="mp-33",
-            termination_index=True,  # type: ignore[arg-type]
-            material_type="slab",
-            config=cfg,
-        )
+    for bad_idx in (-1, True):
+        with pytest.raises(ValueError, match="termination_index.*non-negative integer"):
+            prepare_substrate(
+                bulk_id="mp-33",
+                termination_index=bad_idx,  # type: ignore[arg-type]
+                material_type="slab",
+                config=cfg,
+            )
     with pytest.raises(ValueError, match="termination_index.*can only be used with"):
         prepare_substrate(
             slab=make_slab(),

@@ -10,7 +10,9 @@ from ase import Atoms
 from ..._geom_pbc import (
     minimum_image_cartesian_delta,
     project_out_normal,
+    reciprocal_plane_spacings,
     resolve_reduced_periodic_basis,
+    slab_normal,
 )
 from ..._numeric_defaults import DEFAULT_PLACEMENT_XY_RANGE
 from ..._utils import cell_has_volume
@@ -45,9 +47,7 @@ from ..cutoffs import (
 from ..site_coords import (
     _basis_image_offsets,
     _periodic_image_offsets,
-    _reciprocal_plane_spacings,
     _slab_cell_for_2d_pbc,
-    _slab_normal,
     mic_support_positions,
 )
 from ..site_types import Site
@@ -314,9 +314,9 @@ def _periodic_min_spacing(cell_arr: np.ndarray, pbc_arr: np.ndarray) -> float:
     """Minimum reciprocal plane spacing over the reduced periodic basis."""
     basis = resolve_reduced_periodic_basis(cell_arr, pbc_arr)
     if basis is not None:
-        spacings = _reciprocal_plane_spacings(basis[0])
+        spacings = reciprocal_plane_spacings(basis[0])
     elif bool(np.any(pbc_arr)) and cell_has_volume(cell_arr):
-        spacings = _reciprocal_plane_spacings(cell_arr[pbc_arr])
+        spacings = reciprocal_plane_spacings(cell_arr[pbc_arr])
     else:
         return float("inf")
     return float(np.min(spacings)) if spacings.size > 0 else float("inf")
@@ -333,9 +333,9 @@ def _tilted_2d_pbc_sin_tilt(
     ):
         return 0.0
     slab_n = (
-        _slab_normal(_slab_cell_for_2d_pbc(cell_arr, pbc_arr))
+        slab_normal(_slab_cell_for_2d_pbc(cell_arr, pbc_arr))
         if int(np.count_nonzero(pbc_arr)) == 2
-        else _slab_normal(cell_arr)
+        else slab_normal(cell_arr)
     )
     return float(np.linalg.norm(project_out_normal(n_hat_unit, slab_n)))
 

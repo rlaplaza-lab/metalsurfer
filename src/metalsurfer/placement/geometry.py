@@ -13,6 +13,7 @@ from .._geom_pbc import (
     inertia_principal_axes,
     mic_pairwise_deltas_and_distances,
     resolve_reduced_periodic_basis,
+    wrap_cartesian,
 )
 from .._utils import cell_has_volume
 from ._cache_key import BoundedFifoCache, _pack_f64_bytes
@@ -288,7 +289,7 @@ def compute_canonical_molecular_frame(
     if len(pos) == 0:
         return pos
     pos -= np.mean(pos, axis=0)
-    _, eigenvecs = _compute_inertia_tensor(pos)
+    _, eigenvecs = inertia_principal_axes(pos)
     frame = eigenvecs.copy()
 
     syms = (
@@ -421,12 +422,11 @@ def _pbc_pair_dists_for_points(
     from .site_coords import (
         _pbc_pair_min_distances,
         _periodic_image_offsets,
-        _wrap_cartesian,
     )
 
     pbc_arr = np.asarray(pbc_list, dtype=bool)
     has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
-    work = _wrap_cartesian(coords, cell_arr, pbc_arr) if has_pbc else coords
+    work = wrap_cartesian(coords, cell_arr, pbc_arr) if has_pbc else coords
     offsets = _periodic_image_offsets(cell_arr, pbc_arr, max_r) if has_pbc else None
     return _pbc_pair_min_distances(
         work, max_r + _DISTANCE_ZERO_EPS, image_offsets=offsets
@@ -644,12 +644,11 @@ def build_site_neighbor_table(
             from .site_coords import (
                 _build_periodic_images,
                 _periodic_image_offsets,
-                _wrap_cartesian,
             )
 
             pbc_arr = np.asarray(pbc_list, dtype=bool)
             has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
-            work = _wrap_cartesian(all_xyz, cell_arr, pbc_arr) if has_pbc else all_xyz
+            work = wrap_cartesian(all_xyz, cell_arr, pbc_arr) if has_pbc else all_xyz
             n_pts = len(all_ids)
             ext = (
                 _build_periodic_images(
@@ -821,19 +820,12 @@ def _binding_atom_candidates(
     )
 
 
-def _compute_inertia_tensor(
-    positions: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute inertia tensor and return ``(eigenvalues, eigenvectors)`` ordered ascending."""
-    return inertia_principal_axes(positions)
-
-
 def _classify_molecule_shape(
     positions: np.ndarray,
 ) -> tuple[Literal["atomic", "linear", "flat", "round"], np.ndarray, np.ndarray]:
     """Classify molecular shape from inertia eigenvalues into ``(shape, evals, evecs)``."""
     pos = np.asarray(positions, dtype=float)
-    eigenvals, eigenvecs = _compute_inertia_tensor(pos)
+    eigenvals, eigenvecs = inertia_principal_axes(pos)
     if len(pos) <= 1:
         return "atomic", eigenvals, eigenvecs
     I1, I2, I3 = eigenvals[0], eigenvals[1], eigenvals[2]
@@ -865,7 +857,7 @@ def _is_asymmetric_linear(
     if len(pos) < 2 or len(symbols) != len(pos):
         return False
     centered = pos - np.mean(pos, axis=0)
-    _, eigenvecs = _compute_inertia_tensor(centered)
+    _, eigenvecs = inertia_principal_axes(centered)
     axis = eigenvecs[:, 0]
     coords = centered @ axis
     # Shift origin to midpoint of extreme atoms so inversion tests geometric symmetry.
@@ -912,7 +904,7 @@ def _flat_orientation_from_principal_axis(
     pos -= com
     normal = unit_normal(normal)
 
-    _, eigenvecs = _compute_inertia_tensor(pos)
+    _, eigenvecs = inertia_principal_axes(pos)
     plane_normal = _orient_axis_with_normal(eigenvecs[:, 2], normal)
     if face_flip:
         plane_normal = -plane_normal
@@ -1037,7 +1029,7 @@ def _vertical_orientation_from_principal_axis(
             pos_aligned = (R_flip @ pos_aligned.T).T
             R_aligned = R_flip @ R_aligned
         return pos_aligned, R_aligned
-    _, eigenvecs = _compute_inertia_tensor(pos)
+    _, eigenvecs = inertia_principal_axes(pos)
     long_axis = _orient_axis_with_normal(eigenvecs[:, 0], normal_unit)
     if face_flip:
         long_axis = -long_axis
@@ -1057,7 +1049,7 @@ def _principal_axis_rotation(
     com = np.mean(pos, axis=0)
     normal = unit_normal(normal_vector)
 
-    _, eigenvecs = _compute_inertia_tensor(pos)
+    _, eigenvecs = inertia_principal_axes(pos)
     shortest_axis = _orient_axis_with_normal(eigenvecs[:, -1], normal)
     R_total = _rotation_to_align_vector_to_target(shortest_axis, normal)
     centered = (R_total @ (pos - com).T).T

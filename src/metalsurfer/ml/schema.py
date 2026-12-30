@@ -518,11 +518,6 @@ class ComputationContext:
         )
 
 
-_LEAN_DEFAULT_HASH_TO_MATERIAL: dict[str, str] = {
-    ComputationContext(material_type=mt).settings_hash(): mt for mt in MATERIAL_PBC
-}
-
-
 def _context_for_record(
     config: AdsorptionConfig | None, *, material_type: str
 ) -> ComputationContext:
@@ -540,11 +535,7 @@ def config_to_context_row(
     """Build computation-context fields for CSV / reproducibility.
 
     Lean default (``include_provenance=False`` / config default): ``context_hash``
-    and ``schema_version`` only. Rich mode adds full ``ctx_*`` settings and
-    ``reference_optimization_steps``. ``reference_optimization_steps`` is
-    export-only provenance: it is not part of :class:`ComputationContext`, is
-    excluded from ``context_hash``, and is not restored by
-    :meth:`ComputationContext.to_config`.
+    and ``schema_version`` only. Rich mode adds full ``ctx_*`` settings.
 
     Parameters
     ----------
@@ -558,10 +549,7 @@ def config_to_context_row(
     if include_provenance is None:
         include_provenance = bool(config.export_placement_provenance)
     ctx = _context_for_record(config, material_type=material_type)
-    row = ctx.to_flat_row(include_provenance=include_provenance)
-    if include_provenance:
-        row["reference_optimization_steps"] = config.reference_optimization_steps
-    return row
+    return ctx.to_flat_row(include_provenance=include_provenance)
 
 
 @dataclass
@@ -886,18 +874,26 @@ class PlacementRecord:
         return row
 
     @classmethod
-    def from_flat_dict(cls, row: dict[str, Any]) -> "PlacementRecord":
+    def from_flat_dict(
+        cls,
+        row: dict[str, Any],
+        *,
+        context: ComputationContext | None = None,
+    ) -> "PlacementRecord":
         """Reconstruct a PlacementRecord from a flattened dict (e.g. CSV row).
 
-        Lean rows (no ``ctx_*`` / ``initial_*``) require pose, energies,
-        identity columns, and a ``context_hash`` matching a default
-        :class:`ComputationContext`. Rich rows require the full ``ctx_*`` and
-        ``initial_*`` sets.
+        Rich rows require the full ``ctx_*`` and ``initial_*`` sets; if
+        *context* is also supplied, its ``settings_hash()`` must match. Lean
+        rows (no ``ctx_*`` / ``initial_*``) require an explicit *context* whose
+        ``settings_hash()`` matches ``row["context_hash"]``.
 
         Parameters
         ----------
         row
             Flat dictionary representing a placement record.
+        context
+            Explicit :class:`ComputationContext` required to deserialize lean
+            rows without ``ctx_*`` columns (validated against ``context_hash``).
         """
         validate_schema_version(row.get("schema_version"))
         placement_id = _parse_int_strict(_require_row_value(row, "placement_id"))
@@ -930,13 +926,23 @@ class PlacementRecord:
                     for spec in _CONTEXT_FIELDS
                 }
             )
+            reconstructed = ctx.settings_hash()
             row_hash = row.get("context_hash")
-            if not _is_missing(row_hash):
-                reconstructed = ctx.settings_hash()
-                if str(row_hash).strip() != reconstructed:
+            if not _is_missing(row_hash) and str(row_hash).strip() != reconstructed:
+                raise ValueError(
+                    "context_hash does not match reconstructed ComputationContext "
+                    f"(row={row_hash!r}, reconstructed={reconstructed!r})"
+                )
+            if context is not None:
+                if not isinstance(context, ComputationContext):
+                    raise TypeError(
+                        f"context must be a ComputationContext, got {type(context).__name__}"
+                    )
+                if context.settings_hash() != reconstructed:
                     raise ValueError(
-                        "context_hash does not match reconstructed ComputationContext "
-                        f"(row={row_hash!r}, reconstructed={reconstructed!r})"
+                        "Supplied ComputationContext does not match reconstructed "
+                        f"ctx_* columns (context={context.settings_hash()!r}, "
+                        f"reconstructed={reconstructed!r})"
                     )
         else:
             row_hash = row.get("context_hash")
@@ -947,16 +953,25 @@ class PlacementRecord:
                     "material_type. Export with include_provenance/"
                     "export_placement_provenance=True to preserve ctx_* columns."
                 )
-            matched_material = _LEAN_DEFAULT_HASH_TO_MATERIAL.get(str(row_hash).strip())
-            if matched_material is None:
-                expected = ", ".join(sorted(_LEAN_DEFAULT_HASH_TO_MATERIAL))
+            if context is None:
                 raise ValueError(
-                    "Lean CSV row cannot reconstruct ComputationContext: "
-                    f"context_hash={row_hash!r} does not match any default "
-                    f"material context ({expected}). Export with include_provenance/"
-                    "export_placement_provenance=True to preserve ctx_* columns."
+                    "Lean CSV row cannot reconstruct ComputationContext without an "
+                    f"explicit context matching context_hash={row_hash!r}. Pass "
+                    "context=ComputationContext(...) or export with "
+                    "include_provenance/export_placement_provenance=True to "
+                    "preserve ctx_* columns."
                 )
-            ctx = ComputationContext(material_type=matched_material)
+            if not isinstance(context, ComputationContext):
+                raise TypeError(
+                    f"context must be a ComputationContext, got {type(context).__name__}"
+                )
+            expected_hash = context.settings_hash()
+            if str(row_hash).strip() != expected_hash:
+                raise ValueError(
+                    "Lean CSV row context_hash does not match supplied "
+                    f"ComputationContext (row={row_hash!r}, context={expected_hash!r})"
+                )
+            ctx = context
 
         converged_val = row.get("converged")
         converged = (

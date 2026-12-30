@@ -10,6 +10,7 @@ from ase.build import fcc111, hcp0001
 from ase.cluster import Octahedron
 from scipy.spatial import ConvexHull, KDTree
 
+from metalsurfer._geom_pbc import cart_to_frac
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.placement import (
     get_symmetry_aware_sites,
@@ -21,7 +22,7 @@ from metalsurfer.placement.site_classify import (
     site_env_fingerprint,
 )
 from metalsurfer.placement.site_context import _get_unique_sites_for_specs
-from metalsurfer.placement.site_coords import _cart_to_frac, top_layer_mask_by_normal
+from metalsurfer.placement.site_coords import top_layer_mask_by_normal
 from metalsurfer.placement.site_rolling_probe import _side_policy_mask
 from metalsurfer.placement.site_types import Site, SiteCandidateBatch
 from metalsurfer.symmetry import SymmetryAnalyzer
@@ -418,7 +419,7 @@ def test_site_classify_wraps_snapped_xyz_and_side_policy_arbitrary_2d_pbc():
     assert sites
     slab_cell = np.asarray(slab.get_cell(), dtype=float)
     for s in sites:
-        frac = _cart_to_frac(s.xyz, slab_cell)
+        frac = cart_to_frac(s.xyz, slab_cell)
         assert -1e-9 <= frac[0] < 1.0 + 1e-9
         assert -1e-9 <= frac[1] < 1.0 + 1e-9
 

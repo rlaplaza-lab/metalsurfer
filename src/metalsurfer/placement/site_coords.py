@@ -2,8 +2,7 @@
 
 The cell-frame primitives (fractional conversion, wrapping, minimum image, slab
 frame) live in :mod:`metalsurfer._geom_pbc` so :mod:`metalsurfer.symmetry` can use
-them without importing the ``placement`` package. They are re-exported here under
-their historical underscore names for existing call sites.
+them without importing the ``placement`` package.
 """
 
 import logging
@@ -19,35 +18,15 @@ if TYPE_CHECKING:
 
 from .._geom_pbc import (
     _invert_gram,
+    cart_to_frac,
+    minimum_image_cartesian_delta,
     oriented_slab_heights,
+    reciprocal_plane_spacings,
     resolve_reduced_periodic_basis,
-)
-from .._geom_pbc import (
-    cart_to_frac as _cart_to_frac,
-)
-from .._geom_pbc import (
-    height_along_slab_normal as _height_along_slab_normal,
-)
-from .._geom_pbc import (
-    minimum_image_cartesian_delta as _minimum_image_cartesian_delta,
-)
-from .._geom_pbc import (
-    reciprocal_plane_spacings as _reciprocal_plane_spacings,
-)
-from .._geom_pbc import (
-    slab_normal as _slab_normal,
-)
-from .._geom_pbc import (
-    slab_outward_normal as _slab_outward_normal,
-)
-from .._geom_pbc import (
-    slab_vacuum_face_sign as _slab_vacuum_face_sign,
-)
-from .._geom_pbc import (
-    wrap_cartesian as _wrap_cartesian,
-)
-from .._geom_pbc import (
-    wrap_fractional as _wrap_fractional,
+    slab_normal,
+    slab_outward_normal,
+    wrap_cartesian,
+    wrap_fractional,
 )
 from .._numeric_defaults import PERIODIC_OFFSET_DEDUP_DECIMALS
 from .._utils import cell_has_volume
@@ -165,7 +144,7 @@ def _slab_side_policy_mask(
     keep = valid_normals.copy()
     if policy == "all":
         return keep
-    n_hat = _slab_outward_normal(positions, _slab_cell_for_2d_pbc(cell, pbc))
+    n_hat = slab_outward_normal(positions, _slab_cell_for_2d_pbc(cell, pbc))
     dots = np.zeros(len(unit_normals), dtype=float)
     dots[valid_normals] = np.einsum("ij,j->i", unit_normals[valid_normals], n_hat)
     tol = -_VECTOR_NORM_EPS
@@ -177,17 +156,6 @@ def _slab_side_policy_mask(
 
 
 __all__ = [
-    # Re-exported cell-frame geometry (see metalsurfer._geom_pbc).
-    "_cart_to_frac",
-    "_height_along_slab_normal",
-    "_minimum_image_cartesian_delta",
-    "_reciprocal_plane_spacings",
-    "_slab_normal",
-    "_slab_outward_normal",
-    "_slab_vacuum_face_sign",
-    "_wrap_cartesian",
-    "_wrap_fractional",
-    # Defined here.
     "SidePolicy",
     "_as_pts64",
     "_ray_exposure_tree_margin",
@@ -301,7 +269,7 @@ def wrap_if_periodic(
     cell_arr = np.asarray(cell, dtype=float)
     if not np.any(pbc_arr) or not cell_has_volume(cell_arr):
         return pts
-    return _wrap_cartesian(pts, cell_arr, pbc_arr, inv_cell=inv_cell)
+    return wrap_cartesian(pts, cell_arr, pbc_arr, inv_cell=inv_cell)
 
 
 def _image_shell_count(
@@ -347,7 +315,7 @@ def _basis_image_offsets(basis_rows: np.ndarray, margin: float) -> np.ndarray:
     b_arr = np.asarray(basis_rows, dtype=float)
     d = int(b_arr.shape[0])
     max_n = _max_image_shells_for_dim(d)
-    spacings = _reciprocal_plane_spacings(b_arr)
+    spacings = reciprocal_plane_spacings(b_arr)
     n_imgs = [
         _image_shell_count(
             float(sp),
@@ -381,11 +349,11 @@ def periodic_image_shifts(
     n_periodic = int(np.count_nonzero(pbc_arr))
     max_n_img = _max_image_shells_for_dim(n_periodic)
     if n_periodic == 3:
-        spacings = _reciprocal_plane_spacings(cell_arr)
+        spacings = reciprocal_plane_spacings(cell_arr)
     else:
         p_dims = np.flatnonzero(pbc_arr)
         spacings = np.full(3, np.nan, dtype=float)
-        spacings[p_dims] = _reciprocal_plane_spacings(cell_arr[p_dims])
+        spacings[p_dims] = reciprocal_plane_spacings(cell_arr[p_dims])
     m_raw = np.asarray(margin, dtype=float)
     m_arr = (
         np.full(3, float(m_raw), dtype=float) if m_raw.ndim == 0 else m_raw.reshape(3)
@@ -607,7 +575,7 @@ def mic_nn_distances(
         return np.array([min_self_img], dtype=float)
 
     if n <= _MIC_NN_DIRECT_MAX_POINTS:
-        deltas = _minimum_image_cartesian_delta(
+        deltas = minimum_image_cartesian_delta(
             pts[:, None, :] - pts[None, :, :], cell_arr, pbc_arr
         )
         d_sq = np.einsum("ijk,ijk->ij", deltas, deltas)
@@ -620,7 +588,7 @@ def mic_nn_distances(
         return out
 
     eff_cell, _ = _reduced_cell_for_pbc(cell_arr, pbc_arr)
-    pts = _wrap_cartesian(pts, eff_cell, pbc_arr)
+    pts = wrap_cartesian(pts, eff_cell, pbc_arr)
     pbc_init_k = _MIC_NN_PBC_MIN_DIST_INIT_K if min_d > 0.0 else 2
     pts64 = _as_pts64(pts)
     intra_d, _ = KDTree(pts).query(pts64, k=min(n, pbc_init_k))
@@ -666,7 +634,7 @@ def mic_nn_distances(
         (~np.isfinite(out)) | (out > resolved_margin + _GEOM_TOL_TINY)
     )
     if len(still_missing) > 0:
-        deltas = _minimum_image_cartesian_delta(
+        deltas = minimum_image_cartesian_delta(
             pts[still_missing, None, :] - pts[None, :, :], cell_arr, pbc_arr
         )
         d_sq = np.einsum("ijk,ijk->ij", deltas, deltas)
@@ -821,8 +789,8 @@ def _reduced_cell_for_pbc(
     elif n_periodic == 2 and b_red.shape == (2, 3):
         eff_cell = cell_arr.copy()
         eff_cell[pbc_arr] = b_red
-        n_orig = _slab_normal(_slab_cell_for_2d_pbc(cell_arr, pbc_arr))
-        n_eff = _slab_normal(_slab_cell_for_2d_pbc(eff_cell, pbc_arr))
+        n_orig = slab_normal(_slab_cell_for_2d_pbc(cell_arr, pbc_arr))
+        n_eff = slab_normal(_slab_cell_for_2d_pbc(eff_cell, pbc_arr))
         if float(np.dot(n_eff, n_orig)) < 0.0:
             p_idx = np.flatnonzero(pbc_arr)
             eff_cell[int(p_idx[1])] = -eff_cell[int(p_idx[1])]
@@ -855,7 +823,7 @@ def _reduced_basis_tree_for_cell(
     if inv_g_eff is None:
         return KDTree(pos)
     pinv_eff = eff_p.T @ inv_g_eff
-    spacings = _reciprocal_plane_spacings(eff_p)
+    spacings = reciprocal_plane_spacings(eff_p)
     corners_p = np.asarray(list(product((0.0, 1.0), repeat=d)), dtype=float)
     corners_eff = (corners_p @ tgt_p) @ pinv_eff
     pos_eff_frac = pos @ pinv_eff
@@ -880,7 +848,7 @@ def _reduced_basis_tree_for_cell(
         inv_g_tgt = _invert_gram(tgt_p)
         if inv_g_tgt is not None:
             pinv_tgt = tgt_p.T @ inv_g_tgt
-            tgt_spacings = _reciprocal_plane_spacings(tgt_p)
+            tgt_spacings = reciprocal_plane_spacings(tgt_p)
             t_inv = eff_p @ pinv_tgt
             pos_tgt_frac = pos @ pinv_tgt
             shift_tgt = shifts_p.astype(float) @ t_inv
@@ -917,7 +885,7 @@ def periodic_accessibility_tree_with_shifts(
     pbc_arr = np.asarray(pbc, dtype=bool)
     if not np.any(pbc_arr) or not cell_has_volume(cell_arr) or len(pos) == 0:
         return KDTree(pos), np.zeros((1, 3), dtype=int)
-    wrapped = _wrap_cartesian(pos, cell_arr, pbc_arr)
+    wrapped = wrap_cartesian(pos, cell_arr, pbc_arr)
     shifts = periodic_image_shifts(cell_arr, pbc_arr, float(max_distance))
     cart_offsets = shifts.astype(float) @ cell_arr
     extended = _build_periodic_images(wrapped, cart_offsets)
@@ -943,7 +911,7 @@ def periodic_accessibility_tree(
     eff_cell, cell_changed = _reduced_cell_for_pbc(cell_arr, pbc_arr)
     if cell_changed:
         return _reduced_basis_tree_for_cell(
-            _wrap_cartesian(pos, eff_cell, pbc_arr),
+            wrap_cartesian(pos, eff_cell, pbc_arr),
             eff_cell,
             cell_arr,
             pbc_arr,
@@ -1158,7 +1126,7 @@ def deduplicate_points_hemisphere_aware(
 
 def _wrapped_slab_fractional(points: np.ndarray, cell: np.ndarray) -> np.ndarray:
     """Fractional coordinates with *a*/*b* in ``[0, 1)`` and *c* unchanged."""
-    return _wrap_fractional(_cart_to_frac(points, cell), MATERIAL_PBC["slab"])
+    return wrap_fractional(cart_to_frac(points, cell), MATERIAL_PBC["slab"])
 
 
 def mic_support_positions(
@@ -1182,7 +1150,7 @@ def mic_support_positions(
     cell_arr = np.asarray(cell, dtype=float)
     if not np.any(pbc_arr) or not cell_has_volume(cell_arr):
         return primary
-    return vert + _minimum_image_cartesian_delta(primary - vert, cell_arr, pbc_arr)
+    return vert + minimum_image_cartesian_delta(primary - vert, cell_arr, pbc_arr)
 
 
 def project_anchor_to_support_plane(
@@ -1297,7 +1265,7 @@ def _periodic_delta(
         or not cell_has_volume(np.asarray(cell, dtype=float))
     ):
         return delta
-    return _minimum_image_cartesian_delta(
+    return minimum_image_cartesian_delta(
         delta, np.asarray(cell, dtype=float), np.asarray(pbc, dtype=bool)
     )
 
@@ -1535,7 +1503,7 @@ def exposed_lower_band_indices(
     cand = np.nonzero(band)[0]
     if len(cand) == 0:
         return cand
-    n_hat = face_sign * _slab_normal(cell)
+    n_hat = face_sign * slab_normal(cell)
     higher_indices = np.concatenate([primary, cand])
     shadow = shadowed_by_higher_mask(
         cand,

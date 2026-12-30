@@ -5,14 +5,17 @@ import pytest
 from ase import Atoms
 from ase.build import fcc100, fcc111, hcp0001
 
-from metalsurfer.placement import get_unified_sites
-from metalsurfer.placement.site_coords import (
-    _slab_normal,
-    _slab_outward_normal,
-    top_layer_mask_by_normal,
+from metalsurfer._geom_pbc import (
+    height_along_slab_normal,
+    slab_normal,
+    slab_outward_normal,
 )
+from metalsurfer.config import AdsorptionConfig
+from metalsurfer.placement import get_unified_sites
+from metalsurfer.placement.site_coords import top_layer_mask_by_normal
 from metalsurfer.placement.site_enumeration import (
     _cluster_equivalent_sites,
+    _get_hollow_sites_for_adatoms,
 )
 
 from ..conftest import (
@@ -286,13 +289,11 @@ def test_cluster_equivalent_sites_tilted_slab_uses_in_plane_distance():
 
 
 def test_top_layer_mask_unchanged_for_bulk_slab():
-    from metalsurfer.placement.site_coords import _height_along_slab_normal
-
     slab = make_slab()
     positions = slab.get_positions()
     cell = np.array(slab.get_cell())
     tol = 0.5
-    heights = _height_along_slab_normal(positions, cell)
+    heights = height_along_slab_normal(positions, cell)
     legacy = heights >= (float(np.max(heights)) - tol)
     layered = top_layer_mask_by_normal(positions, cell, tol)
     assert np.array_equal(legacy, layered)
@@ -343,7 +344,7 @@ def test_slab_site_normals_follow_outward_cell_normal(slab_factory, angle_deg):
         slab.rotate(angle_deg, "x", rotate_cell=True)
     cell = np.asarray(slab.get_cell(), dtype=float)
     positions = np.asarray(slab.get_positions(), dtype=float)
-    expected = _slab_outward_normal(positions, cell)
+    expected = slab_outward_normal(positions, cell)
     if angle_deg:
         assert abs(float(expected[2])) < 0.99
 
@@ -509,7 +510,7 @@ def test_cluster_equivalent_sites_merges_mic_neighbors_on_skewed_slab():
         [[2.5, 0.0, 0.0], [1.25, 2.165, 0.0], [0.0, 0.0, 20.0]],
         dtype=float,
     )
-    n_hat = _slab_normal(cell)
+    n_hat = slab_normal(cell)
     tol = 0.05
     base = 2.0 * n_hat
     site_a = _make_site(
@@ -586,25 +587,26 @@ def test_get_unified_sites_validates_numeric_knobs_up_front(
 
 
 def test_void_max_distance_forwarded_through_adatom_and_symmetry_helpers():
-    from metalsurfer.placement.site_enumeration import (
-        get_hollow_sites_for_adatoms,
-        get_symmetry_aware_sites,
-    )
+    from metalsurfer.placement.site_enumeration import get_symmetry_aware_sites
 
     porous = make_porous_framework()
-    capped = get_hollow_sites_for_adatoms(
+    capped = _get_hollow_sites_for_adatoms(
         porous,
+        AdsorptionConfig(
+            site_generator="voronoi",
+            binding_distance_threshold=3.0,
+            n_jobs=1,
+        ),
         material_type="porous",
-        site_generator="voronoi",
-        void_max_distance=3.0,
-        n_jobs=1,
     )
-    uncapped = get_hollow_sites_for_adatoms(
+    uncapped = _get_hollow_sites_for_adatoms(
         porous,
+        AdsorptionConfig(
+            site_generator="voronoi",
+            binding_distance_threshold=20.0,
+            n_jobs=1,
+        ),
         material_type="porous",
-        site_generator="voronoi",
-        void_max_distance=None,
-        n_jobs=1,
     )
     assert capped and len(capped) < len(uncapped)
     assert all(float(s.nn_distance or 0.0) <= 3.0 + 1e-6 for s in capped)

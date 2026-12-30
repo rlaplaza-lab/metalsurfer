@@ -122,25 +122,19 @@ def _scaler_key(
     *,
     device: Any,
     padding: float,
+    optimizer_name: str,
     mode: str = "optimize",
     periodic_3d: bool = True,
     include_cell_forces: bool = False,
-    optimizer_name: str | None = None,
 ) -> _ScalerKey:
-    mode_str = str(mode)
-    resolved_opt = (
-        ("none" if mode_str == "static" else "fire")
-        if optimizer_name is None
-        else str(optimizer_name)
-    )
     return _ScalerKey(
         model_id=id(ts_model),
         device=_device_key(device),
         padding=float(padding),
-        mode=mode_str,
+        mode=str(mode),
         periodic_3d=bool(periodic_3d),
         include_cell_forces=bool(include_cell_forces),
-        optimizer_name=resolved_opt,
+        optimizer_name=str(optimizer_name),
     )
 
 
@@ -357,32 +351,15 @@ def _resolve_autobatcher_max_atoms_to_try(
     max_n_atoms: int,
     n_systems: int,
     config: AdsorptionConfig,
-    default_cap: int | None = None,
 ) -> tuple[int, str]:
     """Resolve ``(max_atoms_to_try, source)`` for TorchSim memory probing.
 
     Returns source ``"config_override"`` when
-    ``config.autobatcher_max_atoms_to_try`` is set, ``"default_cap"`` when a
-    caller-supplied *default_cap* is used (for example,
-    :func:`estimate_parallel_relaxation_capacity` passes
-    ``_DYNAMIC_AUTOBATCHER_CAP_MAX`` to probe full GPU capacity rather than
-    runtime batch size), and ``"dynamic"`` for the bucketed runtime batch cap.
+    ``config.autobatcher_max_atoms_to_try`` is set, and ``"dynamic"`` for the
+    bucketed runtime batch cap.
     """
-    override = config.autobatcher_max_atoms_to_try
-    if override is not None:
-        if isinstance(override, bool) or not isinstance(override, (int, np.integer)):
-            raise ValueError(
-                "autobatcher_max_atoms_to_try must be a positive integer, "
-                f"got {override!r}"
-            )
-        val = int(override)
-        if val <= 0:
-            raise ValueError(
-                f"autobatcher_max_atoms_to_try must be positive, got {override!r}"
-            )
-        return val, "config_override"
-    if default_cap is not None:
-        return int(default_cap), "default_cap"
+    if config.autobatcher_max_atoms_to_try is not None:
+        return int(config.autobatcher_max_atoms_to_try), "config_override"
     return _dynamic_max_atoms_to_try(max_n_atoms, n_systems), "dynamic"
 
 
@@ -421,59 +398,6 @@ def _warn_dropped_systems(reason: str, idxs: list[int]) -> None:
         reason,
         idxs,
     )
-
-
-def _filter_finite_batch(
-    atoms_list: Sequence[Atoms],
-    energy_arr: np.ndarray,
-    forces_list: Sequence[np.ndarray | None],
-    *,
-    require_forces: bool = False,
-    cell_forces_list: Sequence[np.ndarray | None] | None = None,
-    label_prefix: str = "",
-) -> list[tuple[Atoms, float, np.ndarray | None] | None]:
-    """Filter a batched optimization result to finite entries, warning on drops."""
-    bad_energy_idxs: list[int] = []
-    bad_force_idxs: list[int] = []
-    bad_cell_force_idxs: list[int] = []
-    bad_geom_idxs: list[int] = []
-    cf_iter: Sequence[np.ndarray | None] = (
-        cell_forces_list if cell_forces_list is not None else [None] * len(atoms_list)
-    )
-    filtered: list[tuple[Atoms, float, np.ndarray | None] | None] = []
-    for i, (atoms, raw_e, forces_i, cf_i) in enumerate(
-        zip(atoms_list, energy_arr, forces_list, cf_iter, strict=True)
-    ):
-        e_val = float(raw_e)
-        if not np.isfinite(e_val):
-            bad_energy_idxs.append(i)
-            filtered.append(None)
-            continue
-        if (require_forces and forces_i is None) or (
-            forces_i is not None and not bool(np.all(np.isfinite(forces_i)))
-        ):
-            bad_force_idxs.append(i)
-            filtered.append(None)
-            continue
-        if cf_i is not None and not bool(np.all(np.isfinite(cf_i))):
-            bad_cell_force_idxs.append(i)
-            filtered.append(None)
-            continue
-        if not (
-            bool(np.all(np.isfinite(atoms.get_positions())))
-            and bool(np.all(np.isfinite(np.asarray(atoms.get_cell(), dtype=float))))
-        ):
-            bad_geom_idxs.append(i)
-            filtered.append(None)
-            continue
-        filtered.append((atoms, e_val, forces_i))
-    prefix = f"{label_prefix} " if label_prefix else ""
-    _warn_dropped_systems(f"non-finite {prefix}energy", bad_energy_idxs)
-    force_kind = "missing/non-finite" if require_forces else "non-finite"
-    _warn_dropped_systems(f"{force_kind} {prefix}forces", bad_force_idxs)
-    _warn_dropped_systems(f"non-finite {prefix}cell forces", bad_cell_force_idxs)
-    _warn_dropped_systems(f"non-finite {prefix}positions/cell", bad_geom_idxs)
-    return filtered
 
 
 def _validate_frozen_indices(
@@ -625,11 +549,7 @@ def estimate_parallel_relaxation_capacity(
                 f"Invalid memory scaler metric from probe: {first_metric!r}"
             )
 
-        configured_cap = (
-            float(config.autobatcher_max_atoms_to_try)
-            if config.autobatcher_max_atoms_to_try is not None
-            else None
-        )
+        configured_cap = _valid_positive_scaler(config.autobatcher_max_atoms_to_try)
         resolved_scaler = _resolve_effective_scaler(
             key, configured_scaler, max_n_atoms, max_cap=configured_cap
         )
@@ -642,11 +562,10 @@ def estimate_parallel_relaxation_capacity(
                     "TorchSim determine_max_batch_size unavailable; using capacity=1"
                 )
                 return fallback
-            resolved_max_atoms_to_try, _ = _resolve_autobatcher_max_atoms_to_try(
-                max_n_atoms=max_n_atoms,
-                n_systems=1,
-                config=config,
-                default_cap=_DYNAMIC_AUTOBATCHER_CAP_MAX,
+            resolved_max_atoms_to_try = (
+                int(configured_cap)
+                if configured_cap is not None
+                else _DYNAMIC_AUTOBATCHER_CAP_MAX
             )
             try:
                 with torchsim_output_capture():
@@ -824,11 +743,7 @@ def _prepare_autobatcher(
                     len(items),
                 )
         configured_scaler = _valid_positive_scaler(config.autobatcher_max_memory_scaler)
-        configured_cap = (
-            float(config.autobatcher_max_atoms_to_try)
-            if config.autobatcher_max_atoms_to_try is not None
-            else None
-        )
+        configured_cap = _valid_positive_scaler(config.autobatcher_max_atoms_to_try)
     else:
         max_atoms_to_try = _dynamic_max_atoms_to_try(max_n_atoms, len(items))
         configured_scaler = None
@@ -1207,16 +1122,6 @@ def _max_force_norm(
     return float(np.max(np.linalg.norm(arr, axis=-1))) if len(arr) else 0.0
 
 
-def _forces_within_fmax(
-    forces: np.ndarray | None,
-    fmax: float,
-    frozen: Sequence[int] | None = None,
-) -> bool:
-    """Return True when *forces* are all finite and max free-atom norm <= *fmax*."""
-    max_f = _max_force_norm(forces, frozen=frozen)
-    return max_f is not None and math.isfinite(max_f) and max_f <= fmax
-
-
 def _compute_batch_converged(
     energy_arr: np.ndarray,
     forces_list: Sequence[np.ndarray | None],
@@ -1259,36 +1164,6 @@ def _compute_batch_converged(
     return converged, max_ionic_forces, max_cell_forces
 
 
-def _stamp_batch_convergence(
-    filtered: Sequence[tuple[Atoms, float, np.ndarray | None] | None],
-    converged: Sequence[bool],
-    *,
-    label: str,
-    fmax: float,
-    steps: int,
-    warn: bool = True,
-) -> None:
-    """Stamp ``atoms.info['converged']`` on finite entries and optionally warn."""
-    n_ok = 0
-    n_unconverged = 0
-    for item, is_conv in zip(filtered, converged, strict=True):
-        if item is None:
-            continue
-        n_ok += 1
-        item[0].info["converged"] = bool(is_conv)
-        if not is_conv:
-            n_unconverged += 1
-    if warn and n_unconverged:
-        logger.warning(
-            "%s: %d/%d finite systems did not reach fmax=%.4g eV/A within %d steps",
-            label,
-            n_unconverged,
-            n_ok,
-            fmax,
-            steps,
-        )
-
-
 def _finalize_batch_result(
     opt_res: _BatchOptimizeResult,
     *,
@@ -1303,22 +1178,68 @@ def _finalize_batch_result(
     """Filter non-finite entries from *opt_res* and stamp ``atoms.info['converged']``."""
     cf_buf = opt_res.cell_forces_list or []
     has_cf = include_cell_forces and len(cf_buf) == len(opt_res.atoms_list)
-    filtered = _filter_finite_batch(
-        opt_res.atoms_list,
-        opt_res.energy_arr,
-        opt_res.forces_list,
-        require_forces=require_forces,
-        cell_forces_list=cf_buf if has_cf else None,
-        label_prefix=label_prefix,
+    cf_iter: Sequence[np.ndarray | None] = (
+        cf_buf if has_cf else [None] * len(opt_res.atoms_list)
     )
-    _stamp_batch_convergence(
-        filtered,
-        opt_res.converged,
-        label=label,
-        fmax=fmax,
-        steps=steps,
-        warn=warn_unconverged,
-    )
+    bad_energy_idxs: list[int] = []
+    bad_force_idxs: list[int] = []
+    bad_cell_force_idxs: list[int] = []
+    bad_geom_idxs: list[int] = []
+    filtered: list[tuple[Atoms, float, np.ndarray | None] | None] = []
+    n_ok = 0
+    n_unconverged = 0
+    for i, (atoms, raw_e, forces_i, cf_i, is_conv) in enumerate(
+        zip(
+            opt_res.atoms_list,
+            opt_res.energy_arr,
+            opt_res.forces_list,
+            cf_iter,
+            opt_res.converged,
+            strict=True,
+        )
+    ):
+        e_val = float(raw_e)
+        if not np.isfinite(e_val):
+            bad_energy_idxs.append(i)
+            filtered.append(None)
+            continue
+        if (require_forces and forces_i is None) or (
+            forces_i is not None and not bool(np.all(np.isfinite(forces_i)))
+        ):
+            bad_force_idxs.append(i)
+            filtered.append(None)
+            continue
+        if cf_i is not None and not bool(np.all(np.isfinite(cf_i))):
+            bad_cell_force_idxs.append(i)
+            filtered.append(None)
+            continue
+        if not (
+            bool(np.all(np.isfinite(atoms.get_positions())))
+            and bool(np.all(np.isfinite(np.asarray(atoms.get_cell(), dtype=float))))
+        ):
+            bad_geom_idxs.append(i)
+            filtered.append(None)
+            continue
+        n_ok += 1
+        atoms.info["converged"] = bool(is_conv)
+        if not is_conv:
+            n_unconverged += 1
+        filtered.append((atoms, e_val, forces_i))
+    prefix = f"{label_prefix} " if label_prefix else ""
+    _warn_dropped_systems(f"non-finite {prefix}energy", bad_energy_idxs)
+    force_kind = "missing/non-finite" if require_forces else "non-finite"
+    _warn_dropped_systems(f"{force_kind} {prefix}forces", bad_force_idxs)
+    _warn_dropped_systems(f"non-finite {prefix}cell forces", bad_cell_force_idxs)
+    _warn_dropped_systems(f"non-finite {prefix}positions/cell", bad_geom_idxs)
+    if warn_unconverged and n_unconverged:
+        logger.warning(
+            "%s: %d/%d finite systems did not reach fmax=%.4g eV/A within %d steps",
+            label,
+            n_unconverged,
+            n_ok,
+            fmax,
+            steps,
+        )
     return filtered
 
 

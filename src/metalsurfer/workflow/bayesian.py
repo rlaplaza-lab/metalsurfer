@@ -480,7 +480,6 @@ def _build_round_surrogate(
         and transfer_memory.observed_y
         and not state.disabled
         and n_obs >= min_obs
-        and transfer.mode in ("cumulative_refit", "weighted")
     ):
         common_kwargs: dict[str, Any] = {
             "surrogate": require_transfer_capable_surrogate(config.bo.surrogate),
@@ -525,23 +524,23 @@ def _build_round_surrogate(
         if result.transfer_disabled:
             state.disabled = True
             state.disabled_reason = result.transfer_disabled_reason
-        if getattr(result.surrogate, "bo_oof_failed_", False):
-            state.oof_failed_rounds += 1
-        return result.surrogate, not state.disabled
-
-    surrogate = train_surrogate(
-        X_current,
-        y_current,
-        surrogate=config.bo.surrogate,
-        n_estimators=config.bo.n_estimators,
-        random_state=config.seed,
-        n_jobs=config.n_jobs,
-        is_penalty=current_is_penalty,
-        groups=current_groups,
-    )
-    if getattr(surrogate, "bo_oof_failed_", False):
+        surrogate = result.surrogate
+        transfer_active = not state.disabled
+    else:
+        surrogate = train_surrogate(
+            X_current,
+            y_current,
+            surrogate=config.bo.surrogate,
+            n_estimators=config.bo.n_estimators,
+            random_state=config.seed,
+            n_jobs=config.n_jobs,
+            is_penalty=current_is_penalty,
+            groups=current_groups,
+        )
+        transfer_active = False
+    if surrogate.bo_oof_failed_ is True:
         state.oof_failed_rounds += 1
-    return surrogate, False
+    return surrogate, transfer_active
 
 
 @dataclass

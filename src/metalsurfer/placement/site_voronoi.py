@@ -9,6 +9,7 @@ from itertools import chain
 import numpy as np
 from scipy.spatial import KDTree, QhullError, Voronoi
 
+from .._geom_pbc import reciprocal_plane_spacings
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
@@ -29,7 +30,6 @@ from .site_coords import (
     _deduplicate_points,
     _first_shell_outward_deltas,
     _periodic_image_offsets,
-    _reciprocal_plane_spacings,
     _reduced_basis_tree_for_cell,
     _reduced_cell_for_pbc,
     batch_clearances,
@@ -183,7 +183,7 @@ def generate_voronoi_void_sites(
             f"framework_radii length ({len(radii)}) must match positions length ({len(pos)})"
         )
     max_r = float(np.max(radii))
-    spacings = _reciprocal_plane_spacings(eff_cell)
+    spacings = reciprocal_plane_spacings(eff_cell)
     # Per-axis margins avoid quadratic/cubic replica blow-up on anisotropic MOFs,
     # while using the reduced basis prevents missed images on sheared 3D cells.
     min_req = min_clear + max_r

@@ -18,6 +18,7 @@ from collections.abc import Sequence
 import numpy as np
 from scipy.spatial import KDTree
 
+from .._geom_pbc import slab_normal
 from .._utils import cell_has_volume
 from ._cache_key import _pack_f64_bytes
 from ._constants import (
@@ -27,7 +28,6 @@ from ._constants import (
 from .geometry import tangent_basis_from_normal, unit_normal
 from .site_coords import (
     _as_pts64,
-    _slab_normal,
     anchor_wall_vertex,
     mic_support_positions,
     project_supported_anchor_with_supports,
@@ -70,7 +70,7 @@ def _side_label_from_normal(
     slab_n: np.ndarray | None = None,
 ) -> int:
     if material_type == "slab" and (slab_n is not None or cell_has_volume(cell)):
-        n_ref = _slab_normal(cell) if slab_n is None else slab_n
+        n_ref = slab_normal(cell) if slab_n is None else slab_n
         dot = float(np.dot(normal, n_ref))
         if abs(dot) <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
             return 0
@@ -244,7 +244,7 @@ def build_site_records(
     ).ravel()
 
     slab_n = (
-        _slab_normal(cell_arr)
+        slab_normal(cell_arr)
         if material_type == "slab" and cell_has_volume(cell_arr)
         else None
     )

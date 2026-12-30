@@ -355,36 +355,30 @@ def _build_run_metadata(
     return metadata
 
 
-_ATOMIC_REPLACE_METADATA_KEYS: frozenset[str] = frozenset(
-    {"config", "resolved_configs"}
-)
-
-
 def _merge_run_metadata(
     existing: dict[str, Any] | None,
     updates: dict[str, Any],
-    *,
-    merge_resolved_configs: bool = False,
 ) -> dict[str, Any]:
-    """Merge *updates* into *existing* run metadata (replacing atomic keys wholesale).
+    """Merge *updates* into *existing* run metadata.
 
-    When *merge_resolved_configs* is ``True`` and *updates* supplies a non-empty
-    ``resolved_configs`` mapping alongside an existing ``resolved_configs``
-    mapping, top-level molecule keys are shallow-merged
-    (``{**existing_rc, **new_rc}``) so untouched molecules are preserved while
-    each updated molecule's config is still replaced wholesale.
+    ``config`` is replaced wholesale (or deleted when ``None``). Non-empty
+    ``resolved_configs`` dicts are shallow-merged by molecule key
+    (``{**existing_rc, **value}``) so each updated molecule replaces its own
+    config wholesale while preserving untouched molecules; ``resolved_configs=None``
+    deletes the key. Other nested dicts merge recursively.
     """
     merged = {} if existing is None else dict(existing)
     for key, value in updates.items():
-        if key in _ATOMIC_REPLACE_METADATA_KEYS:
+        if key == "config":
+            if value is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
+        elif key == "resolved_configs":
             if value is None:
                 merged.pop(key, None)
             elif (
-                key == "resolved_configs"
-                and merge_resolved_configs
-                and isinstance(value, dict)
-                and value
-                and isinstance(merged.get(key), dict)
+                isinstance(value, dict) and value and isinstance(merged.get(key), dict)
             ):
                 merged[key] = {**cast(dict[str, Any], merged[key]), **value}
             else:
@@ -404,8 +398,6 @@ def _merge_run_metadata(
 def _write_run_metadata_file(
     results_dir: Path,
     metadata: dict[str, Any],
-    *,
-    merge_resolved_configs: bool = False,
 ) -> Path:
     """Write run metadata JSON under *results_dir*, merging with any existing file."""
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -429,9 +421,7 @@ def _write_run_metadata_file(
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 _warn_unreadable_existing(path, exc)
                 existing = None
-        merged = _merge_run_metadata(
-            existing, metadata, merge_resolved_configs=merge_resolved_configs
-        )
+        merged = _merge_run_metadata(existing, metadata)
         _atomic_write_json(path, merged)
     return path
 
@@ -439,8 +429,6 @@ def _write_run_metadata_file(
 def write_run_settings(
     surface_type: str,
     config: AdsorptionConfig,
-    *,
-    merge_resolved_configs: bool = False,
     **run_info: Any,
 ) -> None:
     """Persist run config and optional run info to ``run_metadata.json``.
@@ -453,19 +441,17 @@ def write_run_settings(
       mapping (callables such as ``placement_filter`` omitted).
     - ``placement_filter_set``: Whether ``config.placement_filter`` was set.
     - Optional campaign/timing fields passed via ``**run_info``, such as
-      ``campaign``, ``campaign_kind``, ``mode``, ``molecules``,
-      ``n_molecules``, ``resolved_configs`` (per-run/molecule autotuned
-      saturation configs), ``input``, ``results``, and ``timing``.
+      ``campaign`` (``"adsorption" | "adsorption_bo" | "saturation" | "saturation_bo"``),
+      ``molecules``, ``n_molecules``, ``resolved_configs`` (per-run/molecule
+      autotuned saturation configs), ``input``, ``results``, and ``timing``.
 
     Existing metadata in the results directory is merged under a directory lock:
     nested dict blocks (such as ``input``, ``results``, and ``timing``) are
-    merged recursively, whereas ``config`` and ``resolved_configs`` use
-    atomic-replace/delete semantics — a non-``None`` value replaces the block
-    wholesale and ``None`` deletes the key. When *merge_resolved_configs* is
-    ``True`` and a non-empty ``resolved_configs`` dict is supplied alongside an
-    existing dict, top-level molecule keys are shallow-merged
-    (``{**existing, **new}``) so resumed subset runs preserve prior molecules
-    while replacing updated molecules' configs wholesale.
+    merged recursively, ``config`` is replaced wholesale (or deleted when
+    ``None``), and non-empty ``resolved_configs`` dicts are shallow-merged by
+    molecule key (``{**existing, **new}``) so each updated molecule replaces its
+    own config wholesale while preserving untouched molecules
+    (``resolved_configs=None`` deletes the key).
 
     Parameters
     ----------
@@ -473,9 +459,6 @@ def write_run_settings(
         Campaign surface type label.
     config
         Adsorption configuration.
-    merge_resolved_configs
-        When ``True``, shallow-merge a non-empty ``resolved_configs`` dict into
-        existing ``resolved_configs`` instead of replacing it wholesale.
     **run_info
         Optional additional run metadata fields.
     """
@@ -485,9 +468,7 @@ def write_run_settings(
         config=config,
         extra_fields=run_info,
     )
-    path = _write_run_metadata_file(
-        results_dir, metadata, merge_resolved_configs=merge_resolved_configs
-    )
+    path = _write_run_metadata_file(results_dir, metadata)
     logger.info("Run settings written to %s", path)
 
 
@@ -741,69 +722,6 @@ def screening_run_result(
         molecule=molecule_name,
         results=results,
         summary=summary,
-    )
-
-
-def save_single_molecule_results(
-    molecule_name: str,
-    results: list[ScreeningResult],
-    surface_type: str = "manual",
-    system_name: str | None = None,
-    *,
-    config: AdsorptionConfig,
-    material_type: str,
-    write_csv: bool = True,
-) -> None:
-    """Write XYZ, POSCAR, and CSV for a single molecule's screening results.
-
-    Convenience helper for single-molecule runs (e.g. process_molecule).
-    Saves structures and builds a detailed + summary CSV.
-
-    For multi-molecule campaigns, pass ``write_csv=False`` in the loop (structures only),
-    accumulate :class:`ScreeningRunResult` via :func:`screening_run_result`, then call
-    :func:`save_summary_results` and :func:`write_run_settings` once at the end.
-
-    Parameters
-    ----------
-    molecule_name
-        Name of the molecule.
-    results
-        Screening results to save.
-    surface_type
-        Campaign surface type label.
-    system_name
-        Optional system identifier for VASP inputs.
-    config
-        Adsorption configuration.
-    material_type
-        ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
-    write_csv
-        Whether to write the detailed and summary CSV files.
-    """
-    if not results:
-        logger.warning("No results to save for %s", molecule_name)
-        return
-    save_molecule_results(
-        molecule_name,
-        results,
-        surface_type=surface_type,
-        system_name=system_name,
-        config=config,
-    )
-    if not write_csv:
-        return
-    run_result = screening_run_result(molecule_name, results)
-    save_summary_results(
-        [run_result],
-        surface_type=surface_type,
-        config=config,
-        material_type=material_type,
-    )
-    write_run_settings(
-        surface_type,
-        config,
-        molecule=molecule_name,
-        n_configurations=len(results),
     )
 
 

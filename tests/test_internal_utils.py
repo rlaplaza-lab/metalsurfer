@@ -417,15 +417,13 @@ def test_geom_pbc_rank_drop_partial_wrap_relative_spacing_and_public_helpers():
     )
     assert np.all(np.isinf(reciprocal_plane_spacings(np.zeros((4, 3)))))
 
-    # _slab_ortho_basis falls back cleanly for zero/collinear in-plane vectors.
+    # _slab_ortho_basis raises GeometryValidationError for zero/collinear in-plane vectors.
     from metalsurfer._geom_pbc import _slab_ortho_basis
 
-    b_zero = _slab_ortho_basis(np.zeros((3, 3)))
-    assert b_zero.shape == (2, 3) and np.allclose(b_zero @ b_zero.T, np.eye(2))
-    b_col = _slab_ortho_basis(
-        np.array([[0.0, 0.0, 2.0], [0.0, 0.0, 4.0], [1.0, 0.0, 0.0]])
-    )
-    assert b_col.shape == (2, 3) and np.allclose(b_col @ b_col.T, np.eye(2))
+    with pytest.raises(GeometryValidationError, match="_slab_ortho_basis"):
+        _slab_ortho_basis(np.zeros((3, 3)))
+    with pytest.raises(GeometryValidationError, match="_slab_ortho_basis"):
+        _slab_ortho_basis(np.array([[0.0, 0.0, 2.0], [0.0, 0.0, 4.0], [1.0, 0.0, 0.0]]))
 
     # 4. Public resolve_reduced_periodic_basis + apply_reduced_basis_mic match MIC.
     skew = np.array([[5.0, 0.0, 0.0], [2.5, 4.33, 0.0], [0.0, 0.0, 12.0]], dtype=float)
@@ -523,8 +521,6 @@ def test_result_paths_builders_and_messages():
     from metalsurfer._messages import missing_required_column
 
     assert rp.results_dir_for("cu111") == Path("results_cu111")
-    assert rp.results_dir_or_manual(None) == Path("results_manual")
-    assert rp.results_dir_or_manual("pt100") == Path("results_pt100")
     root = Path("results_cu111")
     assert rp.molecule_all_xyz_dir(root, "water") == root / "xyz_structures/water_all"
     assert (
@@ -604,24 +600,18 @@ def test_wrap_cartesian_1d_avoids_catastrophic_cancellation():
     )
 
 
-def test_geom_pbc_degenerate_fallbacks_emit_warnings(caplog):
-    """Degenerate or non-finite cells log warnings in _slab_ortho_basis and slab_normal."""
-    import logging
-
+def test_geom_pbc_degenerate_cells_raise_geometry_validation_error():
+    """Degenerate or non-finite cells raise GeometryValidationError in _slab_ortho_basis and slab_normal."""
     from metalsurfer._geom_pbc import _slab_ortho_basis, slab_normal
+    from metalsurfer.exceptions import GeometryValidationError
 
-    with caplog.at_level(logging.WARNING, logger="metalsurfer._geom_pbc"):
-        caplog.clear()
-        basis = _slab_ortho_basis(np.zeros((3, 3)))
-        assert basis.shape == (2, 3)
-        assert any("_slab_ortho_basis" in r.getMessage() for r in caplog.records)
-
-        caplog.clear()
-        n_deg = slab_normal(
-            np.array([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 10.0]])
-        )
-        np.testing.assert_allclose(n_deg, [0.0, 0.0, 1.0])
-        assert any("slab_normal" in r.getMessage() for r in caplog.records)
+    collinear = np.array([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 10.0]])
+    nan_cell = np.diag([float("nan"), 5.0, 10.0])
+    for bad in (np.zeros((3, 3)), collinear, nan_cell):
+        with pytest.raises(GeometryValidationError, match="_slab_ortho_basis"):
+            _slab_ortho_basis(bad)
+        with pytest.raises(GeometryValidationError, match="slab_normal"):
+            slab_normal(bad)
 
 
 def test_geom_pbc_fold_cluster_oriented_and_principal_axes():

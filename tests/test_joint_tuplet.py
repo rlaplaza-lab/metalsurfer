@@ -20,7 +20,6 @@ from metalsurfer.workflow import composite as composite_mod
 from metalsurfer.workflow import joint_tuplet as joint_tuplet_mod
 from metalsurfer.workflow.composite import (
     _unwrapped_positions_and_com,
-    assemble_joint_config_groups,
     assemble_quota_joint_configs,
 )
 from metalsurfer.workflow.joint_tuplet import (
@@ -31,7 +30,6 @@ from metalsurfer.workflow.joint_tuplet import (
     commit_best_joint_config,
     enumerate_tuplet_compositions,
     process_joint_tuplet_bayesian,
-    screen_joint_tuplet_homogeneous,
 )
 from metalsurfer.workflow.shared import MoleculeScreeningContext
 
@@ -91,34 +89,6 @@ def _make_pose_list(
     return out
 
 
-def _call_homogeneous(
-    slab: Atoms,
-    config: AdsorptionConfig,
-    ref: ReferenceEnergies,
-    *,
-    smiles: str = "O",
-    molecule_name: str = "water",
-    conformers: list[Atoms] | None = None,
-    **overrides,
-) -> JointTupletScreenOutcome:
-    params = dict(
-        smiles=smiles,
-        molecule_name=molecule_name,
-        current_slab=make_substrate(slab),
-        ref_step=ref,
-        ts_model=None,
-        config=config,
-        base_slab=slab,
-        E_slab=0.0,
-        symmetry_broken=False,
-        conformers=[make_water()] if conformers is None else conformers,
-        conformer_energies=None,
-        site_context=None,
-    )
-    params.update(overrides)
-    return screen_joint_tuplet_homogeneous(**params)
-
-
 def _call_multi(
     slab: Atoms | Substrate,
     config: AdsorptionConfig,
@@ -174,7 +144,7 @@ def test_homogeneous_pool_size_uses_slot_oversample(monkeypatch):
         _fake_materialize,
     )
 
-    _call_homogeneous(slab, config, ref)
+    _call_multi(slab, config, ref, ["water"])
     assert captured["pool_size"] == max(1, int(math.ceil(4 * 2 * 2.0)))
 
 
@@ -203,31 +173,6 @@ def test_composition_funding_order_and_budgets():
     assert two_budgets == [2, 2, 2]
 
 
-def test_homogeneous_delegates_flags(monkeypatch):
-    slab = make_slab()
-    config = AdsorptionConfig(
-        seed=17,
-        num_placements=3,
-        saturation_molecules_per_step=2,
-    )
-    ref = ReferenceEnergies(slab_energy=0.0, molecule_energies={"water": -14.0})
-    captured: dict = {}
-
-    def _fake_multi(**kwargs):
-        captured.update(kwargs)
-        return JointTupletScreenOutcome(valid_configs=[], flat_results=[])
-
-    monkeypatch.setattr(
-        "metalsurfer.workflow.joint_tuplet.screen_joint_tuplet_multi",
-        _fake_multi,
-    )
-
-    _call_homogeneous(slab, config, ref)
-    assert captured["assemble"] == "exact"
-    assert captured["symmetry_broken"] is False
-    assert captured["site_context"] is None
-
-
 def test_homogeneous_empty_pool_returns_placement_failure(monkeypatch):
     slab = make_slab()
     config = AdsorptionConfig(
@@ -251,7 +196,7 @@ def test_homogeneous_empty_pool_returns_placement_failure(monkeypatch):
         lambda **_k: relax_calls.append(True),
     )
 
-    out = _call_homogeneous(slab, config, ref)
+    out = _call_multi(slab, config, ref, ["water"])
     assert out.valid_configs == []
     assert isinstance(out.failure_summary, PlacementFailure)
     assert out.failure_summary.n_placements_attempted == 5
@@ -259,24 +204,15 @@ def test_homogeneous_empty_pool_returns_placement_failure(monkeypatch):
     assert relax_calls == []
 
 
-def _assemble_exact_and_quota(
+def _assemble_quota(
     poses: list[ScreeningResult],
     slab: Atoms,
     config: AdsorptionConfig,
     *,
     n_per_config: int,
     n_configs: int,
-) -> tuple[list[list[ScreeningResult]], list[list[ScreeningResult]]]:
-    exact = assemble_joint_config_groups(
-        poses,
-        n_per_config=n_per_config,
-        n_configs=n_configs,
-        slab_atoms=slab,
-        config=config,
-        n_substrate=len(slab),
-        material_type="slab",
-    )
-    quota = assemble_quota_joint_configs(
+) -> list[list[ScreeningResult]]:
+    return assemble_quota_joint_configs(
         {"h2": poses},
         quotas={"h2": n_per_config},
         n_configs=n_configs,
@@ -285,7 +221,6 @@ def _assemble_exact_and_quota(
         n_substrate=len(slab),
         material_type="slab",
     )
-    return exact, quota
 
 
 def test_trimer_assembly_continues_after_a_short_seed(monkeypatch) -> None:
@@ -307,12 +242,9 @@ def test_trimer_assembly_continues_after_a_short_seed(monkeypatch) -> None:
         return real_accept(group, index, **kwargs)
 
     monkeypatch.setattr(composite_mod, "_accept_packed_pose", _accept)
-    groups, quota_groups = _assemble_exact_and_quota(
-        poses, slab, config, n_per_config=3, n_configs=1
-    )
-    assert len(groups) == 1 and len(groups[0]) == 3
-    assert groups[0][0].placement_id not in {0, 1}
-    assert len(quota_groups) == 1 and quota_groups[0][0].placement_id not in {0, 1}
+    quota_groups = _assemble_quota(poses, slab, config, n_per_config=3, n_configs=1)
+    assert len(quota_groups) == 1 and len(quota_groups[0]) == 3
+    assert quota_groups[0][0].placement_id not in {0, 1}
 
 
 def test_assemblers_do_not_replace_a_clashing_neighbor() -> None:
@@ -325,12 +257,9 @@ def test_assemblers_do_not_replace_a_clashing_neighbor() -> None:
     poses = _make_pose_list(
         slab, (x0, x0 + clash, x0 + clash + step, x0 + clash + 2.0 * step)
     )
-    exact_groups, quota_groups = _assemble_exact_and_quota(
-        poses, slab, config, n_per_config=2, n_configs=1
-    )
-    exact_ids = [[r.placement_id for r in group] for group in exact_groups]
+    quota_groups = _assemble_quota(poses, slab, config, n_per_config=2, n_configs=1)
     quota_ids = [[r.placement_id for r in group] for group in quota_groups]
-    assert exact_ids == quota_ids == [[0, 3]]
+    assert quota_ids == [[0, 3]]
 
 
 def test_full_catalog_draws_the_open_shell_before_a_neighbor():
@@ -354,9 +283,9 @@ def test_full_catalog_draws_the_open_shell_before_a_neighbor():
     positions = {index: np.array([float(index), 0.0, 0.0]) for index in range(n_line)}
 
     def _sites(site_positions: dict[int, np.ndarray]) -> list[int]:
-        groups = assemble_joint_config_groups(
-            poses,
-            n_per_config=len(hops) - 1,
+        groups = assemble_quota_joint_configs(
+            {"h2": poses},
+            quotas={"h2": len(hops) - 1},
             n_configs=1,
             slab_atoms=slab,
             config=config,
@@ -435,16 +364,12 @@ def test_assemblers_span_close_and_far_partners() -> None:
     config = AdsorptionConfig(placement_clash_descent=False)
     poses = _make_pose_list(slab, [2.0 + i * 3.0 for i in range(5)])
 
-    exact_groups, quota_groups = _assemble_exact_and_quota(
-        poses, slab, config, n_per_config=2, n_configs=2
-    )
-    exact_ids = [[r.placement_id for r in group] for group in exact_groups]
-    quota_ids = [[r.placement_id for r in group] for group in quota_groups]
-    assert exact_ids == quota_ids and len(exact_groups) == 2
+    quota_groups = _assemble_quota(poses, slab, config, n_per_config=2, n_configs=2)
+    assert len(quota_groups) == 2
     positions = _site_positions(poses, material_type="slab")
     counts = [
         _partner_occupancy_count(group, positions, cell=cell, pbc=pbc)
-        for group in exact_groups
+        for group in quota_groups
     ]
     assert 0 in counts
     assert any(count > 0 for count in counts)
@@ -559,26 +484,19 @@ def test_bo_assemble_second_group_takes_a_separated_site(monkeypatch):
     assert any(count > 0 for count in counts)
 
 
-def test_homogeneous_missing_molecule_energy_raises_before_multi(monkeypatch):
+def test_single_species_missing_molecule_energy_fails_cleanly(monkeypatch):
     slab = make_slab()
     config = AdsorptionConfig(num_placements=2, saturation_molecules_per_step=2)
     ref = ReferenceEnergies(slab_energy=0.0, molecule_energies={})
-    called = {"multi": False}
-
-    def _fake_multi(**_k):
-        called["multi"] = True
-        raise AssertionError("multi must not run when E_mol is missing")
-
     monkeypatch.setattr(
-        "metalsurfer.workflow.joint_tuplet.screen_joint_tuplet_multi",
-        _fake_multi,
+        "metalsurfer.workflow.joint_tuplet.site_context_for_sampling",
+        lambda *_a, **_k: MagicMock(sites=[]),
     )
-    out = _call_homogeneous(slab, config, ref)
+    out = _call_multi(slab, config, ref, ["water"])
     assert out.valid_configs == []
     assert out.flat_results == []
     assert out.failure_summary is not None
     assert out.failure_summary.stage == "reference"
-    assert called["multi"] is False
 
     hard_cfg = AdsorptionConfig(
         num_placements=2,
@@ -586,7 +504,7 @@ def test_homogeneous_missing_molecule_energy_raises_before_multi(monkeypatch):
         fail_on_missing_reference=True,
     )
     with pytest.raises(ValueError, match="missing reference energy"):
-        _call_homogeneous(slab, hard_cfg, ref)
+        _call_multi(slab, hard_cfg, ref, ["water"])
 
 
 def test_bo_assemble_releases_incomplete_companions(monkeypatch):
@@ -1297,9 +1215,9 @@ def test_bo_joint_groups_tries_fallback_cands_when_non_anchor_cands_empty():
         slab_size=len(slab),
         placement_descriptor=make_placement_descriptor(placement_id=1, site_index=-1),
     )
-    packed = assemble_joint_config_groups(
-        [r0, r1],
-        n_per_config=2,
+    packed = assemble_quota_joint_configs(
+        {"water": [r0, r1]},
+        quotas={"water": 2},
         n_configs=1,
         slab_atoms=slab,
         config=AdsorptionConfig(placement_clash_descent=False),
@@ -1309,8 +1227,8 @@ def test_bo_joint_groups_tries_fallback_cands_when_non_anchor_cands_empty():
     assert len(packed) == 1 and len(packed[0]) == 2
 
 
-def test_joint_tuplet_missing_ref_untried_fallback_and_exact_guard(monkeypatch):
-    """Cover missing molecule ref, untried-species fallback, unspent reallocation, and exact guard."""
+def test_joint_tuplet_missing_ref_and_untried_fallback(monkeypatch):
+    """Cover missing molecule ref, untried-species fallback, and unspent reallocation."""
     from types import SimpleNamespace
 
     from metalsurfer.placement.site_context import SiteContext
@@ -1326,33 +1244,7 @@ def test_joint_tuplet_missing_ref_untried_fallback_and_exact_guard(monkeypatch):
     )
     ctx = SiteContext(sites=[], use_sites=False, source="test")
 
-    # 1. assemble="exact" rejects multiple active molecules.
-    monkeypatch.setattr(
-        joint_tuplet_mod,
-        "_materialize_pose_pool",
-        lambda *_a, **kw: _make_pose_list(
-            slab.atoms,
-            [1.0, 5.0],
-            molecule=kw.get("molecule_name", "A"),
-            mol_fn=make_water,
-        ),
-    )
-    with pytest.raises(ValueError, match='assemble="exact" requires exactly one'):
-        _call_multi(
-            slab,
-            AdsorptionConfig(
-                saturation_molecules_per_step=2,
-                num_placements=2,
-                saturation_discard_topology_rearrangements=False,
-            ),
-            DummyReferenceEnergies({"A": -5.0, "B": -5.0}),
-            ["A", "B"],
-            E_slab=-100.0,
-            site_context=ctx,
-            assemble="exact",
-        )
-
-    # 2. Missing molecule reference returns ReferenceFailure when all pools empty.
+    # 1. Missing molecule reference returns ReferenceFailure when all pools empty.
     outcome_ref = _call_multi(
         slab,
         config,
@@ -1360,12 +1252,11 @@ def test_joint_tuplet_missing_ref_untried_fallback_and_exact_guard(monkeypatch):
         ["A"],
         E_slab=-100.0,
         site_context=ctx,
-        assemble="quota",
     )
     assert isinstance(outcome_ref.failure_summary, ReferenceFailure)
     assert "A" in outcome_ref.per_molecule_failures
 
-    # 3. Funded species A yields empty pool -> untried species B is materialized and budget reallocated.
+    # 2. Funded species A yields empty pool -> untried species B is materialized and budget reallocated.
     pool_requests: list[tuple[str, int]] = []
 
     def _selective_pool(*_args, **kwargs):
@@ -1395,7 +1286,6 @@ def test_joint_tuplet_missing_ref_untried_fallback_and_exact_guard(monkeypatch):
         ["A", "B"],
         E_slab=-100.0,
         site_context=ctx,
-        assemble="quota",
     )
     assert any(m == "B" for m, _ in pool_requests)
     assert outcome_fb.slots_by_molecule["B"] == 2
@@ -1439,7 +1329,6 @@ def test_sub_viable_multi_mol_pools_preserve_slots_and_record_placement_failure(
         ["A", "B"],
         E_slab=-100.0,
         site_context=ctx_sites,
-        assemble="quota",
     )
     assert outcome.valid_configs == []
     assert isinstance(outcome.failure_summary, PlacementFailure)
@@ -1529,7 +1418,6 @@ def test_multi_mol_joint_tuplet_records_per_molecule_failure_when_other_species_
         ["A", "B"],
         E_slab=-100.0,
         site_context=ctx_sites,
-        assemble="quota",
     )
     assert len(outcome.valid_configs) == 1
     assert all(r.molecule == "A" for r in outcome.valid_configs[0])
@@ -1579,7 +1467,6 @@ def test_funded_nonempty_pool_packing_failure_and_tight_working_pools_no_starvat
         ["A", "B"],
         E_slab=-100.0,
         site_context=ctx_sites,
-        assemble="quota",
     )
     assert len(out_pack.valid_configs) == 1
     assert all(r.molecule == "A" for r in out_pack.valid_configs[0])
@@ -1611,7 +1498,6 @@ def test_funded_nonempty_pool_packing_failure_and_tight_working_pools_no_starvat
         conformer_cache={"A": ([make_h2()], [0.0]), "B": ([make_h2()], [0.0])},
         E_slab=-100.0,
         site_context=ctx_sites,
-        assemble="quota",
     )
     comp_sets = [tuple(sorted(r.molecule for r in g)) for g in out_tight.valid_configs]
     assert len(comp_sets) == 3
@@ -1767,7 +1653,6 @@ def test_multi_species_distinct_site_contexts_isolated_and_merged(
         conformer_cache={"A": ([make_h2()], [0.0]), "B": ([make_h2()], [0.0])},
         E_slab=-100.0,
         site_context=base_ctx,
-        assemble="quota",
     )
 
     # Regardless of species order, A always received the unmodified wall-only base_ctx.
@@ -1869,7 +1754,6 @@ def test_joint_failure_classification_mixed_topology_penalty_key_and_subviable_g
         ["A", "B"],
         E_slab=-100.0,
         site_context=ctx_sites,
-        assemble="quota",
     )
     assert isinstance(out_sub.failure_summary, PlacementFailure)
     assert out_sub.failure_summary.generation_failures == {"too_close": 8}
@@ -1925,7 +1809,6 @@ def test_screen_joint_tuplet_multi_assigns_unique_placement_ids_on_cross_composi
         conformer_cache={"A": ([make_h2()], [0.0]), "B": ([make_h2()], [0.0])},
         E_slab=-100.0,
         site_context=ctx_sites,
-        assemble="quota",
     )
     assert len(out.valid_configs) == 6
     assert (
@@ -1999,7 +1882,6 @@ def test_screen_joint_tuplet_multi_rotates_count_phase_across_compositions_when_
         conformer_cache={"A": ([make_h2()], [0.0]), "B": ([make_h2()], [0.0])},
         E_slab=-100.0,
         site_context=ctx_sites,
-        assemble="quota",
     )
     assert len(out.valid_configs) == 3
     assert len(observed_phases) == 3
@@ -2143,12 +2025,12 @@ def test_joint_tuplet_winning_label_empty_compositions_and_exact_ids(monkeypatch
     poses_a = _make_pose_list(slab, [1.0, 4.0], molecule="A")
     poses_b = _make_pose_list(slab, [7.0], molecule="B")
 
-    # #36: exact "+"-joined grammar preserving duplicates.
+    # Exact "+"-joined grammar preserving duplicates.
     assert joint_winning_molecule_label([poses_a[0]]) == "A"
     assert joint_winning_molecule_label([poses_a[0], poses_a[1]]) == "A+A"
     assert joint_winning_molecule_label([poses_a[0], poses_a[1], poses_b[0]]) == "A+A+B"
 
-    # #38: empty active_molecules returns PlacementFailure and empty slots_by_molecule.
+    # Empty active_molecules returns PlacementFailure and empty slots_by_molecule.
     empty_out = screen_joint_tuplet_multi(
         active_molecules=[],
         active_smiles={},
@@ -2166,7 +2048,7 @@ def test_joint_tuplet_winning_label_empty_compositions_and_exact_ids(monkeypatch
     assert empty_out.failure_summary.n_initial_placements == 0
     assert empty_out.slots_by_molecule == {}
 
-    # #39: assemble="exact" enforces unique dense per-species placement_ids.
+    # Single-species joint screening enforces unique dense per-species placement_ids.
     seen_groups: list[list[ScreeningResult]] = []
     monkeypatch.setattr(
         joint_tuplet_mod,
@@ -2175,7 +2057,7 @@ def test_joint_tuplet_winning_label_empty_compositions_and_exact_ids(monkeypatch
     )
     monkeypatch.setattr(
         joint_tuplet_mod,
-        "assemble_joint_config_groups",
+        "assemble_quota_joint_configs",
         lambda *_a, **_k: [
             [poses_a[0], poses_a[1]],
             [poses_a[0], poses_a[1]],
@@ -2201,12 +2083,11 @@ def test_joint_tuplet_winning_label_empty_compositions_and_exact_ids(monkeypatch
         base_slab=slab,
         E_slab=-10.0,
         site_context=None,
-        assemble="exact",
     )
     flat_ids = [r.placement_id for g in seen_groups for r in g]
     assert flat_ids == [0, 1, 2, 3]
 
-    # #41: _resolve_bo_empty_failure unconditionally returns BOPlacementFailure on n_evaluated == 0.
+    # _resolve_bo_empty_failure unconditionally returns BOPlacementFailure on n_evaluated == 0.
     fail = _resolve_bo_empty_failure(
         n_candidate_specs=10,
         n_valid_pool=5,
@@ -2214,7 +2095,7 @@ def test_joint_tuplet_winning_label_empty_compositions_and_exact_ids(monkeypatch
     )
     assert isinstance(fail, BOPlacementFailure)
 
-    # #40: default unit decomposition check rejects broken water when reference_smiles is provided.
+    # Default unit decomposition check rejects broken water when reference_smiles is provided.
     check_fn = joint_tuplet_mod._build_joint_topology_check(
         smiles_by_molecule={"water": "O"},
         config=AdsorptionConfig(),

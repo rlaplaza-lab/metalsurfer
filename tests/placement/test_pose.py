@@ -24,9 +24,11 @@ from metalsurfer.placement import (
 )
 from metalsurfer.placement._constants import (
     _CONTACT_CLEARANCE_PAD_ANGSTROM,
-    _FRAME_REF_ALIGNMENT_DOT_THRESHOLD,
+    _FRAME_PROJECTION_TIE_EPS,
+    _WALL_SHELL_MIN_GAP_ANGSTROM,
 )
 from metalsurfer.placement._material import material_aware_pbc
+from metalsurfer.placement.cutoffs import tabulated_radii
 from metalsurfer.placement.geometry import (
     calculate_contact_quality,
     check_initial_contact_quality,
@@ -34,9 +36,14 @@ from metalsurfer.placement.geometry import (
 from metalsurfer.placement.pose import (
     _pose_from_spec,
     _PoseBatchCache,
+    build_pose_batch_cache,
     generate_placement_from_pose,
 )
-from metalsurfer.placement.pose.checks import _validate_posed_adsorbate
+from metalsurfer.placement.pose.checks import (
+    _config_mixed_thresholds,
+    _ensure_slab_distance_scratch,
+    _validate_posed_adsorbate,
+)
 from metalsurfer.placement.pose.context import _HeightInterval, _PlacementContext
 from metalsurfer.placement.pose.height import (
     _allowed_clearances,
@@ -48,8 +55,12 @@ from metalsurfer.placement.pose.height import (
     _wall_cleared_bounds_from_frame,
     _z_fraction_from_com_height,
 )
-from metalsurfer.placement.pose.recovery import _apply_lateral_offset
+from metalsurfer.placement.pose.recovery import (
+    _analytic_height_recovery,
+    _apply_lateral_offset,
+)
 from metalsurfer.placement.site_context import (
+    SiteContext,
     _get_unique_sites_for_specs,
 )
 from metalsurfer.surface_prep import apply_surface_constraints
@@ -321,7 +332,7 @@ def test_strict_initial_placement_e2e_reason():
         max_closest_approach=0.5,
         min_contact_atoms=1,
     )
-    conformers = [make_water()]
+    conformers = water_conformers()
     specs = enumerate_placement_specs(
         conformers, slab, config, "O", 12, seed=1, material_type="slab"
     )
@@ -627,6 +638,8 @@ def test_resolve_surface_ref_no_site_nanoparticle_uses_radial_com(caplog):
 
 def test_apply_lateral_offset_near_x_normal_stays_finite():
     """A normal nearly aligned with +x still produces a finite in-plane offset."""
+    from metalsurfer.placement._constants import _FRAME_REF_ALIGNMENT_DOT_THRESHOLD
+
     n_hat = np.array([0.92, 0.0, np.sqrt(1.0 - 0.92**2)], dtype=float)
     assert (
         abs(float(np.dot(n_hat, [1.0, 0.0, 0.0]))) < _FRAME_REF_ALIGNMENT_DOT_THRESHOLD
@@ -675,10 +688,7 @@ def test_lateral_offset_on_triclinic_slab_preserves_slab_normal_height():
 def test_water_en_down_contact_atom_is_oxygen():
     """EN-down water places O at/above the pairwise contact gate (zf=0.5)."""
     from metalsurfer.placement.geometry import _binding_atom_candidates
-    from metalsurfer.placement.pose.height import (
-        _allowed_clearances,
-        _height_above_supports,
-    )
+    from metalsurfer.placement.pose.height import _height_above_supports
 
     slab = make_slab()
     water = make_water()
@@ -881,7 +891,6 @@ def test_z_fraction_com_height_round_trip():
 def test_analytic_height_recovery_z_fraction_replays_nudged_com(monkeypatch):
     """Recovered z_fraction maps back to the clamped COM height."""
     from metalsurfer.placement.pose import recovery as recovery_mod
-    from metalsurfer.placement.pose.recovery import _analytic_height_recovery
 
     n_hat = np.array([0.0, 0.0, 1.0], dtype=float)
     origin = np.array([1.0, 2.0, 5.0], dtype=float)
@@ -1224,7 +1233,6 @@ def test_contact_shell_matches_full_slab_nominal():
 
 def test_shared_mic_matches_per_gate_contact_heights():
     """Covalent and van der Waals COM heights match the single-gate solves."""
-    from metalsurfer.placement._constants import _WALL_SHELL_MIN_GAP_ANGSTROM
     from metalsurfer.placement.pose.height import _com_hi_for_vdw_landing
 
     slab = make_slab(nx=2, ny=2)
@@ -1485,7 +1493,6 @@ def test_vdw_overlap_recovery_and_thresholds():
         substrate_floor_thresholds,
         tabulated_radii,
     )
-    from metalsurfer.placement.pose.checks import _config_mixed_thresholds
     from metalsurfer.placement.pose.recovery import _contact_penetration_detail
 
     slab = Atoms(
@@ -1614,12 +1621,10 @@ def test_wall_height_stops_before_opposite_pore_wall_and_porous_occupancy_keeps_
 
 
 def test_recovery_thresholds_rejects_missing_vdw_and_singleton_occupancy_counts():
-    from metalsurfer.placement.cutoffs import tabulated_radii
     from metalsurfer.placement.geometry import (
         occupied_neighbor_counts,
         rotation_matrix_to_quaternion,
     )
-    from metalsurfer.placement.pose.checks import _config_mixed_thresholds
 
     cov_m = tabulated_radii(["O"], kind="covalent")
     cov_s = tabulated_radii(["Pt"], kind="covalent")
@@ -1875,7 +1880,6 @@ def test_principal_axis_rotation_prefers_identity_on_planar_tie():
 
 
 def test_pose_cache_helpers_and_strict_recovery_interval():
-    from metalsurfer.placement.pose.build import build_pose_batch_cache
     from metalsurfer.placement.pose.context import (
         pose_cache_cell,
         pose_cache_positions,
@@ -2027,8 +2031,6 @@ def test_recover_distance_failure_vdw_overlap_and_xy_fallback():
 
 def test_analytic_height_recovery_oblique_chord_and_porous_overhead():
     """Oblique contact_distance_too_large/too_far uses chord step; porous overhead nudges down."""
-    from metalsurfer.placement.pose.recovery import _analytic_height_recovery
-
     n_hat = np.array([0.0, 0.0, 1.0], dtype=float)
     # 1. Oblique slab atom at lateral=2.0, dz=3.0 (d = sqrt(13) ≈ 3.606 > target=2.5).
     # Simple radial step (1.106) leaves dz=1.894 -> d=2.75 > 2.5; chord step reaches dz<=1.5.
@@ -2152,7 +2154,7 @@ def test_left_handed_slab_no_site_pose_replay():
     z_top = float(np.max(slab.get_positions()[:, 2]))
     pose = _identity_round_pose(x_abs=2.0, y_abs=2.0, z_abs=z_top + 2.5, site_index=-1)
     replayed = generate_placement_from_pose(
-        pose, [make_water()], slab, AdsorptionConfig(seed=0), material_type="slab"
+        pose, water_conformers(), slab, AdsorptionConfig(seed=0), material_type="slab"
     )
     assert replayed is not None
     ads, desc = replayed
@@ -2164,8 +2166,6 @@ def test_left_handed_slab_no_site_pose_replay():
 
 def test_pose_from_spec_cache_isolates_site_tangent_basis():
     """Distinct site.tangent_basis orientations must not collide in pose_cache.height_intervals."""
-    from metalsurfer.placement.site_context import SiteContext
-
     # Two-atom slab: support at (5,5,0) and raised neighbor at (7.0,5.0,1.4) along +x.
     slab = Atoms(
         "Cu2",
@@ -2218,7 +2218,6 @@ def test_pose_from_spec_cache_isolates_site_tangent_basis():
 
 def test_ensure_slab_scratch_rebuilds_on_len_change_and_recover_z_offset_radial():
     """Stale slab_scratch rebuilds when slab length changes; _recover_z_offset uses radial_origin."""
-    from metalsurfer.placement.pose.checks import _ensure_slab_distance_scratch
     from metalsurfer.placement.pose.recovery import _recover_z_offset
 
     slab_a = make_slab(nx=2, ny=2, n_layers=1)
@@ -2394,10 +2393,7 @@ def test_tilted_2d_slab_wall_bounds_caps_max_shift():
 
 def test_zero_volume_cell_normal_consistent_with_and_without_pose_cache():
     """0D zero-volume nanoparticles never invert normals depending on pose_cache."""
-    from metalsurfer.placement.pose.build import (
-        _resolve_placement_frame,
-        build_pose_batch_cache,
-    )
+    from metalsurfer.placement.pose.build import _resolve_placement_frame
     from metalsurfer.placement.pose.height import _resolve_surface_ref
 
     np_atoms = Atoms(
@@ -2406,7 +2402,7 @@ def test_zero_volume_cell_normal_consistent_with_and_without_pose_cache():
         cell=np.zeros((3, 3), dtype=float),
         pbc=False,
     )
-    cache = build_pose_batch_cache(np_atoms, [make_water()])
+    cache = build_pose_batch_cache(np_atoms, water_conformers())
     np.testing.assert_allclose(cache.n_hat, [0.0, 0.0, 1.0])
 
     zero_n_site = _make_site(
@@ -2612,36 +2608,10 @@ def test_void_height_interval_midpoint_when_origin_blocked():
             ) == pytest.approx(zf, abs=1e-12)
 
 
-def test_dissociative_pose_replay_skips_and_scratch_detects_same_size_swap():
-    from metalsurfer.models import PlacementPose
-    from metalsurfer.placement.pose.checks import _ensure_slab_distance_scratch
-
+def test_scratch_detects_same_size_swap_and_void_vdw_gap():
     slab_a = make_slab()
     slab_b = slab_a.copy()
     slab_b.positions[:, 0] += 1.5
-    cfg = AdsorptionConfig()
-
-    dissoc_pose = PlacementPose(
-        conformer_index=0,
-        site_index=0,
-        site_type="hollow",
-        placement_index=0,
-        quat_w=1.0,
-        quat_x=0.0,
-        quat_y=0.0,
-        quat_z=0.0,
-        x_abs=1.0,
-        y_abs=1.0,
-        z_fraction=0.5,
-        z_abs=5.0,
-        orientation_type="dissociative",
-    )
-    assert (
-        generate_placement_from_pose(
-            dissoc_pose, [make_water()], slab_a, cfg, material_type="slab"
-        )
-        is None
-    )
 
     _, scratch_a = _ensure_slab_distance_scratch(slab_a, None, "slab", None)
     _, scratch_same = _ensure_slab_distance_scratch(slab_a, None, "slab", scratch_a)
@@ -2696,8 +2666,6 @@ def test_dissociative_pose_replay_skips_and_scratch_detects_same_size_swap():
     )
 
     # Cover _analytic_height_recovery synthetic window (com_lo=None), too_far, and overhead com_lo skip.
-    from metalsurfer.placement.pose.recovery import _analytic_height_recovery
-
     slab_1 = Atoms(
         "Cu", positions=[[0.0, 0.0, 0.0]], cell=[10, 10, 20], pbc=[True, True, False]
     )
@@ -2746,10 +2714,7 @@ def test_dissociative_pose_replay_skips_and_scratch_detects_same_size_swap():
 
 def test_pose_cache_invalidates_on_in_place_slab_mutation():
     """Mutating a slab in-place after build_pose_batch_cache must not serve stale arrays."""
-    from metalsurfer.placement.pose.build import (
-        _pose_cache_support_arrays,
-        build_pose_batch_cache,
-    )
+    from metalsurfer.placement.pose.build import _pose_cache_support_arrays
     from metalsurfer.placement.pose.context import (
         pose_cache_cell,
         pose_cache_matches_slab,
@@ -2757,7 +2722,7 @@ def test_pose_cache_invalidates_on_in_place_slab_mutation():
     )
 
     slab = make_slab(nx=2, ny=2)
-    cache = build_pose_batch_cache(slab, [make_water()])
+    cache = build_pose_batch_cache(slab, water_conformers())
     assert pose_cache_matches_slab(cache, slab) is True
     orig_pos, orig_syms, orig_tag = _pose_cache_support_arrays(
         cache, slab, slab, has_ligand_suffix=False
@@ -2783,9 +2748,6 @@ def test_pose_cache_invalidates_on_in_place_slab_mutation():
 
 def test_insufficient_contact_atoms_defers_to_recovery_when_enabled():
     """insufficient_contact_atoms defers to recovery when enabled and nudges downward."""
-    from metalsurfer.placement.pose.context import _PlacementContext
-    from metalsurfer.placement.pose.recovery import _analytic_height_recovery
-
     slab_atoms = Atoms(
         "Cu2",
         positions=[[4.0, 4.0, 0.0], [6.5, 4.0, 0.0]],
@@ -2875,8 +2837,6 @@ def test_pose_cache_height_interval_key_includes_n_substrate(monkeypatch):
     """Reusing a pose_cache with different slab_for_sites must not share height intervals."""
     from metalsurfer.models import PlacementSpec
     from metalsurfer.placement.pose import build as build_mod
-    from metalsurfer.placement.pose import build_pose_batch_cache
-    from metalsurfer.placement.site_context import SiteContext
 
     bare = Atoms(
         "Cu4",
@@ -2945,10 +2905,7 @@ def test_pose_cache_height_interval_key_includes_n_substrate(monkeypatch):
 
 
 def test_wall_insufficient_contact_zero_xy_and_oblique_analytic_nudge():
-    """#6/#7: wall sites do not defer without XY range; oblique insufficient_contact uses exact step."""
-    from metalsurfer.placement.cutoffs import tabulated_radii
-    from metalsurfer.placement.pose.recovery import _analytic_height_recovery
-
+    """Wall sites do not defer without XY range; oblique insufficient_contact uses exact step."""
     slab_atoms = Atoms(
         "Cu2",
         positions=[[4.0, 4.0, 0.0], [6.5, 4.0, 0.0]],
@@ -3010,7 +2967,7 @@ def test_wall_insufficient_contact_zero_xy_and_oblique_analytic_nudge():
         is None
     )
 
-    # Oblique contact test (#7): two O atoms, atom 0 directly above Cu at (4, 4, 0)
+    # Oblique contact test: two O atoms, atom 0 directly above Cu at (4, 4, 0)
     # and atom 1 laterally offset by dx=1.6 A from Cu at (6.5, 4, 0).
     # One nudge must bring atom 1 strictly within contact_covalent_scale * (r_O + r_Cu).
     r_o = float(tabulated_radii(["O"], kind="covalent")[0])
@@ -3063,18 +3020,15 @@ def test_wall_insufficient_contact_zero_xy_and_oblique_analytic_nudge():
 
 
 def test_pose_cache_matches_copied_full_slab_and_unified_digest_and_bounded_fifo():
-    """#8/#9/#76: copied full_slab hits cache, digests match hit/miss, BoundedFifoCache handles None."""
+    """Copied full_slab hits cache, digests match hit/miss, BoundedFifoCache handles None."""
     from metalsurfer.placement._cache_key import BoundedFifoCache
-    from metalsurfer.placement.pose.build import (
-        _pose_cache_support_arrays,
-        build_pose_batch_cache,
-    )
+    from metalsurfer.placement.pose.build import _pose_cache_support_arrays
     from metalsurfer.placement.pose.context import pose_cache_matches_slab
 
     bare = make_slab()
     full = bare + Atoms("O", positions=[[1.0, 1.0, bare.positions[:, 2].max() + 2.2]])
     full_copy = full.copy()
-    cache = build_pose_batch_cache(bare, [make_water()], full_slab=full)
+    cache = build_pose_batch_cache(bare, water_conformers(), full_slab=full)
     assert pose_cache_matches_slab(cache, full_copy, full=True) is True
 
     _, _, hit_tag = _pose_cache_support_arrays(
@@ -3099,9 +3053,7 @@ def test_pose_cache_matches_copied_full_slab_and_unified_digest_and_bounded_fifo
 
 
 def test_degenerate_void_interval_fails_fast_without_recovery():
-    """#18: penetration-only void fallback sets degenerate=True and fails fast when recovery is off."""
-    from metalsurfer.placement.site_context import SiteContext
-
+    """Penetration-only void fallback sets degenerate=True and fails fast when recovery is off."""
     # Tight 3D-PBC cage around the void center so every shift in [-half, +half] penetrates.
     slab = Atoms(
         "Cu6",
@@ -3159,7 +3111,7 @@ def test_degenerate_void_interval_fails_fast_without_recovery():
 
 
 def test_pose_replay_opt_in_distance_recovery_and_clash_descent_pbc_wrap_and_empty_guard():
-    """#30/#31/#32/#33: opt-in recovery rescues too-close replay; clash descent wraps aligned slab."""
+    """Opt-in recovery rescues too-close replay; clash descent wraps aligned slab."""
     from metalsurfer.placement.pose.recovery import _try_clash_descent_recovery
 
     slab = Atoms(
@@ -3196,7 +3148,7 @@ def test_pose_replay_opt_in_distance_recovery_and_clash_descent_pbc_wrap_and_emp
         float(rescued_desc.z_abs), abs=1e-9
     )
 
-    # #31: Clash descent wraps aligned slab center into primary cell image.
+    # Clash descent wraps aligned slab center into primary cell image.
     pre_ads = Atoms("O", positions=[[0.05, 0.05, 2.2]])
     covered = slab + pre_ads
     n_hat = np.array([0.0, 0.0, 1.0], dtype=float)
@@ -3240,7 +3192,7 @@ def test_pose_replay_opt_in_distance_recovery_and_clash_descent_pbc_wrap_and_emp
         atol=1e-9,
     )
 
-    # #32: Empty adsorbate returns ("empty_geometry") instead of raising ValueError.
+    # Empty adsorbate returns ("empty_geometry") instead of raising ValueError.
     empty_ads = Atoms()
     ctx_empty = _make_ctx(
         _identity_round_pose(x_abs=0.0, y_abs=0.0, z_abs=2.2),
@@ -3269,10 +3221,7 @@ def test_pose_replay_opt_in_distance_recovery_and_clash_descent_pbc_wrap_and_emp
 
 
 def test_void_height_interval_pre_adsorbate_vdw_gap():
-    """#14: On void sites with pre-adsorbates, reject_vdw_overlaps=True includes their vdW-cov gap."""
-    from metalsurfer.placement._constants import _WALL_SHELL_MIN_GAP_ANGSTROM
-    from metalsurfer.placement.cutoffs import tabulated_radii
-    from metalsurfer.placement.pose.checks import _config_mixed_thresholds
+    """On void sites with pre-adsorbates, reject_vdw_overlaps=True includes their vdW-cov gap."""
     from metalsurfer.placement.pose.height import _void_half_width_for_wall_step
 
     # 1 substrate atom far from the void + 2 pre-adsorbate O atoms in the local
@@ -3353,8 +3302,7 @@ def test_void_height_interval_pre_adsorbate_vdw_gap():
 
 
 def test_wrap_aligned_slab_center_does_not_wrap_slightly_tilted_normal():
-    """#37: Slightly tilted normal (sin~1e-3, 1-cos<1e-6) is not wrapped into shifted dot(center, n_hat)."""
-    from metalsurfer.placement._constants import _FRAME_PROJECTION_TIE_EPS
+    """Slightly tilted normal (sin~1e-3, 1-cos<1e-6) is not wrapped into shifted dot(center, n_hat)."""
     from metalsurfer.placement.pose.recovery import _wrap_aligned_slab_center
 
     slab = Atoms(
@@ -3391,7 +3339,7 @@ def test_wrap_aligned_slab_center_does_not_wrap_slightly_tilted_normal():
         float(np.dot(center, aligned_n)), abs=1e-12
     )
 
-    # #4: Tiny fitted-normal tilt (5e-7 rad <= _FRAME_PROJECTION_TIE_EPS) wraps cleanly
+    # Tiny fitted-normal tilt (5e-7 rad <= _FRAME_PROJECTION_TIE_EPS) wraps cleanly
     # even across a 10 Å in-plane cell shift where dot-drift ~5e-6 > _GEOM_TOL_TINY.
     tiny_theta = 5e-7
     tiny_tilted_n = np.array([np.sin(tiny_theta), 0.0, np.cos(tiny_theta)], dtype=float)
@@ -3407,7 +3355,7 @@ def test_wrap_aligned_slab_center_does_not_wrap_slightly_tilted_normal():
 def test_build_spec_features_geometry_aware_dedups_degenerate_and_dissociative(
     monkeypatch,
 ):
-    """#3: BO feature extraction skips duplicate collapsed height families and dissociative heights."""
+    """BO feature extraction skips duplicate collapsed height families and dissociative heights."""
     from metalsurfer.ml.bayesian.acquisition import build_spec_features_geometry_aware
     from metalsurfer.placement import generators as gen_mod
     from metalsurfer.placement.generators import generate_placements_from_specs
@@ -3420,7 +3368,7 @@ def test_build_spec_features_geometry_aware_dedups_degenerate_and_dissociative(
         placement_distance_recovery=False,
     )
 
-    # Dissociative-only batches must still build a PoseBatchCache when omitted (#3).
+    # Dissociative-only batches must still build a PoseBatchCache when omitted.
     built_caches: list[object] = []
     orig_build = gen_mod.build_pose_batch_cache
 
@@ -3458,8 +3406,6 @@ def test_build_spec_features_geometry_aware_dedups_degenerate_and_dissociative(
 
     # Non-dissociative degenerate height family: confined porous void triggers
     # interval.degenerate=True so multiple z_fractions collapse to one identical pose.
-    from metalsurfer.placement.site_context import SiteContext
-
     cage = Atoms(
         "Cu2",
         positions=[[5.0, 5.0, 3.5], [5.0, 5.0, 6.5]],
@@ -3505,3 +3451,62 @@ def test_build_spec_features_geometry_aware_dedups_degenerate_and_dissociative(
     )
     assert valid_nd == [0]
     assert len(df_nd) == 1
+
+
+def test_check_collapsed_duplicate_degenerate_and_dissociative():
+    """_check_collapsed_duplicate flags repeat degenerate families and dissociative heights."""
+    from metalsurfer.placement.spec_height_policy import _check_collapsed_duplicate
+
+    from ..conftest import make_placement_descriptor
+
+    spec_a = make_placement_spec(0, z_fraction=0.2, site_index=1)
+    spec_b = make_placement_spec(1, z_fraction=0.8, site_index=1)
+    fam = _height_interval_family_key(spec_a)
+    desc_mol = make_placement_descriptor(0, site_index=1, orientation_type="round")
+
+    seen_deg: set[tuple] = set()
+    seen_dis: set[tuple[int, int, float]] = set()
+    assert (
+        _check_collapsed_duplicate(
+            spec_a,
+            desc_mol,
+            degenerate_families=frozenset({fam}),
+            seen_degenerate=seen_deg,
+            seen_dissoc_heights=seen_dis,
+        )
+        is None
+    )
+    assert (
+        _check_collapsed_duplicate(
+            spec_b,
+            desc_mol,
+            degenerate_families=frozenset({fam}),
+            seen_degenerate=seen_deg,
+            seen_dissoc_heights=seen_dis,
+        )
+        == "degenerate"
+    )
+
+    desc_dis = make_placement_descriptor(
+        2, site_index=0, orientation_type="dissociative", z_offset=1.25
+    )
+    assert (
+        _check_collapsed_duplicate(
+            None,
+            desc_dis,
+            degenerate_families=frozenset(),
+            seen_degenerate=seen_deg,
+            seen_dissoc_heights=seen_dis,
+        )
+        is None
+    )
+    assert (
+        _check_collapsed_duplicate(
+            None,
+            desc_dis,
+            degenerate_families=frozenset(),
+            seen_degenerate=seen_deg,
+            seen_dissoc_heights=seen_dis,
+        )
+        == "dissociative"
+    )

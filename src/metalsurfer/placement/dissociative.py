@@ -7,9 +7,10 @@ from dataclasses import dataclass
 import numpy as np
 from ase import Atoms
 
-from .._geom_pbc import minimum_image_cartesian_delta
+from .._geom_pbc import minimum_image_cartesian_delta, slab_normal
+from .._utils import cell_has_volume
 from ..config import AdsorptionConfig
-from ..models import PlacementDescriptor, PlacementPose, PlacementSpec
+from ..models import PlacementDescriptor, PlacementSpec
 from . import geometry as geom
 from ._cache_key import (
     BoundedFifoCache,
@@ -52,7 +53,7 @@ from .pose.checks import (
     _validate_posed_adsorbate,
 )
 from .pose.context import _PoseBatchCache, default_slab_normal
-from .pose.finalize import _descriptor_from_placement, _optional_slab_xy_frac
+from .pose.finalize import _optional_slab_xy_frac
 from .pose.height import (
     _com_height_from_z_fraction,
     _com_hi_for_vdw_landing,
@@ -62,7 +63,6 @@ from .pose.height import (
 )
 from .site_context import SiteContext
 from .site_coords import (
-    _slab_normal,
     mic_nn_distances,
     mic_support_positions,
     top_layer_mask_by_normal,
@@ -426,11 +426,11 @@ def _dissociative_separation_window(
 def _dissociative_slab_normal(
     ref_positions: np.ndarray, cell_arr: np.ndarray, material_type: str
 ) -> np.ndarray:
-    return (
-        default_slab_normal(ref_positions, cell_arr)
-        if material_type == "slab"
-        else _slab_normal(cell_arr)
-    )
+    if material_type == "slab":
+        return default_slab_normal(ref_positions, cell_arr)
+    if cell_has_volume(cell_arr):
+        return slab_normal(cell_arr)
+    return np.array([0.0, 0.0, 1.0], dtype=float)
 
 
 def _shared_pair_normal(n1: np.ndarray, n2: np.ndarray) -> np.ndarray:
@@ -730,39 +730,37 @@ def _place_dissociative_two_sites_with_reason(
 
     centroid = (pos1 + pos2) / 2.0
     xy_frac_a, xy_frac_b = _optional_slab_xy_frac(centroid, cell_arr)
-    pose = PlacementPose(
+    descriptor = PlacementDescriptor(
         conformer_index=int(spec.conformer_index),
-        site_index=spec.site_index,
-        site_type=str(site1.site_type),
-        placement_index=spec.placement_index,
-        quat_w=1.0,
-        quat_x=0.0,
-        quat_y=0.0,
-        quat_z=0.0,
-        x_abs=float(centroid[0]),
-        y_abs=float(centroid[1]),
-        z_fraction=spec.z_fraction,
-        z_abs=float(centroid[2]),
         orientation_type="dissociative",
         face_flip=False,
         en_atom_index=None,
+        site_index=spec.site_index,
+        site_type=str(site1.site_type),
         tilt_deg=0.0,
         azimuth_deg=0.0,
         azimuth_in_plane_deg=0.0,
-    )
-    descriptor = _descriptor_from_placement(
-        pose,
+        z_fraction=spec.z_fraction,
+        placement_index=spec.placement_index,
+        x=float(centroid[0]),
+        y=float(centroid[1]),
         z_offset=z_offset,
-        surface_ref=h_surface,
+        x_abs=float(centroid[0]),
+        y_abs=float(centroid[1]),
+        surface_ref_z_abs=h_surface,
+        z_abs=float(centroid[2]),
         shape="linear",
         slab_indices=tuple(dict.fromkeys((*site1.slab_indices, *site2.slab_indices)))
         or None,
+        placement_mode_resolved="sites",
         site_source="dissociative_hollow_pair",
         site_reference_frame=site_reference_frame,
         site_xy_frac_a=xy_frac_a,
         site_xy_frac_b=xy_frac_b,
-        z_abs=float(centroid[2]),
-        placement_mode_resolved="sites",
+        quat_w=1.0,
+        quat_x=0.0,
+        quat_y=0.0,
+        quat_z=0.0,
         fragment_positions=(
             (float(pos1[0]), float(pos1[1]), float(pos1[2])),
             (float(pos2[0]), float(pos2[1]), float(pos2[2])),

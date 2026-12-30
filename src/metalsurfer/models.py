@@ -61,7 +61,8 @@ from .result_paths import (
     validate_safe_path_label,
 )
 
-OrientationType = Literal["parallel", "EN-down", "vertical", "round", "dissociative"]
+MolecularOrientationType = Literal["parallel", "EN-down", "vertical", "round"]
+OrientationType = Literal[MolecularOrientationType, "dissociative"]
 _VALID_ORIENTATION_TYPES: frozenset[str] = frozenset(get_args(OrientationType))
 
 
@@ -140,7 +141,7 @@ class PlacementPose:
     y_abs: float
     z_fraction: float
     z_abs: float
-    orientation_type: OrientationType | None = None
+    orientation_type: MolecularOrientationType | None = None
     face_flip: bool = False
     en_atom_index: int | None = None
     tilt_deg: float = 0.0
@@ -148,13 +149,19 @@ class PlacementPose:
     azimuth_in_plane_deg: float = 0.0
 
     def __post_init__(self) -> None:
-        """Validate that ``z_abs`` is a finite float."""
+        """Validate that ``z_abs`` is finite and pose is single-body molecular."""
         val = require_real("PlacementPose.z_abs", self.z_abs)
         if not math.isfinite(val):
             raise ValueError(
                 f"PlacementPose.z_abs must be a finite float, got {self.z_abs!r}"
             )
         self.z_abs = val
+        if cast(str | None, self.orientation_type) == "dissociative":
+            raise ValueError(
+                "PlacementPose represents a rigid single-body molecular pose and "
+                "cannot have orientation_type='dissociative'; replay dissociative "
+                "placements via PlacementDescriptor.fragment_positions instead"
+            )
 
 
 # In-memory attribute name -> rich CSV column (pre-relax provenance only).
@@ -169,7 +176,6 @@ INITIAL_PROVENANCE_COLUMN_MAP: dict[str, str] = {
     "azimuth_in_plane_deg": "initial_azimuth_in_plane_deg",
     "z_fraction": "initial_z_fraction",
     "z_offset": "initial_z_offset",
-    "surface_ref_z_abs": "initial_surface_ref_z_abs",
     "x": "initial_x",
     "y": "initial_y",
     "shape": "initial_shape",
@@ -188,7 +194,7 @@ _INITIAL_PROVENANCE_COLUMN_SET: frozenset[str] = frozenset(
 )
 
 
-def provenance_export_fields(values: Mapping[str, Any]) -> dict[str, Any]:
+def _provenance_export_fields(values: Mapping[str, Any]) -> dict[str, Any]:
     """Map in-memory provenance attrs to ``initial_*`` CSV columns.
 
     Parameters
@@ -300,9 +306,6 @@ _RICH_FIELD_COERCERS: dict[str, Callable[[Mapping[str, Any]], Any]] = {
     "x": lambda row: _row_parse_float_strict(_require_initial(row, "x")),
     "y": lambda row: _row_parse_float_strict(_require_initial(row, "y")),
     "z_offset": lambda row: _row_parse_float_strict(_require_initial(row, "z_offset")),
-    "surface_ref_z_abs": lambda row: _row_parse_float_strict(
-        _require_initial(row, "surface_ref_z_abs")
-    ),
     "shape": lambda row: str(_require_initial(row, "shape")),
     "slab_indices": lambda row: _coerce_slab_indices(
         _initial_cell(row, "slab_indices")
@@ -412,7 +415,7 @@ class PlacementDescriptor:
             prov_vals = {
                 attr: getattr(self, attr) for attr in INITIAL_PROVENANCE_COLUMN_MAP
             }
-            row.update(provenance_export_fields(prov_vals))
+            row.update(_provenance_export_fields(prov_vals))
         return row
 
     @classmethod
@@ -442,12 +445,10 @@ class PlacementDescriptor:
             pid = _row_parse_int_strict(placement_index)
         elif "placement_id" in row and not _row_is_missing(row["placement_id"]):
             pid = _row_parse_int_strict(row["placement_id"])
-        elif "placement_index" in row and not _row_is_missing(row["placement_index"]):
-            pid = _row_parse_int_strict(row["placement_index"])
         else:
             raise ValueError(
                 "PlacementDescriptor.from_row requires placement_index=... "
-                "or a 'placement_id'/'placement_index' column"
+                "or a 'placement_id' column"
             )
 
         if not _row_has_initial_columns(row):
@@ -465,11 +466,7 @@ class PlacementDescriptor:
                 + ", ".join(sorted(missing_initial))
             )
 
-        # Lean pose columns stay authoritative except surface_ref_z_abs, which
-        # the rich provenance block overrides (matches the original behavior).
-        values = {
-            name: value for name, value in pose.items() if name != "surface_ref_z_abs"
-        }
+        values = dict(pose)
         values["placement_index"] = pid
         for f in fields(cls):
             if f.name in values:
@@ -1213,8 +1210,6 @@ class MultiMolSaturationStepResult:
             If True, include pre-relax provenance columns.
         """
         transfer = self.transfer_by_molecule.get(self.best_result.molecule)
-        if transfer is None:
-            transfer = self.transfer_by_molecule.get(self.winning_molecule)
         info = _require_step_transfer(
             self.bo_transfer_enabled,
             transfer,

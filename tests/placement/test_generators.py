@@ -9,7 +9,7 @@ from ase import Atoms
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.conformers import create_conformers_from_smiles
 from metalsurfer.models import PlacementSpec
-from metalsurfer.placement.clash import atom_radii_for_symbols
+from metalsurfer.placement.cutoffs import tabulated_radii
 from metalsurfer.placement.generators import (
     _enumerate_covered_specs,
     _SpecGridInfo,
@@ -518,7 +518,7 @@ def test_floating_chain_does_not_occupy_the_surface():
     """Atoms outside the metal-bond cutoff leave every site open."""
     slab = make_slab()
     top = float(np.max(np.asarray(slab.positions)[:, 2]))
-    radii = atom_radii_for_symbols(["O", "C", "C"])
+    radii = tabulated_radii(["O", "C", "C"], kind="covalent")
     positions = np.array(
         [
             [0.0, 0.0, top + 6.0],
@@ -544,10 +544,10 @@ def test_upright_tail_does_not_thicken_the_footprint():
     positions_slab = np.asarray(slab.positions)
     anchor_index = int(np.argmax(positions_slab[:, 2]))
     anchor = positions_slab[anchor_index]
-    oxygen_radius = float(atom_radii_for_symbols(["O"])[0])
-    carbon_radius = float(atom_radii_for_symbols(["C"])[0])
+    oxygen_radius = float(tabulated_radii(["O"], kind="covalent")[0])
+    carbon_radius = float(tabulated_radii(["C"], kind="covalent")[0])
     metal_radius = float(
-        atom_radii_for_symbols([slab.get_chemical_symbols()[anchor_index]])[0]
+        tabulated_radii([slab.get_chemical_symbols()[anchor_index]], kind="covalent")[0]
     )
     oxygen = anchor + np.array([0.0, 0.0, 1.05 * (oxygen_radius + metal_radius)])
     carbon = anchor + np.array([0.4, 0.0, 2.5 * (carbon_radius + metal_radius)])

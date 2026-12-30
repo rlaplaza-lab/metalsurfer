@@ -15,7 +15,7 @@ import numpy as np
 from ase import Atoms
 from scipy.spatial import KDTree
 
-from .._geom_pbc import project_out_normal
+from .._geom_pbc import project_out_normal, slab_outward_normal
 from .._numeric_defaults import CONTACT_COVALENT_SCALE_DEFAULT
 from .._utils import cell_has_volume
 from ._constants import (
@@ -41,7 +41,6 @@ from .site_coords import (
     _normals_distinct,
     _ray_exposure_tree_margin,
     _require_side_policy,
-    _slab_outward_normal,
     _slab_side_policy_mask,
     dedup_normals_for_sites,
     deduplicate_points_hemisphere_aware,
@@ -92,7 +91,7 @@ def ligand_local_sites(
     )
 
     fallback = unit_normal(
-        _slab_outward_normal(sub_pos, cell)
+        slab_outward_normal(sub_pos, cell)
         if material_type == "slab" and cell_has_volume(cell)
         else np.array([0.0, 0.0, 1.0]),
         eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS,

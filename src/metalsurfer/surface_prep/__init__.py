@@ -60,7 +60,6 @@ if TYPE_CHECKING:
     from .freeze import (
         max_frozen_substrate_displacement as max_frozen_substrate_displacement,
     )
-    from .freeze import top_layer_indices_by_height as top_layer_indices_by_height
     from .prep import apply_material_pbc as apply_material_pbc
     from .prep import finalize_substrate as finalize_substrate
     from .prep import prepare_substrate as prepare_substrate
@@ -91,7 +90,6 @@ __all__ = [
     "relax_substrate",
     "resize_substrate_for_molecule",
     "substitute_alloy",
-    "top_layer_indices_by_height",
     "validate_substrate",
     "validate_substrate_conformer_sizing",
 ]
@@ -99,7 +97,6 @@ __all__ = [
 _LAZY_MODULES: dict[str, set[str]] = {
     "freeze": {
         "identify_relaxable_surface_indices",
-        "top_layer_indices_by_height",
         "compute_frozen_indices",
         "frozen_indices_from_constraints",
         "max_frozen_substrate_displacement",

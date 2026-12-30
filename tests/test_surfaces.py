@@ -11,11 +11,23 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111
+from ase.constraints import FixAtoms
 
-from metalsurfer._geom_pbc import reciprocal_plane_spacings
+from metalsurfer._geom_pbc import (
+    _slab_ortho_basis,
+    reciprocal_plane_spacings,
+    slab_normal,
+)
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.exceptions import GeometryValidationError, OptimizationError
-from metalsurfer.placement import get_hollow_sites_for_adatoms
+from metalsurfer.exceptions import (
+    DependencyMissingError,
+    GeometryValidationError,
+    OptimizationError,
+)
+from metalsurfer.placement.site_enumeration import (
+    _get_hollow_sites_for_adatoms,
+    enumeration_options_from_config,
+)
 from metalsurfer.surface_prep import (
     Substrate,
     apply_surface_constraints,
@@ -29,13 +41,16 @@ from metalsurfer.surface_prep import (
     substitute_alloy,
     validate_substrate,
 )
+from metalsurfer.surface_prep import (
+    _surfaces as surf_mod,
+)
 from metalsurfer.surface_prep._surfaces import (
     DEFAULT_SLAB_TOP_VACUUM_ANG,
     _molecule_diameter,
     _relax_slab_structure,
 )
 
-from .conftest import StubCalculator, make_slab, make_water
+from .conftest import StubCalculator, make_nanoparticle, make_slab, make_water
 
 
 @contextmanager
@@ -268,8 +283,6 @@ class TestSlabZAlignment:
         )
 
     def test_ensure_slab_z_alignment_with_fixatoms_constraint(self):
-        from ase.constraints import FixAtoms
-
         atoms = make_slab(n_layers=2)
         z_min_before = float(np.min(atoms.get_positions()[:, 2]))
         assert z_min_before == pytest.approx(0.0)
@@ -563,8 +576,6 @@ class TestSubstituteAlloy(_ModifierTestBase):
 
 
 def test_relax_slab_structure_restores_caller_constraints():
-    from ase.constraints import FixAtoms
-
     slab = Substrate(make_slab(nx=3, ny=3, n_layers=2), material_type="slab")
     frozen = list(range(len(slab.atoms)))
     slab.atoms.set_constraint(FixAtoms(indices=frozen))
@@ -586,7 +597,6 @@ def test_relax_slab_structure_restores_caller_constraints():
 
 def test_relax_slab_structure_propagates_dependency_missing():
     """DependencyMissingError from the optimizer must not become OptimizationError."""
-    from metalsurfer.exceptions import DependencyMissingError
 
     def _missing_forces(_atoms):
         raise DependencyMissingError("torch-sim", "TorchSimCalculator.calculate")
@@ -733,8 +743,6 @@ class TestDepositAdatoms(_ModifierTestBase):
         assert len(result.atoms) == n_before
         assert result.atoms.get_chemical_symbols() == syms_before
         assert result.finalized is False
-        from ase.constraints import FixAtoms
-
         assert any(isinstance(c, FixAtoms) for c in result.atoms.constraints)
 
     def test_unknown_adatom_symbol_requires_explicit_separation(self, tmp_path):
@@ -1065,8 +1073,6 @@ class TestAutoResizeSlabForMolecule:
 
 def test_deposit_adatoms_height_follows_tilted_slab_normal(tmp_path):
     """Adatom offset must follow tilted slab normal, not Cartesian +z."""
-    from metalsurfer.placement.site_coords import _slab_normal
-
     a = 2.7
     positions = [
         [ix * a, iy * a, iz * a]
@@ -1105,16 +1111,16 @@ def test_deposit_adatoms_height_follows_tilted_slab_normal(tmp_path):
     n_base = len(atoms)
     ad_pos = result.atoms.get_positions()[n_base:]
     assert len(ad_pos) >= 1
-    n_hat = _slab_normal(np.asarray(result.atoms.get_cell(), dtype=float))
+    n_hat = slab_normal(np.asarray(result.atoms.get_cell(), dtype=float))
     assert abs(float(np.dot(n_hat, [0.0, 0.0, 1.0]))) < 0.95
     base_pos = result.atoms.get_positions()[:n_base]
     base_h = base_pos @ n_hat
     top_h = float(np.max(base_h))
-    hollow_sites = get_hollow_sites_for_adatoms(
+    hollow_sites = _get_hollow_sites_for_adatoms(
         atoms,
-        top_layer_tolerance=config.top_layer_tolerance,
+        config,
         material_type="slab",
-        site_equivalence_tolerance=config.site_equivalence_tolerance,
+        top_layer_tolerance=config.top_layer_tolerance,
     )
     expected_targets = [
         site.xyz + float(height) * np.asarray(site.normal, dtype=float)
@@ -1134,9 +1140,7 @@ def test_deposit_adatoms_height_follows_tilted_slab_normal(tmp_path):
 
 def test_relax_slab_structure_restores_multiple_constraints_and_masks_2d_cell():
     """Multiple caller constraints must not splat-crash, and 2D slabs mask c-strain."""
-    from ase.constraints import FixAtoms, FixBondLengths
-
-    from .conftest import make_nanoparticle
+    from ase.constraints import FixBondLengths
 
     # Strong compressive zz/xz/yz stress that would collapse c if unmasked!
     stress_calc = StubCalculator(
@@ -1231,8 +1235,6 @@ def test_mixed_pbc_alloy_and_adatom_scoring_preserves_material_pbc(tmp_path):
 def test_material_aware_sizing_nanoparticle_not_repeated_and_porous_3d():
     """Nanoparticles never repeat; porous cells repeat in 3D across all axes."""
     from metalsurfer.surface_prep import validate_substrate_conformer_sizing
-
-    from .conftest import make_nanoparticle
 
     np_sub = Substrate(make_nanoparticle(), material_type="nanoparticle")
     big_mol = Atoms("C2", positions=[[0.0, 0.0, 0.0], [18.0, 0.0, 0.0]])
@@ -1340,7 +1342,7 @@ def test_surface_prep_torchsim_relaxation_and_batched_deposit_adatoms(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     """TorchSim-backed calculator routes ionic_only & deposit_adatoms through one batch."""
-    from ase.constraints import FixAtoms, FixBondLengths
+    from ase.constraints import FixBondLengths
 
     from metalsurfer.optimization import TorchSimCalculator
     from metalsurfer.surface_prep._surfaces import _can_relax_with_torchsim
@@ -1510,8 +1512,6 @@ def test_ensure_slab_z_alignment_empty_atoms_and_vacuum_error_wording():
 def test_create_slab_from_bulk_clears_fairchem_partial_constraints(
     monkeypatch, tmp_path
 ):
-    from ase.constraints import FixAtoms
-
     def _make_constrained(_bulk, _millers):
         atoms = fcc111("Al", size=(2, 2, 3), vacuum=8.0)
         atoms.set_constraint(FixAtoms(indices=[0, 1, 2, 3]))
@@ -1667,8 +1667,6 @@ def test_validate_substrate_and_alignment_reject_nan_positions():
 
 def test_create_slab_from_bulk_validates_miller_and_mode_upfront(monkeypatch):
     """Zero Miller indices and invalid relaxation mode fail before FairChem import."""
-    from metalsurfer.surface_prep import _surfaces as surf_mod
-
     monkeypatch.setattr(
         surf_mod,
         "_import_fairchem_bulk_slab",
@@ -1695,15 +1693,14 @@ def test_deposit_adatoms_forwards_binding_distance_threshold_as_void_max_distanc
     monkeypatch, tmp_path, caplog
 ):
     """deposit_adatoms passes config.binding_distance_threshold into site detection."""
-    from metalsurfer.surface_prep import _surfaces as surf_mod
-
     seen: dict[str, object] = {}
 
-    def _capture(*_args, **kwargs):
+    def _capture(_slab, cfg_arg, **kwargs):
+        seen["config"] = cfg_arg
         seen.update(kwargs)
         return []
 
-    monkeypatch.setattr(surf_mod, "get_hollow_sites_for_adatoms", _capture)
+    monkeypatch.setattr(surf_mod, "_get_hollow_sites_for_adatoms", _capture)
     cfg = AdsorptionConfig(binding_distance_threshold=6.25)
     with pytest.raises(GeometryValidationError, match="No candidate hollow sites"):
         deposit_adatoms(
@@ -1714,7 +1711,9 @@ def test_deposit_adatoms_forwards_binding_distance_threshold_as_void_max_distanc
             relaxation_mode="none",
             results_dir=str(tmp_path),
         )
-    assert seen["void_max_distance"] == pytest.approx(6.25)
+    assert isinstance(seen["config"], AdsorptionConfig)
+    opts = enumeration_options_from_config(seen["config"], material_type="slab")
+    assert opts.void_max_distance == pytest.approx(6.25)
 
     # Non-finite cached energies must not win ranking; NaN conformers and bad params raise.
     bad_conf = Atoms("H2", positions=[[0.0, 0.0, 0.0], [float("nan"), 0.0, 1.0]])
@@ -1742,8 +1741,6 @@ def test_deposit_adatoms_forwards_binding_distance_threshold_as_void_max_distanc
 
     # Left-handed slab with atoms bottom-anchored along c=-20 (f_c=0.05 -> z=-1)
     # must NOT emit an inverted-vacuum warning and restores right-handedness.
-    from metalsurfer._geom_pbc import slab_normal
-
     lh = Atoms(
         "Ru4",
         positions=[[0, 0, -1.0], [2, 0, -1.0], [0, 2, -1.0], [2, 2, -1.0]],
@@ -1761,8 +1758,6 @@ def test_deposit_adatoms_forwards_binding_distance_threshold_as_void_max_distanc
 
 def test_variant_batch_relaxation_and_torchsim_gate(monkeypatch):
     """Cover torchsim gate, empty/failing variant batch fallback, and 0D validation."""
-    import metalsurfer.surface_prep._surfaces as surf_mod
-
     slab = make_slab()
     for variants, mode in (
         ([slab], "ionic_only"),
@@ -1826,7 +1821,6 @@ def test_porous_deposit_adatoms_rank_alloy_and_null_results_guards(
 ):
     """Porous void adatoms stay at pore center; _rank_alloy_variants & cache guards."""
     from metalsurfer.placement.site_types import Site
-    from metalsurfer.surface_prep import _surfaces as surf_mod
 
     # 1. Porous void/pore adatoms must not be offset +adsorption_height along +z.
     cage = Atoms(
@@ -1847,7 +1841,7 @@ def test_porous_deposit_adatoms_rank_alloy_and_null_results_guards(
         kind="void",
     )
     monkeypatch.setattr(
-        surf_mod, "get_hollow_sites_for_adatoms", lambda *_a, **_k: [pore_site]
+        surf_mod, "_get_hollow_sites_for_adatoms", lambda *_a, **_k: [pore_site]
     )
     deposited = deposit_adatoms(
         Substrate(cage, material_type="porous"),
@@ -1894,10 +1888,8 @@ def test_porous_deposit_adatoms_rank_alloy_and_null_results_guards(
 
 
 @pytest.mark.parametrize("bad_val", [float("nan"), float("inf")])
-def test_nonfinite_cell_rejected_by_alignment_and_fallback_in_geom_pbc(bad_val):
-    """Non-finite cells raise in ensure_slab_z_alignment and fall back cleanly in _geom_pbc."""
-    from metalsurfer._geom_pbc import _slab_ortho_basis, slab_normal
-
+def test_nonfinite_cell_rejected_by_alignment_and_geom_pbc(bad_val):
+    """Non-finite cells raise GeometryValidationError in ensure_slab_z_alignment and _geom_pbc."""
     slab = make_slab(nx=2, ny=2, n_layers=1)
     bad_cell = np.asarray(slab.get_cell(), dtype=float).copy()
     bad_cell[0, 0] = bad_val
@@ -1906,18 +1898,16 @@ def test_nonfinite_cell_rejected_by_alignment_and_fallback_in_geom_pbc(bad_val):
     with pytest.raises(GeometryValidationError, match="non-finite cell"):
         ensure_slab_z_alignment(slab)
 
-    np.testing.assert_allclose(slab_normal(bad_cell), [0.0, 0.0, 1.0])
-    basis = _slab_ortho_basis(bad_cell)
-    assert basis.shape == (2, 3) and np.all(np.isfinite(basis))
-    np.testing.assert_allclose(basis @ basis.T, np.eye(2), atol=1e-12)
+    with pytest.raises(GeometryValidationError, match="slab_normal"):
+        slab_normal(bad_cell)
+    with pytest.raises(GeometryValidationError, match="_slab_ortho_basis"):
+        _slab_ortho_basis(bad_cell)
 
 
 def test_substitute_alloy_validation_pbc_propagation_and_nonfinite_post_energy(
     monkeypatch, tmp_path
 ):
     """substitute_alloy validates mode at fraction=0, propagates 0D ValueError, rejects NaN post_energy."""
-    from .conftest import make_nanoparticle
-
     slab = Substrate(make_slab(symbol="Ru"), material_type="slab")
     with pytest.raises(ValueError, match="relaxation_mode"):
         substitute_alloy(
@@ -1973,14 +1963,10 @@ def test_substitute_alloy_validation_pbc_propagation_and_nonfinite_post_energy(
 
 def test_surface_prep_negative_c_all_frozen_tilted_2d_and_nonfinite_np(caplog):
     """Cover c_proj<0 inverted warning, all-frozen ionic_only, tilted 2D Voigt reject, and NaN NP guards."""
-    from ase.constraints import FixAtoms
-
     from metalsurfer.surface_prep import (
         identify_relaxable_surface_indices,
         validate_substrate_conformer_sizing,
     )
-
-    from .conftest import make_nanoparticle
 
     # 1. Negative c_proj inverted slab (atoms near z=-19 -> vacuum below along c) warns and aligns.
     inv_neg_c = Atoms(
@@ -2050,8 +2036,6 @@ def test_surface_prep_negative_c_all_frozen_tilted_2d_and_nonfinite_np(caplog):
 
 def test_ensure_slab_z_alignment_preserves_exposed_top_species_on_left_handed_slab():
     """Left-handed asymmetric Cu-bottom/Pt-top slab keeps Pt on top after alignment."""
-    from metalsurfer._geom_pbc import slab_normal
-
     # Form 1: swapped a/b lattice vectors, +c = +z with vacuum above Pt.
     asym_ab = Atoms(
         "Cu4Pt4",
@@ -2157,7 +2141,6 @@ def test_deposit_adatoms_full_mode_stress_upgrade_skips_redundant_batch_static(
 
     from metalsurfer.optimization import TorchSimCalculator
     from metalsurfer.placement.site_types import Site
-    from metalsurfer.surface_prep import _surfaces as surf_mod
 
     cage = Atoms(
         "Si4",
@@ -2193,7 +2176,7 @@ def test_deposit_adatoms_full_mode_stress_upgrade_skips_redundant_batch_static(
         ),
     ]
     monkeypatch.setattr(
-        surf_mod, "get_hollow_sites_for_adatoms", lambda *_a, **_k: pore_sites
+        surf_mod, "_get_hollow_sites_for_adatoms", lambda *_a, **_k: pore_sites
     )
 
     non_stress_calc = TorchSimCalculator(
@@ -2249,12 +2232,7 @@ def test_deposit_adatoms_full_mode_stress_upgrade_skips_redundant_batch_static(
 
 
 def test_surface_prep_input_validation_and_copy_safety():
-    from metalsurfer.exceptions import GeometryValidationError
-    from metalsurfer.surface_prep import (
-        create_slab_from_atoms,
-        validate_substrate,
-        validate_substrate_conformer_sizing,
-    )
+    from metalsurfer.surface_prep import validate_substrate_conformer_sizing
     from metalsurfer.surface_prep._surfaces import _minimum_repeats
 
     with pytest.raises(ValueError, match="molecule_diameter"):
@@ -2292,8 +2270,6 @@ def test_surface_prep_input_validation_and_copy_safety():
 
 
 def test_centered_slab_with_adatoms_keeps_top_face_sign_and_freeze(tmp_path, caplog):
-    from ase.build import fcc111
-
     from metalsurfer._geom_pbc import slab_vacuum_face_sign
     from metalsurfer.surface_prep.freeze import (
         identify_relaxable_surface_indices,
@@ -2360,11 +2336,6 @@ def test_centered_slab_with_adatoms_keeps_top_face_sign_and_freeze(tmp_path, cap
 def test_fairchem_import_bridge_and_ase_relax_error_paths(monkeypatch):
     """Cover _dependency_error_for_slab_import, _import_fairchem_bulk_slab bridge, and ASE relax error paths."""
     import builtins
-    import sys
-    import types
-
-    from metalsurfer.exceptions import DependencyMissingError
-    from metalsurfer.surface_prep import _surfaces as surf_mod
 
     # 1. _dependency_error_for_slab_import maps pkg_resources vs generic errors.
     pkg_err = ImportError("boom")
@@ -2454,8 +2425,6 @@ def test_substitute_alloy_top_layer_fraction_and_create_slab_from_bulk_relax(
     monkeypatch, tmp_path
 ):
     """Cover enforce_top_layer_fraction=True and create_slab_from_bulk ionic relaxation."""
-    from metalsurfer.surface_prep import _surfaces as surf_mod
-
     base = make_slab(symbol="Cu", nx=2, ny=2, n_layers=3)
     cfg = AdsorptionConfig(slab_relaxation_mode="ionic_only", slab_relaxation_steps=1)
     alloy = substitute_alloy(
@@ -2621,7 +2590,7 @@ def test_ensure_stress_calculator_falsy_and_minimum_repeats_porous_vs_slab():
 
 
 def test_relax_structures_with_torchsim_forwards_precomputed_stress(monkeypatch):
-    """_relax_structures_with_torchsim calls relax_structures_batched and caches stress (#88)."""
+    """_relax_structures_with_torchsim calls relax_structures_batched and caches stress."""
     from types import SimpleNamespace
 
     from metalsurfer.optimization import TorchSimCalculator
@@ -2669,9 +2638,7 @@ def test_relax_structures_with_torchsim_forwards_precomputed_stress(monkeypatch)
 
 
 def test_deposit_adatoms_shortfall_warns_at_most_once_across_variants(tmp_path, caplog):
-    """#25: Shortfall warning is emitted once per call, not once per variant."""
-    import logging
-
+    """Shortfall warning is emitted once per call, not once per variant."""
     slab = make_slab(nx=3, ny=3)
     stub = StubCalculator(energy=-10.0)
     with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep._surfaces"):

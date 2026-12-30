@@ -196,7 +196,6 @@ def test_placement_all_lists_public_reexports_only():
         "check_initial_placement_distance",
         "generate_placement_from_pose",
         "top_layer_mask_by_normal",
-        "get_hollow_sites_for_adatoms",
         "get_symmetry_aware_sites",
         "get_unified_sites",
     }

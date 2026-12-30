@@ -31,10 +31,7 @@ from ..models import (
     windowed_bo_step_memories,
 )
 from ..optimization import TorchSimCalculator
-from ..placement.generators import (
-    distribute_placement_budget,
-    estimate_conformer_count,
-)
+from ..placement.generators import distribute_placement_budget
 from ..placement.site_context import SiteContext, site_context_for_sampling
 from ..reporting import FailureSummary
 from ..result_paths import SATURATION_SUMMARY_CSV
@@ -44,12 +41,10 @@ from .bayesian import process_molecule_bayesian
 from .core import process_molecule
 from .joint_tuplet import (
     JointTupletScreenOutcome,
-    TopologyCheck,
     _build_joint_topology_check,
     commit_best_joint_config,
     joint_winning_molecule_label,
     process_joint_tuplet_bayesian,
-    screen_joint_tuplet_homogeneous,
     screen_joint_tuplet_multi,
 )
 from .shared import (
@@ -548,24 +543,6 @@ def _log_step_ranking(
     logger.info("Step %d: %s", step, detail)
 
 
-def _joint_topology_check(
-    *,
-    base_slab: Atoms,
-    reference_unit_smiles: list[str],
-    smiles_by_molecule: Mapping[str, str],
-    config: AdsorptionConfig,
-    material_type: str,
-) -> TopologyCheck | None:
-    """Return a per-unit decomposition + cross-adsorbate connectivity guard, or ``None``."""
-    return _build_joint_topology_check(
-        smiles_by_molecule=smiles_by_molecule,
-        config=config,
-        material_type=material_type,
-        base_slab=base_slab,
-        reference_unit_smiles=reference_unit_smiles,
-    )
-
-
 class _SaturationStepPreamble(NamedTuple):
     symmetry_broken: bool
     E_slab: float
@@ -741,16 +718,55 @@ def _resolve_joint_tuplet_step(
     | None
 ):
     """Run one joint n-tuplet screening step, record failures, and commit best."""
-    topology_check = _joint_topology_check(
-        base_slab=ctx.initial_slab,
-        reference_unit_smiles=reference_unit_smiles,
+    topology_check = _build_joint_topology_check(
         smiles_by_molecule=active_smiles,
         config=config,
         material_type=slab.material_type,
+        base_slab=ctx.initial_slab,
+        reference_unit_smiles=reference_unit_smiles,
     )
     omega_shifts = ctx.omega_shift_by_molecule
     transfer_info: BOTransferInfo | None = None
-    if multi:
+    if not multi and ctx.bo_enabled:
+        molecule = active_molecules[0]
+        smiles = active_smiles[molecule]
+        conformers, conformer_energies = conformer_cache[molecule]
+        joint_out = process_joint_tuplet_bayesian(
+            smiles,
+            molecule,
+            slab,
+            ctx.calculator,
+            preamble.ref_step,
+            ts_model=ctx.ts_model,
+            config=config,
+            surface_type=ctx.surface_type,
+            base_slab_for_frozen=ctx.freeze_ref,
+            base_slab_for_sites=ctx.site_base,
+            slab_energy_override=preamble.E_slab,
+            symmetry_broken=preamble.symmetry_broken,
+            bo_step_memory_in=(
+                _bo_transfer_memory_in(config, bo_state)
+                if bo_state is not None
+                else None
+            ),
+            conformers=conformers,
+            conformer_energies=conformer_energies,
+            skip_workload_autotune=True,
+            site_context=step_site_context,
+            debug_sites_step=step,
+            topology_check=topology_check,
+            activity_by_molecule=ctx.activity_by_molecule,
+            omega_shift_by_molecule=omega_shifts,
+        )
+        transfer_info = _require_bo_transfer_info(joint_out.transfer_info, molecule)
+        if bo_state is not None:
+            _commit_bo_memory_state(bo_state, joint_out.bo_memory, config=config)
+    else:
+        log_prefix = (
+            f"Multi-mol saturation | step {step} | "
+            if multi
+            else f"Saturation for {active_molecules[0]} | step {step} | "
+        )
         joint_out = screen_joint_tuplet_multi(
             active_molecules=active_molecules,
             active_smiles=active_smiles,
@@ -764,66 +780,11 @@ def _resolve_joint_tuplet_step(
             site_context=step_site_context,
             symmetry_broken=preamble.symmetry_broken,
             topology_check=topology_check,
-            log_prefix=f"Multi-mol saturation | step {step} | ",
+            log_prefix=log_prefix,
             site_base=ctx.site_base,
             surface_type=ctx.surface_type,
             debug_sites_step=step,
         )
-    else:
-        molecule = active_molecules[0]
-        smiles = active_smiles[molecule]
-        conformers, conformer_energies = conformer_cache[molecule]
-        if ctx.bo_enabled:
-            joint_out = process_joint_tuplet_bayesian(
-                smiles,
-                molecule,
-                slab,
-                ctx.calculator,
-                preamble.ref_step,
-                ts_model=ctx.ts_model,
-                config=config,
-                surface_type=ctx.surface_type,
-                base_slab_for_frozen=ctx.freeze_ref,
-                base_slab_for_sites=ctx.site_base,
-                slab_energy_override=preamble.E_slab,
-                symmetry_broken=preamble.symmetry_broken,
-                bo_step_memory_in=(
-                    _bo_transfer_memory_in(config, bo_state)
-                    if bo_state is not None
-                    else None
-                ),
-                conformers=conformers,
-                conformer_energies=conformer_energies,
-                skip_workload_autotune=True,
-                site_context=step_site_context,
-                debug_sites_step=step,
-                topology_check=topology_check,
-                activity_by_molecule=ctx.activity_by_molecule,
-                omega_shift_by_molecule=omega_shifts,
-            )
-            transfer_info = _require_bo_transfer_info(joint_out.transfer_info, molecule)
-            if bo_state is not None:
-                _commit_bo_memory_state(bo_state, joint_out.bo_memory, config=config)
-        else:
-            joint_out = screen_joint_tuplet_homogeneous(
-                smiles=smiles,
-                molecule_name=molecule,
-                current_slab=slab,
-                ref_step=preamble.ref_step,
-                ts_model=ctx.ts_model,
-                config=config,
-                base_slab=ctx.freeze_ref,
-                E_slab=preamble.E_slab,
-                symmetry_broken=preamble.symmetry_broken,
-                conformers=conformers,
-                conformer_energies=conformer_energies,
-                site_context=step_site_context,
-                topology_check=topology_check,
-                log_prefix=f"Saturation for {molecule} | step {step} | ",
-                site_base=ctx.site_base,
-                surface_type=ctx.surface_type,
-                debug_sites_step=step,
-            )
 
     succeeded_mols = {
         row.molecule for group in joint_out.valid_configs for row in group
@@ -1262,7 +1223,7 @@ def _run_multi_molecule_saturation(
             winning_molecule = joint_winning_molecule_label(committed or ranked_group)
         else:
             step_complexities: dict[str, float] = {
-                mol: estimate_conformer_count(conformer_cache[mol][0])
+                mol: float(max(1, len(conformer_cache[mol][0])))
                 for mol in active_molecules
             }
             budgets = (
@@ -1532,10 +1493,6 @@ def run_saturation_screening(
         Surface type label.
     skip_existing
         Whether to skip molecules with existing results.
-    skip_saturation_file
-        Optional path to an existing saturation summary CSV whose completed
-        molecules are skipped (and combined with ``skip_existing`` when both
-        are provided).
     failure_summary_out
         Optional per-molecule failure summaries
         (``{molecule_name: summary_dict}``).
@@ -1569,7 +1526,7 @@ def run_saturation_screening(
             molecules,
             skip_existing=skip_existing,
             surface_type=surface_type,
-            skip_saturation_file=skip_existing,
+            is_saturation=True,
             multi_molecule_saturation=config.multi_molecule_saturation,
             all_names_out=all_molecule_names,
             config=config,

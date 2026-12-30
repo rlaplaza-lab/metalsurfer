@@ -11,6 +11,7 @@ from ..._geom_pbc import (
     apply_reduced_basis_mic,
     frac_to_cart,
     resolve_reduced_periodic_basis,
+    slab_normal,
 )
 from ..._utils import cell_has_volume
 from ...config import AdsorptionConfig
@@ -44,17 +45,15 @@ from ..cutoffs import (
     max_pair_gate,
     pair_thresholds,
     radii_or_cached,
-    valid_radii_array,
 )
 from ..occupancy import incoming_inplane_radius
-from ..site_coords import _slab_normal, _wrapped_slab_fractional
+from ..site_coords import _wrapped_slab_fractional
 from .checks import (
     _config_mixed_thresholds,
     _ensure_slab_distance_scratch,
     _saturation_exclude_count,
     _scratch_all_fixed_syms_and_cov,
     _scratch_all_fixed_vdw,
-    _scratch_pre_ads_syms,
     _validate_posed_adsorbate,
 )
 from .context import (
@@ -426,7 +425,7 @@ def _wrap_aligned_slab_center(
         cell = pose_cache_cell(pose_cache, slab)
         if (
             cell_has_volume(cell)
-            and float(np.linalg.norm(np.cross(n_hat, _slab_normal(cell))))
+            and float(np.linalg.norm(np.cross(n_hat, slab_normal(cell))))
             <= _FRAME_PROJECTION_TIE_EPS
         ):
             wrapped = frac_to_cart(_wrapped_slab_fractional(arr, cell), cell)
@@ -738,10 +737,22 @@ def _try_clash_descent_recovery(
         if len(ctx.rotated_pos) > 0
         else 0.0
     )
-    all_fixed_syms, all_fixed_cov_r = _scratch_all_fixed_syms_and_cov(
+    all_fixed_syms, raw_fixed_cov_r = _scratch_all_fixed_syms_and_cov(
         slab_scratch, slab
     )
-    all_fixed_vdw_r = _scratch_all_fixed_vdw(slab_scratch) if enforce_vdw else None
+    all_fixed_cov_r = radii_or_cached(all_fixed_syms, raw_fixed_cov_r, kind="covalent")
+    all_fixed_vdw_r = (
+        radii_or_cached(
+            all_fixed_syms, _scratch_all_fixed_vdw(slab_scratch), kind="vdw"
+        )
+        if enforce_vdw
+        else None
+    )
+    all_fixed_pos = (
+        np.vstack([slab_scratch.slab_pos, slab_scratch.pre_ads_pos])
+        if slab_scratch.pre_ads_pos is not None and slab_scratch.pre_ads_pos.size
+        else slab_scratch.slab_pos
+    )
     max_thresh = max_pair_gate(
         mol_syms,
         all_fixed_syms,
@@ -757,19 +768,25 @@ def _try_clash_descent_recovery(
         fixed_vdw_radii=all_fixed_vdw_r,
     )
     cutoff = mol_extent + max_shift + max_thresh + _CONTACT_SHELL_MARGIN_ANGSTROM
-    fixed_pos, fixed_cov_r, n_substrate, fixed_vdw_r = _clash_recovery_fixed_cloud(
-        slab, slab_scratch, work_arr, enforce_vdw, cutoff
+    fixed_pos, fixed_cov_r, n_substrate, fixed_vdw_r = cull_fixed_cloud_within_radius(
+        work_arr,
+        all_fixed_pos,
+        all_fixed_cov_r,
+        n_substrate=len(slab_scratch.slab_pos),
+        cell=slab_scratch.cell,
+        pbc=slab_scratch.pbc,
+        cutoff=cutoff,
+        fixed_vdw_radii=all_fixed_vdw_r,
     )
-    if fixed_pos is None or fixed_cov_r is None or n_substrate is None:
+    if len(fixed_pos) == 0:
         return ctx, fail_reason
-    use_vdw = enforce_vdw and len(fixed_pos) > 0
     thresholds = _config_mixed_thresholds(
         moving_cov_r,
         fixed_cov_r,
-        n_substrate=int(n_substrate),
+        n_substrate=n_substrate,
         config=config,
-        enforce_vdw=use_vdw,
-        moving_vdw_radii=moving_vdw_r if use_vdw else None,
+        enforce_vdw=enforce_vdw,
+        moving_vdw_radii=moving_vdw_r if enforce_vdw else None,
         fixed_vdw_radii=fixed_vdw_r,
     )
     site_frame = geom.compute_surface_site_frame(
@@ -852,27 +869,6 @@ def _try_clash_descent_recovery(
     ), None
 
 
-def _spherical_mic_mask(
-    origin: np.ndarray,
-    positions: np.ndarray,
-    *,
-    cell: np.ndarray,
-    pbc: list[bool],
-    cutoff: float,
-) -> np.ndarray:
-    """Boolean mask of *positions* within MIC distance *cutoff* of *origin*."""
-    pos_arr = np.asarray(positions, dtype=float)
-    if pos_arr.size == 0:
-        return np.zeros(0, dtype=bool)
-    dists = geom._mol_slab_pairwise_distances(
-        np.asarray(origin, dtype=float).reshape(1, 3),
-        pos_arr,
-        cell,
-        pbc,
-    ).reshape(-1)
-    return dists <= float(cutoff)
-
-
 def cull_fixed_cloud_within_radius(
     origin: np.ndarray,
     fixed_pos: np.ndarray,
@@ -892,7 +888,13 @@ def cull_fixed_cloud_within_radius(
     if n_fixed == 0:
         vdw_empty = np.empty(0, dtype=float) if fixed_vdw_radii is not None else None
         return pos_arr.reshape(0, 3), cov_arr, 0, vdw_empty
-    near = _spherical_mic_mask(origin, pos_arr, cell=cell, pbc=pbc, cutoff=cutoff)
+    dists = geom._mol_slab_pairwise_distances(
+        np.asarray(origin, dtype=float).reshape(1, 3),
+        pos_arr,
+        cell,
+        pbc,
+    ).reshape(-1)
+    near = dists <= float(cutoff)
     new_n_sub = int(np.count_nonzero(near[:n_sub]))
     culled_vdw = (
         np.asarray(fixed_vdw_radii, dtype=float).reshape(-1)[near]
@@ -900,90 +902,3 @@ def cull_fixed_cloud_within_radius(
         else None
     )
     return pos_arr[near], cov_arr[near], new_n_sub, culled_vdw
-
-
-def _clash_recovery_fixed_cloud(
-    slab: Atoms,
-    slab_scratch: geom._SlabDistanceScratch,
-    ads_com: np.ndarray,
-    use_vdw: bool,
-    neighbor_cutoff: float,
-) -> tuple[np.ndarray | None, np.ndarray | None, int | None, np.ndarray | None]:
-    """Return nearby ``(positions, cov_radii, n_substrate, fixed_vdw_radii)``."""
-    fixed_chunks: list[np.ndarray] = []
-    radius_chunks: list[np.ndarray] = []
-    vdw_chunks: list[np.ndarray] = []
-    cutoff = float(neighbor_cutoff)
-    n_substrate = 0
-
-    def _nearby_mask(positions: np.ndarray) -> np.ndarray:
-        return _spherical_mic_mask(
-            ads_com,
-            positions,
-            cell=slab_scratch.cell,
-            pbc=slab_scratch.pbc,
-            cutoff=cutoff,
-        )
-
-    def _masked_radii(
-        syms_src: list[str],
-        cached: np.ndarray | None,
-        mask: np.ndarray,
-        kind: RadiusKind,
-    ) -> np.ndarray:
-        if cached is not None and len(cached) == len(mask):
-            sub = valid_radii_array(
-                np.asarray(cached, dtype=float)[mask], int(np.count_nonzero(mask))
-            )
-            if sub is not None:
-                return sub
-        filtered_syms = [s for s, keep in zip(syms_src, mask, strict=True) if keep]
-        return radii_or_cached(filtered_syms, None, kind=kind)
-
-    near = _nearby_mask(slab_scratch.slab_pos)
-    if np.any(near):
-        n_substrate = int(np.count_nonzero(near))
-        fixed_chunks.append(slab_scratch.slab_pos[near])
-        radius_chunks.append(
-            _masked_radii(
-                slab_scratch.slab_syms, slab_scratch.slab_cov_r, near, "covalent"
-            )
-        )
-        if use_vdw:
-            vdw_chunks.append(
-                _masked_radii(
-                    slab_scratch.slab_syms, slab_scratch.slab_vdw_r, near, "vdw"
-                )
-            )
-
-    if slab_scratch.pre_ads_pos is not None and slab_scratch.pre_ads_pos.size:
-        near_pre = _nearby_mask(slab_scratch.pre_ads_pos)
-        if np.any(near_pre):
-            pre_syms = _scratch_pre_ads_syms(slab_scratch, slab)
-            fixed_chunks.append(slab_scratch.pre_ads_pos[near_pre])
-            radius_chunks.append(
-                _masked_radii(
-                    pre_syms,
-                    slab_scratch.pre_ads_cov_r,
-                    near_pre,
-                    "covalent",
-                )
-            )
-            if use_vdw:
-                vdw_chunks.append(
-                    _masked_radii(
-                        pre_syms,
-                        slab_scratch.pre_ads_vdw_r,
-                        near_pre,
-                        "vdw",
-                    )
-                )
-
-    if not fixed_chunks:
-        return None, None, None, None
-    return (
-        np.vstack(fixed_chunks),
-        np.concatenate(radius_chunks),
-        n_substrate,
-        np.concatenate(vdw_chunks) if (use_vdw and vdw_chunks) else None,
-    )

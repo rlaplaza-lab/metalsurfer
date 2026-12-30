@@ -45,60 +45,6 @@ def _optional_slab_xy_frac(
     return float(xy_frac[0]), float(xy_frac[1])
 
 
-def _descriptor_from_placement(
-    pose: PlacementPose,
-    *,
-    z_offset: float,
-    surface_ref: float,
-    shape: str,
-    slab_indices: tuple[int, ...] | None,
-    site_source: str,
-    site_reference_frame: str,
-    site_xy_frac_a: float | None,
-    site_xy_frac_b: float | None,
-    z_abs: float,
-    placement_mode_resolved: str = "no_sites",
-    fragment_positions: tuple[tuple[float, float, float], ...] | None = None,
-) -> PlacementDescriptor:
-    """Build a PlacementDescriptor from resolved pose/geometry fields.
-
-    *z_offset* is the COM height above *surface_ref* (pairwise contact-solved
-    for wall-near sites; fractional window for free-volume pores).
-    """
-    return PlacementDescriptor(
-        conformer_index=pose.conformer_index,
-        orientation_type=pose.orientation_type or "round",
-        face_flip=pose.face_flip,
-        en_atom_index=pose.en_atom_index,
-        site_index=pose.site_index,
-        site_type=pose.site_type,
-        tilt_deg=pose.tilt_deg,
-        azimuth_deg=pose.azimuth_deg,
-        azimuth_in_plane_deg=pose.azimuth_in_plane_deg,
-        z_fraction=pose.z_fraction,
-        placement_index=pose.placement_index,
-        x=float(pose.x_abs),
-        y=float(pose.y_abs),
-        z_offset=z_offset,
-        x_abs=float(pose.x_abs),
-        y_abs=float(pose.y_abs),
-        surface_ref_z_abs=surface_ref,
-        z_abs=float(z_abs),
-        shape=shape,
-        slab_indices=slab_indices,
-        placement_mode_resolved=placement_mode_resolved,
-        site_source=site_source,
-        site_reference_frame=site_reference_frame,
-        site_xy_frac_a=site_xy_frac_a,
-        site_xy_frac_b=site_xy_frac_b,
-        quat_w=float(pose.quat_w),
-        quat_x=float(pose.quat_x),
-        quat_y=float(pose.quat_y),
-        quat_z=float(pose.quat_z),
-        fragment_positions=fragment_positions,
-    )
-
-
 def _finalize_placement(
     ctx: _PlacementContext,
     adsorbate: Atoms,
@@ -194,20 +140,38 @@ def _finalize_placement(
     xy_frac_a, xy_frac_b = _optional_slab_xy_frac(placement_xyz, cell)
 
     site_source = ctx.source if ctx.use_sites else "no_sites"
-    descriptor = _descriptor_from_placement(
-        pose,
+    descriptor = PlacementDescriptor(
+        conformer_index=pose.conformer_index,
+        orientation_type=pose.orientation_type or "round",
+        face_flip=pose.face_flip,
+        en_atom_index=pose.en_atom_index,
+        site_index=pose.site_index,
+        site_type=pose.site_type,
+        tilt_deg=pose.tilt_deg,
+        azimuth_deg=pose.azimuth_deg,
+        azimuth_in_plane_deg=pose.azimuth_in_plane_deg,
+        z_fraction=pose.z_fraction,
+        placement_index=pose.placement_index,
+        x=float(pose.x_abs),
+        y=float(pose.y_abs),
         z_offset=z_offset,
-        surface_ref=ctx.surface_ref,
+        x_abs=float(pose.x_abs),
+        y_abs=float(pose.y_abs),
+        surface_ref_z_abs=ctx.surface_ref,
+        z_abs=float(z_abs),
         shape=ctx.shape,
         slab_indices=slab_indices,
+        placement_mode_resolved="sites" if ctx.use_sites else "no_sites",
         site_source=site_source,
         site_reference_frame=(
             "local_site" if ctx.site is not None else "global_top_layer"
         ),
         site_xy_frac_a=xy_frac_a,
         site_xy_frac_b=xy_frac_b,
-        z_abs=z_abs,
-        placement_mode_resolved="sites" if ctx.use_sites else "no_sites",
+        quat_w=float(pose.quat_w),
+        quat_x=float(pose.quat_x),
+        quat_y=float(pose.quat_y),
+        quat_z=float(pose.quat_z),
     )
     return (adsorbate, descriptor), None
 
@@ -226,9 +190,8 @@ def generate_placement_from_pose(
 ) -> tuple[Atoms, PlacementDescriptor] | None:
     """Generate adsorbate placement using universal single-body rigid-pose semantics.
 
-    :class:`~metalsurfer.models.PlacementPose` is a single-body rigid-pose
-    representation and rejects ``orientation_type == "dissociative"`` (returning
-    ``None``; replay dissociative placements via
+    :class:`~metalsurfer.models.PlacementPose` represents a single-body rigid
+    pose (replay dissociative placements via
     ``PlacementDescriptor.fragment_positions`` instead).
 
     Parameters

@@ -22,7 +22,7 @@ from metalsurfer.placement.site_context import (
     skip_symmetry_for_sampling,
 )
 from metalsurfer.placement.site_coords import _wrapped_slab_fractional
-from metalsurfer.placement.site_enumeration import get_hollow_sites_for_adatoms
+from metalsurfer.placement.site_enumeration import _get_hollow_sites_for_adatoms
 
 from ..conftest import (
     make_nanoparticle,
@@ -346,10 +346,10 @@ def test_hollow_sites_match_clustered_catalog_slab_and_np():
             for s in core.clustered_sites
             if s.site_type in ("hollow", "pore")
         }
-        hollows = get_hollow_sites_for_adatoms(
+        hollows = _get_hollow_sites_for_adatoms(
             structure,
+            config,
             material_type=material_type,
-            site_equivalence_tolerance=config.site_equivalence_tolerance,
         )
         assert {_site_key(s) for s in hollows} == expected
 

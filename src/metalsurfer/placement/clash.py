@@ -39,29 +39,11 @@ from .cutoffs import pair_thresholds, tabulated_radii
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "atom_radii_for_symbols",
     "clash_bounds_for_adsorbate",
     "compose_quaternion_with_azimuth",
     "resolve_rigid_clash",
     "tuplet_clash_rescue_floor",
 ]
-
-
-def atom_radii_for_symbols(
-    symbols: Sequence[str],
-    *,
-    use_vdw: bool = False,
-) -> np.ndarray:
-    """Return per-atom tabulated radii (Å). Unknown symbols raise.
-
-    Parameters
-    ----------
-    symbols
-        Chemical symbols.
-    use_vdw
-        If True, use van der Waals radii; otherwise covalent.
-    """
-    return tabulated_radii(symbols, kind="vdw" if use_vdw else "covalent")
 
 
 def _axis_range(
@@ -97,9 +79,9 @@ def clash_bounds_for_adsorbate(
         if moving is not None and moving.size:
             r_char = float(np.mean(moving))
         else:
-            radii = atom_radii_for_symbols(
+            radii = tabulated_radii(
                 list(adsorbate.get_chemical_symbols()),
-                use_vdw=False,
+                kind="covalent",
             )
             if radii.size == 0:
                 raise ValueError(
@@ -131,8 +113,8 @@ def tuplet_clash_rescue_floor(
         raise ValueError(
             "tuplet_clash_rescue_floor requires non-empty moving and fixed symbols"
         )
-    mov_r = atom_radii_for_symbols(moving_symbols)
-    fix_r = atom_radii_for_symbols(fixed_symbols)
+    mov_r = tabulated_radii(moving_symbols, kind="covalent")
+    fix_r = tabulated_radii(fixed_symbols, kind="covalent")
     pair_min = float(np.min(mov_r)) + float(np.min(fix_r))
     return float(_TUPLET_CLASH_RESCUE_COVALENT_SCALE) * pair_min
 
@@ -310,9 +292,9 @@ def resolve_rigid_clash(
         moving_radii = (
             np.zeros(len(base_pos), dtype=float)
             if thresholds is not None and bounds is not None
-            else atom_radii_for_symbols(
+            else tabulated_radii(
                 list(adsorbate.get_chemical_symbols()),
-                use_vdw=False,
+                kind="covalent",
             )
         )
     else:

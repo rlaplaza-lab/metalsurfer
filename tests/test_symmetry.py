@@ -543,16 +543,6 @@ def test_symmetry_module_imports_without_circular_import():
     assert proc.returncode == 0, proc.stderr
 
 
-def test_geom_pbc_is_the_single_source_of_cell_frame_helpers():
-    """``site_coords`` re-exports ``_geom_pbc`` objects, not private copies."""
-    from metalsurfer import _geom_pbc
-    from metalsurfer.placement import site_coords
-
-    assert site_coords._slab_normal is _geom_pbc.slab_normal
-    assert site_coords._cart_to_frac is _geom_pbc.cart_to_frac
-    assert site_coords._wrap_cartesian is _geom_pbc.wrap_cartesian
-
-
 def test_geom_pbc_imports_without_placement_or_scipy():
     """``_geom_pbc`` must stay light so ``symmetry`` can import it at module scope.
 
@@ -1247,7 +1237,7 @@ def test_periodic_mode_respects_pbc_on_slabs_and_thin_vacuum():
 
 
 def test_periodic_mode_warns_on_all_false_pbc_and_filtered_ops(caplog, monkeypatch):
-    """mode='periodic' warns when pbc=[F,F,F] or non-PBC filter drops all non-identity ops (#6)."""
+    """mode='periodic' warns when pbc=[F,F,F] or non-PBC filter drops all non-identity ops."""
     import logging
     from types import SimpleNamespace
 
@@ -1306,27 +1296,17 @@ def test_periodic_mode_warns_on_all_false_pbc_and_filtered_ops(caplog, monkeypat
 
 
 def test_symmetry_debug_logs_partial_filter_and_singleton_orbits(caplog):
-    """#34: Debug logs fire for partial non-PBC op filtering and identity-only site orbits."""
+    """Debug logs fire for partial non-PBC op filtering and identity-only site orbits."""
     import logging
 
-    # Partial non-PBC filtering: symmetric Cu4 slab has spglib 3D ops including
-    # z-mirror/inversions, while 2D PBC retains >1 ops (< total spglib ops) when
-    # slab atoms are asymmetric in z (e.g. Cu at z=0, O at z=2) so z-reflections drop.
-    asym_slab = Atoms(
-        "Cu4O4",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [2.5, 0.0, 0.0],
-            [0.0, 2.5, 0.0],
-            [2.5, 2.5, 0.0],
-            [0.0, 0.0, 2.0],
-            [2.5, 0.0, 2.0],
-            [0.0, 2.5, 2.0],
-            [2.5, 2.5, 2.0],
-        ],
-        cell=[5.0, 5.0, 4.0],
-        pbc=[True, True, False],
-    )
+    # Partial non-PBC filtering: symmetric Cu4 + O4 slab keeps in-plane ops while dropping z-mirrors.
+    cu_top = _cu4_slab()
+    o_layer = cu_top.copy()
+    o_layer.set_chemical_symbols(["O"] * len(o_layer))
+    o_layer.translate((0.0, 0.0, 2.0))
+    asym_slab = cu_top + o_layer
+    asym_slab.set_cell([5.0, 5.0, 4.0])
+    asym_slab.set_pbc([True, True, False])
     an_partial = SymmetryAnalyzer(asym_slab, symmetry_tolerance=0.05, mode="periodic")
     with caplog.at_level(logging.DEBUG, logger="metalsurfer.symmetry"):
         caplog.clear()

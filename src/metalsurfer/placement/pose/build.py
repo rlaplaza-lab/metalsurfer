@@ -311,6 +311,8 @@ def _pose_from_spec(
     _site_context_resolved: bool = False,
 ) -> tuple[_PlacementContext | None, str | None]:
     """Build a placement context (pose + resolved geometry) from *spec*."""
+    if spec.orientation_type == "dissociative":
+        return None, "dissociative_spec_not_single_pose"
     symbols = adsorbate.get_chemical_symbols()
     canonical_pos, shape = canonical_frame_for_conformer(
         adsorbate, int(spec.conformer_index), pose_cache
@@ -519,13 +521,6 @@ def _context_from_pose(
     allow_distance_recovery: bool = False,
 ) -> _PlacementContext | None:
     """Replay path: normalize quaternion, rotate *canonical_pos*, resolve site for ``_finalize_placement``."""
-    if pose.orientation_type == "dissociative":
-        logger.warning(
-            "Dissociative pose (placement_index=%d) uses a hollow-pair site_index "
-            "and cannot be replayed via single-site pose replay; skipping",
-            pose.placement_index,
-        )
-        return None
     raw_q = np.array([pose.quat_w, pose.quat_x, pose.quat_y, pose.quat_z], dtype=float)
     if (
         not np.all(np.isfinite(raw_q))

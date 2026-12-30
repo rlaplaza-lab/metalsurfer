@@ -20,6 +20,7 @@ from .._geom_pbc import (
     project_out_normal,
     project_to_slab_plane,
     resolve_reduced_periodic_basis,
+    slab_normal,
 )
 from .._numeric_defaults import (
     CONTACT_COVALENT_SCALE_DEFAULT,
@@ -46,7 +47,6 @@ from .geometry import (
 from .site_coords import (
     _as_pts64,
     _deduplicate_points,
-    _slab_normal,
     batch_clearances,
     deduplicate_points_hemisphere_aware,
     project_anchor_to_support_plane,
@@ -651,7 +651,7 @@ def _generate_slab_topology_sites(
     if len(top_atom_indices) == 0:
         return empty
 
-    n_hat = float(face_sign) * _slab_normal(cell)
+    n_hat = float(face_sign) * slab_normal(cell)
     top_atom_indices = np.asarray(top_atom_indices, dtype=int)
     top_positions = positions[top_atom_indices]
     radii = (

@@ -11,8 +11,8 @@ from .campaign_schema import CampaignDocument, CampaignKind
 from .config import AdsorptionConfig
 from .io_results import (
     _timing_extra_fields,
+    save_molecule_results,
     save_saturation_results,
-    save_single_molecule_results,
     save_summary_results,
     screening_run_result,
     setup_directories,
@@ -43,18 +43,18 @@ from .workflow.shared import (
 
 logger = logging.getLogger(__name__)
 
-_CAMPAIGN_PREFLIGHT_SKIP: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
-    "metalsurfer_campaign_preflight_skip", default=None
+_CAMPAIGN_PREFLIGHT_DONE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "metalsurfer_campaign_preflight_done", default=False
 )
 
 
 @contextmanager
-def _preflight_completed(*, skip_existing: bool = False):
-    token = _CAMPAIGN_PREFLIGHT_SKIP.set(bool(skip_existing))
+def _preflight_completed():
+    token = _CAMPAIGN_PREFLIGHT_DONE.set(True)
     try:
         yield
     finally:
-        _CAMPAIGN_PREFLIGHT_SKIP.reset(token)
+        _CAMPAIGN_PREFLIGHT_DONE.reset(token)
 
 
 def _timing_kwargs_from_run_metadata(
@@ -83,9 +83,7 @@ def _write_campaign_run_settings(
     surface_type: str,
     config: AdsorptionConfig,
     *,
-    campaign: str,
-    campaign_kind: CampaignKind,
-    mode: Literal["bo", "non_bo"],
+    campaign: CampaignKind,
     molecule_names: list[str],
     n_configurations: int | None = None,
     smiles_file: str | None = None,
@@ -93,12 +91,10 @@ def _write_campaign_run_settings(
     t_ref_s: float | None = None,
     t_total_s: float | None = None,
     resolved_configs: dict[str, Any] | None = None,
-    merge_resolved_configs: bool = False,
 ) -> None:
     """Write campaign settings (and optional timing) in one metadata RMW."""
     run_info: dict[str, Any] = {
         "campaign": campaign,
-        "campaign_kind": campaign_kind,
         "n_molecules": len(molecule_names),
         "molecules": molecule_names,
         "resolved_configs": resolved_configs or None,
@@ -122,8 +118,6 @@ def _write_campaign_run_settings(
     write_run_settings(
         surface_type,
         config,
-        merge_resolved_configs=merge_resolved_configs,
-        mode=mode,
         **run_info,
     )
 
@@ -226,7 +220,7 @@ def _preflight_worklist(
         molecules,
         skip_existing=skip_existing,
         surface_type=surface_type,
-        skip_saturation_file=(is_saturation and skip_existing),
+        is_saturation=is_saturation,
         multi_molecule_saturation=config.multi_molecule_saturation,
         warn_skipped=can_forward,
         config=config,
@@ -325,14 +319,12 @@ def _run_binding_campaign(
         if not results:
             continue
         if save_results:
-            save_single_molecule_results(
+            save_molecule_results(
                 molecule_name,
                 results,
                 surface_type=surface_type,
                 system_name=system_name,
                 config=config,
-                material_type=slab.material_type,
-                write_csv=False,
             )
         run_results.append(screening_run_result(molecule_name, results))
 
@@ -356,9 +348,7 @@ def _run_binding_campaign(
         _write_campaign_run_settings(
             surface_type,
             config,
-            campaign="multi_molecule_binding",
-            campaign_kind="adsorption_bo" if mode == "bo" else "adsorption",
-            mode=mode,
+            campaign="adsorption_bo" if mode == "bo" else "adsorption",
             molecule_names=[name for _, name in molecule_pairs],
             n_configurations=total_configurations,
             smiles_file=molecules_source,
@@ -521,16 +511,6 @@ def _save_benchmark_dataset_if_requested(
         )
 
 
-_PUBLIC_SATURATION_METADATA_KEYS: tuple[str, ...] = (
-    "molecules",
-    "n_molecules",
-    "total_configs",
-    "t_ref_s",
-    "t_total_s",
-    "resolved_configs",
-)
-
-
 def _run_saturation_campaign(
     *,
     substrate: Substrate,
@@ -546,10 +526,8 @@ def _run_saturation_campaign(
     system_name: str | None = None,
 ) -> SaturationCampaignResult:
     substrate = accept_substrate_for_api(substrate, config=config)
-    preflight_skip = _CAMPAIGN_PREFLIGHT_SKIP.get()
-    if preflight_skip is not None:
+    if _CAMPAIGN_PREFLIGHT_DONE.get():
         forwarded_molecules, forwarded_skip, empty = molecules, skip_existing, None
-        merge_resolved_configs = preflight_skip
     else:
         forwarded_molecules, forwarded_skip, empty = _preflight_worklist(
             molecules,
@@ -560,7 +538,6 @@ def _run_saturation_campaign(
             skip_existing=skip_existing,
             material_type=substrate.material_type,
         )
-        merge_resolved_configs = bool(skip_existing)
     if empty is not None:
         _populate_empty_run_metadata(run_metadata_out, is_saturation=True)
         return cast(SaturationCampaignResult, empty)
@@ -585,9 +562,7 @@ def _run_saturation_campaign(
         process_kwargs=process_kwargs,
     )
     if run_metadata_out is not None:
-        for key in _PUBLIC_SATURATION_METADATA_KEYS:
-            if key in local_metadata:
-                run_metadata_out[key] = local_metadata[key]
+        run_metadata_out.update(local_metadata)
     runs = cast(
         list[SaturationRunResult | MultiMolSaturationRunResult],
         list(results),
@@ -627,14 +602,11 @@ def _run_saturation_campaign(
         _write_campaign_run_settings(
             surface_type,
             config,
-            campaign="saturation",
-            campaign_kind="saturation_bo" if mode == "bo" else "saturation",
-            mode=mode,
+            campaign="saturation_bo" if mode == "bo" else "saturation",
             molecule_names=molecule_names,
             resolved_configs=(
                 resolved_configs if isinstance(resolved_configs, dict) else None
             ),
-            merge_resolved_configs=merge_resolved_configs,
             **_timing_kwargs_from_run_metadata(local_metadata, molecules),
         )
 
@@ -832,7 +804,7 @@ def run_campaign(
         config=document.config,
         results_dir=document.results_dir,
     )
-    with _preflight_completed(skip_existing=skip_existing):
+    with _preflight_completed():
         return _RUNNERS[document.campaign](
             substrate=substrate,
             molecules=forwarded_molecules,

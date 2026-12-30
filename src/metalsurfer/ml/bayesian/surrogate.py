@@ -697,7 +697,6 @@ def _attach_residual_uncertainty(
     if oof_std is not None:
         residual_std = oof_std
 
-    regressor.bo_oof_failed_ = bool(oof_failed)
     pipeline.bo_oof_failed_ = bool(oof_failed)
     regressor.bo_residual_std_ = (
         max(residual_std, floor) if math.isfinite(residual_std) else floor
@@ -969,7 +968,6 @@ def train_surrogate(
     else:
         raise ValueError(f"Unknown surrogate: {surrogate!r}")
     if not hasattr(pipeline, "bo_oof_failed_"):
-        pipeline.named_steps["regressor"].bo_oof_failed_ = False
         pipeline.bo_oof_failed_ = False
     return pipeline
 

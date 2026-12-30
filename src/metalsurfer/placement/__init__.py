@@ -31,9 +31,6 @@ from .site_coords import (
     top_layer_mask_by_normal as top_layer_mask_by_normal,
 )
 from .site_enumeration import (
-    get_hollow_sites_for_adatoms as get_hollow_sites_for_adatoms,
-)
-from .site_enumeration import (
     get_symmetry_aware_sites as get_symmetry_aware_sites,
 )
 from .site_enumeration import (
@@ -51,7 +48,6 @@ __all__ = [
     "check_initial_placement_distance",
     "generate_placement_from_pose",
     "top_layer_mask_by_normal",
-    "get_hollow_sites_for_adatoms",
     "get_symmetry_aware_sites",
     "get_unified_sites",
 ]

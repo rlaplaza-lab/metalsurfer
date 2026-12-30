@@ -15,7 +15,6 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Literal
 
 import numpy as np
 from ase import Atoms
@@ -75,7 +74,6 @@ from .composite import (
     _resolve_catalog_neighbor_table,
     _SlabRescueCloud,
     _SpeciesPairKey,
-    assemble_joint_config_groups,
     assemble_quota_joint_configs,
     evaluate_composite_batch,
 )
@@ -109,7 +107,6 @@ __all__ = [
     "joint_config_ranking_energy",
     "joint_winning_molecule_label",
     "process_joint_tuplet_bayesian",
-    "screen_joint_tuplet_homogeneous",
     "screen_joint_tuplet_multi",
 ]
 
@@ -532,61 +529,6 @@ def _relax_groups(
     )
 
 
-def screen_joint_tuplet_homogeneous(
-    *,
-    smiles: str,
-    molecule_name: str,
-    current_slab: Substrate,
-    ref_step: ReferenceEnergies,
-    ts_model: object,
-    config: AdsorptionConfig,
-    base_slab: Atoms,
-    E_slab: float,
-    symmetry_broken: bool,
-    conformers: list[Atoms],
-    conformer_energies: list[float] | None,
-    site_context: SiteContext | None,
-    topology_check: TopologyCheck | None = None,
-    log_prefix: str = "",
-    site_base: Atoms | None = None,
-    surface_type: str = "manual",
-    debug_sites_step: int | None = None,
-) -> JointTupletScreenOutcome:
-    """CPU placement + batched joint relaxation for one adsorbate species.
-
-    Post-relaxation decomposition and adsorbate unit-count checks are supplied
-    by the caller via *topology_check* (for example, saturation builds one via
-    ``_joint_topology_check``). When *topology_check* is ``None``, no topology
-    or rearrangement filter is applied.
-    """
-    if ref_step.get_molecule_energy(molecule_name) is None:
-        return JointTupletScreenOutcome(
-            valid_configs=[],
-            flat_results=[],
-            failure_summary=_missing_molecule_reference(molecule_name, config),
-        )
-
-    return screen_joint_tuplet_multi(
-        active_molecules=[molecule_name],
-        active_smiles={molecule_name: smiles},
-        conformer_cache={molecule_name: (conformers, conformer_energies)},
-        current_slab=current_slab,
-        ref_step=ref_step,
-        ts_model=ts_model,
-        config=config,
-        base_slab=base_slab,
-        E_slab=E_slab,
-        site_context=site_context,
-        symmetry_broken=symmetry_broken,
-        topology_check=topology_check,
-        log_prefix=log_prefix,
-        assemble="exact",
-        site_base=site_base,
-        surface_type=surface_type,
-        debug_sites_step=debug_sites_step,
-    )
-
-
 def _merge_species_site_contexts(
     pools: dict[str, list[ScreeningResult]],
     ctx_by_mol: Mapping[str, SiteContext],
@@ -711,7 +653,6 @@ def screen_joint_tuplet_multi(
     symmetry_broken: bool = False,
     topology_check: TopologyCheck | None = None,
     log_prefix: str = "",
-    assemble: Literal["quota", "exact"] = "quota",
     site_base: Atoms | None = None,
     surface_type: str = "manual",
     debug_sites_step: int | None = None,
@@ -724,9 +665,6 @@ def screen_joint_tuplet_multi(
     pools are sized from the slots each species fills across those shares
     (homogeneous oversample). Valid packs from every composition are ranked
     together by ``Ω_tuplet``.
-
-    ``assemble="exact"`` uses :func:`assemble_joint_config_groups` (homogeneous
-    path). Mixed campaigns keep the default ``"quota"`` assembler.
 
     *base_slab* is the freeze / permanent-substrate reference. Optional
     *site_base* sets the site/occupancy prefix; defaults to *base_slab*.
@@ -952,16 +890,37 @@ def screen_joint_tuplet_multi(
         if all_pooled
         else None
     )
-    if assemble == "exact":
-        if len(active_molecules) != 1:
-            raise ValueError(
-                'assemble="exact" requires exactly one active molecule, '
-                f"got {list(active_molecules)!r}"
-            )
-        groups = assemble_joint_config_groups(
-            pools[active_molecules[0]],
-            n_per_config=n,
-            n_configs=n_configs,
+    groups: list[list[ScreeningResult]] = []
+    working_pools: dict[str, list[ScreeningResult]] = {
+        mol: list(pool) for mol, pool in pools.items()
+    }
+    shared_frag_cache: _FragCache = {}
+    shared_frame_cache: _FrameCache = {}
+    shared_seen_motifs: _MotifHistory = {}
+    shared_count_phase: list[int] = [0]
+    for comp_i in funding_order:
+        n_share = per_comp_budgets[comp_i]
+        if n_share <= 0:
+            continue
+        active_quotas = {
+            mol: int(c) for mol, c in compositions[comp_i].items() if int(c) > 0
+        }
+        comp_pools: dict[str, list[ScreeningResult]] = {}
+        for mol, quota in active_quotas.items():
+            unused = working_pools[mol]
+            need = quota * n_share
+            if len(unused) < need and len(pools[mol]) > len(unused):
+                unused_ids = {int(p.placement_id) for p in unused}
+                comp_pools[mol] = [
+                    *unused,
+                    *(p for p in pools[mol] if int(p.placement_id) not in unused_ids),
+                ]
+            else:
+                comp_pools[mol] = unused
+        comp_groups = assemble_quota_joint_configs(
+            comp_pools,
+            quotas=active_quotas,
+            n_configs=n_share,
             slab_atoms=current_slab.atoms,
             config=config,
             material_type=current_slab.material_type,
@@ -970,69 +929,24 @@ def screen_joint_tuplet_multi(
             site_types=types,
             neighbor_table=neighbor_table,
             site_context=resolved_ctx,
+            frag_cache=shared_frag_cache,
+            frame_cache=shared_frame_cache,
+            seen_motifs=shared_seen_motifs,
+            count_phase_state=shared_count_phase,
         )
-    else:
-        groups = []
-        working_pools: dict[str, list[ScreeningResult]] = {
-            mol: list(pool) for mol, pool in pools.items()
-        }
-        shared_frag_cache: _FragCache = {}
-        shared_frame_cache: _FrameCache = {}
-        shared_seen_motifs: _MotifHistory = {}
-        shared_count_phase: list[int] = [0]
-        for comp_i in funding_order:
-            n_share = per_comp_budgets[comp_i]
-            if n_share <= 0:
-                continue
-            active_quotas = {
-                mol: int(c) for mol, c in compositions[comp_i].items() if int(c) > 0
-            }
-            comp_pools: dict[str, list[ScreeningResult]] = {}
-            for mol, quota in active_quotas.items():
-                unused = working_pools[mol]
-                need = quota * n_share
-                if len(unused) < need and len(pools[mol]) > len(unused):
-                    unused_ids = {int(p.placement_id) for p in unused}
-                    comp_pools[mol] = [
-                        *unused,
-                        *(
-                            p
-                            for p in pools[mol]
-                            if int(p.placement_id) not in unused_ids
-                        ),
-                    ]
-                else:
-                    comp_pools[mol] = unused
-            comp_groups = assemble_quota_joint_configs(
-                comp_pools,
-                quotas=active_quotas,
-                n_configs=n_share,
-                slab_atoms=current_slab.atoms,
-                config=config,
-                material_type=current_slab.material_type,
-                n_substrate=len(site_ref),
-                site_positions=positions,
-                site_types=types,
-                neighbor_table=neighbor_table,
-                site_context=resolved_ctx,
-                frag_cache=shared_frag_cache,
-                frame_cache=shared_frame_cache,
-                seen_motifs=shared_seen_motifs,
-                count_phase_state=shared_count_phase,
-            )
-            if comp_groups:
-                used_by_mol: dict[str, set[int]] = defaultdict(set)
-                for group in comp_groups:
-                    for row in group:
-                        if row.molecule in active_quotas:
-                            used_by_mol[row.molecule].add(int(row.placement_id))
-                for mol, used_ids in used_by_mol.items():
-                    working_pools[mol] = [
-                        pose
-                        for pose in working_pools[mol]
-                        if int(pose.placement_id) not in used_ids
-                    ]
-            groups.extend(comp_groups)
+        if comp_groups:
+            used_by_mol: dict[str, set[int]] = defaultdict(set)
+            for group in comp_groups:
+                for row in group:
+                    if row.molecule in active_quotas:
+                        used_by_mol[row.molecule].add(int(row.placement_id))
+            for mol, used_ids in used_by_mol.items():
+                working_pools[mol] = [
+                    pose
+                    for pose in working_pools[mol]
+                    if int(pose.placement_id) not in used_ids
+                ]
+        groups.extend(comp_groups)
     groups = _reassign_unique_group_placement_ids(groups)
     return _relax_groups(
         groups,

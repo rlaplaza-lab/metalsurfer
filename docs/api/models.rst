@@ -159,9 +159,10 @@ labels, and :class:`~metalsurfer.ml.schema.ComputationContext`. Absolute
 Cartesian pose (``x_abs`` / ``y_abs`` / ``z_abs`` / ``surface_ref_z_abs``)
 and quaternion components are required — missing values raise rather than
 inventing identity or zeros. Energies, ``distance``, ``smiles``, and ``surface_id`` are required on load
-(``converged`` defaults to ``True`` when omitted). Lean CSV rows omit
-``ctx_*`` and ``initial_*`` but require ``context_hash``; a partial ``ctx_*``
-or ``initial_*`` set raises.
+(``converged`` defaults to ``True`` when omitted). Lean CSV rows omit ``ctx_*`` and ``initial_*`` but require ``context_hash``,
+and loading a lean row via ``PlacementRecord.from_flat_dict`` requires an
+explicit ``context: ComputationContext`` whose ``settings_hash()`` matches
+``context_hash``; a partial ``ctx_*`` or ``initial_*`` set raises.
 CSV ``to_flat_dict`` / ``from_flat_dict`` use a flat column layout.
 
 .. autoclass:: metalsurfer.ml.schema.PlacementRecord

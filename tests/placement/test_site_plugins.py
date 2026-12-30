@@ -420,12 +420,11 @@ def test_plugins_multimol_share_catalog_materialize(material_type, plugin, facto
 
 @pytest.mark.parametrize("plugin", SLAB_HOLLOW_PLUGINS)
 def test_slab_plugins_emit_hollows_for_dissociative(plugin):
-    from metalsurfer.placement.site_enumeration import get_hollow_sites_for_adatoms
+    from metalsurfer.placement.site_enumeration import _get_hollow_sites_for_adatoms
 
-    hollows = get_hollow_sites_for_adatoms(
+    hollows = _get_hollow_sites_for_adatoms(
         make_slab(nx=3, ny=3, n_layers=3),
-        site_generator=plugin,
-        n_jobs=1,
+        AdsorptionConfig(site_generator=plugin, n_jobs=1),
         material_type="slab",
     )
     assert hollows

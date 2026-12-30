@@ -105,8 +105,7 @@ class TestComputationContext:
         actual = ComputationContext(material_type="slab").settings_hash()
         assert actual == "847460d02151", (
             f"Default ComputationContext.settings_hash() drifted to {actual!r}; "
-            "changing default context serialization requires bumping SCHEMA_VERSION "
-            "and updating _LEAN_DEFAULT_HASH_TO_MATERIAL."
+            "changing default context serialization requires bumping SCHEMA_VERSION."
         )
 
     def test_from_config(self):
@@ -162,7 +161,7 @@ class TestComputationContext:
         r = make_placement_record(0)
         r.context = ctx
         flat = r.to_flat_dict(include_provenance=True)
-        r2 = PlacementRecord.from_flat_dict(flat)
+        r2 = PlacementRecord.from_flat_dict(flat, context=r.context)
         assert r2.context.settings_hash() == ctx.settings_hash()
         assert r2.context.model_name == "other"
         assert r2.context.fmax == 0.02
@@ -265,7 +264,7 @@ class TestPlacementRecord:
                 "face_flip": False,
             }
         )
-        r2 = PlacementRecord.from_flat_dict(flat)
+        r2 = PlacementRecord.from_flat_dict(flat, context=r.context)
         assert (
             r2.descriptor.x_abs,
             r2.descriptor.y_abs,
@@ -548,7 +547,7 @@ class TestRecordReplay:
         d = r.to_placement_descriptor()
         assert d.fragment_positions == fragments
         flat = r.to_flat_dict(include_provenance=True)
-        r2 = PlacementRecord.from_flat_dict(flat)
+        r2 = PlacementRecord.from_flat_dict(flat, context=r.context)
         assert r2.descriptor.fragment_positions == fragments
         lean = r.to_flat_dict(include_provenance=False)
         assert "initial_fragment_positions" not in lean
@@ -702,14 +701,38 @@ def test_from_flat_dict_rejects_invalid_payloads(include_provenance, mutate, mat
         PlacementRecord.from_flat_dict(mutate(base))
 
 
-def test_from_flat_dict_accepts_lean_default_context_hash():
+def test_from_flat_dict_accepts_lean_explicit_context_and_rejects_mismatch():
+    slab_ctx = ComputationContext(material_type="slab")
     flat = make_placement_record(0).to_flat_dict(include_provenance=False)
     flat["ctx_notes"] = "unrelated-extra-column"
-    r2 = PlacementRecord.from_flat_dict(flat)
-    assert (
-        r2.context.settings_hash()
-        == ComputationContext(material_type="slab").settings_hash()
+    r2 = PlacementRecord.from_flat_dict(flat, context=slab_ctx)
+    assert r2.context.settings_hash() == slab_ctx.settings_hash()
+
+    # Non-default context roundtrips when supplied explicitly, and mismatched context fails.
+    custom_ctx = ComputationContext(
+        model_name="custom",
+        fmax=0.02,
+        relaxation_steps=25,
+        material_type="nanoparticle",
     )
+    rec_custom = make_placement_record(1)
+    rec_custom.context = custom_ctx
+    lean_custom = rec_custom.to_flat_dict(include_provenance=False)
+    assert (
+        PlacementRecord.from_flat_dict(lean_custom, context=custom_ctx).context
+        == custom_ctx
+    )
+    with pytest.raises(ValueError, match="context_hash does not match"):
+        PlacementRecord.from_flat_dict(lean_custom, context=slab_ctx)
+
+    # Rich row also validates an explicitly supplied context against ctx_*.
+    rich_custom = rec_custom.to_flat_dict(include_provenance=True)
+    assert (
+        PlacementRecord.from_flat_dict(rich_custom, context=custom_ctx).context
+        == custom_ctx
+    )
+    with pytest.raises(ValueError, match="does not match reconstructed"):
+        PlacementRecord.from_flat_dict(rich_custom, context=slab_ctx)
 
 
 def test_record_hash_invariant_across_negative_zero_and_near_zero_quat_w():
@@ -782,27 +805,30 @@ def test_from_flat_dict_strict_bools_failure_stage_and_all_lean_materials():
         r = make_placement_record(0)
         r.context = ComputationContext(material_type=mat)
         lean = r.to_flat_dict(include_provenance=False)
-        restored = PlacementRecord.from_flat_dict(lean)
+        with pytest.raises(ValueError, match="Lean CSV row cannot reconstruct"):
+            PlacementRecord.from_flat_dict(lean)
+        restored = PlacementRecord.from_flat_dict(lean, context=r.context)
         assert restored.context.material_type == mat
 
+    slab_ctx = ComputationContext(material_type="slab")
     base_flat = make_placement_record(0).to_flat_dict(include_provenance=False)
     bad_conv = {**base_flat, "converged": "maybe"}
     with pytest.raises(ValueError, match="unrecognised boolean"):
-        PlacementRecord.from_flat_dict(bad_conv)
+        PlacementRecord.from_flat_dict(bad_conv, context=slab_ctx)
 
     bad_pen = {**base_flat, "is_penalty_label": "not_a_bool"}
     with pytest.raises(ValueError, match="unrecognised boolean"):
-        PlacementRecord.from_flat_dict(bad_pen)
+        PlacementRecord.from_flat_dict(bad_pen, context=slab_ctx)
 
     bad_stage = {**base_flat, "failure_stage": "bogus_stage"}
     with pytest.raises(ValueError, match="Invalid failure_stage"):
-        PlacementRecord.from_flat_dict(bad_stage)
+        PlacementRecord.from_flat_dict(bad_stage, context=slab_ctx)
 
     # Absent optional boolean flags fall back to defaults cleanly.
     omitted = dict(base_flat)
     omitted.pop("converged")
     omitted.pop("is_penalty_label")
-    restored_omitted = PlacementRecord.from_flat_dict(omitted)
+    restored_omitted = PlacementRecord.from_flat_dict(omitted, context=slab_ctx)
     assert restored_omitted.converged is True
     assert restored_omitted.is_penalty_label is False
 
@@ -917,14 +943,14 @@ def test_from_flat_dict_optional_identity_cells_preserve_sodium_and_clear_na():
             "smiles": missing_val,
             "surface_id": missing_val,
         }
-        restored = PlacementRecord.from_flat_dict(row)
+        restored = PlacementRecord.from_flat_dict(row, context=rec.context)
         assert restored.molecule == ""
         assert restored.smiles == ""
         assert restored.surface_id == ""
 
     # Chemical symbol "Na" (Sodium) must NOT be coerced to "".
     sodium_row = {**flat, "molecule": "Na", "smiles": "[Na]", "surface_id": "Na"}
-    restored_na = PlacementRecord.from_flat_dict(sodium_row)
+    restored_na = PlacementRecord.from_flat_dict(sodium_row, context=rec.context)
     assert restored_na.molecule == "Na"
     assert restored_na.smiles == "[Na]"
     assert restored_na.surface_id == "Na"
@@ -1043,7 +1069,7 @@ def test_placeholder_record_and_pose_scaler_quats_floor_nan_parity():
         0
     ] == pytest.approx(0.011)
 
-    # NaN row in 8-column pose ndarray keeps 13-D quaternion embedding like DataFrame.
+    # NaN row in DataFrame keeps 13-D quaternion embedding; unnamed ndarray uses 8-D z-scoring.
     arr = np.array(
         [
             [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0],
@@ -1054,11 +1080,13 @@ def test_placeholder_record_and_pose_scaler_quats_floor_nan_parity():
     )
     s_df = _PoseMetricScaler().fit(pd.DataFrame(arr, columns=list(FEATURE_NAMES)))
     s_arr = _PoseMetricScaler().fit(arr)
-    assert s_df.has_pose_quat_ and s_arr.has_pose_quat_
-    assert (
-        s_arr.transform(arr[:2]).shape
-        == s_df.transform(pd.DataFrame(arr[:2], columns=list(FEATURE_NAMES))).shape
+    assert s_df.has_pose_quat_ is True
+    assert s_arr.has_pose_quat_ is False
+    assert s_df.transform(pd.DataFrame(arr[:2], columns=list(FEATURE_NAMES))).shape == (
+        2,
+        13,
     )
+    assert s_arr.transform(arr[:2]).shape == (2, 8)
 
 
 def test_computation_context_coerces_int_float_fields_and_roundtrips():
@@ -1173,10 +1201,8 @@ def test_extract_features_and_pose_scaler_strict_error_guards():
         PlacementRecord.from_flat_dict(rich_row)
 
 
-def test_pose_metric_scaler_smooth_scale_dup_cols_and_ndarray_guard():
-    """No 100x scale cliff at std=1e-8; duplicate columns rejected; 8-col ndarray tightened."""
-    import warnings
-
+def test_pose_metric_scaler_smooth_scale_dup_cols_and_ndarray_plain_zscore():
+    """No 100x scale cliff at std=1e-8; duplicate columns rejected; ndarray uses plain z-scoring."""
     s_below = _PoseMetricScaler().fit(pd.DataFrame({"z": [0.0, 1.8e-8]})).scale_[0]
     s_above = _PoseMetricScaler().fit(pd.DataFrame({"z": [0.0, 2.2e-8]})).scale_[0]
     assert 0.95 <= s_above / s_below <= 1.05
@@ -1188,30 +1214,17 @@ def test_pose_metric_scaler_smooth_scale_dup_cols_and_ndarray_guard():
     with pytest.raises(ValueError, match="duplicate"):
         fitted.transform(dup_df)
 
-    # 8-col ndarray with continuous negative/fractional col 3 is NOT misclassified as pose.
-    generic_8d = np.array(
+    # Unnamed 8-col ndarray always uses plain z-scoring (pose embedding requires DataFrame).
+    pose_like_8d = np.array(
         [
-            [0.0, 1.0, 2.0, -0.5, 1.0, 0.0, 0.0, 0.0],
-            [1.0, 2.0, 3.0, 0.25, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 1.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [1.0, 2.0, 3.0, 1.0, 0.0, 1.0, 0.0, 0.0],
         ],
         dtype=float,
     )
-    s_gen = _PoseMetricScaler().fit(generic_8d)
-    assert not s_gen.has_pose_quat_
-    assert s_gen.transform(generic_8d).shape == (2, 8)
-
-    # Huge trailing values must not emit overflow RuntimeWarning during ndarray check.
-    huge_8d = np.array(
-        [
-            [0.0, 0.0, 1.0, 0.0, 1e200, 0.0, 0.0, 0.0],
-            [1.0, 1.0, 2.0, 0.0, 0.0, 1e200, 0.0, 0.0],
-        ],
-        dtype=float,
-    )
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", RuntimeWarning)
-        s_huge = _PoseMetricScaler().fit(huge_8d)
-    assert not s_huge.has_pose_quat_
+    s_gen = _PoseMetricScaler().fit(pose_like_8d)
+    assert s_gen.has_pose_quat_ is False
+    assert s_gen.transform(pose_like_8d).shape == (2, 8)
 
 
 def test_quaternion_overflow_dispersion_casing_schema_version_and_material_type():
@@ -1258,30 +1271,18 @@ def test_quaternion_overflow_dispersion_casing_schema_version_and_material_type(
     for valid_sv in (4, " 4.0 ", "4", 4.0):
         assert (
             PlacementRecord.from_flat_dict(
-                {**lean, "schema_version": valid_sv}
+                {**lean, "schema_version": valid_sv}, context=rec.context
             ).placement_id
             == rec.placement_id
         )
     for bad_sv in (True, "4.1", 3):
         with pytest.raises(ValueError, match="Unsupported schema_version"):
-            PlacementRecord.from_flat_dict({**lean, "schema_version": bad_sv})
+            PlacementRecord.from_flat_dict(
+                {**lean, "schema_version": bad_sv}, context=rec.context
+            )
 
     with pytest.raises(ValueError, match="Invalid material_type"):
         ComputationContext(material_type="bogus")
-
-
-def test_pose_metric_scaler_all_nan_conformer_col_not_pose():
-    """All-NaN column 3 in an 8-col ndarray must not vacuously trigger pose mode."""
-    arr = np.array(
-        [
-            [0.0, 1.0, 2.0, np.nan, 1.0, 0.0, 0.0, 0.0],
-            [1.0, 2.0, 3.0, np.nan, 0.0, 1.0, 0.0, 0.0],
-        ],
-        dtype=float,
-    )
-    scaler = _PoseMetricScaler().fit(arr)
-    assert scaler.has_pose_quat_ is False
-    assert scaler.transform(arr).shape == (2, 8)
 
 
 def test_valid_quaternion_norms_mask_overflow_safe():
@@ -1365,33 +1366,9 @@ def test_extract_features_from_dataset_validates_schema_version():
     with pytest.raises(ValueError, match="non-empty string"):
         ComputationContext(model_name="   ", material_type="slab")
 
-    # _PoseMetricScaler ndarray/DataFrame canonical column-order mismatch guards.
-    from metalsurfer.ml.features import FEATURE_NAMES
-    from metalsurfer.ml.regression import _PoseMetricScaler
+    # Lean CSV deserialization preserves site_xy_frac_a/b as None (not 0.0).
     from metalsurfer.models import PlacementDescriptor
 
-    X_pose = pd.DataFrame(
-        [
-            [1.0, 2.0, 2.5, 0.0, 1.0, 0.0, 0.0, 0.0],
-            [2.0, 3.0, 3.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-        ],
-        columns=list(FEATURE_NAMES),
-    )
-    scaler_arr = _PoseMetricScaler().fit(X_pose.to_numpy())
-    assert scaler_arr.transform(X_pose).shape == (2, 13)
-    permuted = X_pose[list(FEATURE_NAMES[-4:]) + list(FEATURE_NAMES[:4])]
-    with pytest.raises(ValueError, match="quaternion column positions"):
-        scaler_arr.transform(permuted)
-    lead_permuted = X_pose[[FEATURE_NAMES[1], FEATURE_NAMES[0], *FEATURE_NAMES[2:]]]
-    with pytest.raises(ValueError, match="out of canonical order"):
-        scaler_arr.transform(lead_permuted)
-    non_quat_8 = np.full((2, len(FEATURE_NAMES)), 2.5, dtype=float)
-    scaler_noq_arr = _PoseMetricScaler().fit(non_quat_8)
-    assert scaler_noq_arr.transform(X_pose).shape == (2, 8)
-    with pytest.raises(ValueError, match="out of canonical order"):
-        scaler_noq_arr.transform(permuted)
-
-    # Lean CSV deserialization preserves site_xy_frac_a/b as None (not 0.0).
     lean_desc = PlacementDescriptor.from_row(
         {
             "placement_id": 0,
@@ -1411,7 +1388,7 @@ def test_extract_features_from_dataset_validates_schema_version():
 
 def test_ml_schema_label_source_lean_merge_and_dissociative_pose():
     """Cover label_source validation, lean+rich CSV merge, and dissociative pose guards."""
-    # #28: placement_pose_from_features forwards orientation_type and rejects dissociative rows.
+    # placement_pose_from_features forwards orientation_type and rejects dissociative rows.
     desc = make_placement_descriptor(orientation_type="parallel")
     rec = PlacementRecord.from_descriptor(desc, material_type="slab")
     feat = extract_features(rec)
@@ -1432,16 +1409,7 @@ def test_ml_schema_label_source_lean_merge_and_dissociative_pose():
             {**feat, "initial_orientation_type": "dissociative"}
         )
 
-    # #42: reference_optimization_steps is export-only provenance (not hashed / restored).
-    cfg_a = AdsorptionConfig(reference_optimization_steps=50)
-    cfg_b = AdsorptionConfig(reference_optimization_steps=250)
-    row_a = config_to_context_row(cfg_a, material_type="slab", include_provenance=True)
-    row_b = config_to_context_row(cfg_b, material_type="slab", include_provenance=True)
-    assert row_a["reference_optimization_steps"] == 50
-    assert row_b["reference_optimization_steps"] == 250
-    assert row_a["context_hash"] == row_b["context_hash"]
-
-    # #43: label_source is validated in __post_init__ and from_flat_dict.
+    # label_source is validated in __post_init__ and from_flat_dict.
     for bad_source in ("", "   ", "unknown_source"):
         with pytest.raises(ValueError, match="Invalid label_source"):
             PlacementRecord(
@@ -1464,14 +1432,16 @@ def test_ml_schema_label_source_lean_merge_and_dissociative_pose():
     bad_flat = rec.to_flat_dict(include_provenance=False)
     bad_flat["label_source"] = "invalid_source"
     with pytest.raises(ValueError, match="Invalid label_source"):
-        PlacementRecord.from_flat_dict(bad_flat)
+        PlacementRecord.from_flat_dict(bad_flat, context=rec.context)
 
-    # #49: Union-merged lean+rich CSV row (all ctx_* and initial_* cells missing)
-    # deserializes as lean, while half-rich rows are still rejected.
+    # Union-merged lean+rich CSV row (all ctx_* and initial_* cells missing)
+    # deserializes as lean when explicit context is supplied; half-rich rows are rejected.
     lean_row = rec.to_flat_dict(include_provenance=False)
     rich_row = rec.to_flat_dict(include_provenance=True)
     union_df = pd.DataFrame([lean_row, rich_row])
-    rebuilt_lean = PlacementRecord.from_flat_dict(union_df.iloc[0].to_dict())
+    rebuilt_lean = PlacementRecord.from_flat_dict(
+        union_df.iloc[0].to_dict(), context=rec.context
+    )
     rebuilt_rich = PlacementRecord.from_flat_dict(union_df.iloc[1].to_dict())
     assert rebuilt_lean.context == ComputationContext(material_type="slab")
     assert rebuilt_rich.context == rec.context
@@ -1487,20 +1457,14 @@ def test_ml_schema_label_source_lean_merge_and_dissociative_pose():
 
 
 def test_computation_context_to_config_high_fmax_and_cuda_device_hash():
-    """#1: to_config raises max_force_convergence when fmax > DEFAULT_FMAX;
-    #2/#56: CUDA device indices normalize to 'cuda' in settings_hash only.
+    """to_config raises max_force_convergence when fmax > DEFAULT_FMAX;
+    CUDA device indices normalize to 'cuda' in settings_hash only.
     """
     cfg = AdsorptionConfig(fmax=0.2, max_force_convergence=0.2)
     ctx = ComputationContext.from_config(cfg, material_type="slab")
     rebuilt_cfg = ctx.to_config()
     assert rebuilt_cfg.fmax == pytest.approx(0.2)
     assert rebuilt_cfg.max_force_convergence == pytest.approx(0.2)
-
-    rec = make_placement_record(0)
-    rec.context = ctx
-    rec_cfg = rec.to_config()
-    assert rec_cfg.fmax == pytest.approx(0.2)
-    assert rec_cfg.max_force_convergence == pytest.approx(0.2)
 
     # CUDA device aliases produce the pinned default slab hash without mutating device.
     ctx_cuda = ComputationContext(material_type="slab", device="cuda")
@@ -1517,10 +1481,10 @@ def test_computation_context_to_config_high_fmax_and_cuda_device_hash():
     assert ctx_cuda1.device == "cuda:1"
     assert ctx_cpu.settings_hash() != "847460d02151"
 
-    # Lean CSV row written with device="cuda:0" reconstructs cleanly.
+    # Lean CSV row written with device="cuda:0" reconstructs cleanly with canonical cuda context.
     rec_cuda0 = make_placement_record(3, energy=-0.75)
     rec_cuda0.context = ctx_cuda0
     lean_cuda0 = rec_cuda0.to_flat_dict(include_provenance=False)
-    rebuilt = PlacementRecord.from_flat_dict(lean_cuda0)
+    rebuilt = PlacementRecord.from_flat_dict(lean_cuda0, context=ctx_cuda)
     assert rebuilt.context.material_type == "slab"
     assert rebuilt.context.settings_hash() == "847460d02151"

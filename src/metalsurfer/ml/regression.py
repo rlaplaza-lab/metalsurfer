@@ -27,12 +27,11 @@ from .._numeric_defaults import (
 )
 from .._utils import check_non_negative
 from ..placement.geometry import normalize_quaternions
-from .features import _QUAT_FEATURE_NAMES, FEATURE_NAMES
+from .features import _QUAT_FEATURE_NAMES
 
 ModelType = Literal["ridge", "gradient_boost"]
 TreeSurrogateKind = Literal["random_forest", "extra_trees"]
 
-_QUAT_UNIT_NORM_ATOL = 1e-2
 _SCALER_FLOOR_MIN = 1e-12
 _CONSTANT_FEATURE_STD_EPS = 1e-8
 _CONSTANT_FEATURE_TRANSITION_HI = 1e-3
@@ -168,13 +167,8 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
     on ``SO(3)``.
 
     For :class:`pandas.DataFrame` inputs, quaternion columns are detected by
-    name at any column position. For raw :class:`numpy.ndarray` inputs, pose
-    embedding activates heuristically only when ``X`` has ``len(FEATURE_NAMES)``
-    columns (8), column 3 (``conformer_index``) holds non-negative integers,
-    and the trailing 4 columns have unit norm within tolerance; callers with
-    generic 8-column arrays or custom column order should pass a DataFrame.
-    Non-pose feature matrices fall back to variance-floored z-scoring across
-    all columns.
+    name at any column position. Raw :class:`numpy.ndarray` inputs lack column
+    names and always use variance-floored z-scoring across all columns.
     """
 
     def __init__(
@@ -201,9 +195,9 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
         """Fit leading-column mean and variance-floored scale from *X*.
 
         Detects pose quaternion columns by name for DataFrames (at any column
-        position) or by the 8-column ``FEATURE_NAMES`` unit-norm/conformer-index
-        heuristic for ndarrays. Leading non-quaternion column moments respect
-        finite rows and optional positive ``sample_weight``.
+        position); raw ndarrays always use plain variance-floored z-scoring.
+        Leading non-quaternion column moments respect finite rows and optional
+        positive ``sample_weight``.
 
         Parameters
         ----------
@@ -235,10 +229,6 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
         n_quat = len(_QUAT_FEATURE_NAMES)
         if isinstance(X, pd.DataFrame):
             self.feature_names_in_ = np.asarray(X.columns, dtype=object)
-        elif hasattr(self, "feature_names_in_"):
-            delattr(self, "feature_names_in_")
-
-        if isinstance(X, pd.DataFrame):
             col_to_pos = {col: i for i, col in enumerate(X.columns)}
             if self.n_features_in_ >= n_quat and all(
                 q in col_to_pos for q in _QUAT_FEATURE_NAMES
@@ -251,39 +241,10 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
                 lead_idx = list(range(self.n_features_in_))
                 self.has_pose_quat_ = False
         else:
-            if self.n_features_in_ == len(FEATURE_NAMES):
-                q_block = arr[:, -n_quat:]
-                finite_q = np.all(np.isfinite(q_block), axis=1)
-                if bool(np.any(finite_q)):
-                    q_fin = q_block[finite_q]
-                    max_abs_q = float(np.max(np.abs(q_fin)))
-                    conf_col = arr[finite_q, FEATURE_NAMES.index("conformer_index")]
-                    conf_fin = conf_col[np.isfinite(conf_col)]
-                    conf_valid = bool(
-                        conf_fin.size > 0
-                        and np.all(conf_fin >= 0.0)
-                        and np.all(np.floor(conf_fin) == conf_fin)
-                    )
-                    self.has_pose_quat_ = bool(
-                        conf_valid
-                        and max_abs_q <= 1.0 + _QUAT_UNIT_NORM_ATOL
-                        and np.allclose(
-                            np.linalg.norm(q_fin, axis=1),
-                            1.0,
-                            atol=_QUAT_UNIT_NORM_ATOL,
-                        )
-                    )
-                else:
-                    self.has_pose_quat_ = False
-            else:
-                self.has_pose_quat_ = False
-            if self.has_pose_quat_:
-                lead_idx = list(range(self.n_features_in_ - n_quat))
-                quat_idx = list(
-                    range(self.n_features_in_ - n_quat, self.n_features_in_)
-                )
-            else:
-                lead_idx = list(range(self.n_features_in_))
+            if hasattr(self, "feature_names_in_"):
+                delattr(self, "feature_names_in_")
+            lead_idx = list(range(self.n_features_in_))
+            self.has_pose_quat_ = False
 
         self.lead_col_indices_: tuple[int, ...] = tuple(lead_idx)
         self.quat_col_indices_: tuple[int, ...] | None = (
@@ -367,24 +328,6 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
                     )
                 arr = X.loc[:, expected].to_numpy(dtype=float)
             else:
-                cols = list(X.columns)
-                if (
-                    self.has_pose_quat_
-                    and self.quat_col_indices_ is not None
-                    and all(q in X.columns for q in _QUAT_FEATURE_NAMES)
-                ):
-                    actual_q = tuple(cols.index(q) for q in _QUAT_FEATURE_NAMES)
-                    if actual_q != self.quat_col_indices_:
-                        raise ValueError(
-                            "DataFrame quaternion column positions "
-                            f"{actual_q} do not match ndarray-fitted scaler "
-                            f"quaternion indices {self.quat_col_indices_}"
-                        )
-                if set(cols) == set(FEATURE_NAMES) and cols != list(FEATURE_NAMES):
-                    raise ValueError(
-                        "DataFrame pose feature columns are out of canonical order "
-                        f"for an ndarray-fitted scaler: got {cols}"
-                    )
                 arr = X.to_numpy(dtype=float)
         else:
             arr = np.asarray(X, dtype=float)

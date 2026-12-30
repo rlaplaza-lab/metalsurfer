@@ -332,25 +332,6 @@ def _bo_config_from_mapping(data: Mapping[str, Any] | None) -> BOConfig:
     )
 
 
-def fold_bo_config(config_data: dict[str, Any]) -> BOConfig:
-    """Extract nested ``bo:`` from a campaign config mapping into a :class:`BOConfig`.
-
-    Mutates *config_data* by removing the ``bo`` key.
-
-    Parameters
-    ----------
-    config_data
-        Campaign config mapping that may contain a nested ``bo`` key.
-
-    Returns
-    -------
-    BOConfig
-        The constructed Bayesian-optimization configuration. The ``bo`` key is
-        popped (removed) from *config_data*.
-    """
-    return _bo_config_from_mapping(config_data.pop("bo", None))
-
-
 def _check_bool(name: str, value: Any) -> None:
     if not isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be a bool, got {type(value).__name__}")
@@ -559,21 +540,6 @@ D3_BJ_PBE = D3BJParameters(a1=0.4289, a2=4.4407, s6=1.0, s8=0.7875)
 D3_BJ_R2SCAN = D3BJParameters(a1=0.49484001, a2=5.73083694, s6=1.0, s8=0.78981345)
 
 
-def d3_preset_for(model_name: str, task_name: str) -> D3BJParameters | None:
-    """Return the D3(BJ) preset for this checkpoint and task, if one is defined.
-
-    Base UMA ``omat`` uses PBE parameters. ``uma-s-1p2p1-ft-r2scan`` uses the
-    r²SCAN parameters. Every other pair has no preset.
-    """
-    if task_name != "omat":
-        return None
-    if model_name == "uma-s-1p2p1-ft-r2scan":
-        return D3_BJ_R2SCAN
-    if model_name in _BASE_UMA_OMAT_MODELS:
-        return D3_BJ_PBE
-    return None
-
-
 def _validate_uma_task(model_name: str, task_name: str) -> None:
     """Reject checkpoint/task pairs that UMA cannot route."""
     required = _SINGLE_TASK_MODELS.get(model_name)
@@ -616,11 +582,17 @@ def _dispersion_rejection_message(model_name: str, task_name: str) -> str:
 
 
 def require_d3_preset(model_name: str, task_name: str) -> D3BJParameters:
-    """Return the D3(BJ) preset, or raise when this pair has none."""
-    preset = d3_preset_for(model_name, task_name)
-    if preset is None:
-        raise ValueError(_dispersion_rejection_message(model_name, task_name))
-    return preset
+    """Return the D3(BJ) preset for this checkpoint and task, or raise.
+
+    Base UMA ``omat`` uses PBE parameters. ``uma-s-1p2p1-ft-r2scan`` uses the
+    r²SCAN parameters. Every other pair raises ``ValueError``.
+    """
+    if task_name == "omat":
+        if model_name == "uma-s-1p2p1-ft-r2scan":
+            return D3_BJ_R2SCAN
+        if model_name in _BASE_UMA_OMAT_MODELS:
+            return D3_BJ_PBE
+    raise ValueError(_dispersion_rejection_message(model_name, task_name))
 
 
 def validate_uma_setup(
@@ -1406,5 +1378,5 @@ class AdsorptionConfig:
             format_unknown=lambda key: _format_unknown_key(key, allowed),
         )
         payload = dict(mapping)
-        payload["bo"] = fold_bo_config(payload)
+        payload["bo"] = _bo_config_from_mapping(payload.pop("bo", None))
         return cls(**payload)

@@ -3,8 +3,8 @@
 With ``AdsorptionConfig.saturation_molecules_per_step > 1`` each saturation
 trial is one initial structure with exactly *n* adsorbates, relaxed together
 via TorchSim. Placement-only CPU work builds mutually clear packs
-(:func:`pack_exact_tuplet`, :func:`assemble_joint_config_groups`); relaxation
-and validation run in batch (:func:`evaluate_composite_batch`).
+(:func:`assemble_quota_joint_configs`); relaxation and validation run in batch
+(:func:`evaluate_composite_batch`).
 
 INVARIANT (substrate-prefix contract): adsorbate atoms come strictly AFTER the
 substrate prefix in every composite. Freeze constraints, desorption checks,
@@ -30,14 +30,17 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 from ase import Atoms
 
-from .._geom_pbc import mic_unwrapped_positions, minimum_image_cartesian_delta
+from .._geom_pbc import (
+    mic_unwrapped_positions,
+    minimum_image_cartesian_delta,
+    slab_normal,
+)
 from .._logging import log_prefix_context
 from .._utils import cell_has_volume
 from ..config import AdsorptionConfig
 from ..filters import (
     _min_covalent_ratio_from_arrays,
     _pbc_for_cell,
-    adsorbates_mutually_disconnected,
 )
 from ..models import PlacementDescriptor, ScreeningResult, saturation_molecule_label
 from ..optimization import optimize_adsorbate_slab_batched
@@ -50,13 +53,18 @@ from ..placement._constants import (
 )
 from ..placement._material import calculator_pbc_for_atoms, material_aware_pbc
 from ..placement.clash import (
-    atom_radii_for_symbols,
     clash_bounds_for_adsorbate,
     compose_quaternion_with_azimuth,
     resolve_rigid_clash,
     tuplet_clash_rescue_floor,
 )
-from ..placement.cutoffs import mixed_covalent_vdw_thresholds, tabulated_radii
+from ..placement.cutoffs import (
+    max_pair_gate,
+    mixed_covalent_vdw_thresholds,
+    pair_thresholds,
+    tabulated_radii,
+    within_cutoff,
+)
 from ..placement.geometry import (
     SiteNeighborTable,
     _mol_slab_pairwise_distances,
@@ -72,7 +80,6 @@ from ..placement.pose.context import com_z_offset, no_site_radial_origin
 from ..placement.pose.finalize import _optional_slab_xy_frac
 from ..placement.pose.recovery import cull_fixed_cloud_within_radius
 from ..placement.site_context import SiteContext
-from ..placement.site_coords import _slab_normal
 from ..surface_prep.freeze import frozen_indices_from_constraints
 from .shared import (
     _check_adsorption_energy_cap,
@@ -88,11 +95,9 @@ _BOUNDING_SPHERE_PAD_ANG: float = _CONTACT_CLEARANCE_PAD_ANGSTROM
 _SHELL_HALF_RATIO_FLOOR: float = _GEOM_TOL_FINE
 
 __all__ = [
-    "assemble_joint_config_groups",
     "assemble_quota_joint_configs",
     "build_composite_candidate",
     "evaluate_composite_batch",
-    "pack_exact_tuplet",
 ]
 
 
@@ -200,19 +205,25 @@ def _resolve_site_normal(
     site_normal: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return unit outward normal from *site_normal*/*site_context*, else slab normal."""
-    cell = np.asarray(slab_atoms.get_cell(), dtype=float)
-    fallback = _slab_normal(cell)
+    z_hat = np.array([0.0, 0.0, 1.0], dtype=float)
     if site_normal is not None:
         arr = np.asarray(site_normal, dtype=float).reshape(3)
         if float(np.linalg.norm(arr)) > _VECTOR_NORM_EPS:
-            return unit_normal(arr, fallback=fallback)
+            return unit_normal(arr, fallback=z_hat)
     if site_context is not None and site_context.sites:
         idx = int(candidate.placement_descriptor.site_index)
         if 0 <= idx < len(site_context.sites):
             arr = np.asarray(site_context.sites[idx].normal, dtype=float).reshape(3)
             if float(np.linalg.norm(arr)) > _VECTOR_NORM_EPS:
-                return unit_normal(arr, fallback=fallback)
-    return fallback
+                return unit_normal(arr, fallback=z_hat)
+    cell = np.asarray(slab_atoms.get_cell(), dtype=float)
+    if (
+        cell.shape == (3, 3)
+        and bool(np.all(np.isfinite(cell)))
+        and float(np.linalg.norm(np.cross(cell[0], cell[1]))) > _VECTOR_NORM_EPS
+    ):
+        return slab_normal(cell)
+    return z_hat
 
 
 @dataclass(frozen=True)
@@ -240,8 +251,8 @@ def _fixed_cloud_from_coverage_and_results(
             [
                 slab_cloud.vdw_radii
                 if slab_cloud.vdw_radii is not None
-                else atom_radii_for_symbols(
-                    list(slab_atoms.get_chemical_symbols()), use_vdw=True
+                else tabulated_radii(
+                    list(slab_atoms.get_chemical_symbols()), kind="vdw"
                 )
             ]
             if include_vdw
@@ -250,16 +261,14 @@ def _fixed_cloud_from_coverage_and_results(
     else:
         slab_syms = list(slab_atoms.get_chemical_symbols())
         pos_chunks = [np.asarray(slab_atoms.get_positions(), dtype=float)]
-        rad_chunks = [atom_radii_for_symbols(slab_syms)]
-        vdw_chunks = (
-            [atom_radii_for_symbols(slab_syms, use_vdw=True)] if include_vdw else []
-        )
+        rad_chunks = [tabulated_radii(slab_syms, kind="covalent")]
+        vdw_chunks = [tabulated_radii(slab_syms, kind="vdw")] if include_vdw else []
     for other, prev in zip(suffixes, results, strict=True):
         prev_syms = list(prev.atoms.get_chemical_symbols()[prev.slab_size :])
         pos_chunks.append(other)
-        rad_chunks.append(atom_radii_for_symbols(prev_syms))
+        rad_chunks.append(tabulated_radii(prev_syms, kind="covalent"))
         if include_vdw:
-            vdw_chunks.append(atom_radii_for_symbols(prev_syms, use_vdw=True))
+            vdw_chunks.append(tabulated_radii(prev_syms, kind="vdw"))
     return (
         np.vstack(pos_chunks),
         np.concatenate(rad_chunks),
@@ -387,53 +396,36 @@ def _try_rescue_suffix(
         ),
     )
     ads_syms = list(ads.get_chemical_symbols())
-    moving_r = atom_radii_for_symbols(ads_syms)
+    moving_r = tabulated_radii(ads_syms, kind="covalent")
     n_sub = int(n_substrate)
     enforce_vdw = bool(config.reject_vdw_overlaps) and len(fixed_radii) > 0
     fix_vdw = fixed_vdw_radii if enforce_vdw else None
-    moving_vdw = atom_radii_for_symbols(ads_syms, use_vdw=True) if enforce_vdw else None
+    moving_vdw = tabulated_radii(ads_syms, kind="vdw") if enforce_vdw else None
     x_range, y_range, dz_bound = bounds
-    max_dz = (
-        max(abs(float(dz_bound[0])), abs(float(dz_bound[1])))
-        if isinstance(dz_bound, tuple)
-        else abs(float(dz_bound))
-    )
     max_shift = math.hypot(
         max(abs(float(x_range[0])), abs(float(x_range[1]))),
         max(abs(float(y_range[0])), abs(float(y_range[1]))),
-        max_dz,
+        abs(float(dz_bound)),
     )
     mol_extent = (
         float(np.max(np.linalg.norm(unwrapped_pos - origin, axis=1)))
         if len(unwrapped_pos) > 0
         else 0.0
     )
-    max_gate = float(config.min_initial_distance)
-    if moving_r.size > 0 and len(fixed_radii) > 0:
-        max_mov_cov = float(np.max(moving_r))
-        if n_sub > 0:
-            max_gate = max(
-                max_gate,
-                float(config.min_contact_ratio)
-                * (max_mov_cov + float(np.max(fixed_radii[:n_sub]))),
-            )
-        if n_sub < len(fixed_radii):
-            max_gate = max(
-                max_gate,
-                float(config.connectivity_multiplier)
-                * (max_mov_cov + float(np.max(fixed_radii[n_sub:]))),
-            )
-        if (
-            enforce_vdw
-            and moving_vdw is not None
-            and fix_vdw is not None
-            and len(fix_vdw) > 0
-        ):
-            max_gate = max(
-                max_gate,
-                float(config.vdw_overlap_scale)
-                * (float(np.max(moving_vdw)) + float(np.max(fix_vdw))),
-            )
+    max_gate = max_pair_gate(
+        None,
+        None,
+        min_distance=float(config.min_initial_distance),
+        min_contact_ratio=float(config.min_contact_ratio),
+        connectivity_multiplier=float(config.connectivity_multiplier),
+        n_substrate=n_sub,
+        include_vdw=enforce_vdw,
+        vdw_overlap_scale=float(config.vdw_overlap_scale),
+        moving_cov_radii=moving_r,
+        fixed_cov_radii=fixed_radii,
+        moving_vdw_radii=moving_vdw,
+        fixed_vdw_radii=fix_vdw,
+    )
     cutoff = mol_extent + max_shift + max_gate + _CONTACT_SHELL_MARGIN_ANGSTROM
     culled_pos, culled_radii, culled_n_sub, culled_vdw = cull_fixed_cloud_within_radius(
         origin,
@@ -505,13 +497,13 @@ def _maybe_slab_rescue_cloud(
         return None
     symbols = list(slab_atoms.get_chemical_symbols())
     fixed_vdw = (
-        atom_radii_for_symbols(symbols, use_vdw=True)
+        tabulated_radii(symbols, kind="vdw")
         if config.reject_vdw_overlaps and symbols
         else None
     )
     return _SlabRescueCloud(
         positions=np.asarray(slab_atoms.get_positions(), dtype=float),
-        covalent_radii=atom_radii_for_symbols(symbols),
+        covalent_radii=tabulated_radii(symbols, kind="covalent"),
         vdw_radii=fixed_vdw,
     )
 
@@ -566,23 +558,15 @@ def _make_packing_context(
     ratio_pbc = _pbc_for_cell(material_type, cell)
     inner, outer = lateral_contact_shell(config.connectivity_multiplier)
     pre_ads_frag = slab_atoms[substrate_n:] if substrate_n < len(slab_atoms) else None
-    pre_ads_pos = (
-        np.asarray(pre_ads_frag.get_positions(), dtype=float)
-        if pre_ads_frag is not None and len(pre_ads_frag) > 0
-        else None
-    )
-    pre_ads_radii = (
-        tabulated_radii(list(pre_ads_frag.get_chemical_symbols()), kind="covalent")
-        if pre_ads_frag is not None and len(pre_ads_frag) > 0
-        else None
-    )
-    pre_ads_vdw_radii = (
-        tabulated_radii(list(pre_ads_frag.get_chemical_symbols()), kind="vdw")
-        if config.reject_vdw_overlaps
-        and pre_ads_frag is not None
-        and len(pre_ads_frag) > 0
-        else None
-    )
+    pre_ads_pos: np.ndarray | None = None
+    pre_ads_radii: np.ndarray | None = None
+    pre_ads_vdw_radii: np.ndarray | None = None
+    if pre_ads_frag is not None and len(pre_ads_frag) > 0:
+        pre_ads_syms = list(pre_ads_frag.get_chemical_symbols())
+        pre_ads_pos = np.asarray(pre_ads_frag.get_positions(), dtype=float)
+        pre_ads_radii = tabulated_radii(pre_ads_syms, kind="covalent")
+        if config.reject_vdw_overlaps:
+            pre_ads_vdw_radii = tabulated_radii(pre_ads_syms, kind="vdw")
     cloud = (
         slab_cloud
         if slab_cloud is not None or not resolve_slab_cloud
@@ -639,84 +623,70 @@ def _append_to_packed_tuplet(
 
     enforce_vdw = bool(config.reject_vdw_overlaps)
     vdw_scale = float(config.vdw_overlap_scale)
+    group_targets: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] = []
+    for other in fragments:
+        pos_o = np.asarray(other.get_positions(), dtype=float)
+        if pos_o.size == 0:
+            continue
+        syms_o = list(other.get_chemical_symbols())
+        group_targets.append(
+            (
+                pos_o,
+                tabulated_radii(syms_o, kind="covalent"),
+                tabulated_radii(syms_o, kind="vdw") if enforce_vdw else None,
+            )
+        )
 
-    def _clear_of_pre_ads(frag: Atoms) -> bool:
-        if pack_ctx.pre_ads_pos is None or pack_ctx.pre_ads_radii is None:
+    def _pair_clear(
+        pos_a: np.ndarray,
+        cov_a: np.ndarray,
+        vdw_a: np.ndarray | None,
+        pos_b: np.ndarray,
+        cov_b: np.ndarray,
+        vdw_b: np.ndarray | None,
+        *,
+        check_cov: bool,
+    ) -> bool:
+        check_vdw = enforce_vdw and vdw_a is not None and vdw_b is not None
+        if not check_cov and not check_vdw:
             return True
+        dists = _mol_slab_pairwise_distances(pos_a, pos_b, cell, pbc)
+        if check_cov and bool(
+            np.any(within_cutoff(dists, pair_thresholds(cov_a, cov_b, adsorbate_scale)))
+        ):
+            return False
+        return not (
+            check_vdw
+            and vdw_a is not None
+            and vdw_b is not None
+            and bool(
+                np.any(within_cutoff(dists, pair_thresholds(vdw_a, vdw_b, vdw_scale)))
+            )
+        )
+
+    def _is_clear(frag: Atoms, *, check_group: bool = True) -> bool:
         pos_f = np.asarray(frag.get_positions(), dtype=float)
         if pos_f.size == 0:
             return True
         syms_f = list(frag.get_chemical_symbols())
-        rad_f = tabulated_radii(syms_f, kind="covalent")
-        if (
-            _min_covalent_ratio_from_arrays(
-                pos_f,
-                rad_f,
-                pack_ctx.pre_ads_pos,
-                pack_ctx.pre_ads_radii,
-                cell=cell,
-                pbc=pack_ctx.ratio_pbc,
-            )
-            <= adsorbate_scale
-        ):
-            return False
-        if enforce_vdw and pack_ctx.pre_ads_vdw_radii is not None:
-            vdw_f = tabulated_radii(syms_f, kind="vdw")
-            if (
-                _min_covalent_ratio_from_arrays(
-                    pos_f,
-                    vdw_f,
-                    pack_ctx.pre_ads_pos,
-                    pack_ctx.pre_ads_vdw_radii,
-                    cell=cell,
-                    pbc=pack_ctx.ratio_pbc,
-                )
-                <= vdw_scale
+        cov_f = tabulated_radii(syms_f, kind="covalent")
+        vdw_f = tabulated_radii(syms_f, kind="vdw") if enforce_vdw else None
+        for pos_o, cov_o, vdw_o in group_targets:
+            if not _pair_clear(
+                pos_f, cov_f, vdw_f, pos_o, cov_o, vdw_o, check_cov=check_group
             ):
                 return False
-        return True
-
-    def _vdw_clear_of_group(frag: Atoms) -> bool:
-        if not enforce_vdw:
+        if pack_ctx.pre_ads_pos is None or pack_ctx.pre_ads_radii is None:
             return True
-        pos_f = np.asarray(frag.get_positions(), dtype=float)
-        if pos_f.size == 0:
-            return True
-        vdw_f = tabulated_radii(list(frag.get_chemical_symbols()), kind="vdw")
-        for other in fragments:
-            pos_o = np.asarray(other.get_positions(), dtype=float)
-            if pos_o.size == 0:
-                continue
-            vdw_o = tabulated_radii(list(other.get_chemical_symbols()), kind="vdw")
-            if (
-                _min_covalent_ratio_from_arrays(
-                    pos_f,
-                    vdw_f,
-                    pos_o,
-                    vdw_o,
-                    cell=cell,
-                    pbc=pack_ctx.ratio_pbc,
-                )
-                <= vdw_scale
-            ):
-                return False
-        return True
-
-    def _is_clear(frag: Atoms, *, check_group: bool = True) -> bool:
-        if check_group and not all(
-            adsorbates_mutually_disconnected(
-                frag,
-                other,
-                adsorbate_scale,
-                material_type=pack_ctx.material_type,
-                cell=cell,
-            )
-            for other in fragments
-        ):
-            return False
-        if not _vdw_clear_of_group(frag):
-            return False
-        return _clear_of_pre_ads(frag)
+        return _pair_clear(
+            pos_f,
+            cov_f,
+            vdw_f,
+            pack_ctx.pre_ads_pos,
+            pack_ctx.pre_ads_radii,
+            pack_ctx.pre_ads_vdw_radii,
+            check_cov=True,
+        )
 
     if not known_clash and _is_clear(cand_frag, check_group=not group_cleared):
         return winner
@@ -759,36 +729,6 @@ def _append_to_packed_tuplet(
     if rescued is None:
         return None
     return rescued if _is_clear(rescued.atoms[rescued.slab_size :]) else None
-
-
-def pack_exact_tuplet(
-    winners: Sequence[ScreeningResult],
-    slab_atoms: Atoms,
-    config: AdsorptionConfig,
-    *,
-    material_type: str,
-    n_substrate: int | None = None,
-    site_context: SiteContext | None = None,
-) -> list[ScreeningResult] | None:
-    """Pack *winners* into one exact-length tuplet or return ``None``."""
-    if not winners:
-        return None
-    if len(winners) == 1:
-        return [winners[0]]
-    pack_ctx = _make_packing_context(
-        slab_atoms,
-        config,
-        material_type=material_type,
-        n_substrate=n_substrate,
-        site_context=site_context,
-    )
-    packed: list[ScreeningResult] = [winners[0]]
-    for winner in winners[1:]:
-        accepted = _append_to_packed_tuplet(packed, winner, pack_ctx)
-        if accepted is None:
-            return None
-        packed.append(accepted)
-    return packed
 
 
 def _pose_site(pose: ScreeningResult) -> int:
@@ -1360,50 +1300,6 @@ def _record_motifs(
         history.setdefault(pair_key, []).append(motif)
 
 
-def assemble_joint_config_groups(
-    poses: Sequence[ScreeningResult],
-    *,
-    n_per_config: int,
-    n_configs: int,
-    slab_atoms: Atoms,
-    config: AdsorptionConfig,
-    material_type: str,
-    n_substrate: int | None = None,
-    site_positions: Mapping[int, np.ndarray] | None = None,
-    site_types: Mapping[int, str] | None = None,
-    neighbor_table: SiteNeighborTable | None = None,
-    site_context: SiteContext | None = None,
-    frag_cache: _FragCache | None = None,
-    frame_cache: _FrameCache | None = None,
-    seen_motifs: _MotifHistory | None = None,
-) -> list[list[ScreeningResult]]:
-    """Build up to *n_configs* groups of exactly *n_per_config* poses.
-
-    Later members round-robin isolated and interacting (catalog-neighbor or
-    non-bonded lateral-contact) regimes, ranking interacting contacts by
-    covalent-shell closeness and bounded body-frame orientation diversity,
-    while holding the regime across members of a cluster.
-    """
-    if n_per_config <= 0 or n_configs <= 0 or len(poses) < n_per_config:
-        return []
-    return assemble_quota_joint_configs(
-        {"_single": poses},
-        quotas={"_single": n_per_config},
-        n_configs=n_configs,
-        slab_atoms=slab_atoms,
-        config=config,
-        material_type=material_type,
-        n_substrate=n_substrate,
-        site_positions=site_positions,
-        site_types=site_types,
-        neighbor_table=neighbor_table,
-        site_context=site_context,
-        frag_cache=frag_cache,
-        frame_cache=frame_cache,
-        seen_motifs=seen_motifs,
-    )
-
-
 def assemble_quota_joint_configs(
     pools: Mapping[str, Sequence[ScreeningResult]],
     *,
@@ -1424,7 +1320,10 @@ def assemble_quota_joint_configs(
 ) -> list[list[ScreeningResult]]:
     """Build joint configs with exact per-species slot counts from *quotas*.
 
-    Partner choice matches :func:`assemble_joint_config_groups`. When
+    Later members round-robin isolated and interacting (catalog-neighbor or
+    non-bonded lateral-contact) regimes, ranking interacting contacts by
+    covalent-shell closeness and bounded body-frame orientation diversity,
+    while holding the regime across members of a cluster. When
     *count_phase_state* (a mutable 1-element list) is supplied, packing-bin
     rotation starts at ``count_phase_state[0]`` and writes back the updated
     phase after each accepted pack so multi-composition loops do not reset to

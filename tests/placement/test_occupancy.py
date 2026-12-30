@@ -17,7 +17,7 @@ from metalsurfer.placement import (
     get_unified_sites,
     material_aware_pbc,
 )
-from metalsurfer.placement.clash import atom_radii_for_symbols
+from metalsurfer.placement.cutoffs import tabulated_radii
 from metalsurfer.placement.dissociative import _get_dissociative_site_pairs
 from metalsurfer.placement.generators import _site_band_key, _spec_grid_info
 from metalsurfer.placement.occupancy import (
@@ -36,7 +36,10 @@ from metalsurfer.placement.site_context import (
     resolve_site_context_for_sampling,
 )
 from metalsurfer.placement.site_types import Site
-from metalsurfer.workflow.composite import pack_exact_tuplet
+from metalsurfer.workflow.composite import (
+    _append_to_packed_tuplet,
+    _make_packing_context,
+)
 
 from ..conftest import (
     make_h2,
@@ -791,7 +794,7 @@ def _monoatomic_pair(
 def test_interadsorbate_clearance_lockstep_with_clash_cutoff(symbol, multiplier):
     """Clash bit and sigma shell share one covalent-sum ratio vs multiplier."""
     cell = np.eye(3) * 20.0
-    r = float(atom_radii_for_symbols([symbol])[0])
+    r = float(tabulated_radii([symbol], kind="covalent")[0])
     cutoff = float(multiplier) * (2.0 * r)
     shell = float(_OCCUPANCY_SIGMA_SHELL_SCALE)
 
@@ -828,7 +831,7 @@ def test_pose_validation_and_pack_agree_with_clearance_helper():
     """Pose validation and n-tuplet packing match the shared clash decision."""
     slab = make_slab()
     multiplier = 1.3
-    cutoff = multiplier * (2.0 * float(atom_radii_for_symbols(["H"])[0]))
+    cutoff = multiplier * (2.0 * float(tabulated_radii(["H"], kind="covalent")[0]))
     x0 = 5.0
     prior = _h_above_slab(slab, x=x0)
     clash_ads = _h_above_slab(slab, x=x0 + cutoff)
@@ -880,23 +883,18 @@ def test_pose_validation_and_pack_agree_with_clearance_helper():
             placement_descriptor=make_placement_descriptor(placement_id=pid),
         )
 
+    pack_ctx = _make_packing_context(slab, config, material_type="slab")
     assert (
-        pack_exact_tuplet(
-            [_h_winner(x0, 0), _h_winner(x0 + cutoff, 1)],
-            slab,
-            config,
-            material_type="slab",
+        _append_to_packed_tuplet(
+            [_h_winner(x0, 0)], _h_winner(x0 + cutoff, 1), pack_ctx
         )
         is None
     )
-    packed = pack_exact_tuplet(
-        [_h_winner(x0, 0), _h_winner(x0 + cutoff + 0.05, 1)],
-        slab,
-        config,
-        material_type="slab",
+    appended = _append_to_packed_tuplet(
+        [_h_winner(x0, 0)], _h_winner(x0 + cutoff + 0.05, 1), pack_ctx
     )
-    assert packed is not None
-    assert [w.placement_id for w in packed] == [0, 1]
+    assert appended is not None
+    assert appended.placement_id == 1
 
 
 def test_porous_wall_overhead_cone_and_void_3d_distance() -> None:
@@ -992,7 +990,7 @@ def test_bound_adsorbate_cloud_keeps_flat_chemisorbed_aromatic_ring():
     c_ring2 = c_ring1 + np.array([1.3, 0.0, 0.0])
     c_tail = c_ring2 + np.array([0.0, 0.0, 2.3])
     pos = np.vstack([o_head, c_ring1, c_ring2, c_tail])
-    radii = atom_radii_for_symbols(["O", "C", "C", "C"])
+    radii = tabulated_radii(["O", "C", "C", "C"], kind="covalent")
     kept_pos, kept_r = bound_adsorbate_cloud(
         pos,
         radii,

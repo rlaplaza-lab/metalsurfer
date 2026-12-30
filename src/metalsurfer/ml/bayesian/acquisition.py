@@ -25,10 +25,7 @@ from ...models import PlacementDescriptor, PlacementSpec
 from ...placement import generators as placement_generators
 from ...placement.pose import build_pose_batch_cache
 from ...placement.site_context import SiteContext
-from ...placement.spec_height_policy import (
-    _height_interval_family_key,
-    _round_grid_float,
-)
+from ...placement.spec_height_policy import _check_collapsed_duplicate
 from ..features import FEATURE_ABS_COLUMNS, FEATURE_NAMES, extract_descriptor_features
 from ..regression import _PoseMetricScaler
 from .surrogate import _median_nn_lengthscale, predict_with_uncertainty
@@ -850,29 +847,20 @@ def build_spec_features_geometry_aware(
             )
             continue
         adsorbate, descriptor = result
-        if degenerate_fams:
-            fam = _height_interval_family_key(spec)
-            if fam in degenerate_fams:
-                if fam in seen_degen_families:
-                    logger.debug(
-                        "Skipping duplicate degenerate-family spec placement_index=%d",
-                        spec.placement_index,
-                    )
-                    continue
-                seen_degen_families.add(fam)
-        if descriptor.orientation_type == "dissociative":
-            dissoc_key = (
-                int(descriptor.conformer_index),
-                int(descriptor.site_index),
-                _round_grid_float(descriptor.z_offset),
+        dup_kind = _check_collapsed_duplicate(
+            spec,
+            descriptor,
+            degenerate_families=degenerate_fams,
+            seen_degenerate=seen_degen_families,
+            seen_dissoc_heights=seen_dissoc_heights,
+        )
+        if dup_kind is not None:
+            logger.debug(
+                "Skipping duplicate %s spec placement_index=%d",
+                dup_kind,
+                spec.placement_index,
             )
-            if dissoc_key in seen_dissoc_heights:
-                logger.debug(
-                    "Skipping duplicate dissociative-height spec placement_index=%d",
-                    spec.placement_index,
-                )
-                continue
-            seen_dissoc_heights.add(dissoc_key)
+            continue
         if (
             materialization_cache is not None
             and int(descriptor.placement_index) not in materialization_cache

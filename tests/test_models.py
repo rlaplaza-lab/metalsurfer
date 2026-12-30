@@ -235,9 +235,9 @@ def test_saturation_step_result_n_added_defaults_and_committed():
     unbound_best = make_screening_result(
         molecule="water", placement_id=1, energy_adsorption=1.0
     )
-    unbound = SaturationStepResult(
+    unbound = dataclasses.replace(
+        legacy,
         step=2,
-        molecule="water",
         n_molecules_on_slab=1,
         best_result=unbound_best,
         all_results=[unbound_best],
@@ -247,26 +247,14 @@ def test_saturation_step_result_n_added_defaults_and_committed():
 
     # Empty commit must not invent a winner from a still-negative pool best
     # (n-tuplet no_binders / emptied-pack unbound final step).
-    empty_commit_negative_pool = SaturationStepResult(
-        step=3,
-        molecule="water",
-        n_molecules_on_slab=1,
-        best_result=bound,
-        all_results=[bound],
-        n_added=0,
-        committed_results=[],
+    empty_commit_negative_pool = dataclasses.replace(
+        legacy, step=3, n_molecules_on_slab=1, n_added=0, committed_results=[]
     )
     assert empty_commit_negative_pool.committed() == []
 
     explicit = [bound, bound]
-    multi = SaturationStepResult(
-        step=2,
-        molecule="water",
-        n_molecules_on_slab=1,
-        best_result=bound,
-        all_results=[bound],
-        n_added=2,
-        committed_results=explicit,
+    multi = dataclasses.replace(
+        legacy, step=2, n_molecules_on_slab=1, n_added=2, committed_results=explicit
     )
     assert multi.committed() == explicit
 
@@ -275,9 +263,9 @@ def test_saturation_step_result_n_added_defaults_and_committed():
     reservoir_bound = make_screening_result(
         molecule="water", placement_id=2, energy_adsorption=0.25
     )
-    pos_step = SaturationStepResult(
+    pos_step = dataclasses.replace(
+        legacy,
         step=2,
-        molecule="water",
         n_molecules_on_slab=1,
         best_result=reservoir_bound,
         all_results=[reservoir_bound],
@@ -423,7 +411,7 @@ def test_binding_campaign_format_summary_includes_failures():
 
 
 # ---------------------------------------------------------------------------
-# PlacementDescriptor row coercion / round-trip (QC #5)
+# PlacementDescriptor row coercion / round-trip
 # ---------------------------------------------------------------------------
 
 
@@ -437,10 +425,13 @@ class TestPlacementDescriptorRow:
             x=1.2,
             y=2.3,
             z_offset=2.5,
+            surface_ref_z_abs=10.5,
             shape="flat",
             site_type="fcc",
         )
         row = desc.to_row(include_provenance=True)
+        assert "initial_surface_ref_z_abs" not in row
+        assert row["surface_ref_z_abs"] == pytest.approx(10.5)
         restored = PlacementDescriptor.from_row(row, placement_index=3)
         for attr in (
             "conformer_index",
@@ -457,9 +448,16 @@ class TestPlacementDescriptorRow:
             "x",
             "y",
             "z_offset",
+            "surface_ref_z_abs",
             "shape",
         ):
             assert getattr(restored, attr) == getattr(desc, attr), attr
+
+        # Legacy placement_index column alias is rejected when placement_id is absent.
+        legacy_row = dict(row)
+        legacy_row["placement_index"] = 3
+        with pytest.raises(ValueError, match="placement_id"):
+            PlacementDescriptor.from_row(legacy_row)
 
     def test_to_row_from_row_preserves_absolute_pose(self):
         """x_abs/y_abs/z_abs and quat_* must survive lean CSV round-trip."""
@@ -777,7 +775,7 @@ def test_converged_transfer_cols_orientation_validation_and_label_escaping():
 
 
 def test_path_label_length_cap_and_saturation_label_truncation():
-    """validate_safe_path_label caps at 200 UTF-8 bytes; saturation_molecule_label hashes over 180 (#45)."""
+    """validate_safe_path_label caps at 200 UTF-8 bytes; saturation_molecule_label hashes over 180."""
     from metalsurfer.models import saturation_molecule_label
     from metalsurfer.result_paths import validate_safe_path_label
 
@@ -800,7 +798,7 @@ def test_path_label_length_cap_and_saturation_label_truncation():
 
 
 def test_pack_size_always_emitted_summary_context_and_committed_step_contradiction():
-    """pack_size is always emitted (#46); to_summary_row carries context (#35); contradictory n_added raises (#52)."""
+    """pack_size is always emitted; to_summary_row carries context; contradictory n_added raises."""
     from metalsurfer.models import _committed_step_results
 
     sr = make_screening_result(molecule="water", placement_id=0, energy_adsorption=-1.0)
@@ -828,8 +826,8 @@ def test_pack_size_always_emitted_summary_context_and_committed_step_contradicti
         _committed_step_results(sr, [sr], n_added=0)
 
 
-def test_placement_pose_requires_finite_z_abs():
-    """#92: PlacementPose requires a finite numeric z_abs."""
+def test_placement_pose_requires_finite_z_abs_and_single_body_orientation():
+    """PlacementPose requires a finite numeric z_abs and rejects dissociative orientation."""
     from metalsurfer.models import PlacementPose
 
     base = dict(
@@ -850,10 +848,12 @@ def test_placement_pose_requires_finite_z_abs():
     for bad in (None, True, float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError, match="z_abs"):
             PlacementPose(**base, z_abs=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="dissociative"):
+        PlacementPose(**base, z_abs=3.0, orientation_type="dissociative")  # type: ignore[arg-type]
 
 
-def test_multi_mol_step_to_detail_row_falls_back_to_best_result_molecule():
-    """MultiMolSaturationStepResult.to_detail_row falls back from winning_molecule to best_result.molecule (#16)."""
+def test_multi_mol_step_to_detail_row_uses_best_result_molecule_transfer():
+    """MultiMolSaturationStepResult.to_detail_row reads transfer_by_molecule[best_result.molecule] with no winning_molecule fallback."""
     from metalsurfer.models import BOTransferInfo, MultiMolSaturationStepResult
 
     sr = make_screening_result(molecule="water", placement_id=0, energy_adsorption=-1.2)
@@ -877,9 +877,20 @@ def test_multi_mol_step_to_detail_row_falls_back_to_best_result_molecule():
     assert row["bo_transfer_used"] is True
     assert row["bo_transfer_weight_share"] == pytest.approx(0.2)
 
+    missing_best_key = dataclasses.replace(
+        step,
+        transfer_by_molecule={
+            "water+water": BOTransferInfo(transfer_used=True, transfer_weight_share=0.5)
+        },
+    )
+    with pytest.raises(ValueError, match="transfer info is missing"):
+        missing_best_key.to_detail_row(
+            results_dir="results_test", molecules_label="water"
+        )
+
 
 def test_saturation_molecule_label_strips_dangling_escape_at_truncation_boundary():
-    """Truncating saturation_molecule_label on a ~0/~1 escape boundary strips the dangling '~' (#31)."""
+    """Truncating saturation_molecule_label on a ~0/~1 escape boundary strips the dangling '~'."""
     from metalsurfer.models import saturation_molecule_label
     from metalsurfer.result_paths import validate_safe_path_label
 
@@ -893,18 +904,12 @@ def test_saturation_molecule_label_strips_dangling_escape_at_truncation_boundary
 
 
 def test_step_to_rows_empty_skip_detail_transfer_precedence_and_oof_column():
-    """#51 & #61: empty step rows early-return/skip transfer check, detail row
-    prefers best_result.molecule, and BOTransferInfo exports bo_oof_failed_rounds.
+    """Empty step rows early-return/skip transfer check, detail row uses
+    best_result.molecule, and BOTransferInfo exports bo_oof_failed_rounds.
     """
     from metalsurfer.models import BOTransferInfo, MultiMolSaturationStepResult
 
     assert BOTransferInfo().to_saturation_columns()["bo_oof_failed_rounds"] == 0
-    assert (
-        BOTransferInfo(oof_failed_rounds=3).to_saturation_columns()[
-            "bo_oof_failed_rounds"
-        ]
-        == 3
-    )
 
     sr_a = make_screening_result(molecule="A", placement_id=0, energy_adsorption=-1.0)
     # SaturationStepResult.to_rows early-returns [] when all_results is empty even
@@ -939,20 +944,17 @@ def test_step_to_rows_empty_skip_detail_transfer_precedence_and_oof_column():
     assert rows[0]["molecule"] == "A"
     assert rows[0]["bo_oof_failed_rounds"] == 2
 
-    # to_detail_row prefers best_result.molecule ("A") over winning_molecule ("A+B").
+    # to_detail_row uses best_result.molecule ("A"), ignoring "A+B".
     detail = mm_step.to_detail_row(results_dir="results_test", molecules_label="A_B")
     assert detail["bo_transfer_used"] is True
     assert detail["bo_oof_failed_rounds"] == 2
 
-    # Unsafe empty molecule label still fails path validation.
-    bad_mm_step = MultiMolSaturationStepResult(
-        step=1,
+    # Unsafe molecule label still fails path validation.
+    bad_mm_step = dataclasses.replace(
+        mm_step,
         winning_molecule="A",
-        n_molecules_on_slab=0,
-        best_result=sr_a,
         per_molecule_results={"../escape": []},
         per_molecule_budgets={"../escape": 0},
-        bo_transfer_enabled=True,
         transfer_by_molecule={},
     )
     with pytest.raises(ValueError):

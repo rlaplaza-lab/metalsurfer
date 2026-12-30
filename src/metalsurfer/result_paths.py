@@ -59,11 +59,6 @@ def validate_safe_path_label(value: object, *, field_name: str = "label") -> str
     return cleaned
 
 
-def results_dir_or_manual(surface_type: str | None) -> Path:
-    """Return ``results_{surface_type}``, or ``results_manual`` when unset."""
-    return results_dir_for("manual" if surface_type is None else surface_type)
-
-
 def results_dir_for(surface_type: str) -> Path:
     """Return ``results_{surface_type}/`` for a campaign *surface_type* label.
 

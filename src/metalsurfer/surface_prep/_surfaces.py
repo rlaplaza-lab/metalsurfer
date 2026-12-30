@@ -31,7 +31,6 @@ from .._numeric_defaults import (
     DEFAULT_BOTTOM_ANCHOR_TRANSLATE_EPS,
     DEFAULT_BULK_MILLER_INDICES,
     DEFAULT_BULK_SUPERCELL,
-    DEFAULT_SITE_VOID_MIN_CLEARANCE,
     DEFAULT_SLAB_TOP_VACUUM_ANG,
     DEFAULT_SUBSTRATE_N_VARIANTS,
     DEFAULT_TOP_LAYER_TOLERANCE,
@@ -69,7 +68,7 @@ from ..placement._material import (
     validate_slab_c_spacing,
 )
 from ..placement.geometry import _get_covalent_radius, unit_normal
-from ..placement.site_enumeration import get_hollow_sites_for_adatoms
+from ..placement.site_enumeration import _get_hollow_sites_for_adatoms
 from .freeze import (
     compute_frozen_indices,
     frozen_indices_from_constraints,
@@ -1968,23 +1967,11 @@ def deposit_adatoms(
                 f"for material_type={slab.material_type!r})"
             )
 
-    candidate_sites = get_hollow_sites_for_adatoms(
+    candidate_sites = _get_hollow_sites_for_adatoms(
         base,
-        top_layer_tolerance=top_tol,
+        config,
         material_type=slab.material_type,
-        site_generator=config.site_generator,
-        probe_radius=config.site_probe_radius,
-        contact_tolerance=config.site_contact_tolerance,
-        include_voids=config.site_include_voids,
-        void_min_clearance=(
-            DEFAULT_SITE_VOID_MIN_CLEARANCE
-            if config.site_void_min_clearance is None
-            else float(config.site_void_min_clearance)
-        ),
-        void_max_distance=float(config.binding_distance_threshold),
-        site_equivalence_tolerance=config.site_equivalence_tolerance,
-        side_policy=config.side_policy,
-        n_jobs=config.n_jobs,
+        top_layer_tolerance=top_tol,
     )
 
     if not candidate_sites:

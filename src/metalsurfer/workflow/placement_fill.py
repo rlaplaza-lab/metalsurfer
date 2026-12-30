@@ -23,6 +23,7 @@ from ..placement.generators import (
 from ..placement.pose import _PoseBatchCache, build_pose_batch_cache
 from ..placement.site_context import SiteContext
 from ..placement.spec_height_policy import (
+    _check_collapsed_duplicate,
     _dedupe_same_height_specs,
     _height_interval_family_key,
     _round_grid_float,
@@ -307,25 +308,19 @@ def _materialize_pool_in_chunks(
             if len(combined) >= n_target:
                 break
             accepted_spec = last_spec_by_index.get(pid)
-            if accepted_spec is not None and degenerate_fams:
-                fam = _height_interval_family_key(accepted_spec)
-                if fam in degenerate_fams:
-                    if fam in seen_degen_in_chunk:
-                        continue
-                    seen_degen_in_chunk.add(fam)
-            if desc.orientation_type == "dissociative":
-                dissoc_key = (
-                    int(desc.conformer_index),
-                    int(desc.site_index),
-                    _round_grid_float(desc.z_offset),
-                )
-                if dissoc_key in bans.seen_dissoc_heights:
-                    if accepted_spec is not None:
-                        bans.contact_families.add(
-                            _height_interval_family_key(accepted_spec)
-                        )
-                    continue
-                bans.seen_dissoc_heights.add(dissoc_key)
+            dup_reason = _check_collapsed_duplicate(
+                accepted_spec,
+                desc,
+                degenerate_families=degenerate_fams,
+                seen_degenerate=seen_degen_in_chunk,
+                seen_dissoc_heights=bans.seen_dissoc_heights,
+            )
+            if dup_reason is not None:
+                if dup_reason == "dissociative" and accepted_spec is not None:
+                    bans.contact_families.add(
+                        _height_interval_family_key(accepted_spec)
+                    )
+                continue
             combined.append(comb)
             placement_ids.append(pid)
             descriptors.append(desc)

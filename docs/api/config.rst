@@ -1026,8 +1026,6 @@ Helper functions
 
 .. autofunction:: metalsurfer.config.bo_eval_schedule
 
-.. autofunction:: metalsurfer.config.fold_bo_config
-
 Nested BO types
 ---------------
 

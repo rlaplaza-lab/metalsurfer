@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from ..models import PlacementSpec
+from ..models import PlacementDescriptor, PlacementSpec
 from ._constants import _GRID_AXIS_KEY_DECIMALS, _WALL_Z_FRACTIONS, _Z_FRACTIONS
 from .pose.height import _height_interval_family_key
 
 __all__ = [
+    "_check_collapsed_duplicate",
     "_dedupe_same_height_specs",
     "_height_interval_family_key",
     "_kept_z_count",
@@ -112,3 +113,30 @@ def _dedupe_same_height_specs(
         ):
             best[key] = i
     return [specs[best[key]] for key in order]
+
+
+def _check_collapsed_duplicate(
+    spec: PlacementSpec | None,
+    descriptor: PlacementDescriptor,
+    *,
+    degenerate_families: frozenset[tuple],
+    seen_degenerate: set[tuple],
+    seen_dissoc_heights: set[tuple[int, int, float]],
+) -> str | None:
+    """Return ``"degenerate"`` or ``"dissociative"`` if collapsed duplicate, else ``None``."""
+    if spec is not None and degenerate_families:
+        fam = _height_interval_family_key(spec)
+        if fam in degenerate_families:
+            if fam in seen_degenerate:
+                return "degenerate"
+            seen_degenerate.add(fam)
+    if descriptor.orientation_type == "dissociative":
+        dissoc_key = (
+            int(descriptor.conformer_index),
+            int(descriptor.site_index),
+            _round_grid_float(descriptor.z_offset),
+        )
+        if dissoc_key in seen_dissoc_heights:
+            return "dissociative"
+        seen_dissoc_heights.add(dissoc_key)
+    return None
