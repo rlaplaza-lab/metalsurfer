@@ -9,7 +9,7 @@ their historical underscore names for existing call sites.
 import logging
 from collections.abc import Callable, Sequence
 from itertools import product
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import numpy as np
 from scipy.spatial import KDTree
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 from .._geom_pbc import (
     _invert_gram,
+    oriented_slab_heights,
     resolve_reduced_periodic_basis,
 )
 from .._geom_pbc import (
@@ -72,10 +73,12 @@ from ._material import MATERIAL_PBC
 
 logger = logging.getLogger(__name__)
 
-# Periodic image-shell limits by periodicity dimension.
-_MAX_PERIODIC_IMAGES_3D: int = 8
-_MAX_PERIODIC_IMAGES_2D: int = 16
-_MAX_PERIODIC_IMAGES_1D: int = 64
+# Maximum periodic image shells k per periodic axis (yielding at most
+# (2*k + 1)**d total images for d periodic dimensions: 17**3 = 4,913 in 3D,
+# 33**2 = 1,089 in 2D, and 129 in 1D).
+_MAX_IMAGE_SHELLS_PER_AXIS_3D: int = 8
+_MAX_IMAGE_SHELLS_PER_AXIS_2D: int = 16
+_MAX_IMAGE_SHELLS_PER_AXIS_1D: int = 64
 # Adaptive k-NN expansion thresholds for heterogeneous framework covalent radii.
 _K_FOR_RADII_WIDE_SPREAD: float = 0.5
 _K_FOR_RADII_MED_SPREAD: float = 0.25
@@ -127,16 +130,23 @@ def dedup_normals_for_sites(sites: Sequence["Site"]) -> np.ndarray:
     ).reshape(-1, 3)
 
 
-def _require_side_policy(side_policy: str) -> None:
-    """Raise unless *side_policy* is a known slab / wall-contact value."""
-    if side_policy not in SIDE_POLICY_OPTIONS:
-        raise ValueError(f"Unknown side_policy {side_policy!r}")
+def _require_side_policy(side_policy: str) -> SidePolicy:
+    """Validate and return *side_policy* as a narrowed :data:`SidePolicy`."""
+    if isinstance(side_policy, str) and side_policy in SIDE_POLICY_OPTIONS:
+        return cast(SidePolicy, side_policy)
+    raise ValueError(f"Unknown side_policy {side_policy!r}")
 
 
 def _slab_cell_for_2d_pbc(cell: np.ndarray, pbc: np.ndarray) -> np.ndarray:
     """Permute *cell* rows so the unique non-periodic axis sits in row 2."""
     pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
-    non_p = next(i for i in range(3) if not bool(pbc_arr[i]))
+    non_p_idx = np.flatnonzero(~pbc_arr)
+    if len(non_p_idx) != 1:
+        raise ValueError(
+            "_slab_cell_for_2d_pbc requires exactly one non-periodic axis, "
+            f"got pbc={tuple(bool(x) for x in pbc_arr)}"
+        )
+    non_p = int(non_p_idx[0])
     perm = [(non_p + 1) % 3, (non_p + 2) % 3, non_p]
     return np.asarray(cell, dtype=float)[perm]
 
@@ -151,16 +161,17 @@ def _slab_side_policy_mask(
     side_policy: SidePolicy,
 ) -> np.ndarray:
     """Boolean face-policy mask for 2D-periodic slabs."""
+    policy = _require_side_policy(side_policy)
     keep = valid_normals.copy()
-    if side_policy == "all":
+    if policy == "all":
         return keep
     n_hat = _slab_outward_normal(positions, _slab_cell_for_2d_pbc(cell, pbc))
     dots = np.zeros(len(unit_normals), dtype=float)
     dots[valid_normals] = np.einsum("ij,j->i", unit_normals[valid_normals], n_hat)
     tol = -_VECTOR_NORM_EPS
-    if side_policy == "positive":
+    if policy == "positive":
         keep &= dots >= tol
-    elif side_policy == "negative":
+    elif policy == "negative":
         keep &= dots <= -tol
     return keep
 
@@ -246,14 +257,8 @@ def top_layer_mask_by_normal(
     if positions.size == 0:
         return np.zeros(0, dtype=bool)
 
-    heights = _height_along_slab_normal(positions, cell)
-    face_sign = (
-        float(face_sign_override)
-        if face_sign_override is not None
-        else _slab_vacuum_face_sign(positions, cell)
-    )
+    hout, _ = oriented_slab_heights(positions, cell, face_sign=face_sign_override)
     tol = float(tolerance)
-    hout = heights * face_sign
     h_max = float(np.max(hout))
     primary = hout >= (h_max - tol)
     if not include_terrace:
@@ -300,7 +305,13 @@ def wrap_if_periodic(
 
 
 def _image_shell_count(
-    spacing: float, margin: float, *, max_n_img: int, axis_label: int, n_periodic: int
+    spacing: float,
+    margin: float,
+    *,
+    max_n_img: int,
+    axis_label: int,
+    n_periodic: int,
+    caller: str = "_image_shell_count",
 ) -> int:
     """Return clamped image-shell count for one periodic axis, warning on clamp."""
     eff_m = max(0.0, float(margin)) if np.isfinite(margin) else 0.0
@@ -309,8 +320,9 @@ def _image_shell_count(
     raw_n = int(np.ceil((eff_m + _PERIODIC_IMAGE_MARGIN_PAD_ANG) / spacing))
     if raw_n > max_n_img:
         logger.warning(
-            "periodic_image_shifts clamped axis %d image shell count from %d to %d "
+            "%s clamped axis %d image shell count from %d to %d "
             "(margin=%.3f Å, spacing=%.3f Å, n_periodic=%d)",
+            caller,
             axis_label,
             raw_n,
             max_n_img,
@@ -321,19 +333,29 @@ def _image_shell_count(
     return min(max(1, raw_n), max_n_img)
 
 
+def _max_image_shells_for_dim(n_periodic: int) -> int:
+    """Per-axis image-shell half-width cap for *n_periodic* periodic axes."""
+    if n_periodic >= 3:
+        return _MAX_IMAGE_SHELLS_PER_AXIS_3D
+    if n_periodic == 2:
+        return _MAX_IMAGE_SHELLS_PER_AXIS_2D
+    return _MAX_IMAGE_SHELLS_PER_AXIS_1D
+
+
 def _basis_image_offsets(basis_rows: np.ndarray, margin: float) -> np.ndarray:
     """Return Cartesian image offsets ``(n_images, 3)`` for a ``(d, 3)`` periodic basis."""
     b_arr = np.asarray(basis_rows, dtype=float)
     d = int(b_arr.shape[0])
-    max_n = (
-        _MAX_PERIODIC_IMAGES_3D
-        if d >= 3
-        else (_MAX_PERIODIC_IMAGES_2D if d == 2 else _MAX_PERIODIC_IMAGES_1D)
-    )
+    max_n = _max_image_shells_for_dim(d)
     spacings = _reciprocal_plane_spacings(b_arr)
     n_imgs = [
         _image_shell_count(
-            float(sp), margin, max_n_img=max_n, axis_label=dim, n_periodic=d
+            float(sp),
+            margin,
+            max_n_img=max_n,
+            axis_label=dim,
+            n_periodic=d,
+            caller="_basis_image_offsets",
         )
         for dim, sp in enumerate(spacings)
     ]
@@ -357,11 +379,7 @@ def periodic_image_shifts(
         return np.zeros((1, 3), dtype=int)
 
     n_periodic = int(np.count_nonzero(pbc_arr))
-    max_n_img = (
-        _MAX_PERIODIC_IMAGES_3D
-        if n_periodic >= 3
-        else (_MAX_PERIODIC_IMAGES_2D if n_periodic == 2 else _MAX_PERIODIC_IMAGES_1D)
-    )
+    max_n_img = _max_image_shells_for_dim(n_periodic)
     if n_periodic == 3:
         spacings = _reciprocal_plane_spacings(cell_arr)
     else:
@@ -381,6 +399,7 @@ def periodic_image_shifts(
                 max_n_img=max_n_img,
                 axis_label=dim,
                 n_periodic=n_periodic,
+                caller="periodic_image_shifts",
             )
             ranges.append(list(range(-n_img, n_img + 1)))
         else:
@@ -507,82 +526,6 @@ def _normals_distinct(
     if na <= _VECTOR_NORM_EPS or nb <= _VECTOR_NORM_EPS:
         return False
     return float(np.dot(a / na, b / nb)) < _DISTINCT_NORMAL_DOT_MAX
-
-
-def _reduced_wrap_and_offsets(
-    pts: np.ndarray,
-    cell_arr: np.ndarray,
-    pbc_arr: np.ndarray,
-    radius: float,
-) -> tuple[np.ndarray, list[np.ndarray]]:
-    """Wrap *pts* into the Gauss-reduced cell and return covering image offsets."""
-    eff_cell, _ = _reduced_cell_for_pbc(cell_arr, pbc_arr)
-    return (
-        wrap_if_periodic(pts, eff_cell, pbc_arr),
-        _periodic_image_offsets(eff_cell, pbc_arr, radius),
-    )
-
-
-def deduplicate_points_hemisphere_aware(
-    points: np.ndarray,
-    tolerance: float,
-    *,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    normals: np.ndarray | None = None,
-    group_keys: Sequence[object] | None = None,
-    pair_compatible: Callable[[int, int], bool] | None = None,
-) -> np.ndarray:
-    """Non-transitive greedy spatial dedup preserving opposing normals.
-
-    Optionally accepts *group_keys* (exact equality) or a *pair_compatible*
-    predicate ``(i, j) -> bool`` (e.g. ±1 distance-bin fingerprint matching).
-    """
-    pts = np.asarray(points, dtype=float).reshape(-1, 3)
-    n = len(pts)
-    if n <= 1:
-        return np.ones(n, dtype=bool)
-    tol = float(tolerance)
-    if tol <= 0.0:
-        return np.ones(n, dtype=bool)
-    normals_arr = (
-        None if normals is None else np.asarray(normals, dtype=float).reshape(n, 3)
-    )
-    cell_arr = np.asarray(cell, dtype=float)
-    pbc_arr = np.asarray(pbc, dtype=bool)
-    is_periodic = bool(np.any(pbc_arr) and cell_has_volume(cell_arr))
-    if is_periodic:
-        pts, offsets = _reduced_wrap_and_offsets(pts, cell_arr, pbc_arr, tol)
-    else:
-        offsets = None
-    lo, hi, _ = _pbc_origin_pair_arrays(
-        pts,
-        tol + _DISTANCE_ZERO_EPS,
-        image_offsets=offsets,
-        return_dists=False,
-    )
-    neighbors: list[list[int]] = [[] for _ in range(n)]
-    for ii, jj in zip(lo.tolist(), hi.tolist(), strict=True):
-        if group_keys is not None and group_keys[ii] != group_keys[jj]:
-            continue
-        if pair_compatible is not None and not pair_compatible(ii, jj):
-            continue
-        neighbors[ii].append(jj)
-    suppressed = np.zeros(n, dtype=bool)
-    keep = np.zeros(n, dtype=bool)
-    for i in range(n):
-        if suppressed[i]:
-            continue
-        keep[i] = True
-        for j in neighbors[i]:
-            if j <= i or suppressed[j]:
-                continue
-            if normals_arr is not None and _normals_distinct(
-                normals_arr[i], normals_arr[j]
-            ):
-                continue
-            suppressed[j] = True
-    return keep
 
 
 def _build_periodic_images(
@@ -1102,36 +1045,114 @@ def _pbc_merge_pair_set(
     return set(zip(lo.tolist(), hi.tolist(), strict=True))
 
 
+def _prepare_periodic_dedup_pts(
+    pts: np.ndarray,
+    tol: float,
+    cell: np.ndarray | None,
+    pbc: np.ndarray | None,
+) -> tuple[np.ndarray, list[np.ndarray] | None]:
+    """Wrap *pts* into the Gauss-reduced cell and return covering image offsets if periodic."""
+    if cell is not None and pbc is not None:
+        cell_arr = np.asarray(cell, dtype=float)
+        pbc_arr = np.asarray(pbc, dtype=bool)
+        if np.any(pbc_arr) and cell_has_volume(cell_arr):
+            eff_cell, _ = _reduced_cell_for_pbc(cell_arr, pbc_arr)
+            return (
+                wrap_if_periodic(pts, eff_cell, pbc_arr),
+                _periodic_image_offsets(eff_cell, pbc_arr, tol),
+            )
+    return pts, None
+
+
 def _deduplicate_points(
     points: np.ndarray,
     tolerance: float,
     *,
     cell: np.ndarray | None = None,
     pbc: np.ndarray | None = None,
-    image_offsets: list[np.ndarray] | None = None,
 ) -> np.ndarray:
-    """Return boolean keep-mask removing near-duplicate points (PBC-aware when cell/pbc set)."""
+    """Return boolean keep-mask via transitive union-find spatial clustering.
+
+    Merges connected components of points within *tolerance* (PBC-aware when
+    *cell* and *pbc* define a periodic volume) and keeps the lowest-index
+    representative in each component. Order-independent for pure spatial dedup;
+    contrast with :func:`deduplicate_points_hemisphere_aware`, which uses
+    non-transitive greedy suppression to preserve opposing surface normals and
+    fingerprint/group distinctions.
+    """
     pts = np.asarray(points, dtype=float).reshape(-1, 3)
     n = len(pts)
     if n == 0:
         return np.ones(0, dtype=bool)
-
-    offsets = image_offsets
-    if cell is not None and pbc is not None:
-        cell_arr = np.asarray(cell, dtype=float)
-        pbc_arr = np.asarray(pbc, dtype=bool)
-        if np.any(pbc_arr) and cell_has_volume(cell_arr):
-            if offsets is None:
-                pts, offsets = _reduced_wrap_and_offsets(
-                    pts, cell_arr, pbc_arr, tolerance
-                )
-            else:
-                pts = wrap_if_periodic(pts, cell_arr, pbc_arr)
-    merge_set = _pbc_merge_pair_set(pts, tolerance, image_offsets=offsets)
+    tol = float(tolerance)
+    pts, offsets = _prepare_periodic_dedup_pts(pts, tol, cell, pbc)
+    merge_set = _pbc_merge_pair_set(pts, tol, image_offsets=offsets)
     components = _union_find_cluster(n, list(merge_set))
     keep = np.zeros(n, dtype=bool)
     for comp in components:
         keep[min(comp)] = True
+    return keep
+
+
+def deduplicate_points_hemisphere_aware(
+    points: np.ndarray,
+    tolerance: float,
+    *,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    normals: np.ndarray | None = None,
+    group_keys: Sequence[object] | None = None,
+    pair_compatible: Callable[[int, int], bool] | None = None,
+) -> np.ndarray:
+    """Non-transitive greedy spatial dedup preserving opposing normals.
+
+    Walks points in input order, keeping each non-suppressed representative and
+    suppressing later neighbours within *tolerance* whose normals are not
+    distinct (see :func:`_normals_distinct`) and that satisfy optional
+    *group_keys* (exact equality) or *pair_compatible* ``(i, j) -> bool``
+    predicates (e.g. ±1 distance-bin fingerprint matching). Because normal
+    separation and ±1-bin compatibility are non-transitive, this uses greedy
+    suppression rather than the transitive union-find clustering in
+    :func:`_deduplicate_points`.
+    """
+    pts = np.asarray(points, dtype=float).reshape(-1, 3)
+    n = len(pts)
+    if n <= 1:
+        return np.ones(n, dtype=bool)
+    tol = float(tolerance)
+    if tol <= 0.0:
+        return np.ones(n, dtype=bool)
+    normals_arr = (
+        None if normals is None else np.asarray(normals, dtype=float).reshape(n, 3)
+    )
+    pts, offsets = _prepare_periodic_dedup_pts(pts, tol, cell, pbc)
+    lo, hi, _ = _pbc_origin_pair_arrays(
+        pts,
+        tol + _DISTANCE_ZERO_EPS,
+        image_offsets=offsets,
+        return_dists=False,
+    )
+    neighbors: list[list[int]] = [[] for _ in range(n)]
+    for ii, jj in zip(lo.tolist(), hi.tolist(), strict=True):
+        if group_keys is not None and group_keys[ii] != group_keys[jj]:
+            continue
+        if pair_compatible is not None and not pair_compatible(ii, jj):
+            continue
+        neighbors[ii].append(jj)
+    suppressed = np.zeros(n, dtype=bool)
+    keep = np.zeros(n, dtype=bool)
+    for i in range(n):
+        if suppressed[i]:
+            continue
+        keep[i] = True
+        for j in neighbors[i]:
+            if j <= i or suppressed[j]:
+                continue
+            if normals_arr is not None and _normals_distinct(
+                normals_arr[i], normals_arr[j]
+            ):
+                continue
+            suppressed[j] = True
     return keep
 
 
@@ -1245,14 +1266,22 @@ def project_supported_anchor_with_supports(
     vert = np.asarray(xyz, dtype=float).reshape(3).copy()
     pos = np.asarray(positions, dtype=float)
     supp = np.empty((0, 3), dtype=float)
+    delta = 0.0
     for _ in range(_SUPPORT_PLANE_MAX_ITERS):
         supp = mic_support_positions(vert, pos, support, cell=cell, pbc=pbc)
         if len(supp) == 0:
             return vert, supp
         updated = project_anchor_to_support_plane(vert, normal, supp)
-        if float(np.linalg.norm(updated - vert)) <= _SUPPORT_PLANE_CONVERGE_EPS:
+        delta = float(np.linalg.norm(updated - vert))
+        if delta <= _SUPPORT_PLANE_CONVERGE_EPS:
             return updated, supp
         vert = updated
+    logger.warning(
+        "project_supported_anchor_with_supports did not converge within %d "
+        "iterations (final residual=%.3e Å)",
+        _SUPPORT_PLANE_MAX_ITERS,
+        delta,
+    )
     return vert, supp
 
 
@@ -1499,13 +1528,7 @@ def exposed_lower_band_indices(
         or float(median_nn) <= 0.0
     ):
         return np.zeros(0, dtype=int)
-    heights = _height_along_slab_normal(pos, cell)
-    face_sign = (
-        float(face_sign_override)
-        if face_sign_override is not None
-        else _slab_vacuum_face_sign(pos, cell)
-    )
-    hout = heights * face_sign
+    hout, face_sign = oriented_slab_heights(pos, cell, face_sign=face_sign_override)
     h_ext = float(np.max(hout[primary]))
     band = (hout >= h_ext - float(median_nn)) & (hout < h_ext - _GEOM_TOL_FINE)
     band[primary] = False

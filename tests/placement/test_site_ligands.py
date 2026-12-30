@@ -342,3 +342,27 @@ def test_ligand_bridges_bounded_by_covalent_radii_not_median_nn():
         s.site_type == "bridge"
         for s in ligand_local_sites(ti_sub, full_ti, material_type="porous")
     )
+
+
+def test_ligand_local_sites_slab_zero_volume_cell_positive_side_policy(caplog):
+    """Zero-volume cell with material_type='slab' and side_policy='positive' skips slab normal."""
+    import logging
+
+    substrate = Atoms(
+        "Ru2",
+        positions=[[0.0, 0.0, 5.0], [2.7, 0.0, 5.0]],
+        cell=np.zeros((3, 3), dtype=float),
+        pbc=[False, False, False],
+    )
+    full = substrate + Atoms(
+        "C",
+        positions=[[0.0, 0.9, 7.0]],
+        cell=np.zeros((3, 3), dtype=float),
+        pbc=[False, False, False],
+    )
+    with caplog.at_level(logging.WARNING, logger="metalsurfer._geom_pbc"):
+        sites = ligand_local_sites(
+            substrate, full, material_type="slab", side_policy="positive"
+        )
+    assert any(s.site_type == "atop" for s in sites)
+    assert not any("slab_normal" in rec.message for rec in caplog.records)

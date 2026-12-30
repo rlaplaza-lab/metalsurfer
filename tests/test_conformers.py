@@ -579,3 +579,35 @@ def test_single_atom_conformer_dedup_disabled_returns_one():
     assert result is not None
     conformers, _ = result
     assert len(conformers) == 1
+
+
+def test_create_conformers_warns_on_ff_length_mismatch_and_logs_uff_nonconvergence(
+    monkeypatch, caplog
+):
+    """Mismatched ff_results length warns and falls back; UFF status==1 logs debug (#44)."""
+    import logging
+
+    from rdkit.Chem import AllChem
+
+    cfg = AdsorptionConfig(num_conformers=2, seed=7)
+    monkeypatch.setattr(AllChem, "MMFFGetMoleculeProperties", lambda _m: None)
+    monkeypatch.setattr(
+        AllChem, "UFFOptimizeMoleculeConfs", lambda *_a, **_k: [(1, 1.0)]
+    )
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.conformers"):
+        caplog.clear()
+        res = create_conformers_from_smiles("CCO", config=cfg)
+    assert res is not None and len(res[0]) >= 1
+    assert any("returned 1 result(s)" in r.message for r in caplog.records)
+
+    # Matching length with UFF status==1 logs debug non-convergence.
+    monkeypatch.setattr(
+        AllChem,
+        "UFFOptimizeMoleculeConfs",
+        lambda mol, **_k: [(1, 0.5)] * mol.GetNumConformers(),
+    )
+    with caplog.at_level(logging.DEBUG, logger="metalsurfer.conformers"):
+        caplog.clear()
+        res2 = create_conformers_from_smiles("CCO", config=cfg)
+    assert res2 is not None and len(res2[0]) >= 1
+    assert any("UFF did not converge" in r.message for r in caplog.records)

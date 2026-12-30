@@ -12,6 +12,7 @@ from ..._geom_pbc import (
     project_out_normal,
     resolve_reduced_periodic_basis,
 )
+from ..._numeric_defaults import DEFAULT_PLACEMENT_XY_RANGE
 from ..._utils import cell_has_volume
 from ...config import AdsorptionConfig
 from ...models import PlacementSpec
@@ -47,7 +48,6 @@ from ..site_coords import (
     _reciprocal_plane_spacings,
     _slab_cell_for_2d_pbc,
     _slab_normal,
-    _slab_outward_normal,
     mic_support_positions,
 )
 from ..site_types import Site
@@ -227,8 +227,7 @@ def _allowed_clearances(
         if n_substrate is None or int(n_substrate) >= len(slab_symbols)
         else int(n_substrate)
     )
-    enforce_vdw = bool(config.reject_vdw_overlaps) and n_sub > 0
-    sub_vdw_cached = None if slab_vdw_r is None else slab_vdw_r[:n_sub]
+    enforce_vdw = bool(config.reject_vdw_overlaps) and len(slab_symbols) > 0
     return _config_mixed_thresholds(
         cov_m,
         cov_s,
@@ -238,8 +237,8 @@ def _allowed_clearances(
         moving_vdw_radii=(
             radii_or_cached(symbols, mol_vdw_r, kind="vdw") if enforce_vdw else None
         ),
-        fixed_sub_vdw_radii=(
-            radii_or_cached(slab_symbols[:n_sub], sub_vdw_cached, kind="vdw")
+        fixed_vdw_radii=(
+            radii_or_cached(slab_symbols, slab_vdw_r, kind="vdw")
             if enforce_vdw
             else None
         ),
@@ -573,9 +572,10 @@ class _ContactShell(NamedTuple):
 
 
 def _vdw_clearances_for_shell(shell: _ContactShell, base_cov: np.ndarray) -> np.ndarray:
-    """Return vdW pair clearances over *shell*, preserving pre-adsorbate gates."""
+    """Return vdW pair clearances over *shell*, preserving pre-adsorbate gates unless vdW rejection is active."""
     if (
         shell.has_pre_ads
+        and not shell.config.reject_vdw_overlaps
         and shell.n_sub is not None
         and shell.n_sub < len(shell.symbols)
     ):
@@ -606,13 +606,13 @@ def _vdw_clearances_for_shell(shell: _ContactShell, base_cov: np.ndarray) -> np.
 
 def _void_height_interval(
     site: Site, shell: _ContactShell, cov_allowed: np.ndarray | None
-) -> tuple[float, float, float]:
-    """Return ``(com_lo, com_nominal, com_hi)`` for a void site in closed form."""
+) -> tuple[float, float, float, bool]:
+    """Return ``(com_lo, com_nominal, com_hi, degenerate)`` for a void site in closed form."""
     if cov_allowed is None:
         local_vdw_gap = 0.0
     elif shell.config.reject_vdw_overlaps:
         # Compare vdW against the pure covalent floor (cov_allowed already has
-        # max(cov, vdw) baked into substrate columns when reject_vdw_overlaps=True).
+        # max(cov, vdw) baked into fixed columns when reject_vdw_overlaps=True).
         cov_m = radii_or_cached(shell.mol_syms, shell.cov_m, kind="covalent")
         cov_s = radii_or_cached(shell.symbols, shell.shell_cov_r, kind="covalent")
         n_sub = (
@@ -646,7 +646,7 @@ def _void_height_interval(
     base_h = shell.base_h
     probe_lo, probe_hi = float(base_h - half), float(base_h + half)
     if cov_allowed is None:
-        return probe_lo, base_h, probe_hi
+        return probe_lo, base_h, probe_hi, False
 
     mol_extent = (
         shell.mol_extent
@@ -665,23 +665,23 @@ def _void_height_interval(
         min_spacing=shell.min_spacing,
     )
     if work_frame.empty:
-        return probe_lo, base_h, probe_hi
+        return probe_lo, base_h, probe_hi, False
     work_allowed = cov_allowed[:, orig_idx] if orig_idx is not None else cov_allowed
     spans = _active_contact_spans(work_frame, work_allowed)
     if spans is None:
-        return probe_lo, base_h, probe_hi
+        return probe_lo, base_h, probe_hi, False
     cleared = _cleared_height_intervals_from_active(
         spans[2], spans[3], window=(-half, half)
     )
     if cleared:
         hit = next(((lo, hi) for lo, hi in cleared if lo <= 0.0 <= hi), None)
         if hit is not None:
-            return float(base_h + hit[0]), base_h, float(base_h + hit[1])
+            return float(base_h + hit[0]), base_h, float(base_h + hit[1]), False
         lo_b, hi_b = min(
             cleared, key=lambda iv: abs(iv[1]) if iv[1] < 0.0 else abs(iv[0])
         )
         nom_d = 0.5 * (lo_b + hi_b)
-        return float(base_h + lo_b), float(base_h + nom_d), float(base_h + hi_b)
+        return float(base_h + lo_b), float(base_h + nom_d), float(base_h + hi_b), False
 
     # Every shift in [-half, +half] penetrates: pick least-penetrating sample.
     samples = (-half, 0.0, half)
@@ -700,7 +700,7 @@ def _void_height_interval(
         key=abs,
     )
     h_pick = float(base_h + d_pick)
-    return h_pick, h_pick, h_pick
+    return h_pick, h_pick, h_pick, True
 
 
 def _contact_shell_indices(
@@ -758,6 +758,9 @@ def _contact_shell_indices(
         have_cov = mol_cov_r is not None and slab_cov_r is not None
         m_syms = symbols if have_cov else list(dict.fromkeys(symbols))
         s_syms = slab_symbols if have_cov else list(dict.fromkeys(slab_symbols))
+        # Always include vdW radii in the contact-shell gate: wall vdW landing
+        # heights (z_fraction=0.9) and void gap widths require vdW clearances
+        # even when reject_vdw_overlaps=False.
         max_gate = max_pair_gate(
             m_syms,
             s_syms,
@@ -771,7 +774,7 @@ def _contact_shell_indices(
             moving_cov_radii=mol_cov_r if have_cov else None,
             fixed_cov_radii=slab_cov_r if have_cov else None,
             moving_vdw_radii=mol_vdw_r if have_cov else None,
-            fixed_sub_vdw_radii=slab_vdw_r if have_cov else None,
+            fixed_vdw_radii=slab_vdw_r if have_cov else None,
         )
     shell_margin = max_gate + _CONTACT_SHELL_MARGIN_ANGSTROM
     radius = extent + shell_margin
@@ -912,6 +915,38 @@ def _wall_cleared_height_bounds(
     )
 
 
+def _resolved_xy_recovery_bounds(
+    config: AdsorptionConfig,
+) -> tuple[float, float, float, float] | None:
+    """Return ``(x_lo, x_hi, y_lo, y_hi)`` when lateral recovery span is non-zero, else None."""
+    x_lo, x_hi = (
+        DEFAULT_PLACEMENT_XY_RANGE
+        if config.placement_x_range is None
+        else config.placement_x_range
+    )
+    y_lo, y_hi = (
+        DEFAULT_PLACEMENT_XY_RANGE
+        if config.placement_y_range is None
+        else config.placement_y_range
+    )
+    x_lo_f, x_hi_f = float(x_lo), float(x_hi)
+    y_lo_f, y_hi_f = float(y_lo), float(y_hi)
+    if (
+        abs(x_hi_f - x_lo_f) < _DISTANCE_ZERO_EPS
+        and abs(y_hi_f - y_lo_f) < _DISTANCE_ZERO_EPS
+    ):
+        return None
+    return (x_lo_f, x_hi_f, y_lo_f, y_hi_f)
+
+
+def _has_lateral_xy_recovery(config: AdsorptionConfig) -> bool:
+    """Return True when distance recovery is on and lateral XY range is non-zero."""
+    return bool(
+        config.placement_distance_recovery
+        and _resolved_xy_recovery_bounds(config) is not None
+    )
+
+
 def _wall_nominal_cap_and_contact(
     com_nominal: float,
     landing: float,
@@ -996,8 +1031,10 @@ def _wall_nominal_cap_and_contact(
         )
         n_contact = int(np.sum(np.any(within_cutoff(dists_nom, thresh), axis=1)))
     if n_contact < min_contacts:
+        # Wall sites sit at com_lo == com_nominal, so downward height nudging
+        # cannot improve contact; defer only when lateral XY recovery can act.
         return com_hi, (
-            None if config.placement_distance_recovery else "insufficient_contact_atoms"
+            None if _has_lateral_xy_recovery(config) else "insufficient_contact_atoms"
         )
     return com_hi, None
 
@@ -1065,9 +1102,7 @@ def _feasible_height_interval(
     shell_cov_r = shell_vdw_r = None
     if shell_idx.size > 0:
         if has_pre_ads:
-            sub_sel = shell_idx[shell_idx < n_sub_val]
-            shell_idx = np.concatenate([sub_sel, shell_idx[shell_idx >= n_sub_val]])
-            shell_n_sub = int(len(sub_sel))
+            shell_n_sub = int(np.searchsorted(shell_idx, n_sub_val))
         shell_pos = np.asarray(slab_positions, dtype=float)[shell_idx]
         shell_syms = [slab_symbols[int(i)] for i in shell_idx]
         shell_cov_r = (
@@ -1122,8 +1157,11 @@ def _feasible_height_interval(
         )
     )
     contact_fail_reason: str | None = None
+    degenerate = False
     if site.kind == "void":
-        com_lo, com_nominal, com_hi = _void_height_interval(site, shell, cov_allowed)
+        com_lo, com_nominal, com_hi, degenerate = _void_height_interval(
+            site, shell, cov_allowed
+        )
     else:
         wall_bounds = _wall_cleared_height_bounds(
             site, slab_positions, shell, cov_allowed
@@ -1144,6 +1182,7 @@ def _feasible_height_interval(
         com_nominal=float(com_nominal),
         com_hi=float(com_hi),
         contact_fail_reason=contact_fail_reason,
+        degenerate=degenerate,
     )
 
 
@@ -1209,7 +1248,7 @@ def _resolve_surface_ref(
         outward = (
             geom.unit_normal(normal)
             if normal is not None and float(np.linalg.norm(normal)) > _VECTOR_NORM_EPS
-            else _slab_outward_normal(pos, cell_arr)
+            else default_slab_normal(pos, cell_arr)
         )
         return float(np.max(pos @ outward)), False
     com = np.mean(pos, axis=0)

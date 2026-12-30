@@ -24,6 +24,11 @@ from .._geom_pbc import minimum_image_cartesian_delta
 from .._logging import log_context
 from .._utils import cell_has_volume
 from ..config import AdsorptionConfig
+from ..filters import (
+    _ReferenceFingerprint,
+    check_decomposition,
+    compile_reference_fingerprint,
+)
 from ..ml.features import extract_descriptor_features
 from ..models import (
     BOStepMemory,
@@ -33,11 +38,12 @@ from ..models import (
     ScreeningResult,
     saturation_molecule_label,
 )
-from ..placement._constants import _DISTINCT_NORMAL_DOT_MAX, _MERGED_SITE_DIST_TOL_ANG
+from ..placement._constants import _MERGED_SITE_DIST_TOL_ANG
 from ..placement._material import material_aware_pbc
 from ..placement.generators import log_site_sample
 from ..placement.geometry import SiteNeighborTable
 from ..placement.site_context import SiteContext, site_context_for_sampling
+from ..placement.site_coords import _normals_distinct
 from ..placement.site_types import Site
 from ..reporting import (
     FailureSummary,
@@ -77,6 +83,7 @@ from .placement_fill import fill_materialized_placements
 from .shared import (
     PlacementFailureEvent,
     ScreeningPrepareRequest,
+    _adsorbate_unit_count_ok,
     _build_surface_reference_slab,
     _classify_relaxation_failure,
     _combine_slab_adsorbate,
@@ -152,11 +159,13 @@ def _slots_by_molecule(
 
 
 def joint_winning_molecule_label(group: Sequence[ScreeningResult]) -> str:
-    """Species label for a committed joint pack (``A`` or ``A+B`` in pack order)."""
+    """Species label for a committed joint pack.
+
+    Returns ``"+"``-joined species names in pack order, preserving duplicates
+    (e.g. ``"A"``, ``"A+A"``, ``"A+A+B"``).
+    """
     if not group:
         raise ValueError("joint winning label requires a non-empty group")
-    if len(group) == 1:
-        return group[0].molecule
     return "+".join(row.molecule for row in group)
 
 
@@ -543,7 +552,13 @@ def screen_joint_tuplet_homogeneous(
     surface_type: str = "manual",
     debug_sites_step: int | None = None,
 ) -> JointTupletScreenOutcome:
-    """CPU placement + batched joint relaxation for one adsorbate species."""
+    """CPU placement + batched joint relaxation for one adsorbate species.
+
+    Post-relaxation decomposition and adsorbate unit-count checks are supplied
+    by the caller via *topology_check* (for example, saturation builds one via
+    ``_joint_topology_check``). When *topology_check* is ``None``, no topology
+    or rearrangement filter is applied.
+    """
     if ref_step.get_molecule_energy(molecule_name) is None:
         return JointTupletScreenOutcome(
             valid_configs=[],
@@ -611,10 +626,8 @@ def _merge_species_site_contexts(
             for merged_idx, existing in enumerate(merged_sites):
                 if existing.site_type != site.site_type or existing.kind != site.kind:
                     continue
-                if (
-                    site.kind != "void"
-                    and float(np.dot(existing.normal, site.normal))
-                    < _DISTINCT_NORMAL_DOT_MAX
+                if site.kind != "void" and _normals_distinct(
+                    existing.normal, site.normal
                 ):
                     continue
                 delta = site.xyz - existing.xyz
@@ -717,6 +730,8 @@ def screen_joint_tuplet_multi(
 
     *base_slab* is the freeze / permanent-substrate reference. Optional
     *site_base* sets the site/occupancy prefix; defaults to *base_slab*.
+    Post-relaxation decomposition and adsorbate unit-count checks are supplied
+    by the caller via *topology_check* (omitting it skips topology filtering).
     """
     site_ref = site_base if site_base is not None else base_slab
     slab_for_sites = _build_surface_reference_slab(
@@ -735,7 +750,15 @@ def screen_joint_tuplet_multi(
 
     compositions = enumerate_tuplet_compositions(active_molecules, n)
     if not compositions:
-        return JointTupletScreenOutcome(valid_configs=[], flat_results=[])
+        return JointTupletScreenOutcome(
+            valid_configs=[],
+            flat_results=[],
+            failure_summary=PlacementFailure(
+                n_placements_attempted=0,
+                n_initial_placements=0,
+            ),
+            slots_by_molecule={},
+        )
 
     funding_order = _composition_funding_order(compositions, active_molecules)
     per_comp_budgets = _composition_budgets(
@@ -1010,7 +1033,7 @@ def screen_joint_tuplet_multi(
                         if int(pose.placement_id) not in used_ids
                     ]
             groups.extend(comp_groups)
-        groups = _reassign_unique_group_placement_ids(groups)
+    groups = _reassign_unique_group_placement_ids(groups)
     return _relax_groups(
         groups,
         slab_atoms=current_slab.atoms,
@@ -1154,9 +1177,7 @@ def _assemble_bo_joint_groups_from_specs(
             p_state.fallback_resolved = True
         resolved_table = p_state.fallback_table
     if not p_state.slab_cloud_resolved:
-        p_state.slab_cloud = _maybe_slab_rescue_cloud(
-            slab.atoms, config, n_substrate=n_substrate
-        )
+        p_state.slab_cloud = _maybe_slab_rescue_cloud(slab.atoms, config)
         p_state.slab_cloud_resolved = True
     pack_ctx = _make_packing_context(
         slab.atoms,
@@ -1215,6 +1236,60 @@ def _assemble_bo_joint_groups_from_specs(
     return groups, pool_index_sets
 
 
+def _build_joint_topology_check(
+    *,
+    smiles_by_molecule: Mapping[str, str],
+    config: AdsorptionConfig,
+    material_type: str,
+    base_slab: Atoms | None = None,
+    reference_unit_smiles: Sequence[str] | None = None,
+) -> TopologyCheck | None:
+    """Return a per-unit decomposition + optional unit-count guard, or ``None``."""
+    if config.skip_topology_check:
+        return None
+    check_rearrange = (
+        base_slab is not None
+        and reference_unit_smiles is not None
+        and bool(config.saturation_discard_topology_rearrangements)
+    )
+    ref_fps: dict[str, _ReferenceFingerprint | None] = {
+        name: compile_reference_fingerprint(smi)
+        for name, smi in smiles_by_molecule.items()
+    }
+
+    def _check(
+        opt_atoms: Atoms,
+        pending_names: list[str],
+        unit_ranges: list[tuple[int, int]],
+    ) -> tuple[bool, str]:
+        for k, (name, (start, end)) in enumerate(
+            zip(pending_names, unit_ranges, strict=True)
+        ):
+            ok, reason = check_decomposition(
+                opt_atoms[start:end],
+                reference_smiles=smiles_by_molecule.get(name),
+                surface_symbols=None,
+                connectivity_multiplier=float(config.connectivity_multiplier),
+                adsorbate_prefix_atoms=0,
+                material_type=material_type,
+                reference_fingerprint=ref_fps.get(name),
+            )
+            if not ok:
+                return False, f"unit {k} ({name}): {reason}"
+        if check_rearrange:
+            assert base_slab is not None and reference_unit_smiles is not None
+            return _adsorbate_unit_count_ok(
+                opt_atoms,
+                base_slab_len=len(base_slab),
+                expected_units=len(reference_unit_smiles) + len(pending_names),
+                config=config,
+                material_type=material_type,
+            )
+        return True, "ok"
+
+    return _check
+
+
 def process_joint_tuplet_bayesian(
     smiles: str,
     molecule_name: str,
@@ -1225,6 +1300,7 @@ def process_joint_tuplet_bayesian(
     *,
     config: AdsorptionConfig,
     surface_type: str = "manual",
+    reference_smiles: str | None = None,
     base_slab_for_frozen: Atoms | None = None,
     base_slab_for_sites: Atoms | None = None,
     slab_energy_override: float | None = None,
@@ -1239,7 +1315,14 @@ def process_joint_tuplet_bayesian(
     activity_by_molecule: Mapping[str, float] | None = None,
     omega_shift_by_molecule: Mapping[str, float] | None = None,
 ) -> JointTupletScreenOutcome:
-    """BO-guided joint n-adsorbate screening (single adsorbate species)."""
+    """BO-guided joint n-adsorbate screening (single adsorbate species).
+
+    Decomposition and cross-adsorbate unit-count checks are supplied via
+    *topology_check* (as saturation does). When *topology_check* is ``None``,
+    ``config.skip_topology_check`` is ``False``, and *reference_smiles* is
+    explicitly provided, a default per-unit :func:`check_decomposition` guard
+    is synthesized automatically.
+    """
     with log_context(
         molecule=molecule_name,
         surface_type=surface_type,
@@ -1281,6 +1364,7 @@ def process_joint_tuplet_bayesian(
                 site_context=site_context,
                 surface_type=surface_type,
                 debug_sites_step=debug_sites_step,
+                reference_smiles=reference_smiles,
             ),
             bo_context_label="joint BO",
             poses_per_eval=n,
@@ -1297,6 +1381,13 @@ def process_joint_tuplet_bayesian(
         pool = stage.pool
         config = ctx.config
         slab = ctx.slab
+        effective_topology_check = topology_check
+        if effective_topology_check is None and reference_smiles is not None:
+            effective_topology_check = _build_joint_topology_check(
+                smiles_by_molecule={molecule_name: reference_smiles},
+                config=config,
+                material_type=slab.material_type,
+            )
         logger.info(
             "Joint BO: %d/%d candidate specs",
             len(pool.all_specs),
@@ -1370,7 +1461,7 @@ def process_joint_tuplet_bayesian(
                 config=config,
                 material_type=slab.material_type,
                 E_slab=ctx.E_slab,
-                topology_check=topology_check,
+                topology_check=effective_topology_check,
                 log_prefix="Joint BO | ",
                 site_base=site_ref,
                 surface_type=surface_type,
@@ -1442,7 +1533,6 @@ def process_joint_tuplet_bayesian(
                 n_valid_pool=len(pool.valid_spec_indices),
                 n_evaluated=acq_state.total_evaluated,
                 n_topo_rejected=n_topo,
-                zero_evaluated_is_placement_failure=True,
             )
         bo_memory, transfer_info = _pack_bo_outputs(
             acq_state,

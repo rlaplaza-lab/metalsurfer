@@ -774,3 +774,119 @@ def test_converged_transfer_cols_orientation_validation_and_label_escaping():
     assert saturation_molecule_label(["a_b", "c"]) != saturation_molecule_label(
         ["a", "b_c"]
     )
+
+
+def test_path_label_length_cap_and_saturation_label_truncation():
+    """validate_safe_path_label caps at 200 UTF-8 bytes; saturation_molecule_label hashes over 180 (#45)."""
+    from metalsurfer.models import saturation_molecule_label
+    from metalsurfer.result_paths import validate_safe_path_label
+
+    validate_safe_path_label("a" * 200)
+    with pytest.raises(ValueError, match="200 bytes"):
+        validate_safe_path_label("a" * 201)
+    # Multi-byte UTF-8 counts bytes, not characters.
+    with pytest.raises(ValueError, match="200 bytes"):
+        validate_safe_path_label("é" * 101)
+
+    long_names = [f"mol_{i:02d}_" + ("α" * 12) for i in range(15)]
+    label_a = saturation_molecule_label(long_names)
+    label_b = saturation_molecule_label(list(reversed(long_names)))
+    label_diff = saturation_molecule_label([*long_names[:-1], "different_mol"])
+    assert label_a == label_b
+    assert label_a != label_diff
+    assert len(label_a.encode("utf-8")) <= 180
+    assert "~h" in label_a
+    assert validate_safe_path_label(label_a) == label_a
+
+
+def test_pack_size_always_emitted_summary_context_and_committed_step_contradiction():
+    """pack_size is always emitted (#46); to_summary_row carries context (#35); contradictory n_added raises (#52)."""
+    from metalsurfer.models import _committed_step_results
+
+    sr = make_screening_result(molecule="water", placement_id=0, energy_adsorption=-1.0)
+    assert sr.to_row()["pack_size"] == 1
+
+    rr = ScreeningRunResult(
+        molecule="water",
+        results=[sr],
+        summary=build_molecule_summary("water", [sr]),
+    )
+    row = rr.to_summary_row(
+        context_row={
+            "schema_version": "4.0",
+            "context_hash": "deadbeef1234",
+            "other": 1,
+        }
+    )
+    assert row is not None
+    assert row["schema_version"] == "4.0"
+    assert row["context_hash"] == "deadbeef1234"
+    assert "other" not in row
+
+    assert _committed_step_results(sr, [], n_added=0) == []
+    with pytest.raises(ValueError, match="Contradictory saturation step state"):
+        _committed_step_results(sr, [sr], n_added=0)
+
+
+def test_placement_pose_requires_finite_z_abs():
+    """#92: PlacementPose requires a finite numeric z_abs."""
+    from metalsurfer.models import PlacementPose
+
+    base = dict(
+        conformer_index=0,
+        site_index=0,
+        site_type="atop",
+        placement_index=0,
+        quat_w=1.0,
+        quat_x=0.0,
+        quat_y=0.0,
+        quat_z=0.0,
+        x_abs=1.0,
+        y_abs=2.0,
+        z_fraction=0.5,
+    )
+    pose = PlacementPose(**base, z_abs=3)
+    assert pose.z_abs == 3.0 and isinstance(pose.z_abs, float)
+    for bad in (None, True, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="z_abs"):
+            PlacementPose(**base, z_abs=bad)  # type: ignore[arg-type]
+
+
+def test_multi_mol_step_to_detail_row_falls_back_to_best_result_molecule():
+    """MultiMolSaturationStepResult.to_detail_row falls back from winning_molecule to best_result.molecule (#16)."""
+    from metalsurfer.models import BOTransferInfo, MultiMolSaturationStepResult
+
+    sr = make_screening_result(molecule="water", placement_id=0, energy_adsorption=-1.2)
+    step = MultiMolSaturationStepResult(
+        step=1,
+        winning_molecule="water+water",
+        n_molecules_on_slab=0,
+        best_result=sr,
+        per_molecule_results={"water": [sr]},
+        per_molecule_budgets={"water": 4},
+        bo_transfer_enabled=True,
+        transfer_by_molecule={
+            "water": BOTransferInfo(transfer_used=True, transfer_weight_share=0.2)
+        },
+        n_added=2,
+        committed_results=[sr],
+    )
+    row = step.to_detail_row(results_dir="results_test", molecules_label="water")
+    assert row["winning_molecule"] == "water+water"
+    assert row["bo_transfer_enabled"] is True
+    assert row["bo_transfer_used"] is True
+    assert row["bo_transfer_weight_share"] == pytest.approx(0.2)
+
+
+def test_saturation_molecule_label_strips_dangling_escape_at_truncation_boundary():
+    """Truncating saturation_molecule_label on a ~0/~1 escape boundary strips the dangling '~' (#31)."""
+    from metalsurfer.models import saturation_molecule_label
+    from metalsurfer.result_paths import validate_safe_path_label
+
+    # max_prefix = 180 - len("~h" + 16 hex) = 162; byte 161 is '~' for both inputs.
+    for sep_char in ("_", "~"):
+        label = saturation_molecule_label(["a" * 161 + sep_char + "b" * 30])
+        assert "~~h" not in label
+        assert label.startswith("a" * 161 + "~h")
+        assert len(label.encode("utf-8")) <= 180
+        assert validate_safe_path_label(label) == label

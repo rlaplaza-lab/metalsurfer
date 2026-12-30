@@ -70,14 +70,14 @@ def _same_height_key(
 ) -> tuple:
     """Identity of specs that place at the same COM.
 
-    On wall sites every fraction on the contact shell shares that height.
-    Fractions above the contact sample, and every void or dissociative
-    fraction, stay distinct.
+    On wall and dissociative sites every fraction on the contact shell shares
+    that height. Fractions above the contact sample, and every void fraction,
+    stay distinct.
     """
     family = _height_interval_family_key(spec)
     zf = _round_grid_float(spec.z_fraction)
     void = bool(is_void) or spec.site_type == "pore"
-    if spec.orientation_type == "dissociative" or void:
+    if void and spec.orientation_type != "dissociative":
         return (*family, zf)
     if _wall_z_fraction_is_contact(zf):
         return (*family, "contact")

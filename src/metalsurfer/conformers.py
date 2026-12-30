@@ -397,22 +397,17 @@ def create_conformers_from_smiles(
 
     rdkit_seed = int(config.seed) % INT32_SEED_MODULUS
 
-    conf_ids = [
-        int(cid)
-        for cid in AllChem.EmbedMultipleConfs(
-            mol, numConfs=config.num_conformers, randomSeed=rdkit_seed
-        )
-    ]
-    if len(conf_ids) == 0:
-        conf_ids = [
-            int(cid)
-            for cid in AllChem.EmbedMultipleConfs(
-                mol,
-                numConfs=config.num_conformers,
-                randomSeed=rdkit_seed,
-                useRandomCoords=True,
-            )
-        ]
+    conf_ids: list[int] = []
+    for use_random in (False, True):
+        embed_kwargs: dict[str, Any] = {
+            "numConfs": config.num_conformers,
+            "randomSeed": rdkit_seed,
+        }
+        if use_random:
+            embed_kwargs["useRandomCoords"] = True
+        conf_ids = [int(cid) for cid in AllChem.EmbedMultipleConfs(mol, **embed_kwargs)]
+        if conf_ids:
+            break
     if len(conf_ids) == 0:
         logger.warning("Failed to generate any conformer for %s", smiles)
         return None
@@ -439,25 +434,32 @@ def create_conformers_from_smiles(
             "%s conformer optimization failed for %s", ff_name, smiles, exc_info=True
         )
         ff_results = [(-1, float("nan"))] * len(conf_ids)
-    if use_mmff:
-        for conf_id, (status, _ff_energy) in zip(conf_ids, ff_results, strict=False):
-            if status == 1:
-                logger.debug(
-                    "MMFF did not converge for conformer %d of %s", conf_id, smiles
-                )
+    if len(ff_results) != len(conf_ids):
+        logger.warning(
+            "%s conformer optimization returned %d result(s) for %d conformer(s) "
+            "of %s; ignoring force-field energies",
+            ff_name,
+            len(ff_results),
+            len(conf_ids),
+            smiles,
+        )
+        ff_results = [(-1, float("nan"))] * len(conf_ids)
+    for conf_id, (status, _ff_energy) in zip(conf_ids, ff_results, strict=True):
+        if status == 1:
+            logger.debug(
+                "%s did not converge for conformer %d of %s", ff_name, conf_id, smiles
+            )
 
     finite_coords: list[tuple[int, np.ndarray]] = []
     valid_ff_coords: list[tuple[int, np.ndarray]] = []
-    for idx, conf_id in enumerate(conf_ids):
+    for conf_id, (status, ff_energy) in zip(conf_ids, ff_results, strict=True):
         conf = mol.GetConformer(conf_id)
         positions = np.asarray(conf.GetPositions(), dtype=float)
         if not np.all(np.isfinite(positions)):
             continue
         finite_coords.append((conf_id, positions))
-        if idx < len(ff_results):
-            status, ff_energy = ff_results[idx]
-            if int(status) != -1 and math.isfinite(float(ff_energy)):
-                valid_ff_coords.append((conf_id, positions))
+        if int(status) != -1 and math.isfinite(float(ff_energy)):
+            valid_ff_coords.append((conf_id, positions))
 
     selected_coords = valid_ff_coords if valid_ff_coords else finite_coords
     if not selected_coords:

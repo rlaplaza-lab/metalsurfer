@@ -588,7 +588,6 @@ def _unravel_parallel_flat(
     if not conformer_fastest:
         ci, rem = divmod(rem, n_ff * block_tilt_sum)
     ff_i, rem = divmod(rem, block_tilt_sum * c_mult)
-    tl_i = 0
     tilt_stride = az_pairs * c_mult
     for i, na_i in enumerate(_PARALLEL_TILT_AIP_COUNTS):
         chunk = tilt_stride * na_i
@@ -596,6 +595,8 @@ def _unravel_parallel_flat(
             tl_i = i
             break
         rem -= chunk
+    else:
+        raise AssertionError("unreachable")  # pragma: no cover
     na = _PARALLEL_TILT_AIP_COUNTS[tl_i]
     az_i, rem = divmod(rem, n_pairs * c_mult * na)
     pair_i, rem = divmod(rem, c_mult * na)
@@ -636,7 +637,7 @@ def _parallel_single_to_flat(
             return offset + (az_pair * n_conformers + ci) * na + aip_i
         rem -= chunk_s
         offset += chunk_s * n_conformers
-    return offset
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _standard_grid_axes(

@@ -8,6 +8,7 @@ live here. Site-enumeration top-layer masks are separate — see
 import logging
 import math
 from collections import Counter
+from collections.abc import Sequence
 
 import numpy as np
 from ase import Atoms
@@ -15,9 +16,12 @@ from ase.constraints import FixAtoms
 from scipy.spatial import KDTree
 
 from .._geom_pbc import (
+    _face_sign_for_height_bounds,
     _slab_dense_height_bounds,
+    cluster_heights,
     minimum_image_cartesian_delta,
-    slab_outward_normal,
+    oriented_slab_heights,
+    slab_normal,
     wrap_cartesian,
 )
 from .._logging import log_prefix_context
@@ -27,13 +31,10 @@ from .._numeric_defaults import (
     DEFAULT_TOP_LAYER_TOLERANCE,
 )
 from .._utils import cell_has_volume
-from ..config import _check_positive
+from ..config import _check_positive, _validate_freeze_policy
 from ..exceptions import GeometryValidationError
 from ..placement._material import material_aware_pbc, validate_material_type
-from ..placement.site_coords import (
-    periodic_accessibility_tree,
-    top_layer_mask_by_normal,
-)
+from ..placement.site_coords import periodic_accessibility_tree
 from ..placement.site_enumeration import get_unified_sites
 
 logger = logging.getLogger(__name__)
@@ -78,25 +79,18 @@ def top_layer_indices_by_height(
     include_sparse_decorations
         When ``True``, select all atoms at or above ``h_top_dense - tolerance``.
     """
+    pos = np.asarray(positions, dtype=float)
+    if pos.size == 0:
+        return []
+    heights, _ = oriented_slab_heights(pos, cell)
+    tol = float(tolerance)
     if include_sparse_decorations:
-        pos = np.asarray(positions, dtype=float)
-        if pos.size == 0:
-            return []
-        pos = pos.reshape(-1, 3)
-        n_out = slab_outward_normal(pos, cell)
-        heights = pos @ n_out
-        _, h_top_dense = _slab_dense_height_bounds(heights)
-        return [
-            int(i)
-            for i in np.nonzero(heights >= h_top_dense - float(tolerance) - 1e-12)[0]
-        ]
-    mask = top_layer_mask_by_normal(
-        positions,
-        cell,
-        tolerance,
-        include_terrace=False,
-    )
-    return [int(i) for i in np.nonzero(mask)[0]]
+        _, h_ref = _slab_dense_height_bounds(heights, layer_tol=tol)
+        threshold = h_ref - tol - 1e-12
+    else:
+        h_ref = float(np.max(heights))
+        threshold = h_ref - tol
+    return [int(i) for i in np.nonzero(heights >= threshold)[0]]
 
 
 def identify_relaxable_surface_indices(
@@ -104,12 +98,14 @@ def identify_relaxable_surface_indices(
     *,
     material_type: str,
     tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE,
+    substrate_indices: Sequence[int] | None = None,
 ) -> list[int]:
     """Return atom indices left free when ``relax_top_layer=True``.
 
-    - **slab:** outermost dense top-layer band plus any sparse surface
-      decorations/adatoms above it, via :func:`top_layer_indices_by_height`
-      with ``include_sparse_decorations=True``.
+    - **slab:** outermost substrate layer band plus any sparse decorations or
+      chemically distinct adsorbate overlayers above it. When
+      *substrate_indices* is provided, anchors the top substrate height to
+      those atoms directly.
     - **nanoparticle:** outermost shell (within *tolerance* of the maximum
       distance from the geometric centroid).
     - **porous:** framework atoms on pore walls — closest neighbour of each
@@ -124,6 +120,10 @@ def identify_relaxable_surface_indices(
         Type of material: ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
     tolerance
         Distance tolerance in Å.
+    substrate_indices
+        Optional indices identifying substrate atoms explicitly; when given for
+        slabs, anchors the top substrate height to these atoms and leaves all
+        atoms at or above ``h_top_substrate - tolerance`` free.
     """
     validate_material_type(material_type)
     _check_positive("tolerance", tolerance)
@@ -135,16 +135,77 @@ def identify_relaxable_surface_indices(
     if not np.all(np.isfinite(positions)):
         raise GeometryValidationError("Substrate contains non-finite atomic positions")
 
+    sub_idx: list[int] | None = None
+    if substrate_indices is not None:
+        sub_idx = [int(i) for i in substrate_indices]
+        if not sub_idx:
+            raise ValueError("substrate_indices must be non-empty when provided")
+        if any(i < 0 or i >= n_atoms for i in sub_idx):
+            raise ValueError(
+                f"substrate_indices contains out-of-range index for {n_atoms} atoms"
+            )
+
     if material_type == "slab":
         cell = np.asarray(slab.get_cell(), dtype=float)
-        return top_layer_indices_by_height(
-            positions, cell, float(tolerance), include_sparse_decorations=True
-        )
+        tol = float(tolerance)
+        n_hat = slab_normal(cell)
+        raw_heights = positions @ n_hat
+        if sub_idx is not None:
+            h_lo, h_hi = _slab_dense_height_bounds(raw_heights[sub_idx])
+            face_sign = _face_sign_for_height_bounds(h_lo, h_hi, cell, n_hat)
+            heights = raw_heights * face_sign
+            h_top_substrate = float(np.max(heights[sub_idx]))
+        else:
+            clusters = cluster_heights(raw_heights, gap_tol=tol)
+            symbols = slab.get_chemical_symbols()
+            counts = [len(c) for c in clusters]
+            cluster_elems = [{symbols[int(i)] for i in c} for c in clusters]
+            sparse_max = 0.5 * float(np.median(counts))
+
+            def _is_disjoint_overlayer(idx: int, start: int, stop: int) -> bool:
+                if stop - start < 2:
+                    return False
+                interior_elems: set[str] = set().union(*cluster_elems[start:stop])
+                return cluster_elems[idx].isdisjoint(interior_elems)
+
+            lo_s, hi_s = 0, len(clusters) - 1
+            while hi_s > lo_s and counts[hi_s] <= sparse_max:
+                hi_s -= 1
+            while hi_s > lo_s and counts[lo_s] <= sparse_max:
+                lo_s += 1
+
+            hi_e = hi_s
+            while hi_e > lo_s and (
+                counts[hi_e] <= sparse_max or _is_disjoint_overlayer(hi_e, lo_s, hi_e)
+            ):
+                hi_e -= 1
+
+            face_sign = _face_sign_for_height_bounds(
+                float(raw_heights[clusters[lo_s][0]]),
+                float(raw_heights[clusters[hi_e][-1]]),
+                cell,
+                n_hat,
+            )
+            lo_e = lo_s
+            if face_sign < 0.0:
+                while lo_e < hi_s and (
+                    counts[lo_e] <= sparse_max
+                    or _is_disjoint_overlayer(lo_e, lo_e + 1, hi_s + 1)
+                ):
+                    lo_e += 1
+            heights = raw_heights * face_sign
+            h_top_substrate = (
+                float(heights[clusters[hi_e][-1]])
+                if face_sign > 0.0
+                else float(heights[clusters[lo_e][0]])
+            )
+        return [int(i) for i in np.nonzero(heights >= h_top_substrate - tol - 1e-12)[0]]
 
     if material_type == "nanoparticle":
-        com = np.mean(positions, axis=0)
+        ref_pos = positions[sub_idx] if sub_idx is not None else positions
+        com = np.mean(ref_pos, axis=0)
         dists = np.linalg.norm(positions - com, axis=1)
-        r_max = float(np.max(dists))
+        r_max = float(np.max(dists[sub_idx] if sub_idx is not None else dists))
         return [int(i) for i, d in enumerate(dists) if d >= r_max - float(tolerance)]
 
     sites = get_unified_sites(
@@ -254,10 +315,7 @@ def compute_frozen_indices(
     """
     validate_material_type(material_type)
     _check_positive("top_layer_tolerance", top_layer_tolerance)
-    if isinstance(freeze_symbols, (str, bytes)):
-        raise ValueError(
-            "freeze_symbols must be a sequence of element symbols, not a bare string"
-        )
+    _validate_freeze_policy(freeze_symbols, relax_top_layer)
     n_slab = len(slab)
 
     if freeze_symbols:

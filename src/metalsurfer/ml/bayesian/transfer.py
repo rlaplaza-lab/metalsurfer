@@ -17,13 +17,13 @@ from ..._numeric_defaults import (
     BO_TRANSFER_PROXIMITY_FLOOR_DEFAULT,
     BO_TRANSFER_RECENCY_LENGTHSCALE_DEFAULT,
     BO_TRANSFER_TRUST_PATIENCE_DEFAULT,
+    BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
     BO_TRANSFER_WEIGHT_CAP_DEFAULT,
     DEFAULT_BO_N_ESTIMATORS,
     DEFAULT_BO_PROXIMITY_LENGTHSCALE,
     DEFAULT_BO_SIMILARITY_LENGTHSCALE,
     DEFAULT_N_JOBS,
     DEFAULT_SEED,
-    POSE_SCALER_STD_FLOOR,
     RESIDUAL_OOF_MIN_SAMPLES,
 )
 from ..._utils import check_in_range, check_non_negative, check_positive
@@ -65,7 +65,12 @@ def _capped_prior_weights(
         or int(n_current) < 0
     ):
         raise ValueError(f"n_current must be an integer >= 0, got {n_current!r}")
-    cap = check_in_range("weight_cap", weight_cap, 0.0, 1.0, high_inclusive=False)
+    cap = check_in_range(
+        "weight_cap",
+        weight_cap,
+        *BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
+        high_inclusive=False,
+    )
     raw_arr = np.asarray(raw, dtype=float).ravel()
     if raw_arr.size == 0:
         return np.zeros(0, dtype=float)
@@ -119,10 +124,14 @@ def _min_feature_distances(
 ) -> np.ndarray:
     """Minimum Euclidean distance in pose-metric space from each prior row to *X_ref*.
 
-    Discrete ``conformer_index`` is excluded from the kernel metric (it remains a
-    surrogate training feature). Remaining spatial columns are z-scored on the
-    concatenated prior+ref matrix with ``POSE_SCALER_STD_FLOOR`` and pose
-    quaternions map to antipodal-invariant ``0.5 * vec(R(q))`` coordinates.
+    Discrete ``conformer_index`` is excluded from the transfer similarity metric
+    (it remains a surrogate training feature). Distances are computed over shared
+    non-conformer columns present in both *X_prior* and *X_ref*, z-scored on the
+    concatenated prior+ref matrix via :class:`_PoseMetricScaler` (with pose
+    quaternions embedded as antipodal-invariant ``0.5 * vec(R(q))``). This
+    joint prior+ref non-conformer space is intentionally distinct from the
+    pool-fitted diversity space in ``acquisition.py`` and the training-fitted
+    surrogate residual-sigma space in ``surrogate.py``.
     """
     if len(X_prior) == 0:
         return np.array([], dtype=float)
@@ -133,18 +142,19 @@ def _min_feature_distances(
         return np.zeros(len(X_prior), dtype=float)
     if any(c in _POSE_REQUIRED_COLUMNS and c not in X_prior.columns for c in cols):
         return np.full(len(X_prior), np.nan, dtype=float)
+    shared_cols = [c for c in cols if c in X_prior.columns]
+    if not shared_cols:
+        return np.full(len(X_prior), np.nan, dtype=float)
     n_prior = len(X_prior)
-    p_df = X_prior.reindex(columns=cols, fill_value=0.0)
-    r_df = X_ref[cols]
+    p_df = X_prior[shared_cols]
+    r_df = X_ref[shared_cols]
     combined = pd.concat([p_df, r_df], ignore_index=True)
     valid_mask = _valid_pose_rows_mask(combined)
     valid_r = valid_mask[n_prior:]
     if not np.any(valid_r):
         return np.full(n_prior, np.nan, dtype=float)
     valid_idx = np.flatnonzero(valid_mask)
-    scaled_valid = _PoseMetricScaler(scale_floor=POSE_SCALER_STD_FLOOR).fit_transform(
-        combined.iloc[valid_idx]
-    )
+    scaled_valid = _PoseMetricScaler().fit_transform(combined.iloc[valid_idx])
     valid_p = valid_mask[:n_prior]
     n_valid_p = int(np.sum(valid_p))
     p_valid_arr = scaled_valid[:n_valid_p]
@@ -158,9 +168,29 @@ def _min_feature_distances(
     return out
 
 
-def _align_to_columns(df: pd.DataFrame, ref: pd.DataFrame) -> pd.DataFrame:
-    """Reindex ``df`` to ``ref``'s columns, padding missing features with 0.0."""
-    return df.reindex(columns=ref.columns, fill_value=0.0)
+def _align_to_columns(
+    df: pd.DataFrame,
+    ref: pd.DataFrame,
+) -> pd.DataFrame:
+    """Reindex ``df`` to ``ref``'s columns, filling missing non-pose columns neutrally.
+
+    Missing non-pose columns are filled with the finite median of ``ref[col]``
+    (falling back to ``0.0`` when no finite values exist) so prior rows stay
+    neutral after downstream z-scoring. Missing required pose/quaternion
+    columns remain zero-filled so pose validation never synthesizes fake
+    orientations.
+    """
+    out = df.reindex(columns=ref.columns)
+    for col in ref.columns:
+        if col in df.columns:
+            continue
+        if col in _POSE_REQUIRED_COLUMNS:
+            out[col] = 0.0
+            continue
+        ref_vals = pd.to_numeric(ref[col], errors="coerce").to_numpy(dtype=float)
+        finite_vals = ref_vals[np.isfinite(ref_vals)]
+        out[col] = float(np.median(finite_vals)) if finite_vals.size > 0 else 0.0
+    return out
 
 
 _TransferWeightResult = tuple[
@@ -246,7 +276,7 @@ def prior_proximity_weights(
     floor
         Minimum weight value in ``[0.0, 1.0]``.
     """
-    floor_val = check_in_range("floor", floor, 0.0, 1.0)
+    floor_val = check_in_range("floor", floor, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS)
     proximity = prior_similarity_to_current(X_prior, X_anchor, lengthscale=lengthscale)
     if len(proximity) == 0:
         return proximity
@@ -298,6 +328,19 @@ def _transfer_trust_gate(
                 else np.zeros(len(y_prev), dtype=bool)
             )
             combined_pen = np.concatenate([cur_pen, prev_pen], axis=0)
+        combined_groups: np.ndarray | None = None
+        cur_groups = _sanitize_groups(groups, n_current, target_name="y_current")
+        if cur_groups is not None:
+            n_prev = len(y_prev)
+            if np.issubdtype(cur_groups.dtype, np.integer):
+                cur_int = cur_groups.astype(np.int64, copy=False)
+                base = int(cur_int.min()) - 1 if cur_int.size else -1
+                prev_groups = base - np.arange(n_prev, dtype=np.int64)
+                combined_groups = np.concatenate([cur_int, prev_groups], axis=0)
+            else:
+                cur_obj = np.array([f"cur:{g}" for g in cur_groups], dtype=object)
+                prev_obj = np.array([f"prior:{i}" for i in range(n_prev)], dtype=object)
+                combined_groups = np.concatenate([cur_obj, prev_obj], axis=0)
         return train_surrogate(
             pd.concat([X_current, X_prev], ignore_index=True),
             np.concatenate([y_current, y_prev], axis=0),
@@ -308,6 +351,7 @@ def _transfer_trust_gate(
             n_jobs=n_jobs,
             precomputed_oof_residuals=oof_residuals,
             is_penalty=combined_pen,
+            groups=combined_groups,
         )
 
     if (
@@ -396,20 +440,28 @@ def _transfer_trust_gate(
             )
             return float("nan"), float("nan"), None, None, True
 
-    def _safe_oof(resid: np.ndarray) -> np.ndarray | None:
-        return resid if resid.size >= 2 and np.all(np.isfinite(resid)) else None
-
-    base_oof_resid = (y_current - base_pred)[eval_mask]
-    safe_base_oof = _safe_oof(base_oof_resid)
-    if n_transfer_folds == 0:
-        base_mae = float(np.mean(np.abs(base_oof_resid)))
-        return base_mae, base_mae, None, safe_base_oof, False
-
     eval_bool = (
         np.ones(n_current, dtype=bool)
         if isinstance(eval_mask, slice)
         else np.asarray(eval_mask, dtype=bool)
     )
+
+    def _build_full_oof(
+        pred: np.ndarray, mask: np.ndarray, total_len: int
+    ) -> np.ndarray | None:
+        resid_sel = (y_current - pred)[mask]
+        if resid_sel.size < 2 or not bool(np.all(np.isfinite(resid_sel))):
+            return None
+        full = np.full(total_len, np.nan, dtype=float)
+        full[:n_current][mask] = resid_sel
+        return full
+
+    base_oof_resid = (y_current - base_pred)[eval_bool]
+    safe_base_oof = _build_full_oof(base_pred, eval_bool, n_current)
+    if n_transfer_folds == 0:
+        base_mae = float(np.mean(np.abs(base_oof_resid)))
+        return base_mae, base_mae, None, safe_base_oof, False
+
     active_eval = eval_bool & transfer_fold_mask
     if not np.any(active_eval):
         base_mae = float(np.mean(np.abs(base_oof_resid)))
@@ -421,10 +473,13 @@ def _transfer_trust_gate(
     mae_delta = transfer_mae - base_mae
     if not math.isfinite(mae_delta) or mae_delta > mae_tolerance:
         return base_mae, transfer_mae, None, safe_base_oof, True
+    safe_transfer_oof = _build_full_oof(
+        transfer_pred, active_eval, n_current + len(y_prev)
+    )
     return (
         base_mae,
         transfer_mae,
-        _fit_full_transfer(_safe_oof(transfer_oof_resid)),
+        _fit_full_transfer(safe_transfer_oof),
         safe_base_oof,
         True,
     )
@@ -520,7 +575,9 @@ def _similarity_transfer_weights(
     weight_cap: float,
 ) -> _TransferWeightResult | None:
     """Similarity-gate prior rows, then build capped recency-modulated weights."""
-    min_sim = check_in_range("min_similarity", min_similarity, 0.0, 1.0)
+    min_sim = check_in_range(
+        "min_similarity", min_similarity, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS
+    )
     if prior_recency is not None and len(prior_recency) != len(X_prior):
         raise ValueError(
             f"prior_recency length ({len(prior_recency)}) must match X_prior ({len(X_prior)})"
@@ -605,7 +662,6 @@ def _run_transfer_round(
     weight_share, keep_idx)``; ``None`` means the prior is unusable and the
     baseline is returned unchanged.
     """
-    require_transfer_capable_surrogate(surrogate)
     check_non_negative("mae_tolerance", mae_tolerance)
     y_current_arr = np.asarray(y_current, dtype=float).ravel()
     if len(X_current) != len(y_current_arr):
@@ -697,13 +753,13 @@ def _run_transfer_round(
     if raw_columns != current_columns:
         logger.warning(
             "Transfer surrogate: prior feature columns differ from current "
-            "(extra_in_prior={%s}, zero_padded_missing={%s})",
+            "(extra_in_prior={%s}, median_filled_missing={%s})",
             ", ".join(sorted(raw_columns - current_columns)),
             ", ".join(sorted(current_columns - raw_columns)),
         )
 
-    # Drop any non-finite or zero-quaternion prior rows before weighting/scaling
-    # so 0*NaN or zero-padded missing quaternion columns cannot crash _PoseMetricScaler.
+    # Drop any non-finite or zero-norm quaternion prior rows before weighting/scaling
+    # so degenerate orientations cannot fail in _PoseMetricScaler.
     finite_prior = np.isfinite(y_prev) & _valid_pose_rows_mask(X_prev)
     recency_arr = prior_recency
     if not bool(np.all(finite_prior)):
@@ -850,9 +906,14 @@ def build_transfer_surrogate(
         group (e.g. identical ``trial_id``) are never split across OOF folds.
     """
     require_transfer_capable_surrogate(surrogate)
-    check_in_range("weight_cap", weight_cap, 0.0, 1.0, high_inclusive=False)
+    check_in_range(
+        "weight_cap",
+        weight_cap,
+        *BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
+        high_inclusive=False,
+    )
     check_positive("lengthscale", similarity_lengthscale)
-    check_in_range("min_similarity", min_similarity, 0.0, 1.0)
+    check_in_range("min_similarity", min_similarity, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS)
     if recency_lengthscale is not None:
         check_positive("lengthscale", recency_lengthscale)
     precomputed_recency: np.ndarray | None = None
@@ -933,9 +994,14 @@ def build_cumulative_refit_surrogate(
     with proximity weights instead of similarity-gated prior rows.
     """
     require_transfer_capable_surrogate(surrogate)
-    check_in_range("weight_cap", weight_cap, 0.0, 1.0, high_inclusive=False)
+    check_in_range(
+        "weight_cap",
+        weight_cap,
+        *BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
+        high_inclusive=False,
+    )
     check_positive("lengthscale", proximity_lengthscale)
-    check_in_range("floor", proximity_floor, 0.0, 1.0)
+    check_in_range("floor", proximity_floor, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS)
 
     def _weight_builder(
         X_p: pd.DataFrame,

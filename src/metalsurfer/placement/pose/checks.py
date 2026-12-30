@@ -12,9 +12,11 @@ from ..cutoffs import (
     mixed_covalent_vdw_thresholds,
     pair_thresholds,
     radii_or_cached,
+    substrate_floor_thresholds,
     tabulated_radii,
     within_cutoff,
 )
+from ..geometry import _slab_scratch_matches
 
 
 def _config_mixed_thresholds(
@@ -25,7 +27,7 @@ def _config_mixed_thresholds(
     config: AdsorptionConfig,
     enforce_vdw: bool,
     moving_vdw_radii: np.ndarray | None = None,
-    fixed_sub_vdw_radii: np.ndarray | None = None,
+    fixed_vdw_radii: np.ndarray | None = None,
 ) -> np.ndarray:
     """Config-parameterized mixed covalent/vdW clearance thresholds."""
     return mixed_covalent_vdw_thresholds(
@@ -37,7 +39,7 @@ def _config_mixed_thresholds(
         absolute_floor=float(config.min_initial_distance),
         enforce_vdw=enforce_vdw,
         moving_vdw_radii=moving_vdw_radii,
-        fixed_sub_vdw_radii=fixed_sub_vdw_radii,
+        fixed_vdw_radii=fixed_vdw_radii,
         vdw_scale=float(config.vdw_overlap_scale),
     )
 
@@ -75,6 +77,19 @@ def _scratch_all_fixed_syms_and_cov(
     return all_syms, all_cov_r
 
 
+def _scratch_all_fixed_vdw(
+    slab_scratch: geom._SlabDistanceScratch,
+) -> np.ndarray | None:
+    """Return concatenated fixed-atom vdW radii across substrate and pre-adsorbates, or ``None``."""
+    if slab_scratch.slab_vdw_r is None:
+        return None
+    if slab_scratch.pre_ads_pos is not None and slab_scratch.pre_ads_pos.size > 0:
+        if slab_scratch.pre_ads_vdw_r is None:
+            return None
+        return np.concatenate([slab_scratch.slab_vdw_r, slab_scratch.pre_ads_vdw_r])
+    return slab_scratch.slab_vdw_r
+
+
 def _saturation_exclude_count(
     slab: Atoms,
     slab_for_sites: Atoms | None,
@@ -105,12 +120,16 @@ def _build_slab_distance_scratch(
         pre_syms_list = all_syms[exclude_n:]
         pre_ads_syms: list[str] | None = pre_syms_list
         pre_ads_cov_r = tabulated_radii(pre_syms_list, kind="covalent")
+        pre_ads_vdw_r = (
+            tabulated_radii(pre_syms_list, kind="vdw") if include_vdw else None
+        )
     else:
         slab_pos = all_pos
         slab_syms = all_syms
         pre_ads_pos = None
         pre_ads_syms = None
         pre_ads_cov_r = None
+        pre_ads_vdw_r = None
     cell = np.asarray(slab.get_cell(), dtype=float)
     pbc = material_aware_pbc(mat_type)
     slab_cov_r = tabulated_radii(slab_syms, kind="covalent")
@@ -125,38 +144,8 @@ def _build_slab_distance_scratch(
         pre_ads_pos=pre_ads_pos,
         pre_ads_syms=pre_ads_syms,
         pre_ads_cov_r=pre_ads_cov_r,
+        pre_ads_vdw_r=pre_ads_vdw_r,
         slab_numbers=np.asarray(slab.numbers, dtype=int).copy(),
-    )
-
-
-def _slab_scratch_matches(
-    slab: Atoms,
-    exclude_n: int | None,
-    mat_type: str,
-    slab_scratch: geom._SlabDistanceScratch,
-) -> bool:
-    """Return True when *slab_scratch* matches *slab* cell, PBC, positions, and numbers."""
-    expected_sub = len(slab) if exclude_n is None else int(exclude_n)
-    expected_pre = 0 if exclude_n is None else len(slab) - int(exclude_n)
-    actual_pre = (
-        0 if slab_scratch.pre_ads_pos is None else len(slab_scratch.pre_ads_pos)
-    )
-    if (
-        slab_scratch.pbc != material_aware_pbc(mat_type)
-        or len(slab_scratch.slab_pos) != expected_sub
-        or actual_pre != expected_pre
-        or slab_scratch.slab_numbers is None
-        or not np.array_equal(slab_scratch.slab_numbers, slab.numbers)
-        or not np.array_equal(slab_scratch.cell, slab.cell.array)
-    ):
-        return False
-    pos = slab.positions
-    if exclude_n is None:
-        return np.array_equal(slab_scratch.slab_pos, pos)
-    return (
-        np.array_equal(slab_scratch.slab_pos, pos[:exclude_n])
-        and slab_scratch.pre_ads_pos is not None
-        and np.array_equal(slab_scratch.pre_ads_pos, pos[exclude_n:])
     )
 
 
@@ -176,11 +165,29 @@ def _ensure_slab_distance_scratch(
         slab_scratch = _build_slab_distance_scratch(
             slab, exclude_n, mat_type, include_vdw=include_vdw
         )
-    elif include_vdw and slab_scratch.slab_vdw_r is None:
-        slab_scratch = dataclasses.replace(
-            slab_scratch,
-            slab_vdw_r=tabulated_radii(slab_scratch.slab_syms, kind="vdw"),
+    elif include_vdw:
+        need_sub_vdw = slab_scratch.slab_vdw_r is None
+        has_pre = (
+            slab_scratch.pre_ads_pos is not None and slab_scratch.pre_ads_pos.size > 0
         )
+        need_pre_vdw = has_pre and slab_scratch.pre_ads_vdw_r is None
+        if need_sub_vdw or need_pre_vdw:
+            slab_scratch = dataclasses.replace(
+                slab_scratch,
+                slab_vdw_r=(
+                    tabulated_radii(slab_scratch.slab_syms, kind="vdw")
+                    if need_sub_vdw
+                    else slab_scratch.slab_vdw_r
+                ),
+                pre_ads_vdw_r=(
+                    tabulated_radii(
+                        _scratch_pre_ads_syms(slab_scratch, slab, exclude_n),
+                        kind="vdw",
+                    )
+                    if need_pre_vdw
+                    else slab_scratch.pre_ads_vdw_r
+                ),
+            )
     return exclude_n, slab_scratch
 
 
@@ -217,6 +224,7 @@ def _validate_posed_adsorbate(
             material_type=mat_type,
             exclude_slab_atoms=exclude_n,
             slab_scratch=slab_scratch,
+            _scratch_verified=True,
         )
     )
     if dists_out is not None:
@@ -238,6 +246,7 @@ def _validate_posed_adsorbate(
         slab_scratch=slab_scratch,
         mol_cov_r=resolved_mol_cov_r,
         mol_vdw_r=mol_vdw_r,
+        _scratch_verified=True,
     )
     if not ok:
         return dist_reason
@@ -249,8 +258,9 @@ def _validate_posed_adsorbate(
         and len(_mol_pos) > 0
         and resolved_mol_cov_r is not None
     ):
+        pre_syms = _scratch_pre_ads_syms(slab_scratch, slab, exclude_n)
         pre_cov_r = radii_or_cached(
-            _scratch_pre_ads_syms(slab_scratch, slab, exclude_n),
+            pre_syms,
             slab_scratch.pre_ads_cov_r,
             kind="covalent",
         )
@@ -264,15 +274,36 @@ def _validate_posed_adsorbate(
             np.any(
                 within_cutoff(
                     pre_dists,
-                    pair_thresholds(
+                    substrate_floor_thresholds(
                         resolved_mol_cov_r,
                         pre_cov_r,
-                        float(config.connectivity_multiplier),
+                        scale=float(config.connectivity_multiplier),
+                        absolute_floor=float(config.min_initial_distance),
                     ),
                 )
             )
         ):
             return "adsorbate_overlap"
+        if config.reject_vdw_overlaps:
+            resolved_mol_vdw_r = radii_or_cached(_mol_syms, mol_vdw_r, kind="vdw")
+            pre_vdw_r = radii_or_cached(
+                pre_syms,
+                slab_scratch.pre_ads_vdw_r,
+                kind="vdw",
+            )
+            if bool(
+                np.any(
+                    within_cutoff(
+                        pre_dists,
+                        pair_thresholds(
+                            resolved_mol_vdw_r,
+                            pre_vdw_r,
+                            float(config.vdw_overlap_scale),
+                        ),
+                    )
+                )
+            ):
+                return "vdw_overlap"
 
     if config.strict_initial_placement or config.require_multiple_contact:
         contact_ok, contact_reason = geom.check_initial_contact_quality(
@@ -288,6 +319,7 @@ def _validate_posed_adsorbate(
             pairwise_distances=dists,
             slab_scratch=slab_scratch,
             mol_cov_r=resolved_mol_cov_r,
+            _scratch_verified=True,
         )
         if not contact_ok:
             return contact_reason

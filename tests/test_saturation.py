@@ -2552,7 +2552,7 @@ def test_single_mol_saturation_debug_write_sites(workdir, monkeypatch):
         skip_existing=False,
     )
     xyz_dir = workdir / "results_single_debug_sites" / "xyz_structures"
-    for fname in ("sites_final_step001.xyz", "sites_plugin_step001.xyz"):
+    for fname in ("sites_final_water_step001.xyz", "sites_plugin_water_step001.xyz"):
         path = xyz_dir / fname
         assert path.exists()
         loaded = read(str(path))
@@ -3152,3 +3152,81 @@ def test_multimol_bo_large_num_placements_does_not_inflate_bo_budget(monkeypatch
     assert len(seen_bo) == 2
     assert sum(v[0] for v in seen_bo.values() if v[0] is not None) == 2
     assert sum(v[1] for v in seen_bo.values() if v[1] is not None) == 2
+
+
+def test_singles_saturation_records_per_molecule_json_resolved_configs_and_debug_sites(
+    workdir, monkeypatch
+):
+    """Singles-mode saturation keeps per-molecule resolved_configs (JSON-safe) and non-overlapping debug site files (#1,#3,#37)."""
+    import json
+
+    from metalsurfer.workflow import saturation as sat_mod
+
+    slab = make_substrate()
+    _patch_saturation_mocks(
+        monkeypatch,
+        molecules=["water", "methane"],
+        smiles_list=["O", "C"],
+        ref=DummyReferenceEnergies(constant_energy=REF_CONSTANT),
+        process_molecule=_make_schedule_process({"water": [0.5], "methane": [0.5]}),
+    )
+    budgets_by_smiles = {"O": 8, "C": 14}
+    monkeypatch.setattr(
+        sat_mod,
+        "resolve_workload_from_geometry",
+        lambda cfg, *, smiles, **_k: replace(
+            cfg, num_placements=budgets_by_smiles[smiles]
+        ),
+    )
+
+    meta: dict[str, object] = {}
+    run_saturation_screening(
+        slab,
+        molecules="unused.csv",
+        config=AdsorptionConfig(
+            num_placements=None,
+            debug_write_sites=True,
+            saturation_max_steps=1,
+            saturation_discard_topology_rearrangements=False,
+        ),
+        surface_type="singles_per_mol_resolved",
+        skip_existing=False,
+        run_metadata_out=meta,
+    )
+    # Strictly JSON-serializable with distinct per-molecule entries (no last-mol overwrite).
+    serialized = json.loads(json.dumps(meta))
+    assert "resolved_config" not in serialized
+    assert serialized["resolved_configs"]["water"]["num_placements"] == 8
+    assert serialized["resolved_configs"]["methane"]["num_placements"] == 14
+
+    xyz_dir = workdir / "results_singles_per_mol_resolved" / "xyz_structures"
+    for mol in ("water", "methane"):
+        assert (xyz_dir / f"sites_plugin_{mol}_step001.xyz").exists()
+        assert (xyz_dir / f"sites_final_{mol}_step001.xyz").exists()
+
+
+def test_multi_mol_saturation_debug_write_sites_uses_combo_label(workdir, monkeypatch):
+    """Multi-molecule saturation debug site overlays include combo_label to avoid collisions (#26)."""
+    slab = make_substrate()
+    _patch_saturation_mocks(
+        monkeypatch,
+        molecules=["water", "methane"],
+        smiles_list=["O", "C"],
+        ref=DummyReferenceEnergies(constant_energy=REF_CONSTANT),
+        process_molecule=_make_schedule_process({"water": [0.5], "methane": [0.5]}),
+    )
+    run_saturation_screening(
+        slab,
+        molecules="unused.csv",
+        config=_mock_saturation_config(
+            multi_molecule_saturation=True,
+            debug_write_sites=True,
+            saturation_max_steps=1,
+        ),
+        surface_type="multimol_dbg_combo",
+        skip_existing=False,
+    )
+    combo_label = saturation_molecule_label(["water", "methane"])
+    xyz_dir = workdir / "results_multimol_dbg_combo" / "xyz_structures"
+    assert (xyz_dir / f"sites_plugin_{combo_label}_step001.xyz").exists()
+    assert (xyz_dir / f"sites_final_{combo_label}_step001.xyz").exists()

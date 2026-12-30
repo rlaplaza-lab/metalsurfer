@@ -741,3 +741,123 @@ def test_retry_bans_record_accepted_bans_wall_same_height_siblings():
     bans.record_accepted(accepted_void)
     assert not bans.allows(accepted_void)
     assert bans.allows(other_void_z)
+
+
+def test_fill_collapses_degenerate_void_siblings_and_dedupes_dissociative_heights(
+    monkeypatch,
+):
+    """#18/#19: degenerate void families and collapsed dissociative heights emit once."""
+    from metalsurfer.placement.pose.height import _height_interval_family_key
+
+    # 1. #18: When pose_cache marks a void family degenerate (com_lo == com_nominal == com_hi),
+    # chunk materialization emits at most one pose and bans remaining z_fraction siblings.
+    void_site = _make_site(
+        [5.0, 5.0, 5.0],
+        site_type="pore",
+        source="voronoi",
+        slab_indices=(0,),
+        material_type="porous",
+        kind="void",
+        clearance=1.2,
+    )
+    ctx_void = SiteContext(sites=[void_site], use_sites=True, source="voronoi")
+    void_specs = [
+        make_placement_spec(i, site_index=0, site_type="pore", z_fraction=zf)
+        for i, zf in enumerate((0.1, 0.3, 0.5, 0.7, 0.9))
+    ]
+    mat_calls: list[list[float]] = []
+
+    def fake_materialize_void(**kwargs):
+        specs = kwargs["specs"]
+        pose_cache = kwargs["pose_cache"]
+        mat_calls.append([float(s.z_fraction) for s in specs])
+        for s in specs:
+            pose_cache.degenerate_families.add(_height_interval_family_key(s))
+        return _materialize_all_succeed()(specs=specs)
+
+    _patch_fill(
+        monkeypatch,
+        enumerate_fn=_enumerate_from(
+            lambda n_desired, filter_spec: _filter_specs(void_specs, filter_spec)[
+                :n_desired
+            ]
+        ),
+        materialize_fn=fake_materialize_void,
+    )
+    slab = make_slab()
+    res_void = fill_mod.fill_materialized_placements(
+        conformers=[make_water()],
+        slab_for_sites=slab,
+        config=AdsorptionConfig(
+            num_placements=5,
+            placement_retry_enabled=True,
+            placement_retry_oversample_max=1.0,
+            placement_fill_clamp_to_capacity=False,
+            placement_distance_recovery=True,
+        ),
+        smiles="O",
+        site_context=ctx_void,
+        slab_atoms=slab,
+        calculator=None,
+        material_type="porous",
+    )
+    assert len(res_void.combined) == 1
+    # Retry round must not re-attempt the remaining 4 identical degenerate siblings.
+    assert len(mat_calls) == 1
+
+    # 2. #19: Dissociative specs with collapsed z_offset (shared_standoff == contact_gap)
+    # are deduplicated to one placement per (conformer_index, site_index, z_offset).
+    dissoc_specs = [
+        make_placement_spec(
+            i,
+            site_index=0,
+            site_type="hollow",
+            orientation_type="dissociative",
+            z_fraction=zf,
+        )
+        for i, zf in enumerate((0.1, 0.3, 0.5, 0.7, 0.9))
+    ]
+
+    def fake_materialize_dissoc(**kwargs):
+        combined, ids, descs = [], [], []
+        for s in kwargs["specs"]:
+            combined.append(Atoms("H2"))
+            ids.append(s.placement_index)
+            descs.append(
+                make_placement_descriptor(
+                    placement_id=s.placement_index,
+                    orientation_type="dissociative",
+                    site_index=s.site_index,
+                    z_fraction=s.z_fraction,
+                    z_offset=1.65,
+                )
+            )
+        return combined, ids, descs, []
+
+    _patch_fill(
+        monkeypatch,
+        enumerate_fn=_enumerate_from(
+            lambda n_desired, filter_spec: _filter_specs(dissoc_specs, filter_spec)[
+                :n_desired
+            ]
+        ),
+        materialize_fn=fake_materialize_dissoc,
+    )
+    res_dissoc = fill_mod.fill_materialized_placements(
+        conformers=[Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])],
+        slab_for_sites=slab,
+        config=AdsorptionConfig(
+            num_placements=5,
+            enable_dissociative_placement=True,
+            placement_retry_enabled=False,
+            placement_retry_oversample_max=1.0,
+            placement_fill_clamp_to_capacity=False,
+        ),
+        smiles="[H][H]",
+        site_context=None,
+        slab_atoms=slab,
+        calculator=None,
+        material_type="slab",
+    )
+    assert len(res_dissoc.combined) == 1
+    assert res_dissoc.descriptors[0].z_fraction == pytest.approx(0.5)

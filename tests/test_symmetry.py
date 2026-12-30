@@ -1076,3 +1076,230 @@ def test_cluster_mode_planar_none_uses_3d_distance():
         for z in (0.0, 4.0)
     ]
     assert len(an.analyze_site_symmetry(sites, planar=None)) == 2
+
+
+def test_symprec_floor_emits_warning_and_cluster_probe_errors_log(caplog, monkeypatch):
+    """symmetry_tolerance < 1e-5 logs warning; spglib probe errors log debug + warning."""
+    import logging
+
+    slab = fcc111("Cu", size=(2, 2, 2), vacuum=5.0)
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.symmetry"):
+        caplog.clear()
+        an = SymmetryAnalyzer(slab, symmetry_tolerance=1e-8)
+    assert an.symprec == 1e-5
+    assert any("symprec floor" in r.getMessage() for r in caplog.records)
+
+    # Probe SpglibError logs debug in _try_spglib_dataset and warning in alignment.
+    from metalsurfer import symmetry as sym_mod
+
+    real_get_ds = sym_mod._get_spglib_dataset
+    call_count = {"n": 0}
+
+    def _flaky_ds(*args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            raise spglib.SpglibError("synthetic probe error")
+        return real_get_ds(*args, **kwargs)
+
+    monkeypatch.setattr(sym_mod, "_get_spglib_dataset", _flaky_ds)
+    c1 = Atoms(
+        "Au4",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.3, 3.8, 0.0], [0.1, 0.4, 5.1]],
+        pbc=False,
+    )
+    with caplog.at_level(logging.DEBUG, logger="metalsurfer.symmetry"):
+        caplog.clear()
+        SymmetryAnalyzer(c1, symmetry_tolerance=0.05, mode="cluster")
+    assert any(
+        r.levelno == logging.DEBUG and "probe failed" in r.getMessage()
+        for r in caplog.records
+    )
+    assert any(
+        r.levelno == logging.WARNING and "spglib probe failure" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_cluster_inertia_deg_tol_uses_symprec_squared_floor():
+    """Small-radius clusters use symprec**2 floor instead of linear symprec."""
+    # Small molecule (r_max ~ 0.6 A) with distinct inertia eigenvalues separated by
+    # ~0.04 A^2 (> 4 * r_max * symprec = 0.024 and > symprec^2 = 1e-4, whereas
+    # old max(symprec, ...) with symprec=0.05 would have been 0.05 > 0.04).
+    tiny = Atoms(
+        "H3",
+        positions=[[0.0, 0.0, 0.0], [0.6, 0.0, 0.0], [0.1, 0.35, 0.0]],
+        pbc=False,
+    )
+    an = SymmetryAnalyzer(tiny, symmetry_tolerance=0.01, mode="cluster")
+    rel = tiny.positions - tiny.positions.mean(axis=0)
+    radii = np.linalg.norm(rel, axis=1)
+    cands = an._cluster_alignment_candidates(rel, radii)
+    # Non-degenerate principal frame is returned (and only 1 candidate: no degenerate sweep).
+    assert len(cands) == 1
+    assert np.linalg.det(cands[0]) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_periodic_mode_respects_pbc_on_slabs_and_thin_vacuum():
+    """Non-periodic slab axis does not wrap across vacuum or keep 3D c-translations."""
+    # 1. Centered fcc111 keeps inversion/mirror ops while _symmetry_pbc respects pbc.
+    centered = fcc111("Pt", size=(2, 2, 3), a=3.92, vacuum=8.0)
+    centered.set_pbc([True, True, False])
+    an_cent = SymmetryAnalyzer(centered, symmetry_tolerance=0.1, mode="periodic")
+    assert an_cent._symmetry_pbc().tolist() == [True, True, False]
+    assert len(an_cent._frac_ops_from_dataset()) == 48
+
+    # 2. Thin-vacuum 2-layer slab (z=0.0, 2.5 in c=5.0): 3D spglib invents a spurious
+    # c-translation t=[0, 0, 0.5], which must be discarded for pbc=[True, True, False].
+    thin_2l = Atoms(
+        "Cu2",
+        positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.5]],
+        cell=[4.0, 4.0, 5.0],
+        pbc=[True, True, False],
+    )
+    an_thin = SymmetryAnalyzer(thin_2l, symmetry_tolerance=0.05, mode="periodic")
+    ops = an_thin._frac_ops_from_dataset()
+    # Every kept op must map atoms onto original z positions without z-wrapping.
+    orig_z = np.sort(thin_2l.positions[:, 2])
+    for R, t in ops:
+        mapped_cart = (an_thin._fractional @ R.T + t) @ an_thin._lattice
+        np.testing.assert_allclose(np.sort(mapped_cart[:, 2]), orig_z, atol=0.1)
+    # Specifically, pure 3D z-shift (I, [0, 0, 0.5]) must NOT be present.
+    assert not any(
+        np.allclose(R, np.eye(3), atol=1e-6) and abs(t[2]) > 0.1 for R, t in ops
+    )
+
+    # 3. Thin-vacuum asymmetric slab: top & bottom void/pore sites (zero normal)
+    # 0.10 A apart across the vacuum boundary MUST NOT merge!
+    asym = Atoms(
+        "Cu4Au4",
+        positions=[
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 1.0],
+            [0.0, 2.0, 1.0],
+            [2.0, 2.0, 1.0],
+            [0.0, 0.0, 3.0],
+            [2.0, 0.0, 3.0],
+            [0.0, 2.0, 3.0],
+            [2.0, 2.0, 3.0],
+        ],
+        cell=[4.0, 4.0, 5.0],
+        pbc=[True, True, False],
+    )
+    an_asym = SymmetryAnalyzer(asym, symmetry_tolerance=0.2, mode="periodic")
+    void_sites = [
+        _make_site(
+            [0.0, 0.0, 4.95],
+            normal=[0.0, 0.0, 0.0],
+            site_type="pore",
+            kind="void",
+            env_fingerprint=(("Cu",), (), 0),
+        ),
+        _make_site(
+            [2.0, 0.0, 0.05],
+            normal=[0.0, 0.0, 0.0],
+            site_type="pore",
+            kind="void",
+            env_fingerprint=(("Cu",), (), 0),
+        ),
+    ]
+    orbits_asym = an_asym.analyze_site_symmetry(void_sites, planar=False)
+    assert len(orbits_asym) == 2
+
+    # 4. Thin-vacuum symmetric slab with void sites at different distances from slab
+    # (z=4.95 is +1.95 above top, z=0.05 is -0.95 below bottom) must NOT merge across c.
+    sym_thin = Atoms(
+        "Cu8",
+        positions=asym.get_positions(),
+        cell=[4.0, 4.0, 5.0],
+        pbc=[True, True, False],
+    )
+    an_sym_thin = SymmetryAnalyzer(sym_thin, symmetry_tolerance=0.2, mode="periodic")
+    orbits_sym_thin = an_sym_thin.analyze_site_symmetry(void_sites, planar=False)
+    assert len(orbits_sym_thin) == 2
+
+    # 5. Porous 3D framework (pbc=[True, True, True]) still wraps along all 3 axes.
+    porous = Atoms(
+        "Cu2",
+        positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.5]],
+        cell=[4.0, 4.0, 5.0],
+        pbc=[True, True, True],
+    )
+    an_porous = SymmetryAnalyzer(porous, symmetry_tolerance=0.2, mode="periodic")
+    assert an_porous._symmetry_pbc().tolist() == [True, True, True]
+    pore_3d = [
+        _make_site(
+            [0.0, 0.0, 4.95],
+            normal=[0.0, 0.0, 0.0],
+            site_type="pore",
+            kind="void",
+            env_fingerprint=(("Cu",), (), 0),
+        ),
+        _make_site(
+            [0.0, 0.0, 2.45],
+            normal=[0.0, 0.0, 0.0],
+            site_type="pore",
+            kind="void",
+            env_fingerprint=(("Cu",), (), 0),
+        ),
+    ]
+    orbits_porous = an_porous.analyze_site_symmetry(pore_3d, planar=False)
+    assert len(orbits_porous) == 1 and orbits_porous[0].symmetry_multiplicity == 2
+
+
+def test_periodic_mode_warns_on_all_false_pbc_and_filtered_ops(caplog, monkeypatch):
+    """mode='periodic' warns when pbc=[F,F,F] or non-PBC filter drops all non-identity ops (#6)."""
+    import logging
+    from types import SimpleNamespace
+
+    # 1. All-False PBC with mode='periodic' logs a warning.
+    mol_in_box = Atoms(
+        "H2",
+        positions=[[5.0, 5.0, 5.0], [5.0, 5.0, 5.74]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=[False, False, False],
+    )
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.symmetry"):
+        caplog.clear()
+        SymmetryAnalyzer(mol_in_box, symmetry_tolerance=0.1, mode="periodic")
+    assert any("pbc=[False, False, False]" in r.getMessage() for r in caplog.records)
+
+    # 2. Multi-op spglib dataset where non-PBC filtering discards all non-identity ops.
+    z_shifted = Atoms(
+        "Cu2O2",
+        positions=[
+            [0.1, 0.2, 0.0],
+            [0.1, 0.2, 2.5],
+            [1.1, 1.7, 0.8],
+            [1.1, 1.7, 3.3],
+        ],
+        cell=[4.0, 5.0, 5.0],
+        pbc=[True, True, False],
+    )
+    an_shift = SymmetryAnalyzer(z_shifted, symmetry_tolerance=0.05, mode="periodic")
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.symmetry"):
+        caplog.clear()
+        ops = an_shift._frac_ops_from_dataset()
+    assert len(ops) == 1
+    assert any(
+        "Non-PBC symmetry filter retained 1 of" in r.getMessage()
+        for r in caplog.records
+    )
+
+    # 3. Non-PBC filtering leaving zero ops also emits a warning.
+    an_empty = SymmetryAnalyzer(z_shifted, symmetry_tolerance=0.05, mode="periodic")
+    monkeypatch.setattr(
+        an_empty,
+        "_ensure_dataset",
+        lambda: SimpleNamespace(
+            rotations=np.array([np.eye(3)]),
+            translations=np.array([[0.0, 0.0, 0.5]]),
+        ),
+    )
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.symmetry"):
+        caplog.clear()
+        ops_empty = an_empty._frac_ops_from_dataset()
+    assert ops_empty == []
+    assert any(
+        "Non-PBC symmetry filter retained 0 of 1" in r.getMessage()
+        for r in caplog.records
+    )

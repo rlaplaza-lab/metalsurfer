@@ -1543,8 +1543,6 @@ def test_bo_acquisition_state_tracks_observed_trial_ids_and_passes_groups(
     monkeypatch, transfer_mode: str
 ):
     """_BOAcquisitionState records one trial_id per pack and forwards groups to transfer."""
-    import pandas as pd
-
     from metalsurfer.config import BOTransferConfig
     from metalsurfer.ml.bayesian.transfer import TransferSurrogateResult
     from metalsurfer.models import BOStepMemory
@@ -1648,3 +1646,55 @@ def test_optimize_isolated_conformers_ase_error_and_fallback_paths():
         fmax=0.05,
         steps=1,
     ) == [None]
+
+
+def test_fit_round_surrogate_forwards_groups_without_transfer(monkeypatch):
+    """Non-transfer surrogate fit forwards current_groups to train_surrogate (#20)."""
+    import metalsurfer.workflow.bayesian as bo_mod
+    from metalsurfer.config import BOTransferConfig
+
+    captured: dict[str, object] = {}
+
+    def _spy_train(X, y, **kwargs):
+        captured["groups"] = kwargs.get("groups")
+        return object()
+
+    monkeypatch.setattr(bo_mod, "train_surrogate", _spy_train)
+    cfg = AdsorptionConfig(bo=BOConfig(transfer=BOTransferConfig(enabled=False)))
+    state = bo_mod._TransferRoundState()
+    groups = [0, 0, 1, 1]
+    _surr, transfer_active = bo_mod._build_round_surrogate(
+        X_current=pd.DataFrame([{"x": float(i)} for i in range(4)]),
+        y_current=np.array([-1.0, -1.0, -0.5, -0.5]),
+        config=cfg,
+        transfer_memory=None,
+        state=state,
+        current_groups=groups,
+    )
+    assert transfer_active is False
+    assert captured["groups"] == groups
+
+
+def test_screening_entry_points_preserve_prepare_request_parameter_parity():
+    """process_molecule, process_molecule_bayesian, and process_joint_tuplet_bayesian share all ScreeningPrepareRequest params (#108)."""
+    import inspect
+    from dataclasses import fields
+
+    from metalsurfer.workflow.bayesian import process_molecule_bayesian
+    from metalsurfer.workflow.core import process_molecule
+    from metalsurfer.workflow.joint_tuplet import process_joint_tuplet_bayesian
+    from metalsurfer.workflow.shared import ScreeningPrepareRequest
+
+    shared_fields = {
+        f.name for f in fields(ScreeningPrepareRequest) if f.name != "bo_enabled"
+    }
+    for fn in (
+        process_molecule,
+        process_molecule_bayesian,
+        process_joint_tuplet_bayesian,
+    ):
+        params = set(inspect.signature(fn).parameters)
+        missing = shared_fields - params
+        assert not missing, (
+            f"{fn.__name__} missing ScreeningPrepareRequest params: {missing}"
+        )

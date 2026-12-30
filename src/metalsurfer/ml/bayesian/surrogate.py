@@ -39,6 +39,7 @@ from ..._numeric_defaults import (
     RESIDUAL_STD_FLOOR,
     RESIDUAL_STD_RELATIVE_FLOOR,
 )
+from ..._utils import check_non_negative_int
 from ..regression import (
     TreeSurrogateKind,
     _build_estimator,
@@ -175,11 +176,17 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
             Fitted self.
         """
         self.members_: list[Pipeline] = []
+        self.bo_oof_failed_: bool = False
         if not self.member_surrogates:
             raise ValueError("member_surrogates must not be empty")
         for spec in self.member_surrogates:
             if spec == "ensemble":
                 raise ValueError("EnsembleRegressor cannot nest another ensemble")
+        base_seed = (
+            None
+            if self.random_state is None
+            else check_non_negative_int("random_state", self.random_state)
+        )
         w_arr = _sanitize_sample_weight(sample_weight, len(X))
         if sample_weight is not None:
             active_specs = tuple(
@@ -202,9 +209,7 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
         n_intrinsic_features = self.scaler_.n_features_in_
 
         for idx, spec in enumerate(active_specs):
-            member_seed = (
-                None if self.random_state is None else int(self.random_state) + idx
-            )
+            member_seed = None if base_seed is None else (base_seed + idx) % (2**32)
             self.members_.append(
                 train_surrogate(
                     X_scaled,
@@ -223,6 +228,7 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
                     _oof_X=X_fit,
                 )
             )
+        self.bo_oof_failed_ = any(m.bo_oof_failed_ for m in self.members_)
         return self
 
     def predict(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
@@ -377,6 +383,22 @@ def _slice_rows(
     return np.asarray(X)[indices]
 
 
+def _sanitize_oof_residuals(
+    oof_residuals: np.ndarray | None,
+    n_samples: int,
+) -> np.ndarray | None:
+    """Convert optional *oof_residuals* to a 1-D float array matching *n_samples*."""
+    if oof_residuals is None:
+        return None
+    oof_arr = np.asarray(oof_residuals, dtype=float).ravel()
+    if oof_arr.size != n_samples:
+        raise ValueError(
+            f"precomputed_oof_residuals length ({oof_arr.size}) must match "
+            f"y ({n_samples})"
+        )
+    return oof_arr
+
+
 def _drop_zero_weight_rows(
     X: pd.DataFrame | np.ndarray,
     y: pd.Series | np.ndarray,
@@ -400,21 +422,19 @@ def _drop_zero_weight_rows(
         )
     pen_arr = _sanitize_bool_mask(is_penalty, len(y_arr))
     grp_arr = _sanitize_groups(groups, len(y_arr), target_name="y")
+    oof_arr = _sanitize_oof_residuals(oof_residuals, len(y_arr))
     if w_arr is None:
-        return X, y_arr, None, pen_arr, oof_residuals, grp_arr
+        return X, y_arr, None, pen_arr, oof_arr, grp_arr
     pos = w_arr > 0.0
     if bool(np.all(pos)):
-        return X, y_arr, w_arr, pen_arr, oof_residuals, grp_arr
+        return X, y_arr, w_arr, pen_arr, oof_arr, grp_arr
     idx = np.flatnonzero(pos)
-    oof_out = oof_residuals
-    if oof_out is not None and len(oof_out) == len(w_arr):
-        oof_out = np.asarray(oof_out, dtype=float)[idx]
     return (
         _slice_rows(X, idx),
         y_arr[idx],
         w_arr[idx],
         None if pen_arr is None else pen_arr[idx],
-        oof_out,
+        None if oof_arr is None else oof_arr[idx],
         None if grp_arr is None else grp_arr[idx],
     )
 
@@ -452,7 +472,8 @@ def _oof_splits(
     if grp_arr is not None and int(np.unique(grp_arr).size) < 2:
         return None
     cv = _residual_oof_kfold(n_samples, random_state, groups=grp_arr)
-    return list(cv.split(np.arange(n_samples), groups=grp_arr))
+    split_groups = None if isinstance(cv, KFold) else grp_arr
+    return list(cv.split(np.arange(n_samples), groups=split_groups))
 
 
 def _out_of_fold_residual_std(
@@ -464,6 +485,7 @@ def _out_of_fold_residual_std(
     sample_weight: np.ndarray | None = None,
     eval_mask: np.ndarray | None = None,
     groups: Sequence[int] | np.ndarray | None = None,
+    _failure_flag: list[bool] | None = None,
 ) -> float | None:
     """Return cross-validated residual RMSE, or None when not estimable.
 
@@ -518,7 +540,13 @@ def _out_of_fold_residual_std(
             )
             oof[test_idx] = np.asarray(fold_pipe.predict(X_te), dtype=float).ravel()
     except (ValueError, RuntimeError) as exc:
-        logger.debug("Out-of-fold residual estimation failed (%s)", exc)
+        logger.warning(
+            "Out-of-fold residual estimation failed (%s); "
+            "falling back to in-sample residual floor",
+            exc,
+        )
+        if _failure_flag is not None:
+            _failure_flag.append(True)
         return None
     resid = y_arr - oof
     w_eval = w_arr
@@ -528,6 +556,12 @@ def _out_of_fold_residual_std(
         if resid.size == 0 or (w_arr is not None and w_eval is None):
             return None
     if not np.all(np.isfinite(resid)):
+        logger.warning(
+            "Out-of-fold residual estimation produced non-finite residuals; "
+            "falling back to in-sample residual floor"
+        )
+        if _failure_flag is not None:
+            _failure_flag.append(True)
         return None
     return _weighted_rms(resid, w_eval)
 
@@ -549,8 +583,12 @@ def _attach_residual_uncertainty(
 
     Deterministic surrogates (ridge / HGB) have no epistemic σ from the
     estimator itself. Using residual RMSE plus nearest-neighbour distance in
-    pose-metric space restores usable EI/PI/LCB without changing the mean
-    predictor.
+    the training-fitted ``_PoseMetricScaler`` space restores usable EI/PI/LCB
+    without changing the mean predictor. This training-fitted anchor space
+    (which includes ``conformer_index`` and weights substantial-weight rows
+    ``w >= 0.5 * max(w)``) is intentionally separate from the pool-fitted
+    diversity metric space in ``acquisition.py`` and the joint prior+current
+    non-conformer transfer similarity space in ``transfer.py``.
 
     When *sample_weight* is provided, residual variance and target spread are
     weighted so downweighted prior-step rows cannot inflate ``bo_residual_std_``,
@@ -605,18 +643,30 @@ def _attach_residual_uncertainty(
     floor = max(RESIDUAL_STD_FLOOR, RESIDUAL_STD_RELATIVE_FLOOR * spread)
     residual_std = in_sample_std
     oof_std: float | None = None
-    if precomputed_oof_residuals is not None:
-        oof_arr = np.asarray(precomputed_oof_residuals, dtype=float).ravel()
-        if 2 <= oof_arr.size <= len(y_eval) and np.all(np.isfinite(oof_arr)):
-            oof_weights = w_eval if oof_arr.size == len(y_eval) else None
-            oof_std = _weighted_rms(oof_arr, oof_weights)
+    oof_failed: list[bool] = []
+    oof_arr = _sanitize_oof_residuals(precomputed_oof_residuals, n)
+    if oof_arr is not None:
+        oof_mask = np.isfinite(oof_arr)
+        if eval_mask is not None:
+            oof_mask = oof_mask & eval_mask
+        n_finite_oof = int(np.count_nonzero(oof_mask))
+        if n_finite_oof >= 2:
+            oof_vals = oof_arr[oof_mask]
+            oof_weights = _subset_weights(w_arr, oof_mask)
+            if w_arr is None or oof_weights is not None:
+                oof_std = _weighted_rms(oof_vals, oof_weights)
+            else:
+                logger.warning(
+                    "Ignoring invalid precomputed_oof_residuals with zero total "
+                    "weight on %d finite eval rows; recomputing OOF residuals",
+                    n_finite_oof,
+                )
         else:
             logger.warning(
-                "Ignoring invalid precomputed_oof_residuals (size=%d, eval=%d, "
-                "all_finite=%s); recomputing OOF residuals",
+                "Ignoring invalid precomputed_oof_residuals (finite_eval=%d < 2, "
+                "total=%d); recomputing OOF residuals",
+                n_finite_oof,
                 oof_arr.size,
-                len(y_eval),
-                bool(np.all(np.isfinite(oof_arr))) if oof_arr.size else False,
             )
     if oof_std is None and (
         in_sample_std <= floor
@@ -635,10 +685,13 @@ def _attach_residual_uncertainty(
             sample_weight=w_arr,
             eval_mask=eval_mask,
             groups=groups,
+            _failure_flag=oof_failed,
         )
     if oof_std is not None:
         residual_std = oof_std
 
+    regressor.bo_oof_failed_ = bool(oof_failed)
+    pipeline.bo_oof_failed_ = bool(oof_failed)
     regressor.bo_residual_std_ = (
         max(residual_std, floor) if math.isfinite(residual_std) else floor
     )
@@ -762,7 +815,8 @@ def train_surrogate(
         matches :data:`~metalsurfer._numeric_defaults.DEFAULT_N_JOBS`; ignored
         by surrogates without native parallelism).
     precomputed_oof_residuals
-        Optional held-out current-step residuals reused from the transfer OOF
+        Optional full-length, row-aligned held-out residuals (``len == len(y)``,
+        with ``np.nan`` for masked or prior rows) reused from the transfer OOF
         trust gate to avoid running a redundant cross-validation pass.
     is_penalty
         Optional boolean mask marking synthetic failure-penalty observations so
@@ -771,6 +825,7 @@ def train_surrogate(
         Optional integer group labels for leak-free grouped OOF residual
         estimation on deterministic surrogates.
     """
+    _sanitize_oof_residuals(precomputed_oof_residuals, len(np.asarray(y).ravel()))
     if surrogate == "ensemble":
         ens_reg = EnsembleRegressor(
             n_estimators=n_estimators,
@@ -784,6 +839,7 @@ def train_surrogate(
         fit_kwargs["regressor__precomputed_oof_residuals"] = precomputed_oof_residuals
         fit_kwargs["regressor__groups"] = groups
         pipeline.fit(X, y, **fit_kwargs)
+        pipeline.bo_oof_failed_ = bool(ens_reg.bo_oof_failed_)
         logger.info(
             "Trained ensemble surrogate on %d samples (%d members: %s)",
             len(np.asarray(y)),
@@ -819,8 +875,7 @@ def train_surrogate(
             n_fit,
             n_estimators,
         )
-        return pipeline
-    if surrogate in ("ridge", "gradient_boost"):
+    elif surrogate in ("ridge", "gradient_boost"):
         if _pre_scaled:
             X_fit, y_fit, w_fit, pen_fit, oof_fit, grp_fit = (
                 X,
@@ -863,8 +918,7 @@ def train_surrogate(
             n_fit,
             _format_residual_std(pipeline),
         )
-        return pipeline
-    if surrogate == "gaussian_process":
+    elif surrogate == "gaussian_process":
         if sample_weight is not None:
             raise ValueError(
                 "sample_weight is only supported for tree surrogates, ridge, "
@@ -894,8 +948,9 @@ def train_surrogate(
                     warn_item.filename,
                     warn_item.lineno,
                 )
-        fitted_reg = pipeline.named_steps["regressor"]
-        fitted_ls = float(fitted_reg.kernel_.get_params()["k2__length_scale"])
+        fitted_ls = float(
+            pipeline.named_steps["regressor"].kernel_.get_params()["k2__length_scale"]
+        )
         logger.info(
             "Trained gaussian_process surrogate on %d samples "
             "(Matern length_scale=%.4f, init=sqrt(%d)=%.4f)",
@@ -904,8 +959,12 @@ def train_surrogate(
             n_features,
             matern_length_scale_for_n_features(n_features),
         )
-        return pipeline
-    raise ValueError(f"Unknown surrogate: {surrogate!r}")
+    else:
+        raise ValueError(f"Unknown surrogate: {surrogate!r}")
+    if not hasattr(pipeline, "bo_oof_failed_"):
+        pipeline.named_steps["regressor"].bo_oof_failed_ = False
+        pipeline.bo_oof_failed_ = False
+    return pipeline
 
 
 def predict_with_uncertainty(

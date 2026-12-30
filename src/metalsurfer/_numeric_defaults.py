@@ -121,6 +121,7 @@ CONTACT_COVALENT_SCALE_BOUNDS: tuple[float, float] = (0.5, 2.0)
 MIN_CONTACT_RATIO_BOUNDS: tuple[float, float] = (0.5, 1.2)
 OCCUPANCY_FOOTPRINT_SCALE_MAX: float = 2.0
 AUTOBATCHER_MEMORY_PADDING_BOUNDS: tuple[float, float] = (0.1, 1.0)
+BO_TRANSFER_UNIT_INTERVAL_BOUNDS: tuple[float, float] = (0.0, 1.0)
 GP_PHYSICAL_ALPHA: float = 1e-4
 GP_PENALTY_ALPHA: float = 0.25
 GP_CONSTANT_BOUNDS: tuple[float, float] = (1e-2, 1e2)

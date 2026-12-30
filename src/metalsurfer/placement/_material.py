@@ -5,7 +5,7 @@ Kept in a separate module so that both :mod:`geometry` (which needs
 these utilities without creating a circular dependency.
 """
 
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
@@ -24,10 +24,10 @@ MATERIAL_PBC: dict[str, tuple[bool, bool, bool]] = {
 }
 
 
-def validate_material_type(material_type: str) -> str:
+def validate_material_type(material_type: Any) -> str:
     """Validate and return a supported material type string."""
     material_aware_pbc(material_type)
-    return material_type
+    return str(material_type)
 
 
 def material_aware_pbc(material_type: str) -> list[bool]:
@@ -44,7 +44,7 @@ def material_aware_pbc(material_type: str) -> list[bool]:
     """
     try:
         return list(MATERIAL_PBC[material_type])
-    except KeyError as exc:
+    except (KeyError, TypeError) as exc:
         raise ValueError(
             f"material_type must be one of {sorted(MATERIAL_PBC)}, "
             f"got {material_type!r}"

@@ -2,7 +2,7 @@
 
 import difflib
 import functools
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from math import isfinite
 from numbers import Integral, Real
@@ -20,6 +20,7 @@ from ._numeric_defaults import (
     BO_TRANSFER_PROXIMITY_FLOOR_DEFAULT,
     BO_TRANSFER_RECENCY_LENGTHSCALE_DEFAULT,
     BO_TRANSFER_TRUST_PATIENCE_DEFAULT,
+    BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
     BO_TRANSFER_WEIGHT_CAP_DEFAULT,
     CONFIG_KEY_SUGGESTION_CUTOFF,
     CONTACT_COVALENT_SCALE_BOUNDS,
@@ -82,6 +83,9 @@ from ._utils import (
 )
 from ._utils import (
     check_non_negative as _check_non_negative,
+)
+from ._utils import (
+    check_non_negative_int as _check_non_negative_int,
 )
 from ._utils import (
     check_positive as _check_positive,
@@ -254,12 +258,19 @@ _BO_TOP_FIELDS: frozenset[str] = frozenset(
 )
 
 
+def _require_mapping(data: Any, *, context: str) -> Mapping[str, Any]:
+    """Validate that *data* is a mapping and return it."""
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{context} must be a mapping, got {type(data).__name__}")
+    return data
+
+
 def _format_unknown_key(
-    key: str,
+    key: Any,
     allowed: Iterable[str] = (),
 ) -> str:
     """Format one unknown key with a close-match hint."""
-    if allowed:
+    if allowed and isinstance(key, str):
         suggestion = difflib.get_close_matches(
             key, sorted(allowed), n=1, cutoff=CONFIG_KEY_SUGGESTION_CUTOFF
         )
@@ -274,7 +285,7 @@ def _coerce_config_dataclass[T](
     known: frozenset[str],
     *,
     context: str,
-    format_unknown: Callable[[str], str] = str,
+    format_unknown: Callable[[Any], str] = str,
     **extra: Any,
 ) -> T:
     """Build *cls* from *data*, rejecting unknown keys with *context*."""
@@ -282,10 +293,9 @@ def _coerce_config_dataclass[T](
         return cls(**extra)
     if isinstance(data, cls):
         return data
-    if not isinstance(data, Mapping):
-        raise ValueError(f"{context} must be a mapping, got {type(data).__name__}")
-    _reject_unknown_keys(data, known, context=context, format_unknown=format_unknown)
-    return cls(**dict(data), **extra)
+    mapping = _require_mapping(data, context=context)
+    _reject_unknown_keys(mapping, known, context=context, format_unknown=format_unknown)
+    return cls(**dict(mapping), **extra)
 
 
 def _bo_transfer_from_mapping(data: Mapping[str, Any] | None) -> BOTransferConfig:
@@ -356,11 +366,6 @@ def _check_positive_int(name: str, value: int) -> None:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
 
 
-def _check_non_negative_int(name: str, value: int) -> None:
-    if not _is_exact_int(value) or value < 0:
-        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
-
-
 def _validate_relaxation_settings(
     mode: Any = None,
     optimizer: Any = None,
@@ -389,11 +394,14 @@ def _reject_unknown_keys(
     allowed: frozenset[str] | set[str] | Iterable[str],
     *,
     context: str,
-    format_unknown: Callable[[str], str] = str,
+    format_unknown: Callable[[Any], str] = str,
     suffix: str = "",
 ) -> None:
     """Raise ``ValueError`` when *data* contains keys outside *allowed*."""
-    unknown = sorted(set(data) - set(allowed))
+    unknown = sorted(
+        set(data) - set(allowed),
+        key=lambda k: (type(k).__name__, str(k)),
+    )
     if not unknown:
         return
     quoted = ", ".join(format_unknown(key) for key in unknown)
@@ -409,19 +417,23 @@ def _coerce_float_sequence(
     name: str,
     allow_scalar: bool,
     require_positive: bool,
+    allow_ndarray: bool = False,
+    item_labels: Sequence[str] | None = None,
 ) -> float | tuple[float, ...] | None:
-    """Coerce *raw* to a finite float or a non-empty tuple of finite floats."""
+    """Coerce *raw* to a finite float or a tuple of finite floats."""
     if raw is None:
         return None
 
     def _coerce_item(item: Any, label: str) -> float:
+        pos_msg = "a positive number (finite and > 0)"
         if isinstance(item, (bool, np.bool_)) or not isinstance(item, Real):
-            kind = "positive" if require_positive else "finite"
-            raise ValueError(f"{label} must be a {kind} number, got {item!r}")
-        if require_positive:
-            return _check_positive(label, item)
+            kind = pos_msg if require_positive else "a finite number"
+            raise ValueError(f"{label} must be {kind}, got {item!r}")
         value = float(item)
-        if not isfinite(value):
+        if require_positive:
+            if not isfinite(value) or value <= 0.0:
+                raise ValueError(f"{label} must be {pos_msg}, got {item!r}")
+        elif not isfinite(value):
             raise ValueError(f"{label} must be finite, got {item!r}")
         return value
 
@@ -430,16 +442,42 @@ def _coerce_float_sequence(
             raise ValueError(f"{name} must be a finite number or sequence, got {raw!r}")
         if isinstance(raw, Real):
             return _coerce_item(raw, name)
-    if not isinstance(raw, (list, tuple)):
+
+    seq: Sequence[Any]
+    if allow_ndarray and isinstance(raw, np.ndarray):
+        if raw.ndim != 1:
+            raise ValueError(
+                f"{name} must be a finite number or 1D sequence, "
+                f"got array with shape {raw.shape}"
+            )
+        seq = raw.tolist()
+    elif isinstance(raw, (str, bytes)) or (
+        not isinstance(raw, Sequence)
+        if allow_ndarray
+        else not isinstance(raw, (list, tuple))
+    ):
         kind = (
             "a sequence of positive floats or None"
             if require_positive and not allow_scalar
             else "a finite number, a sequence of finite numbers, or None"
         )
         raise ValueError(f"{name} must be {kind}, got {type(raw).__name__}")
-    if len(raw) == 0:
+    else:
+        seq = raw
+
+    if item_labels is not None:
+        if len(seq) != len(item_labels):
+            raise ValueError(
+                f"{name} length {len(seq)} does not match molecule count "
+                f"{len(item_labels)} ({list(item_labels)})"
+            )
+        return tuple(
+            _coerce_item(item, f"{name} for {label!r}")
+            for label, item in zip(item_labels, seq, strict=True)
+        )
+    if len(seq) == 0:
         raise ValueError(f"{name} must be non-empty when provided")
-    return tuple(_coerce_item(item, f"{name}[{i}]") for i, item in enumerate(raw))
+    return tuple(_coerce_item(item, f"{name}[{i}]") for i, item in enumerate(seq))
 
 
 def _check_non_empty_str(name: str, value: Any, *, suffix: str = "") -> str:
@@ -458,7 +496,7 @@ def _check_device(value: str) -> None:
         return
     if value.startswith("cuda:"):
         suffix = value.removeprefix("cuda:")
-        if suffix.isascii() and suffix.isdigit():
+        if suffix.isascii() and suffix.isdigit() and suffix == str(int(suffix)):
             return
     raise ValueError(f"device must be 'cpu', 'cuda', or 'cuda:<int>', got {value!r}")
 
@@ -664,6 +702,28 @@ def _validate_int_triple(
     return (out[0], out[1], out[2])
 
 
+def _validate_freeze_policy(
+    freeze_symbols: Sequence[str] | None,
+    relax_top_layer: bool,
+    *,
+    prefix: str = "",
+) -> None:
+    """Validate ``relax_top_layer`` and ``freeze_symbols`` compatibility."""
+    _check_bool(f"{prefix}relax_top_layer", relax_top_layer)
+    if isinstance(freeze_symbols, (str, bytes)):
+        raise ValueError(
+            f"{prefix}freeze_symbols must be a sequence of element symbols, "
+            "not a bare string"
+        )
+    if freeze_symbols and relax_top_layer:
+        raise ValueError(
+            f"Cannot combine {prefix}freeze_symbols with "
+            f"{prefix}relax_top_layer=True; choose either symbol-based freezing "
+            f"({prefix}relax_top_layer=False) or layer-based freezing "
+            f"({prefix}freeze_symbols=None)"
+        )
+
+
 def _validate_substrate_prep_options(
     *,
     material_type: str,
@@ -674,11 +734,14 @@ def _validate_substrate_prep_options(
     supercell: Any = None,
     alloy_fraction: Any = 0.0,
     alloy_guest: Any = None,
+    enforce_top_layer_fraction: bool = False,
     adatom_coverage: Any = 0.0,
     adatom_symbol: Any = None,
     top_layer_tolerance: Any = None,
     slab_relaxation_mode: Any = None,
     adatom_relaxation_mode: Any = None,
+    freeze_symbols: Sequence[str] | None = None,
+    relax_top_layer: bool = False,
     prefix: str = "",
 ) -> bool:
     """Validate substrate source, modifiers, and relaxation constraints; return whether stress is needed."""
@@ -705,9 +768,16 @@ def _validate_substrate_prep_options(
     _check_in_range(f"{prefix}adatom_coverage", adatom_coverage, 0.0, 1.0)
     if top_layer_tolerance is not None:
         _check_positive(f"{prefix}top_layer_tolerance", top_layer_tolerance)
+    _check_bool(f"{prefix}enforce_top_layer_fraction", enforce_top_layer_fraction)
+    _validate_freeze_policy(freeze_symbols, relax_top_layer, prefix=prefix)
     if float(alloy_fraction) > 0.0 and not alloy_guest:
         raise ValueError(
             f"{prefix}alloy_guest is required when {prefix}alloy_fraction > 0"
+        )
+    if enforce_top_layer_fraction and float(alloy_fraction) == 0.0:
+        raise ValueError(
+            f"{prefix}enforce_top_layer_fraction=True requires "
+            f"{prefix}alloy_fraction > 0"
         )
     if float(adatom_coverage) > 0.0 and not adatom_symbol:
         raise ValueError(
@@ -954,14 +1024,17 @@ def _validate_bo_transfer(transfer: BOTransferConfig) -> None:
         _check_positive(name, float_val)
     _check_non_negative("bo.transfer.mae_tolerance", transfer.mae_tolerance)
     _check_in_range(
-        "bo.transfer.weight_cap", transfer.weight_cap, 0.0, 1.0, high_inclusive=False
+        "bo.transfer.weight_cap",
+        transfer.weight_cap,
+        *BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
+        high_inclusive=False,
     )
     for name, unit_val in (
         ("bo.transfer.min_similarity", transfer.min_similarity),
         ("bo.transfer.exploration_fraction", transfer.exploration_fraction),
         ("bo.transfer.proximity_floor", transfer.proximity_floor),
     ):
-        _check_in_range(name, unit_val, 0.0, 1.0)
+        _check_in_range(name, unit_val, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS)
 
 
 def _validate_bo_fields(bo: BOConfig) -> None:
@@ -1137,7 +1210,7 @@ class AdsorptionConfig:
     # an explicit float in [0, 1] overrides adaptive mode directly.
     flat_aromatic_parallel_fraction: float | None = None
     adaptive_parallel_fraction: bool = True
-    # Absolute Å floor on mol–substrate pairs; the covalent ratio can raise it.
+    # Absolute Å floor on mol–substrate and mol–adsorbate pairs; covalent ratios can raise it.
     min_initial_distance: float = MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM
     # Too close when d <= ratio * (r_i + r_j), then max with min_initial_distance.
     min_contact_ratio: float = MIN_CONTACT_RATIO_DEFAULT
@@ -1149,7 +1222,7 @@ class AdsorptionConfig:
     max_force_convergence: float = DEFAULT_FMAX
     binding_distance_threshold: float = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM
     strict_initial_placement: bool = False
-    # Also reject d <= vdw_overlap_scale * (R_i + R_j) on van der Waals radii.
+    # Also reject d <= vdw_overlap_scale * (R_i + R_j) on van der Waals radii (substrate and pre-adsorbates).
     reject_vdw_overlaps: bool = False
     vdw_overlap_scale: float = DEFAULT_VDW_OVERLAP_SCALE
     # In-plane site occupancy clearance (not adsorbate–adsorbate bonding).
@@ -1170,7 +1243,7 @@ class AdsorptionConfig:
     # adsorbate has at least two; there is no rotation. Also the gas-phase
     # conformer dedup distance (Kabsch on every atom).
     rmsd_dedup_threshold: float = RMSD_DEDUP_THRESHOLD_DEFAULT_ANGSTROM
-    # Bonded when d <= m*(ri+rj). Same cutoff for adsorbate–adsorbate fusion.
+    # Bonded when d <= m*(ri+rj). Adsorbate–adsorbate fusion uses max(min_initial_distance, m*(ri+rj)).
     connectivity_multiplier: float = DEFAULT_CONNECTIVITY_MULTIPLIER
     seed: int = DEFAULT_SEED
     # Weighting T (K) for boltzmann prior only — NOT a stochastic pre-filter.
@@ -1248,6 +1321,15 @@ class AdsorptionConfig:
         for pos_name, pos_value in positive_fields:
             _check_positive(pos_name, pos_value)
 
+        if float(self.fmax) > float(self.max_force_convergence):
+            raise ValueError(
+                "fmax must be <= max_force_convergence "
+                "(otherwise converged relaxations would be rejected by "
+                "max_force_convergence); "
+                f"got fmax={self.fmax}, "
+                f"max_force_convergence={self.max_force_convergence}"
+            )
+
         non_negative_fields: list[tuple[str, float]] = [
             ("energy_dedup_threshold", self.energy_dedup_threshold),
             ("rmsd_dedup_threshold", self.rmsd_dedup_threshold),
@@ -1310,15 +1392,14 @@ class AdsorptionConfig:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "AdsorptionConfig":
         """Reconstruct an :class:`AdsorptionConfig` from a serialized mapping."""
-        if not isinstance(data, Mapping):
-            raise ValueError(f"config must be a mapping, got {type(data).__name__}")
+        mapping = _require_mapping(data, context="config")
         allowed = frozenset(f.name for f in fields(cls))
         _reject_unknown_keys(
-            data,
+            mapping,
             allowed,
             context="config",
             format_unknown=lambda key: _format_unknown_key(key, allowed),
         )
-        payload = dict(data)
+        payload = dict(mapping)
         payload["bo"] = fold_bo_config(payload)
         return cls(**payload)

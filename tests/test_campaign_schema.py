@@ -413,3 +413,91 @@ def test_parse_campaign_rejects_bulk_only_keys_with_slab_file(extra):
                 },
             }
         )
+
+
+def test_parse_campaign_rejects_enforce_top_layer_fraction_without_alloy_and_freeze_conflict():
+    """enforce_top_layer_fraction requires alloy_fraction>0 (#53); freeze_symbols conflicts with relax_top_layer (#58)."""
+    with pytest.raises(ValueError, match="enforce_top_layer_fraction"):
+        parse_campaign_dict(
+            {
+                **_VALID_BASE,
+                "substrate": {
+                    **_VALID_BASE["substrate"],
+                    "alloy_fraction": 0.0,
+                    "enforce_top_layer_fraction": True,
+                },
+            }
+        )
+    alloy_doc = parse_campaign_dict(
+        {
+            **_VALID_BASE,
+            "substrate": {
+                **_VALID_BASE["substrate"],
+                "alloy_fraction": 0.25,
+                "alloy_guest": "Cu",
+                "enforce_top_layer_fraction": True,
+            },
+        }
+    )
+    assert alloy_doc.substrate["alloy_fraction"] == pytest.approx(0.25)
+    assert alloy_doc.substrate["enforce_top_layer_fraction"] is True
+    with pytest.raises(ValueError, match="freeze_symbols.*relax_top_layer"):
+        parse_campaign_dict(
+            {
+                **_VALID_BASE,
+                "substrate": {
+                    **_VALID_BASE["substrate"],
+                    "freeze_symbols": ["Cu"],
+                    "relax_top_layer": True,
+                },
+            }
+        )
+    # Empty freeze_symbols list with relax_top_layer=True remains allowed.
+    parsed = parse_campaign_dict(
+        {
+            **_VALID_BASE,
+            "substrate": {
+                **_VALID_BASE["substrate"],
+                "freeze_symbols": [],
+                "relax_top_layer": True,
+            },
+        }
+    )
+    assert parsed.substrate["freeze_symbols"] == []
+    assert parsed.substrate["relax_top_layer"] is True
+
+
+def test_run_campaign_forwards_optional_runner_kwargs(monkeypatch):
+    """run_campaign forwards save_results, write_settings, run_metadata_out, process_kwargs, system_name (#54)."""
+    import metalsurfer.campaigns as campaigns_module
+
+    doc = load_campaign_yaml(FIXTURES / "smoke_saturation.yaml")
+    captured: dict[str, object] = {}
+
+    monkeypatch.setattr(
+        "metalsurfer.campaigns.prepare_substrate",
+        lambda **_kw: object(),
+    )
+
+    def _fake_runner(**kwargs):
+        captured.update(kwargs)
+        return type("Result", (), {"runs": []})()
+
+    monkeypatch.setitem(campaigns_module._RUNNERS, "saturation", _fake_runner)
+
+    meta: dict[str, object] = {}
+    proc_kw = {"base_slab_for_sites_n": 4}
+    run_campaign(
+        doc,
+        skip_existing=False,
+        save_results=False,
+        write_settings=False,
+        run_metadata_out=meta,
+        process_kwargs=proc_kw,
+        system_name="Cu111_yaml",
+    )
+    assert captured["save_results"] is False
+    assert captured["write_settings"] is False
+    assert captured["run_metadata_out"] is meta
+    assert captured["process_kwargs"] is proc_kw
+    assert captured["system_name"] == "Cu111_yaml"

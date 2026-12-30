@@ -96,11 +96,28 @@ def validate_schema_version(schema_version: Any) -> None:
 
 
 _ALLOWED_FAILURE_STAGES: frozenset[str] = frozenset(get_args(FailureStage))
+_ALLOWED_LABEL_SOURCES: frozenset[str] = frozenset({"observed", "bo_failure_penalty"})
 _SPEC_PLACEHOLDER_TAG = "spec_placeholder"
 
 
+def _validate_label_source(value: Any) -> str:
+    """Validate and normalize *value* against :data:`_ALLOWED_LABEL_SOURCES`."""
+    text = value.strip() if isinstance(value, str) else None
+    if text is None or text not in _ALLOWED_LABEL_SOURCES:
+        allowed_csv = ", ".join(sorted(_ALLOWED_LABEL_SOURCES))
+        raise ValueError(
+            f"Invalid label_source {value!r}; expected one of: {allowed_csv}"
+        )
+    return text
+
+
 def require_unit_quaternion(w: Any, x: Any, y: Any, z: Any) -> np.ndarray:
-    """Validate four finite quaternion components and return a canonical unit array.
+    """Validate four finite non-zero quaternion components and return a unit array.
+
+    Accepts any finite non-zero quaternion (not only already-normalized inputs),
+    normalizes it to unit length, and canonicalizes its hemisphere sign so ``q``
+    and ``-q`` map to the same representative. Raises :class:`ValueError` on
+    missing, non-finite, boolean, or zero-norm inputs (no identity fallback).
 
     Parameters
     ----------
@@ -184,6 +201,20 @@ _CTX_COLUMN_NAMES: frozenset[str] = frozenset(
 )
 
 
+def _has_nonmissing_ctx_cell(row: dict[str, Any], col: str) -> bool:
+    """Return True when ``row[col]`` is present and non-missing (exempting ``dispersion='none'``)."""
+    if col not in row:
+        return False
+    val = row[col]
+    if (
+        col == "ctx_dispersion"
+        and val is not None
+        and _normalized_cell_text(val) == "none"
+    ):
+        return True
+    return not _is_missing(val)
+
+
 def _context_cell(row: dict[str, Any], spec: _ContextField) -> Any:
     """Read one ``ctx_*`` cell.
 
@@ -191,16 +222,12 @@ def _context_cell(row: dict[str, Any], spec: _ContextField) -> Any:
     treats the word ``none`` as an empty cell, so this column is exempt.
     """
     key = f"ctx_{spec.name}"
-    if spec.name == "dispersion":
-        if key not in row:
-            raise ValueError(missing_required_column(key))
-        value = row[key]
-        if value is not None and _normalized_cell_text(value) == "none":
-            return "none"
-        if _is_missing(value):
-            raise ValueError(missing_required_column(key))
-        return value
-    return _require_row_value(row, key)
+    if not _has_nonmissing_ctx_cell(row, key):
+        raise ValueError(missing_required_column(key))
+    value = row[key]
+    if spec.name == "dispersion" and _normalized_cell_text(value) == "none":
+        return "none"
+    return value
 
 
 def _parse_context_field(spec: _ContextField, value: Any) -> Any:
@@ -509,7 +536,10 @@ def config_to_context_row(
 
     Lean default (``include_provenance=False`` / config default): ``context_hash``
     and ``schema_version`` only. Rich mode adds full ``ctx_*`` settings and
-    ``reference_optimization_steps``.
+    ``reference_optimization_steps``. ``reference_optimization_steps`` is
+    export-only provenance: it is not part of :class:`ComputationContext`, is
+    excluded from ``context_hash``, and is not restored by
+    :meth:`ComputationContext.to_config`.
 
     Parameters
     ----------
@@ -573,8 +603,9 @@ class PlacementRecord:
     )
 
     def __post_init__(self) -> None:
-        """Canonicalize placement_id, descriptor pose, and quaternion for deterministic records."""
+        """Canonicalize placement_id, descriptor pose, quaternion, and label_source."""
         self.placement_id = _parse_int_strict(self.placement_id)
+        self.label_source = _validate_label_source(self.label_source)
         self.descriptor = _normalized_descriptor(
             self.descriptor, placement_index=self.placement_id
         )
@@ -866,10 +897,13 @@ class PlacementRecord:
         validate_schema_version(row.get("schema_version"))
         placement_id = _parse_int_strict(_require_row_value(row, "placement_id"))
 
-        row_keys = row.keys()
-        rich = bool(
-            (row_keys & _CTX_COLUMN_NAMES) or (row_keys & _INITIAL_COLUMN_NAMES)
+        has_nonmissing_ctx = any(
+            _has_nonmissing_ctx_cell(row, col) for col in _CTX_COLUMN_NAMES
         )
+        has_nonmissing_initial = any(
+            col in row and not _is_missing(row[col]) for col in _INITIAL_COLUMN_NAMES
+        )
+        rich = has_nonmissing_ctx or has_nonmissing_initial
 
         if rich:
             missing_ctx = [col for col in _CTX_COLUMN_NAMES if col not in row]
@@ -881,7 +915,7 @@ class PlacementRecord:
                 if missing_initial:
                     parts.append("initial_*: " + ", ".join(sorted(missing_initial)))
                 raise ValueError("Rich CSV row incomplete; missing " + "; ".join(parts))
-            if not any(not _is_missing(row[col]) for col in _INITIAL_COLUMN_NAMES):
+            if not has_nonmissing_initial:
                 raise ValueError(
                     "Rich CSV row incomplete; all initial_* provenance columns are missing"
                 )

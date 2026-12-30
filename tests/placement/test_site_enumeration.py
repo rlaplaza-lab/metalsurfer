@@ -904,3 +904,54 @@ def test_site_topology_hex_ring_and_planar_quad_primitives():
     assert len(suppressed_diags) == 1
     assert len(merged_quads) == 1
     assert set(merged_quads[0]) == {0, 1, 2, 3}
+
+
+def test_site_enumeration_rebuilds_narrow_margin_periodic_tree(monkeypatch):
+    """Periodic batch with accessibility_tree_margin < req_margin triggers tree rebuild."""
+    from scipy.spatial import KDTree
+
+    import metalsurfer.placement.site_enumeration as enum_mod
+    from metalsurfer.placement.site_types import SiteCandidateBatch
+
+    cell = np.diag([10.0, 10.0, 10.0])
+    atoms = Atoms("Pt", positions=[[0.2, 5.0, 5.0]], cell=cell, pbc=[True, True, True])
+    # Primary-only tree has no periodic images; candidate sits at x=9.8 (0.4 Å from x=10.2 image).
+    narrow_tree = KDTree(np.asarray(atoms.get_positions(), dtype=float))
+
+    class _NarrowMarginPlugin:
+        name = "narrow_stub"
+
+        def generate(self, ctx):
+            return SiteCandidateBatch(
+                vertices=np.array([[9.8, 5.0, 5.0]], dtype=float),
+                source_hints=["voronoi_void"],
+                atom_indices=[()],
+                normals=np.array([[1.0, 0.0, 0.0]], dtype=float),
+                clearances=np.array([0.4], dtype=float),
+                accessibility_tree=narrow_tree,
+                accessibility_tree_margin=0.1,
+            )
+
+    rebuild_calls: list[float] = []
+    real_tree_fn = enum_mod.periodic_accessibility_tree
+
+    def _spy_tree(positions, cell_arg, pbc_arg, max_distance):
+        rebuild_calls.append(float(max_distance))
+        return real_tree_fn(positions, cell_arg, pbc_arg, max_distance)
+
+    monkeypatch.setattr(
+        enum_mod, "resolve_site_generators", lambda *a, **kw: (_NarrowMarginPlugin(),)
+    )
+    monkeypatch.setattr(enum_mod, "periodic_accessibility_tree", _spy_tree)
+
+    sites = get_unified_sites(
+        atoms,
+        material_type="porous",
+        probe_radius=1.0,
+        void_min_clearance=1.5,
+        void_max_distance=4.0,
+    )
+    assert len(sites) == 1
+    assert rebuild_calls == [pytest.approx(5.5)]
+    # Rebuilt periodic tree sees the periodic image at x=10.2 -> distance 0.4 Å (not 9.6 Å).
+    assert sites[0].nn_distance == pytest.approx(0.4, abs=1e-6)

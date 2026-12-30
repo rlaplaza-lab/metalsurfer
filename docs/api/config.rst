@@ -496,9 +496,9 @@ Relaxation and MLIP
    **Type:** ``float`` · **Default:** ``0.05`` (eV/Å)
 
    Maximum force magnitude for adsorbate–slab and reference-molecule optimization
-   convergence. Raising ``fmax`` does **not** relax the post-relaxation force
-   reject threshold; set ``max_force_convergence`` as well if you want looser
-   acceptance after optimization.
+   convergence. Must be ``<= max_force_convergence`` (otherwise ``ValueError``
+   is raised at config construction), so raising ``fmax`` above the default
+   ``0.05`` eV/Å requires raising ``max_force_convergence`` as well.
 
 ``relaxation_steps``
    **Type:** ``int`` · **Default:** ``200``
@@ -558,8 +558,9 @@ Post-relaxation validation
    **Type:** ``float`` · **Default:** ``0.05`` (eV/Å)
 
    Reject structures whose maximum force remains above this threshold after
-   relaxation (failed optimization filter). Independent of ``fmax`` (optimizer
-   stop criterion); raise both when intentionally accepting softer convergence.
+   relaxation (failed optimization filter). Must be ``>= fmax`` (passing
+   ``fmax > max_force_convergence`` raises ``ValueError``); raise both when
+   intentionally accepting softer convergence.
 
 ``binding_distance_threshold``
    **Type:** ``float`` · **Default:** ``4.0`` (Å)
@@ -977,7 +978,11 @@ Reproducibility, strictness, and I/O
    Write site overlays under ``xyz_structures/`` with atomic-number-0 markers on
    the substrate: ``sites_plugin.xyz`` (raw plugin vertices) and
    ``sites_final.xyz`` (fingerprint-clustered catalog). Saturation writes one
-   pair per step as ``sites_plugin_stepNNN.xyz`` / ``sites_final_stepNNN.xyz``.
+   pair per molecule/combo and step as ``sites_plugin_{label}_stepNNN.xyz`` /
+   ``sites_final_{label}_stepNNN.xyz`` (where ``{label}`` is the molecule name
+   in singles mode or ``saturation_molecule_label`` in multi-molecule mode,
+   capped at 200 UTF-8 bytes by ``validate_safe_path_label`` / 180 UTF-8 bytes
+   for ``saturation_molecule_label``).
 
 ``write_vasp_inputs``
    **Type:** ``bool`` · **Default:** ``False``

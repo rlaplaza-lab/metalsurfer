@@ -579,7 +579,9 @@ def test_periodic_image_shifts_warns_on_clamp_and_all_exports(caplog):
         shifts_3d = site_coords_mod.periodic_image_shifts(
             np.diag([3.0, 3.0, 3.0]), np.array([True, True, True]), margin=50.0
         )
-    assert len(shifts_3d) == (2 * site_coords_mod._MAX_PERIODIC_IMAGES_3D + 1) ** 3
+    assert (
+        len(shifts_3d) == (2 * site_coords_mod._MAX_IMAGE_SHELLS_PER_AXIS_3D + 1) ** 3
+    )
     assert any("clamped" in rec.message for rec in caplog.records)
 
     caplog.clear()
@@ -587,8 +589,18 @@ def test_periodic_image_shifts_warns_on_clamp_and_all_exports(caplog):
         shifts_2d = site_coords_mod.periodic_image_shifts(
             np.diag([3.0, 3.0, 15.0]), np.array([True, True, False]), margin=80.0
         )
-    assert len(shifts_2d) == (2 * site_coords_mod._MAX_PERIODIC_IMAGES_2D + 1) ** 2
+    assert (
+        len(shifts_2d) == (2 * site_coords_mod._MAX_IMAGE_SHELLS_PER_AXIS_2D + 1) ** 2
+    )
     assert any("clamped" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.placement.site_coords"):
+        offsets = site_coords_mod._basis_image_offsets(
+            np.array([[3.0, 0.0, 0.0], [0.0, 3.0, 0.0]], dtype=float), margin=80.0
+        )
+    assert len(offsets) == (2 * site_coords_mod._MAX_IMAGE_SHELLS_PER_AXIS_2D + 1) ** 2
+    assert any("_basis_image_offsets" in rec.message for rec in caplog.records)
 
 
 def test_mic_nn_distances_caps_by_periodic_self_image_for_n_ge_2():
@@ -669,3 +681,56 @@ def test_tilted_slab_reduced_tree_and_sheared_dedup_mic():
     many[:, 2] = 2.0
     nn = mic_nn_distances(many, sheared, pbc2d)
     assert nn.shape == (140,) and np.all(np.isfinite(nn)) and np.all(nn >= 0.0)
+
+
+def test_slab_2d_pbc_and_side_policy_validation():
+    """_slab_cell_for_2d_pbc requires exactly one non-periodic axis; side_policy validated."""
+    from metalsurfer.placement.site_coords import (
+        _require_side_policy,
+        _slab_cell_for_2d_pbc,
+        _slab_side_policy_mask,
+    )
+    from metalsurfer.site_plugin_ids import SIDE_POLICY_OPTIONS
+
+    cell = np.diag([6.0, 6.0, 15.0])
+    for bad_pbc in (
+        np.array([True, True, True]),
+        np.array([True, False, False]),
+        np.array([False, False, False]),
+    ):
+        with pytest.raises(ValueError, match="exactly one non-periodic axis"):
+            _slab_cell_for_2d_pbc(cell, bad_pbc)
+
+    for policy in SIDE_POLICY_OPTIONS:
+        assert _require_side_policy(policy) == policy
+    with pytest.raises(ValueError, match="Unknown side_policy"):
+        _require_side_policy("bogus")
+
+    with pytest.raises(ValueError, match="Unknown side_policy"):
+        _slab_side_policy_mask(
+            np.array([[0.0, 0.0, 1.0]]),
+            np.array([True]),
+            positions=np.array([[0.0, 0.0, 2.0]]),
+            cell=cell,
+            pbc=np.array([True, True, False]),
+            side_policy="bogus",  # type: ignore[arg-type]
+        )
+
+
+def test_project_supported_anchor_warns_when_non_converged(monkeypatch, caplog):
+    """Exhausting _SUPPORT_PLANE_MAX_ITERS emits a warning with final residual."""
+    import logging
+
+    import metalsurfer.placement.site_coords as site_coords_mod
+
+    monkeypatch.setattr(site_coords_mod, "_SUPPORT_PLANE_MAX_ITERS", 1)
+    positions = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 2.0, 0.0]])
+    xyz = np.array([1.0, 0.5, 3.0], dtype=float)
+    normal = np.array([0.0, 0.0, 1.0], dtype=float)
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.placement.site_coords"):
+        anchor, supp = site_coords_mod.project_supported_anchor_with_supports(
+            xyz, normal, positions, (0, 1, 2)
+        )
+    assert len(supp) == 3
+    assert anchor[2] == pytest.approx(0.0, abs=1e-9)
+    assert any("did not converge" in rec.message for rec in caplog.records)

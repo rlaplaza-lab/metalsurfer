@@ -78,13 +78,12 @@ from .shared import (
     PlacementFailureEvent,
     ScreeningPrepareRequest,
     _adsorbate_unit_count_ok,
-    _finalize_screen_results,
+    _finalize_and_format_screen_results,
     _materialize_spec_placements,
     _maybe_write_initial_placements,
     _optimize_and_evaluate_placements,
     _prepare_molecule_screening,
     _summarize_failure_events,
-    _unique_relaxed_message,
 )
 
 logger = logging.getLogger(__name__)
@@ -535,6 +534,7 @@ def _build_round_surrogate(
         random_state=config.seed,
         n_jobs=config.n_jobs,
         is_penalty=current_is_penalty,
+        groups=current_groups,
     )
     return surrogate, False
 
@@ -763,10 +763,9 @@ def _resolve_bo_empty_failure(
     n_valid_pool: int,
     n_evaluated: int,
     n_topo_rejected: int = 0,
-    zero_evaluated_is_placement_failure: bool = False,
 ) -> FailureSummary:
     """Build the FailureSummary when a BO screening loop yields zero survivors."""
-    if zero_evaluated_is_placement_failure and n_evaluated == 0:
+    if n_evaluated == 0:
         return BOPlacementFailure(
             n_candidate_specs=n_candidate_specs,
             n_valid_pool=n_valid_pool,
@@ -1055,8 +1054,8 @@ def process_molecule_bayesian(
             )
 
         # Decomposition and desorption were already checked per batch, so
-        # _finalize_screen_results runs duplicate removal only.
-        filtered, _, filter_failure, bo_duplicate_results = _finalize_screen_results(
+        # _finalize_and_format_screen_results runs duplicate removal only.
+        filtered, _, filter_failure, uniqueness = _finalize_and_format_screen_results(
             all_results,
             slab_atoms=slab.atoms,
             reference_smiles=reference_smiles,
@@ -1065,12 +1064,6 @@ def process_molecule_bayesian(
             surface_prefix_atoms=surface_prefix_atoms,
             already_desorption_checked=True,
             already_topology_checked=True,
-        )
-
-        uniqueness = _unique_relaxed_message(
-            n_unique=len(filtered),
-            n_collapsed=len(bo_duplicate_results),
-            results=filtered,
         )
         if not filtered:
             logger.warning("%s", uniqueness)

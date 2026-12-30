@@ -572,3 +572,79 @@ def test_site_dataclass_immutability_normal_symmetry_and_kind():
         env_fingerprint=((), (), 0),
     )
     assert zero_void.kind == "void"
+
+
+def test_build_site_records_warns_on_dropped_degenerate_wall_normals(caplog):
+    """Degenerate-normal wall candidates are skipped with a single summary warning."""
+    import logging
+
+    positions = np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]], dtype=float)
+    cell = np.diag([10.0, 10.0, 20.0])
+    pbc = np.array([True, True, False], dtype=bool)
+    tree = KDTree(positions)
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.placement.site_classify"):
+        sites = build_site_records(
+            np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 0.0, 0.0]]),
+            positions,
+            ["Pt", "Pt"],
+            tree,
+            "slab",
+            cell=cell,
+            pbc=pbc,
+            source_hints=["rolling_probe", "rolling_probe", "rolling_probe"],
+            atom_indices=[(0,), (1,), (0, 1)],
+            normals=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]),
+            clearances=np.array([1.0, 1.0, 1.0]),
+        )
+    assert len(sites) == 1
+    assert sites[0].site_type == "bridge"
+    warnings = [r for r in caplog.records if "degenerate normals" in r.message]
+    assert len(warnings) == 1
+    assert "dropped 2 wall candidate" in warnings[0].message
+
+
+def test_site_candidate_batch_validates_shapes_and_lengths():
+    """SiteCandidateBatch.__post_init__ validates shapes/lengths and coerces list inputs."""
+
+    def _make_batch(**overrides) -> SiteCandidateBatch:
+        defaults: dict[str, object] = {
+            "vertices": np.zeros((2, 3), dtype=float),
+            "source_hints": ["a", "b"],
+            "atom_indices": [(0,), (1,)],
+            "normals": np.tile([0.0, 0.0, 1.0], (2, 1)),
+            "clearances": np.ones(2, dtype=float),
+        }
+        defaults.update(overrides)
+        return SiteCandidateBatch(**defaults)  # type: ignore[arg-type]
+
+    batch = _make_batch(support_positions=[np.zeros((1, 3)), np.zeros((1, 3))])
+    assert len(batch.vertices) == 2
+
+    # List inputs coerce cleanly to float arrays.
+    list_batch = _make_batch(
+        vertices=[[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]],
+        normals=[[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
+        clearances=[1.5, 2.5],
+    )
+    for arr, shape in (
+        (list_batch.vertices, (2, 3)),
+        (list_batch.normals, (2, 3)),
+        (list_batch.clearances, (2,)),
+    ):
+        assert isinstance(arr, np.ndarray) and arr.dtype == float and arr.shape == shape
+
+    invalid_cases: list[tuple[dict[str, object], str | None]] = [
+        ({"vertices": np.zeros((2, 2))}, "vertices"),
+        ({"normals": np.zeros((1, 3))}, "normals"),
+        ({"clearances": np.ones((2, 1))}, "clearances"),
+        ({"source_hints": ["only_one"]}, "source_hints"),
+        ({"atom_indices": [(0,)]}, "atom_indices"),
+        ({"support_positions": [np.zeros((1, 3))]}, "support_positions"),
+        ({"vertices": [[0.0, 0.0], [1.0, 2.0, 3.0]]}, None),
+        ({"vertices": [[0.0, 0.0], [1.0, 2.0]]}, "vertices"),
+        ({"normals": [[0.0, 0.0, 1.0], [0.0, 1.0]]}, None),
+        ({"clearances": [[1.0], [2.0, 3.0]]}, None),
+    ]
+    for overrides, match in invalid_cases:
+        with pytest.raises(ValueError, match=match):
+            _make_batch(**overrides)

@@ -27,13 +27,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Auditable outputs & config round-trips**: added `pack_size` to
   `ScreeningResult` (exported on multi-unit composite rows), canonical
   `AdsorptionConfig.to_dict()` / `AdsorptionConfig.from_dict()` (used by
-  `run_metadata.json` with `placement_filter_set`, and `campaign_schema`),
-  and deterministic JSON serialization for `per_molecule_budgets` and
-  `molecule_counts` in multi-molecule saturation CSVs.
+  `run_metadata.json` with `placement_filter_set` and per-run/molecule
+  `resolved_configs`, and `campaign_schema`), resume-time `context_hash`
+  conflict rejection in `_select_molecules_for_processing`, and deterministic
+  JSON serialization for `per_molecule_budgets` and `molecule_counts` in
+  multi-molecule saturation CSVs.
 - **Saturation site-base overrides & safety**: explicit `base_slab_for_sites` /
   `base_slab_for_sites_n` in saturation `process_kwargs`
-  (`resolve_saturation_slab_refs` / `SaturationSlabRefs`), and path-traversal
-  validation (`validate_safe_path_label`) on `surface_type` and molecule labels.
+  (`resolve_saturation_slab_refs` / `SaturationSlabRefs`), path-traversal and
+  200-byte UTF-8 length validation (`validate_safe_path_label`) on
+  `surface_type` and molecule labels (with 180-byte hash truncation in
+  `saturation_molecule_label`), and `fmax <= max_force_convergence` config
+  validation.
 - **CI, packaging & release gates**: added `.github/workflows/slow.yml` for
   weekly/manual slow tests (edge-placement snapshot parity and porous/multi-unit
   checks), `.github/actions/quality-checks` (`ruff`, `mypy`, `vulture`),
@@ -83,7 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `readme`, `[project.urls]`, and dynamic `metalsurfer._version.__version__`
   metadata in `pyproject.toml`; centralized numeric constants in
   `_numeric_defaults` and `placement._constants`; froze `SiteContext` and
-  wrapped module default mappings / shell-graph caches in read-only views; and
+  wrapped module default mappings / shell-graph caches in read-only views;
+  serialized multi-molecule saturation ``per_molecule_budgets`` and
+  ``molecule_counts`` CSV fields as deterministic sorted-key JSON (see
+  *Auditable outputs & config round-trips* under *Added*); and
   routed all optional MLIP/D3 imports through `optimization/_deps.py`.
 - **Test-suite & CI hygiene**: raised quick coverage gate to 95%, isolated
   reload-based `dependency_behavior` tests from `-m cpu`, marked the
@@ -109,12 +117,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     merging, cluster-mode symmetry unwrapping, and rotated `O_h`/C1 cluster box
     alignment.
 - **Site detection, pose height, recovery & dissociative placement**:
-  - Enforced per-atom overhead ceilings and multi-image 3D-PBC expansion in
-    `pose/height.py` (preventing wall tunneling in narrow/anisotropic pores),
-    exact Wigner-Seitz half-spans, radius-subtracted porous wall normals,
-    order-independent transitive union-find deduplication and both-endpoint
-    ridge gating in `site_voronoi.py`, and probe-clearance / SO(3)-equivariant
-    normals in `site_topology.py` and `site_rolling_probe.py`.
+  - Enforced pre-adsorbate `min_initial_distance` and `reject_vdw_overlaps`
+    (including void-interval vdW gap medians) and per-atom overhead ceilings
+    with multi-image 3D-PBC expansion in `pose/height.py` (preventing wall
+    tunneling in narrow/anisotropic pores), exact Wigner-Seitz half-spans,
+    radius-subtracted porous wall normals, order-independent transitive
+    union-find deduplication and both-endpoint ridge gating in `site_voronoi.py`,
+    and probe-clearance / SO(3)-equivariant normals in `site_topology.py` and
+    `site_rolling_probe.py`.
   - Deferred `insufficient_contact_atoms` to analytic downward-nudge recovery
     when `placement_distance_recovery=True`, validated SMILES binder indices
     against conformer atom counts/symbols in `_marked_binders`, validated
@@ -127,8 +137,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     so close-packed `fcc(111)`/`hcp(0001)` surfaces sample vertex-sharing
     `fcc–fcc`/`hcp–hcp` pairs alongside edge-sharing `fcc–hcp` pairs.
 - **Optimization, ML/BO & workflows**:
-  - Canonicalized `"cuda"` to `"cuda:<current_device>"` across calculator reuse
-    and scaler caches, fixed `TorchSimCalculator.check_state` for falsy-zero
+  - Rejected non-canonical leading-zero CUDA device strings (e.g. `"cuda:007"`)
+    in `_check_device` and canonicalized bare `"cuda"` to
+    `"cuda:<current_device>"` via `_device_key` across calculator reuse and
+    scaler caches, fixed `TorchSimCalculator.check_state` for falsy-zero
     `charge`/`spin` and PBC parity, hardened progressive OOM backoff (avoiding
     redundant floor retries and validating `autobatcher_max_atoms_to_try`), and
     hardened `torchsim_output_capture()` against `wandb`/stdio wrappers.

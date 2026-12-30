@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import cast
 
 import numpy as np
 from ase import Atoms
@@ -21,7 +20,7 @@ from .._numeric_defaults import (
     DEFAULT_SYMMETRY_TOLERANCE,
     DEFAULT_TOP_LAYER_TOLERANCE,
 )
-from .._utils import cell_has_volume
+from .._utils import cell_has_volume, check_non_negative, check_positive
 from ..config import AdsorptionConfig
 from ..exceptions import GeometryValidationError
 from ..symmetry import SymmetryAnalyzer
@@ -70,7 +69,7 @@ class _EnumerationOptions:
     top_layer_tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE
     equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE
     n_jobs: int = DEFAULT_N_JOBS
-    side_policy: str = "positive"
+    side_policy: SidePolicy = "positive"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "probe_radius", float(self.probe_radius))
@@ -87,6 +86,17 @@ class _EnumerationOptions:
             self, "equivalence_tolerance", float(self.equivalence_tolerance)
         )
         object.__setattr__(self, "n_jobs", int(self.n_jobs))
+
+    def validate(self) -> SidePolicy:
+        """Validate material, side policy, and numeric bounds; return narrowed policy."""
+        validate_material_type(self.material_type)
+        validated_side_policy = _require_side_policy(self.side_policy)
+        check_positive("probe_radius", self.probe_radius)
+        check_non_negative("contact_tolerance", self.contact_tolerance)
+        check_positive("void_min_clearance", self.void_min_clearance)
+        if self.void_max_distance is not None:
+            check_positive("void_max_distance", self.void_max_distance)
+        return validated_side_policy
 
 
 def enumeration_options_from_config(
@@ -127,7 +137,7 @@ def get_unified_sites(
     top_layer_tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE,
     equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
     n_jobs: int = DEFAULT_N_JOBS,
-    side_policy: str = "positive",
+    side_policy: SidePolicy = "positive",
 ) -> list[Site]:
     """Return adsorption/placement sites for *atoms*.
 
@@ -165,30 +175,7 @@ def _get_unified_sites_with_plugin_vertices(
     if len(atoms) == 0:
         raise GeometryValidationError("atoms must contain at least one atom")
     material_type = opts.material_type
-    validate_material_type(material_type)
-    _require_side_policy(opts.side_policy)
-    validated_side_policy = cast(SidePolicy, opts.side_policy)
-
-    if not np.isfinite(opts.probe_radius) or opts.probe_radius <= 0.0:
-        raise ValueError(
-            f"probe_radius must be finite and > 0, got {opts.probe_radius!r}"
-        )
-    if not np.isfinite(opts.contact_tolerance) or opts.contact_tolerance < 0.0:
-        raise ValueError(
-            f"contact_tolerance must be finite and >= 0, got {opts.contact_tolerance!r}"
-        )
-    if not np.isfinite(opts.void_min_clearance) or opts.void_min_clearance <= 0.0:
-        raise ValueError(
-            "void_min_clearance must be finite and > 0, "
-            f"got {opts.void_min_clearance!r}"
-        )
-    if opts.void_max_distance is not None and (
-        not np.isfinite(opts.void_max_distance) or opts.void_max_distance <= 0.0
-    ):
-        raise ValueError(
-            "void_max_distance must be finite and > 0 when set, "
-            f"got {opts.void_max_distance!r}"
-        )
+    validated_side_policy = opts.validate()
 
     plugins = resolve_site_generators(
         opts.site_generator,
@@ -245,14 +232,22 @@ def _get_unified_sites_with_plugin_vertices(
         )
         return [], plugin_vertices
 
+    req_margin = max(opts.probe_radius, opts.void_min_clearance) + (
+        opts.void_max_distance
+        if opts.void_max_distance is not None
+        else BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM
+    )
     local_tree = batch.accessibility_tree
-    if local_tree is None:
+    if local_tree is None or (
+        bool(np.any(pbc_for_sites))
+        and batch.accessibility_tree_margin is not None
+        and batch.accessibility_tree_margin < req_margin
+    ):
         local_tree = periodic_accessibility_tree(
             positions,
             cell,
             pbc_for_sites,
-            max(opts.probe_radius, opts.void_min_clearance)
-            + BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
+            req_margin,
         )
 
     sites = build_site_records(
@@ -313,7 +308,7 @@ def get_hollow_sites_for_adatoms(
     void_min_clearance: float = DEFAULT_SITE_VOID_MIN_CLEARANCE,
     void_max_distance: float | None = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
     site_equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
-    side_policy: str = "positive",
+    side_policy: SidePolicy = "positive",
     n_jobs: int = DEFAULT_N_JOBS,
 ) -> list[Site]:
     """Return hollow/pore sites for adatom placement from the clustered catalog."""
@@ -456,7 +451,7 @@ def get_symmetry_aware_sites(
     void_max_distance: float | None = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
     equivalence_tolerance: float = DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
     raw_sites: list[Site] | None = None,
-    side_policy: str = "positive",
+    side_policy: SidePolicy = "positive",
     n_jobs: int = DEFAULT_N_JOBS,
 ) -> list[Site]:
     """Return symmetry-reduced adsorption sites using spglib."""

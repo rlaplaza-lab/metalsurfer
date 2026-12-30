@@ -79,6 +79,8 @@ class _RetryBans:
     contact_families: set[tuple] = field(default_factory=set)
     # wall contact shell and other identical centers of mass
     same_height_keys: set[tuple] = field(default_factory=set)
+    # accepted dissociative (conformer_index, site_index, rounded z_offset) keys
+    seen_dissoc_heights: set[tuple[int, int, float]] = field(default_factory=set)
     site_is_void: Callable[[int], bool] | None = None
 
     def _void_for(self, spec: PlacementSpec) -> bool | None:
@@ -293,15 +295,42 @@ def _materialize_pool_in_chunks(
                 bans.record(failed_spec, str(fail.reason or ""))
         failures.extend(new_failures)
 
-        take = min(n_target - len(combined), len(new_combined))
-        if take:
-            combined.extend(new_combined[:take])
-            placement_ids.extend(new_ids[:take])
-            descriptors.extend(new_descriptors[:take])
-            for accepted_pid in new_ids[:take]:
-                accepted_spec = last_spec_by_index.get(accepted_pid)
-                if accepted_spec is not None:
-                    bans.record_accepted(accepted_spec)
+        degenerate_fams: frozenset[tuple] = frozenset()
+        if pose_cache is not None:
+            with pose_cache.lock:
+                if pose_cache.degenerate_families:
+                    degenerate_fams = frozenset(pose_cache.degenerate_families)
+        bans.contact_families.update(degenerate_fams)
+
+        seen_degen_in_chunk: set[tuple] = set()
+        for comb, pid, desc in zip(new_combined, new_ids, new_descriptors, strict=True):
+            if len(combined) >= n_target:
+                break
+            accepted_spec = last_spec_by_index.get(pid)
+            if accepted_spec is not None and degenerate_fams:
+                fam = _height_interval_family_key(accepted_spec)
+                if fam in degenerate_fams:
+                    if fam in seen_degen_in_chunk:
+                        continue
+                    seen_degen_in_chunk.add(fam)
+            if desc.orientation_type == "dissociative":
+                dissoc_key = (
+                    int(desc.conformer_index),
+                    int(desc.site_index),
+                    _round_grid_float(desc.z_offset),
+                )
+                if dissoc_key in bans.seen_dissoc_heights:
+                    if accepted_spec is not None:
+                        bans.contact_families.add(
+                            _height_interval_family_key(accepted_spec)
+                        )
+                    continue
+                bans.seen_dissoc_heights.add(dissoc_key)
+            combined.append(comb)
+            placement_ids.append(pid)
+            descriptors.append(desc)
+            if accepted_spec is not None:
+                bans.record_accepted(accepted_spec)
 
         remaining = _filter_pool_by_bans(remaining, bans)
     return n_attempted

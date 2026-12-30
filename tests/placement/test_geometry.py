@@ -589,10 +589,8 @@ def test_geometry_empty_and_zero_normal_guards():
     assert np.allclose(eigvals, 0.0)
     assert np.allclose(eigvecs, np.eye(3))
     pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
-    rot_pos, score, rot = _principal_axis_rotation(pos, np.zeros(3))
-    assert (
-        np.all(np.isfinite(rot_pos)) and np.isfinite(score) and np.all(np.isfinite(rot))
-    )
+    rot_pos, rot = _principal_axis_rotation(pos, np.zeros(3))
+    assert np.all(np.isfinite(rot_pos)) and np.all(np.isfinite(rot))
     with pytest.raises(ValueError, match="radius kind"):
         tabulated_radii([], kind="bogus")  # type: ignore[arg-type]
 
@@ -745,8 +743,8 @@ def test_normalize_quaternions_overflow_safe_and_empty_orientation_guards():
         pos_out, R_out = fn(empty, n_hat)
         assert pos_out.shape == (0, 3)
         np.testing.assert_allclose(R_out, np.eye(3), atol=1e-12)
-    pos_p, score_p, R_p = _principal_axis_rotation(empty, n_hat)
-    assert pos_p.shape == (0, 3) and score_p == 0.0
+    pos_p, R_p = _principal_axis_rotation(empty, n_hat)
+    assert pos_p.shape == (0, 3)
     np.testing.assert_allclose(R_p, np.eye(3), atol=1e-12)
 
 
@@ -837,3 +835,52 @@ def test_build_site_neighbor_table_kdtree_and_scratch_exclude_slice():
     )
     assert len(slab_pos) == len(slab) and len(slab_syms) == len(slab)
     assert dists.shape == (3, len(slab))
+
+
+def test_mol_slab_contact_arrays_rejects_stale_scratch():
+    """Mutating slab positions, cell, or species invalidates slab_scratch in _mol_slab_contact_arrays."""
+    from metalsurfer.placement.geometry import (
+        _mol_slab_contact_arrays,
+        check_initial_placement_distance,
+    )
+    from metalsurfer.placement.pose.checks import _ensure_slab_distance_scratch
+
+    slab = Atoms(
+        "Cu2",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
+        cell=np.diag([10.0, 10.0, 20.0]),
+        pbc=[True, True, False],
+    )
+    _, scratch = _ensure_slab_distance_scratch(
+        slab, None, "slab", None, include_vdw=True
+    )
+    mol = Atoms("O", positions=[[0.0, 0.0, 2.2]])
+
+    # 1. Mutated positions (same atom count & pbc): must ignore stale scratch.
+    moved = slab.copy()
+    moved.positions[0, 2] += 1.5
+    _, slab_pos, _, _, _, _, dists = _mol_slab_contact_arrays(
+        mol, moved, material_type="slab", slab_scratch=scratch
+    )
+    np.testing.assert_allclose(slab_pos, moved.get_positions())
+    assert float(dists[0, 0]) == pytest.approx(0.7, abs=1e-9)
+    ok, _, reason = check_initial_placement_distance(
+        mol, moved, material_type="slab", slab_scratch=scratch
+    )
+    assert not ok and reason == "too_close"
+
+    # 2. Mutated species (same positions & atom count): must ignore stale symbols/radii.
+    retyped = slab.copy()
+    retyped.set_chemical_symbols(["Pt", "Pt"])
+    _, _, _, slab_syms, _, _, _ = _mol_slab_contact_arrays(
+        mol, retyped, material_type="slab", slab_scratch=scratch
+    )
+    assert slab_syms == ["Pt", "Pt"]
+
+    # 3. Mutated cell: must ignore stale cell.
+    scaled = slab.copy()
+    scaled.set_cell(np.diag([12.0, 12.0, 20.0]))
+    _, _, _, _, cell_out, _, _ = _mol_slab_contact_arrays(
+        mol, scaled, material_type="slab", slab_scratch=scratch
+    )
+    np.testing.assert_allclose(cell_out, scaled.get_cell())

@@ -68,8 +68,10 @@ def _device_key(device: Any) -> str:
     """Return a stable string key for cache entries (``None`` -> ``'unknown'``).
 
     Canonicalizes bare ``"cuda"`` to ``"cuda:<current_device>"`` (defaulting to
-    ``"cuda:0"`` when CUDA is unavailable) so ``"cuda"`` and ``"cuda:0"`` match
-    consistently across calculator reuse checks and autobatcher caches.
+    ``"cuda:0"`` when CUDA is unavailable) and strips leading zeros on indexed
+    CUDA strings (e.g. ``"cuda:007"`` -> ``"cuda:7"``) so equivalent device
+    specs match consistently across calculator reuse checks and autobatcher
+    caches.
     """
     if device is None:
         return "unknown"
@@ -83,6 +85,10 @@ def _device_key(device: Any) -> str:
             except (RuntimeError, AttributeError):
                 pass
         return "cuda:0"
+    if raw.startswith("cuda:"):
+        suffix = raw[5:]
+        if suffix.isascii() and suffix.isdigit():
+            return f"cuda:{int(suffix)}"
     return raw
 
 
@@ -183,6 +189,7 @@ def _atoms_to_sim_state(
         if atoms_list
         and all(
             (val := at.info.get(key)) is not None
+            and not isinstance(val, (bool, np.bool_))
             and (
                 isinstance(val, (int, float, np.integer, np.floating))
                 or (isinstance(val, np.ndarray) and val.dtype.kind in ("i", "u", "f"))
@@ -797,6 +804,10 @@ class TorchSimCalculator(Calculator):
                         raise OptimizationError(
                             f"ML model returned malformed stress tensor shape: {exc}"
                         ) from exc
+                    logger.debug(
+                        "Ignoring malformed stress tensor on unrequested/non-periodic system: %s",
+                        exc,
+                    )
                     stress_3x3 = None
                 if stress_3x3 is not None:
                     if not bool(np.all(np.isfinite(stress_3x3))):
@@ -805,6 +816,9 @@ class TorchSimCalculator(Calculator):
                                 "ML model returned non-finite stress. "
                                 "Check GPU stability and model output."
                             )
+                        logger.debug(
+                            "Ignoring non-finite stress tensor on unrequested/non-periodic system"
+                        )
                     else:
                         new_results["stress"] = full_3x3_to_voigt_6_stress(stress_3x3)
         except BaseException:

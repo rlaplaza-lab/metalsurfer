@@ -2128,3 +2128,103 @@ def test_assemble_bo_joint_groups_threads_next_phase_into_fallback_slice(monkeyp
     assert len(groups) == 1
     assert seen_phases == [0, 1]
     assert p_state.count_phase == 2
+
+
+def test_joint_tuplet_winning_label_empty_compositions_and_exact_ids(monkeypatch):
+    """Verify winning-label grammar, empty compositions, exact placement_ids, BO failure, and topology check."""
+    from metalsurfer.reporting import BOPlacementFailure
+    from metalsurfer.workflow.bayesian import _resolve_bo_empty_failure
+    from metalsurfer.workflow.joint_tuplet import (
+        joint_winning_molecule_label,
+        screen_joint_tuplet_multi,
+    )
+
+    slab = make_slab(nx=4)
+    poses_a = _make_pose_list(slab, [1.0, 4.0], molecule="A")
+    poses_b = _make_pose_list(slab, [7.0], molecule="B")
+
+    # #36: exact "+"-joined grammar preserving duplicates.
+    assert joint_winning_molecule_label([poses_a[0]]) == "A"
+    assert joint_winning_molecule_label([poses_a[0], poses_a[1]]) == "A+A"
+    assert joint_winning_molecule_label([poses_a[0], poses_a[1], poses_b[0]]) == "A+A+B"
+
+    # #38: empty active_molecules returns PlacementFailure and empty slots_by_molecule.
+    empty_out = screen_joint_tuplet_multi(
+        active_molecules=[],
+        active_smiles={},
+        conformer_cache={},
+        current_slab=make_substrate(slab),
+        ref_step=ReferenceEnergies(slab_energy=-10.0, molecule_energies={}),
+        ts_model=None,
+        config=AdsorptionConfig(num_placements=2, saturation_molecules_per_step=2),
+        base_slab=slab,
+        E_slab=-10.0,
+        site_context=None,
+    )
+    assert isinstance(empty_out.failure_summary, PlacementFailure)
+    assert empty_out.failure_summary.n_placements_attempted == 0
+    assert empty_out.failure_summary.n_initial_placements == 0
+    assert empty_out.slots_by_molecule == {}
+
+    # #39: assemble="exact" enforces unique dense per-species placement_ids.
+    seen_groups: list[list[ScreeningResult]] = []
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "_materialize_pose_pool",
+        lambda **_k: [poses_a[0], poses_a[1]],
+    )
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "assemble_joint_config_groups",
+        lambda *_a, **_k: [
+            [poses_a[0], poses_a[1]],
+            [poses_a[0], poses_a[1]],
+        ],
+    )
+
+    def _spy_relax(groups, **_kwargs):
+        seen_groups.extend(groups)
+        return joint_tuplet_mod.JointTupletScreenOutcome(
+            valid_configs=list(groups),
+            flat_results=[r for g in groups for r in g],
+        )
+
+    monkeypatch.setattr(joint_tuplet_mod, "_relax_groups", _spy_relax)
+    screen_joint_tuplet_multi(
+        active_molecules=["A"],
+        active_smiles={"A": "O"},
+        conformer_cache={"A": ([make_water()], [0.0])},
+        current_slab=make_substrate(slab),
+        ref_step=ReferenceEnergies(slab_energy=-10.0, molecule_energies={"A": -1.0}),
+        ts_model=None,
+        config=AdsorptionConfig(num_placements=2, saturation_molecules_per_step=2),
+        base_slab=slab,
+        E_slab=-10.0,
+        site_context=None,
+        assemble="exact",
+    )
+    flat_ids = [r.placement_id for g in seen_groups for r in g]
+    assert flat_ids == [0, 1, 2, 3]
+
+    # #41: _resolve_bo_empty_failure unconditionally returns BOPlacementFailure on n_evaluated == 0.
+    fail = _resolve_bo_empty_failure(
+        n_candidate_specs=10,
+        n_valid_pool=5,
+        n_evaluated=0,
+    )
+    assert isinstance(fail, BOPlacementFailure)
+
+    # #40: default unit decomposition check rejects broken water when reference_smiles is provided.
+    check_fn = joint_tuplet_mod._build_joint_topology_check(
+        smiles_by_molecule={"water": "O"},
+        config=AdsorptionConfig(),
+        material_type="slab",
+    )
+    assert check_fn is not None
+    broken = make_water()
+    broken.cell = slab.cell
+    broken.pbc = slab.pbc
+    broken.positions[2] += [5.0, 0.0, 0.0]
+    ok, reason = check_fn(broken, ["water"], [(0, len(broken))])
+    assert ok is False
+    assert "unit 0 (water)" in reason

@@ -451,11 +451,14 @@ def prepare_substrate(
         supercell=supercell,
         alloy_fraction=alloy_fraction,
         alloy_guest=alloy_guest,
+        enforce_top_layer_fraction=enforce_top_layer_fraction,
         adatom_coverage=adatom_coverage,
         adatom_symbol=adatom_symbol,
         top_layer_tolerance=top_layer_tolerance,
         slab_relaxation_mode=slab_relax_mode,
         adatom_relaxation_mode=adatom_relax_mode,
+        freeze_symbols=freeze_symbols,
+        relax_top_layer=relax_top_layer,
     )
     has_alloy = alloy_fraction > 0.0
     has_adatoms = adatom_coverage > 0.0

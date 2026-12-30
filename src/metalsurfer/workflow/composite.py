@@ -67,11 +67,14 @@ from ..placement.geometry import (
 )
 from ..placement.occupancy import incoming_inplane_radius, lateral_contact_shell
 from ..placement.pose.checks import _validate_posed_adsorbate
+from ..placement.pose.context import com_z_offset, no_site_radial_origin
 from ..placement.pose.finalize import _optional_slab_xy_frac
 from ..placement.site_context import SiteContext
 from ..placement.site_coords import _slab_normal
 from ..surface_prep.freeze import frozen_indices_from_constraints
 from .shared import (
+    _check_adsorption_energy_cap,
+    _check_binding_distance,
     _copy_with_material_pbc,
     _maybe_write_initial_placements,
     _propagate_charge_and_spin,
@@ -216,27 +219,7 @@ class _SlabRescueCloud:
 
     positions: np.ndarray
     covalent_radii: np.ndarray
-    substrate_vdw_radii: np.ndarray | None = None
-
-
-def _build_slab_rescue_cloud(
-    slab_atoms: Atoms,
-    *,
-    n_substrate: int | None,
-    enforce_vdw: bool,
-) -> _SlabRescueCloud:
-    symbols = list(slab_atoms.get_chemical_symbols())
-    n_sub = len(slab_atoms) if n_substrate is None else int(n_substrate)
-    sub_vdw = (
-        atom_radii_for_symbols(symbols[:n_sub], use_vdw=True)
-        if enforce_vdw and 0 < n_sub <= len(slab_atoms)
-        else None
-    )
-    return _SlabRescueCloud(
-        positions=np.asarray(slab_atoms.get_positions(), dtype=float),
-        covalent_radii=atom_radii_for_symbols(symbols),
-        substrate_vdw_radii=sub_vdw,
-    )
+    vdw_radii: np.ndarray | None = None
 
 
 def _fixed_cloud_from_coverage_and_results(
@@ -245,22 +228,41 @@ def _fixed_cloud_from_coverage_and_results(
     suffixes: Sequence[np.ndarray],
     *,
     slab_cloud: _SlabRescueCloud | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return coverage-slab positions and covalent radii, plus packed suffixes."""
+    include_vdw: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Return coverage-slab positions, covalent radii, and optional vdW radii, plus packed suffixes."""
     if slab_cloud is not None:
         pos_chunks = [slab_cloud.positions]
         rad_chunks = [slab_cloud.covalent_radii]
-    else:
-        pos_chunks = [np.asarray(slab_atoms.get_positions(), dtype=float)]
-        rad_chunks = [atom_radii_for_symbols(list(slab_atoms.get_chemical_symbols()))]
-    for other, prev in zip(suffixes, results, strict=True):
-        pos_chunks.append(other)
-        rad_chunks.append(
-            atom_radii_for_symbols(
-                list(prev.atoms.get_chemical_symbols()[prev.slab_size :])
-            )
+        vdw_chunks = (
+            [
+                slab_cloud.vdw_radii
+                if slab_cloud.vdw_radii is not None
+                else atom_radii_for_symbols(
+                    list(slab_atoms.get_chemical_symbols()), use_vdw=True
+                )
+            ]
+            if include_vdw
+            else []
         )
-    return np.vstack(pos_chunks), np.concatenate(rad_chunks)
+    else:
+        slab_syms = list(slab_atoms.get_chemical_symbols())
+        pos_chunks = [np.asarray(slab_atoms.get_positions(), dtype=float)]
+        rad_chunks = [atom_radii_for_symbols(slab_syms)]
+        vdw_chunks = (
+            [atom_radii_for_symbols(slab_syms, use_vdw=True)] if include_vdw else []
+        )
+    for other, prev in zip(suffixes, results, strict=True):
+        prev_syms = list(prev.atoms.get_chemical_symbols()[prev.slab_size :])
+        pos_chunks.append(other)
+        rad_chunks.append(atom_radii_for_symbols(prev_syms))
+        if include_vdw:
+            vdw_chunks.append(atom_radii_for_symbols(prev_syms, use_vdw=True))
+    return (
+        np.vstack(pos_chunks),
+        np.concatenate(rad_chunks),
+        np.concatenate(vdw_chunks) if include_vdw else None,
+    )
 
 
 def _min_dist_to_suffixes(
@@ -316,24 +318,23 @@ def _apply_suffix_to_result(
     surface_ref = (
         float(desc.surface_ref_z_abs) if desc.surface_ref_z_abs is not None else 0.0
     )
-    if (
-        int(desc.site_index) < 0
-        and material_type == "nanoparticle"
-        and not cell_has_volume(cell)
-    ):
+    radial_origin: np.ndarray | None = None
+    if int(desc.site_index) < 0:
         n_ref = (
             len(slab_atoms)
             if n_substrate is None or not (0 < int(n_substrate) <= len(slab_atoms))
             else int(n_substrate)
         )
-        ref_pos = np.asarray(slab_atoms.get_positions()[:n_ref], dtype=float)
-        if len(ref_pos) > 0:
-            radial_origin = np.mean(ref_pos, axis=0)
-            z_offset = float(np.linalg.norm(com - radial_origin) - surface_ref)
-        else:
-            z_offset = float(np.dot(com, n_hat) - surface_ref)
-    else:
-        z_offset = float(np.dot(com, n_hat) - surface_ref)
+        radial_origin = no_site_radial_origin(
+            np.asarray(slab_atoms.get_positions()[:n_ref], dtype=float),
+            cell,
+        )
+    z_offset = com_z_offset(
+        com,
+        normal=n_hat,
+        surface_ref=surface_ref,
+        radial_origin=radial_origin,
+    )
     site_xy_frac_a, site_xy_frac_b = desc.site_xy_frac_a, desc.site_xy_frac_b
     if material_type in ("slab", "porous") and cell_has_volume(cell):
         site_xy_frac_a, site_xy_frac_b = _optional_slab_xy_frac(com, cell)
@@ -367,7 +368,7 @@ def _try_rescue_suffix(
     config: AdsorptionConfig,
     material_type: str = "slab",
     site_context: SiteContext | None = None,
-    fixed_sub_vdw_radii: np.ndarray | None = None,
+    fixed_vdw_radii: np.ndarray | None = None,
 ) -> ScreeningResult | None:
     """Clash-descend a candidate suffix against *fixed_pos*; None if unsalvageable."""
     ads = candidate.atoms[candidate.slab_size :].copy()
@@ -386,16 +387,8 @@ def _try_rescue_suffix(
     ads_syms = list(ads.get_chemical_symbols())
     moving_r = atom_radii_for_symbols(ads_syms)
     n_sub = int(n_substrate)
-    enforce_vdw = bool(config.reject_vdw_overlaps) and n_sub > 0
-    sub_vdw = (
-        None
-        if not enforce_vdw
-        else fixed_sub_vdw_radii
-        if fixed_sub_vdw_radii is not None
-        else atom_radii_for_symbols(
-            list(slab_atoms.get_chemical_symbols()[:n_sub]), use_vdw=True
-        )
-    )
+    enforce_vdw = bool(config.reject_vdw_overlaps) and len(fixed_radii) > 0
+    fix_vdw = fixed_vdw_radii if enforce_vdw else None
     thresholds = mixed_covalent_vdw_thresholds(
         moving_r,
         fixed_radii,
@@ -407,7 +400,7 @@ def _try_rescue_suffix(
         moving_vdw_radii=(
             atom_radii_for_symbols(ads_syms, use_vdw=True) if enforce_vdw else None
         ),
-        fixed_sub_vdw_radii=sub_vdw,
+        fixed_vdw_radii=fix_vdw,
         vdw_scale=float(config.vdw_overlap_scale),
     )
     new_pos, az_delta, ok = resolve_rigid_clash(
@@ -451,16 +444,20 @@ def _try_rescue_suffix(
 def _maybe_slab_rescue_cloud(
     slab_atoms: Atoms,
     config: AdsorptionConfig,
-    *,
-    n_substrate: int | None = None,
 ) -> _SlabRescueCloud | None:
     """Build slab rescue cloud when clash descent is enabled, else ``None``."""
     if not config.placement_clash_descent:
         return None
-    return _build_slab_rescue_cloud(
-        slab_atoms,
-        n_substrate=n_substrate,
-        enforce_vdw=bool(config.reject_vdw_overlaps),
+    symbols = list(slab_atoms.get_chemical_symbols())
+    fixed_vdw = (
+        atom_radii_for_symbols(symbols, use_vdw=True)
+        if config.reject_vdw_overlaps and symbols
+        else None
+    )
+    return _SlabRescueCloud(
+        positions=np.asarray(slab_atoms.get_positions(), dtype=float),
+        covalent_radii=atom_radii_for_symbols(symbols),
+        vdw_radii=fixed_vdw,
     )
 
 
@@ -526,7 +523,7 @@ def _make_packing_context(
     cloud = (
         slab_cloud
         if slab_cloud is not None or not resolve_slab_cloud
-        else _maybe_slab_rescue_cloud(slab_atoms, config, n_substrate=substrate_n)
+        else _maybe_slab_rescue_cloud(slab_atoms, config)
     )
     return _PackingContext(
         slab_atoms=slab_atoms,
@@ -627,8 +624,12 @@ def _append_to_packed_tuplet(
     ) < tuplet_clash_rescue_floor(list(cand_frag.get_chemical_symbols()), fixed_syms):
         return None
 
-    fixed_pos, fixed_radii = _fixed_cloud_from_coverage_and_results(
-        pack_ctx.slab_atoms, packed, suffixes, slab_cloud=pack_ctx.slab_cloud
+    fixed_pos, fixed_radii, fixed_vdw = _fixed_cloud_from_coverage_and_results(
+        pack_ctx.slab_atoms,
+        packed,
+        suffixes,
+        slab_cloud=pack_ctx.slab_cloud,
+        include_vdw=bool(config.reject_vdw_overlaps),
     )
     rescued = _try_rescue_suffix(
         winner,
@@ -641,11 +642,7 @@ def _append_to_packed_tuplet(
         config=config,
         material_type=pack_ctx.material_type,
         site_context=pack_ctx.site_context,
-        fixed_sub_vdw_radii=(
-            pack_ctx.slab_cloud.substrate_vdw_radii
-            if pack_ctx.slab_cloud is not None
-            else None
-        ),
+        fixed_vdw_radii=fixed_vdw,
     )
     if rescued is None:
         return None
@@ -1533,20 +1530,17 @@ def _validate_relaxed_composite(
         surface_prefix_atoms=len(surface_prefix),
     )
     for k, dist in enumerate(unit_distances):
-        if not np.isfinite(dist):
-            return (
-                [],
-                [],
-                f"desorbed: non-finite distance for unit {k} ({winners[k].molecule})",
-            )
-        if (
-            not config.skip_desorption_check
-            and dist > config.binding_distance_threshold
-        ):
-            logger.debug(
-                "composite unit %d (%s) desorbed: %.2f A", k, winners[k].molecule, dist
-            )
-            return [], [], f"desorbed: unit {k} ({winners[k].molecule}) ({dist:.2f} A)"
+        unit_label = f"unit {k} ({winners[k].molecule})"
+        ok, dist_reason = _check_binding_distance(dist, config, unit_label=unit_label)
+        if not ok:
+            if np.isfinite(dist):
+                logger.debug(
+                    "composite unit %d (%s) desorbed: %.2f A",
+                    k,
+                    winners[k].molecule,
+                    dist,
+                )
+            return [], [], dist_reason
 
     return unit_distances, unit_sizes, ""
 
@@ -1583,10 +1577,11 @@ def _finalize_relaxed_composite(
         return [], failure
     energies = _composite_adsorption_energies(winners, opt_atoms, E_slab=E_slab)
     e_ads_per_mol = energies[3]
-    if not np.isfinite(e_ads_per_mol):
-        return [], f"geometry: non-finite E_ads per molecule: {e_ads_per_mol}"
-    if e_ads_per_mol > config.max_adsorption_energy:
-        return [], f"energy_cap: E_ads per molecule too high: {e_ads_per_mol:.4f} eV"
+    ok, stage, cap_reason = _check_adsorption_energy_cap(
+        e_ads_per_mol, config, label="E_ads per molecule"
+    )
+    if not ok:
+        return [], f"{stage}: {cap_reason}"
     if topology_check is not None:
         unit_ranges: list[tuple[int, int]] = []
         cursor = len(slab_atoms)

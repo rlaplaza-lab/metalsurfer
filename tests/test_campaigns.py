@@ -131,11 +131,13 @@ def test_run_saturation_passes_config_to_save_saturation_results(monkeypatch):
         *,
         material_type: str = "slab",
         write_settings: bool = True,
+        system_name: str | None = None,
     ) -> None:
         del material_type, write_settings
         captured["save_config"] = config
         captured["surface_type"] = surface_type
         captured["n_results"] = len(results)
+        captured["system_name"] = system_name
 
     _patch_saturation_campaign(
         monkeypatch,
@@ -820,3 +822,190 @@ def test_empty_inline_molecules_list_uses_early_exit(workdir):
         write_settings=False,
     )
     assert sat_res.runs == []
+
+
+def test_run_saturation_campaign_preserves_authored_config_and_json_metadata(
+    workdir, monkeypatch
+):
+    """run_saturation records as-authored config + resolved_configs + campaign_kind, never popping caller dict (#1,#2,#4,#55)."""
+    import json
+    from dataclasses import replace
+
+    cfg = AdsorptionConfig(num_placements=None, seed=7)
+    resolved_a = replace(cfg, num_placements=12)
+    resolved_b = replace(cfg, num_placements=20)
+
+    def _fake_screening(**kwargs):
+        meta = kwargs["run_metadata_out"]
+        assert meta is not None
+        meta.update(
+            molecules=["water", "methane"],
+            n_molecules=2,
+            total_configs=6,
+            t_ref_s=0.1,
+            t_total_s=0.5,
+            resolved_configs={
+                "water": resolved_a.to_dict(),
+                "methane": resolved_b.to_dict(),
+            },
+            _internal_only=object(),
+        )
+        return [
+            make_saturation_run(molecule="water", steps=[]),
+            make_saturation_run(molecule="methane", steps=[]),
+        ]
+
+    _patch_saturation_campaign(
+        monkeypatch,
+        screening_fn=_fake_screening,
+        save_fn=lambda *_a, **_k: None,
+    )
+
+    caller_meta: dict[str, object] = {"resolved_config": "caller_sentinel"}
+    run_saturation(
+        substrate=make_substrate(),
+        molecules=[("O", "water"), ("C", "methane")],
+        config=cfg,
+        surface_type="sat_authored_meta",
+        skip_existing=False,
+        save_results=True,
+        write_settings=True,
+        run_metadata_out=caller_meta,
+    )
+    # Caller's dict was not popped and has no non-JSON-serializable values.
+    assert caller_meta["resolved_config"] == "caller_sentinel"
+    assert "_internal_only" not in caller_meta
+    json.dumps(caller_meta)
+
+    meta_path = workdir / "results_sat_authored_meta" / "run_metadata.json"
+    written = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert written["campaign"] == "saturation"
+    assert written["mode"] == "non_bo"
+    assert written["campaign_kind"] == "saturation"
+    assert written["config"]["num_placements"] is None
+    assert written["resolved_configs"]["water"]["num_placements"] == 12
+    assert written["resolved_configs"]["methane"]["num_placements"] == 20
+
+    # Re-running with new molecules replaces stale resolved_configs; explicit num_placements clears it.
+    for mols, run_cfg, resolved_map in (
+        (
+            [("CCO", "ethanol")],
+            cfg,
+            {"ethanol": replace(cfg, num_placements=10).to_dict()},
+        ),
+        ([("CCO", "ethanol")], AdsorptionConfig(num_placements=6, seed=7), None),
+    ):
+
+        def _fake_rerun(_mols=mols, _rmap=resolved_map, **kwargs):
+            meta = kwargs["run_metadata_out"]
+            meta.update(
+                molecules=[name for _, name in _mols],
+                n_molecules=len(_mols),
+                total_configs=2,
+                t_ref_s=0.1,
+                t_total_s=0.2,
+            )
+            if _rmap is not None:
+                meta["resolved_configs"] = _rmap
+            return [make_saturation_run(molecule=name, steps=[]) for _, name in _mols]
+
+        _patch_saturation_campaign(
+            monkeypatch, screening_fn=_fake_rerun, save_fn=lambda *_a, **_k: None
+        )
+        run_saturation(
+            substrate=make_substrate(),
+            molecules=mols,
+            config=run_cfg,
+            surface_type="sat_authored_meta",
+            skip_existing=False,
+            save_results=False,
+            write_settings=True,
+        )
+        rerun_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if resolved_map is not None:
+            assert set(rerun_meta["resolved_configs"]) == {"ethanol"}
+        else:
+            assert "resolved_configs" not in rerun_meta
+
+
+def test_campaign_metadata_includes_campaign_kind_for_all_runners(workdir, monkeypatch):
+    """All four campaign runners write campaign_kind alongside campaign and mode (#55)."""
+    import json
+
+    from metalsurfer.campaigns import run_adsorption_bo
+
+    def _fake_process(smiles, molecule_name, slab, *_a, **_k):
+        return MoleculeScreenOutcome(
+            results=[
+                make_screening_result(molecule=molecule_name, energy_adsorption=-0.5)
+            ]
+        )
+
+    sub = make_substrate()
+    for runner, expected_kind, expected_campaign, expected_mode in (
+        (run_adsorption, "adsorption", "multi_molecule_binding", "non_bo"),
+        (run_adsorption_bo, "adsorption_bo", "multi_molecule_binding", "bo"),
+    ):
+        monkeypatch.setattr("metalsurfer.campaigns.process_molecule", _fake_process)
+        monkeypatch.setattr(
+            "metalsurfer.campaigns.process_molecule_bayesian", _fake_process
+        )
+        _patch_binding_bootstrap(monkeypatch, sub)
+        st = f"kind_{expected_kind}"
+        runner(
+            substrate=sub,
+            molecules=[("O", "water")],
+            config=AdsorptionConfig(num_placements=1),
+            surface_type=st,
+            skip_existing=False,
+            save_results=False,
+            write_settings=True,
+        )
+        written = json.loads(
+            (workdir / f"results_{st}" / "run_metadata.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert written["campaign"] == expected_campaign
+        assert written["mode"] == expected_mode
+        assert written["campaign_kind"] == expected_kind
+
+    _patch_saturation_campaign(
+        monkeypatch,
+        screening_fn=lambda **_k: [make_saturation_run(molecule="water", steps=[])],
+        save_fn=lambda *_a, **_k: None,
+    )
+    run_saturation_bo(
+        substrate=sub,
+        molecules=[("O", "water")],
+        config=AdsorptionConfig(num_placements=1),
+        surface_type="kind_saturation_bo",
+        skip_existing=False,
+        save_results=False,
+        write_settings=True,
+    )
+    written_bo = json.loads(
+        (workdir / "results_kind_saturation_bo" / "run_metadata.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert written_bo["campaign"] == "saturation"
+    assert written_bo["mode"] == "bo"
+    assert written_bo["campaign_kind"] == "saturation_bo"
+
+
+def test_run_campaign_rejects_missing_or_invalid_material_type():
+    """run_campaign validates document.substrate['material_type'] before preflight (#24)."""
+    from metalsurfer.campaign_schema import CampaignDocument
+    from metalsurfer.campaigns import run_campaign
+
+    for bad_substrate in ({}, {"material_type": None}, {"material_type": "invalid"}):
+        doc = CampaignDocument(
+            campaign="adsorption",
+            surface_type="bad_mat",
+            substrate=bad_substrate,
+            molecules=[("O", "water")],
+            config=AdsorptionConfig(num_placements=1),
+        )
+        with pytest.raises(ValueError, match="material_type"):
+            run_campaign(doc, skip_existing=True)

@@ -19,12 +19,11 @@ from .shared import (
     ScreeningPrepareRequest,
     _classify_relaxation_failure,
     _failure_reason_counts,
-    _finalize_screen_results,
+    _finalize_and_format_screen_results,
     _maybe_write_initial_placements,
     _optimize_and_evaluate_placements,
     _prepare_molecule_screening,
     _summarize_failure_events,
-    _unique_relaxed_message,
 )
 
 logger = logging.getLogger(__name__)
@@ -249,24 +248,21 @@ def process_molecule(
                 ),
             )
 
-        results, t_filtering, filter_failure, duplicates = _finalize_screen_results(
-            results,
-            slab_atoms=ctx.slab.atoms,
-            reference_smiles=reference_smiles,
-            config=ctx.config,
-            material_type=ctx.slab.material_type,
-            surface_prefix_atoms=surface_prefix_atoms,
-            expected_adsorbate_units=expected_adsorbate_units,
-            permanent_slab_len=permanent_slab_len,
-            already_desorption_checked=True,
+        results, t_filtering, filter_failure, uniqueness = (
+            _finalize_and_format_screen_results(
+                results,
+                slab_atoms=ctx.slab.atoms,
+                reference_smiles=reference_smiles,
+                config=ctx.config,
+                material_type=ctx.slab.material_type,
+                surface_prefix_atoms=surface_prefix_atoms,
+                expected_adsorbate_units=expected_adsorbate_units,
+                permanent_slab_len=permanent_slab_len,
+                already_desorption_checked=True,
+            )
         )
 
         t_mol_total = time.perf_counter() - t_mol_start
-        uniqueness = _unique_relaxed_message(
-            n_unique=len(results),
-            n_collapsed=len(duplicates),
-            results=results,
-        )
         logger.info(
             "sampled %d, %s | "
             "timing: conformers=%.2fs placement=%.2fs opt=%.2fs "

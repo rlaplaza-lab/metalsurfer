@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from math import isfinite
-from numbers import Real
+from numbers import Integral, Real
 from typing import Any
 
 import numpy as np
@@ -83,6 +83,17 @@ def check_non_negative(name: str, value: Any) -> float:
     if not isfinite(fval) or fval < 0.0:
         raise ValueError(f"{name} must be finite and non-negative, got {value!r}")
     return fval
+
+
+def check_non_negative_int(name: str, value: Any) -> int:
+    """Validate that *value* is a non-boolean non-negative integer and return ``int``."""
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, Integral)
+        or value < 0
+    ):
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return int(value)
 
 
 def check_in_range(

@@ -4,6 +4,7 @@ Writers and CSV row builders must agree on the layout under
 ``results_{surface_type}/``.
 """
 
+from collections.abc import Iterable
 from pathlib import Path
 
 ADSORPTION_ENERGIES_DETAILED_CSV = "adsorption_energies_detailed.csv"
@@ -11,10 +12,21 @@ ADSORPTION_ENERGY_SUMMARY_CSV = "adsorption_energy_summary.csv"
 SATURATION_SUMMARY_CSV = "saturation_summary.csv"
 SATURATION_DETAILS_CSV = "saturation_details.csv"
 SATURATION_PLACEMENTS_DETAILED_CSV = "saturation_placements_detailed.csv"
+SATURATION_KEY_COLUMNS: tuple[str, str] = ("molecules", "molecule")
+MAX_PATH_LABEL_BYTES: int = 200
+
+
+def saturation_key_col(keys: Iterable[object]) -> str:
+    """Return ``'molecules'`` when present in *keys*, else ``'molecule'``."""
+    return "molecules" if "molecules" in keys else "molecule"
 
 
 def validate_safe_path_label(value: object, *, field_name: str = "label") -> str:
     """Validate that *value* is a single safe path component with no traversal.
+
+    Rejects empty strings, path separators, control characters, ``.`` / ``..``
+    traversal tokens, and labels exceeding ``MAX_PATH_LABEL_BYTES`` (200 UTF-8
+    bytes).
 
     Parameters
     ----------
@@ -37,6 +49,12 @@ def validate_safe_path_label(value: object, *, field_name: str = "label") -> str
         raise ValueError(
             f"{field_name} must not contain path separators, control characters, "
             f"or '..' traversal tokens; got {value!r}"
+        )
+    encoded_len = len(cleaned.encode("utf-8"))
+    if encoded_len > MAX_PATH_LABEL_BYTES:
+        raise ValueError(
+            f"{field_name} exceeds maximum UTF-8 byte length "
+            f"({MAX_PATH_LABEL_BYTES} bytes); got {encoded_len} bytes"
         )
     return cleaned
 

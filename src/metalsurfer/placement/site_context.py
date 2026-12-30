@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 from ase import Atoms
 
+from .._geom_pbc import principal_axes
 from .._messages import no_accessible_sites_message
 from .._numeric_defaults import (
     DEFAULT_SITE_PROBE_RADIUS,
@@ -504,7 +505,7 @@ def _adsorbate_auto_void_clearance_bounds(
             r2 = r3 = float(radii[0])
         else:
             centered = pos - np.mean(pos, axis=0)
-            _, vecs = np.linalg.eigh(centered.T @ centered)
+            _, vecs = principal_axes(pos)
             proj = centered @ vecs
             ext = sorted(
                 (

@@ -16,6 +16,7 @@ from scipy.spatial import ConvexHull, Delaunay, KDTree, QhullError
 
 from .._geom_pbc import (
     _slab_ortho_basis,
+    principal_axes,
     project_out_normal,
     project_to_slab_plane,
     resolve_reduced_periodic_basis,
@@ -170,20 +171,13 @@ def _is_planar_2d_cluster(positions: np.ndarray) -> tuple[bool, np.ndarray]:
     pos = np.asarray(positions, dtype=float).reshape(-1, 3)
     if len(pos) < 3:
         return False, np.array([0.0, 0.0, 1.0], dtype=float)
-    centered = pos - np.mean(pos, axis=0)
-    eigvals, eigvecs = np.linalg.eigh(centered.T @ centered)
+    eigvals, eigvecs = principal_axes(pos)
     top_eig = max(float(eigvals[2]), _DISTANCE_ZERO_EPS)
     if (
         float(eigvals[0]) <= _NP_HULL_SURFACE_EPS * top_eig
         and float(eigvals[1]) > _NP_HULL_SURFACE_EPS * top_eig
     ):
-        n_hat = np.asarray(eigvecs[:, 0], dtype=float)
-        for comp in (float(n_hat[2]), float(n_hat[1]), float(n_hat[0])):
-            if abs(comp) > _SURFACE_NORMAL_FALLBACK_NORM_EPS:
-                if comp < 0.0:
-                    n_hat = -n_hat
-                break
-        return True, n_hat
+        return True, np.asarray(eigvecs[:, 0], dtype=float)
     return False, np.array([0.0, 0.0, 1.0], dtype=float)
 
 
@@ -199,10 +193,10 @@ def _fallback_cluster_normals(positions: np.ndarray) -> np.ndarray:
     if is_planar:
         return np.broadcast_to(n_hat.reshape(1, 3), (n, 3)).copy()
     centered = pos - np.mean(pos, axis=0)
-    _, eigvecs = np.linalg.eigh(centered.T @ centered)
     out = _normalize_rows(centered, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS)
     missing = np.linalg.norm(out, axis=1) < _SURFACE_NORMAL_FALLBACK_NORM_EPS
     if np.any(missing):
+        _, eigvecs = principal_axes(pos)
         out[missing] = tangent_basis_from_normal(
             np.asarray(eigvecs[:, 2], dtype=float)
         )[0]
@@ -860,8 +854,7 @@ def _collect_np_hollow_motifs(
     ):
         pts = surf_pos[list(ring)]
         centroid = np.mean(pts, axis=0)
-        centered = pts - centroid
-        _, eigvecs = np.linalg.eigh(centered.T @ centered)
+        _, eigvecs = principal_axes(pts)
         _append_hollow(ring, np.asarray(eigvecs[:, 0], dtype=float), centroid)
     return motifs
 

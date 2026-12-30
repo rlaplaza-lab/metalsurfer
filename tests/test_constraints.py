@@ -466,3 +466,186 @@ def test_top_layer_indices_by_height_strict_vs_sparse_decorations():
         pos_with_adatom, cell, 0.5, include_sparse_decorations=True
     )
     assert adatom_idx in with_dec and len(with_dec) >= 7
+
+
+def test_identify_relaxable_surface_1ml_adsorbate_and_benzene_preserve_top_substrate():
+    """Full 1 ML O or planar benzene on Cu(2,2,4) leaves adsorbate + top Cu free."""
+    from ase.build import fcc111
+
+    cu = fcc111("Cu", size=(2, 2, 4), vacuum=10.0)
+    cu.set_pbc([True, True, False])
+    z_top = float(np.max(cu.positions[:, 2]))
+    top_cu = [i for i, z in enumerate(cu.positions[:, 2]) if z >= z_top - 0.5]
+    assert len(top_cu) == 4
+
+    # 1 ML O (4 O atoms) directly above the 4 top Cu atoms
+    o_layer = Atoms(
+        "O4",
+        positions=[
+            [cu.positions[i, 0], cu.positions[i, 1], z_top + 1.3] for i in top_cu
+        ],
+    )
+    cu_o = cu + o_layer
+    free_o = set(
+        identify_relaxable_surface_indices(cu_o, material_type="slab", tolerance=0.5)
+    )
+    frozen_o = set(
+        compute_frozen_indices(
+            cu_o, relax_top_layer=True, top_layer_tolerance=0.5, material_type="slab"
+        )
+    )
+    assert free_o == set(top_cu) | {16, 17, 18, 19}
+    assert len(frozen_o) == 12  # bottom 3 Cu layers frozen
+
+    # Planar benzene (6 C + 6 H = 12 atoms > layer size 4) on Cu(2,2,4)
+    angles = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
+    cx, cy = float(np.mean(cu.positions[:, 0])), float(np.mean(cu.positions[:, 1]))
+    c_pos = [[cx + 1.4 * np.cos(a), cy + 1.4 * np.sin(a), z_top + 2.2] for a in angles]
+    h_pos = [[cx + 2.5 * np.cos(a), cy + 2.5 * np.sin(a), z_top + 2.2] for a in angles]
+    cu_bz = cu + Atoms("C6H6", positions=c_pos + h_pos)
+    free_bz = set(
+        identify_relaxable_surface_indices(cu_bz, material_type="slab", tolerance=0.5)
+    )
+    assert free_bz == set(top_cu) | set(range(16, 28))
+
+    # Homometallic 1 ML Cu-on-Cu (bottom-anchored) stays as the topmost Cu layer
+    cu_anchored = cu.copy()
+    cu_anchored.translate((0.0, 0.0, -float(np.min(cu_anchored.positions[:, 2]))))
+    z_top_anc = float(np.max(cu_anchored.positions[:, 2]))
+    cu_extra = cu_anchored + Atoms(
+        "Cu4",
+        positions=[
+            [cu_anchored.positions[i, 0], cu_anchored.positions[i, 1], z_top_anc + 2.08]
+            for i in top_cu
+        ],
+    )
+    free_cu5 = set(
+        identify_relaxable_surface_indices(
+            cu_extra, material_type="slab", tolerance=0.5
+        )
+    )
+    assert free_cu5 == {16, 17, 18, 19}
+
+
+def test_identify_relaxable_surface_oxide_slab_and_substrate_indices():
+    """Oxide O-termination is not over-peeled; explicit substrate_indices anchors top layer."""
+    # Layered RuO2-like slab: interior layers contain both Ru and O, top layer is O.
+    positions = []
+    symbols = []
+    xy = [(0.0, 0.0), (2.2, 0.0), (0.0, 2.2), (2.2, 2.2)]
+    layer_specs = [
+        (0.0, ["O"] * 4),
+        (1.3, ["Ru"] * 4),
+        (2.6, ["O"] * 4),
+        (3.9, ["Ru"] * 4),
+        (5.2, ["O"] * 4),
+    ]
+    for z, syms in layer_specs:
+        for (x, y), sym in zip(xy, syms, strict=True):
+            positions.append([x, y, z])
+            symbols.append(sym)
+    ruo2 = Atoms(
+        symbols=symbols,
+        positions=positions,
+        cell=[4.4, 4.4, 20.0],
+        pbc=[True, True, False],
+    )
+    free_oxide = identify_relaxable_surface_indices(
+        ruo2, material_type="slab", tolerance=0.5
+    )
+    # Only the top O termination (indices 16..19) is free; subsurface Ru/O stay frozen.
+    assert free_oxide == [16, 17, 18, 19]
+
+    # Adding an O2 adsorbate on RuO2 shares element O with substrate:
+    # passing substrate_indices explicitly keeps both O2 and top RuO2 O layer free.
+    ruo2_o2 = ruo2 + Atoms("O2", positions=[[1.1, 1.1, 7.0], [1.1, 1.1, 8.2]])
+    free_with_sub_idx = identify_relaxable_surface_indices(
+        ruo2_o2,
+        material_type="slab",
+        tolerance=0.5,
+        substrate_indices=list(range(len(ruo2))),
+    )
+    assert free_with_sub_idx == [16, 17, 18, 19, 20, 21]
+
+    with pytest.raises(ValueError, match="non-empty"):
+        identify_relaxable_surface_indices(
+            ruo2, material_type="slab", substrate_indices=[]
+        )
+    with pytest.raises(ValueError, match="out-of-range"):
+        identify_relaxable_surface_indices(
+            ruo2, material_type="slab", substrate_indices=[0, 999]
+        )
+
+
+def test_compute_frozen_indices_rejects_freeze_symbols_with_relax_top_layer(
+    small_slab_4l,
+):
+    with pytest.raises(
+        ValueError, match="Cannot combine freeze_symbols with relax_top_layer=True"
+    ):
+        compute_frozen_indices(
+            small_slab_4l,
+            relax_top_layer=True,
+            freeze_symbols=["Ru"],
+            material_type="slab",
+        )
+
+
+def test_apply_surface_constraints_preserves_non_fixatoms_constraints(small_slab_4l):
+    """apply_surface_constraints replaces FixAtoms while keeping other ASE constraints."""
+    from ase.constraints import FixedLine
+
+    line_c = FixedLine(12, [0, 0, 1])
+    small_slab_4l.set_constraint([line_c, FixAtoms(indices=[0, 1])])
+    constrained = apply_surface_constraints(
+        small_slab_4l,
+        relax_top_layer=True,
+        top_layer_tolerance=0.5,
+        material_type="slab",
+    )
+    line_constraints = [c for c in constrained.constraints if isinstance(c, FixedLine)]
+    fix_constraints = [c for c in constrained.constraints if isinstance(c, FixAtoms)]
+    assert len(line_constraints) == 1
+    assert len(fix_constraints) == 1
+    assert len(frozen_indices_from_constraints(constrained)) == 12
+
+
+def test_identify_relaxable_surface_bottom_passivated_slab_keeps_top_face():
+    """Element-disjoint bottom passivation layer must not flip face_sign to -1 (#4)."""
+    xy = [(0.0, 0.0), (2.2, 0.0), (0.0, 2.2), (2.2, 2.2)]
+    positions = []
+    symbols = []
+    # Bottom H passivation at z=5.0, Si slab at z=8.0, 10.0, 12.0 in c=18.5:
+    # vac_minus = 5.0, vac_plus = 6.5 -> top Si (z=12.0) is the exposed face.
+    for z, sym in ((5.0, "H"), (8.0, "Si"), (10.0, "Si"), (12.0, "Si")):
+        for x, y in xy:
+            positions.append([x, y, z])
+            symbols.append(sym)
+    si_h = Atoms(
+        symbols=symbols,
+        positions=positions,
+        cell=[4.4, 4.4, 18.5],
+        pbc=[True, True, False],
+    )
+    free = identify_relaxable_surface_indices(si_h, material_type="slab", tolerance=0.5)
+    # Top Si layer (indices 12..15) is freed; bottom H + lower Si stay frozen.
+    assert free == [12, 13, 14, 15]
+
+    # Inverted slab (more vacuum below than above) with bottom O overlayer
+    # still peels the bottom overlayer and frees bottom O + bottom Cu.
+    inv_pos = []
+    inv_syms = []
+    for z, sym in ((12.5, "O"), (14.0, "Cu"), (16.0, "Cu"), (18.0, "Cu")):
+        for x, y in xy:
+            inv_pos.append([x, y, z])
+            inv_syms.append(sym)
+    inv_slab = Atoms(
+        symbols=inv_syms,
+        positions=inv_pos,
+        cell=[4.4, 4.4, 20.0],
+        pbc=[True, True, False],
+    )
+    free_inv = identify_relaxable_surface_indices(
+        inv_slab, material_type="slab", tolerance=0.5
+    )
+    assert free_inv == [0, 1, 2, 3, 4, 5, 6, 7]

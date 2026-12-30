@@ -618,3 +618,42 @@ def test_site_generator_factory_parity_with_site_plugin_ids():
     for name in SITE_GENERATORS:
         gen = _SITE_GENERATOR_FACTORY[name]()
         assert gen.name == name
+
+
+def test_concat_candidate_batches_single_batch_copies_arrays():
+    """Single-batch concat copies vertices, normals, and clearances to prevent aliasing."""
+    from metalsurfer.placement.site_plugins import (
+        concat_candidate_batches,
+        empty_candidate_batch,
+    )
+
+    verts = np.array([[1.0, 2.0, 3.0]], dtype=float)
+    norms = np.array([[0.0, 0.0, 1.0]], dtype=float)
+    clears = np.array([1.25], dtype=float)
+    src = SiteCandidateBatch(
+        vertices=verts,
+        source_hints=["rolling_probe"],
+        atom_indices=[(0,)],
+        normals=norms,
+        clearances=clears,
+    )
+    merged = concat_candidate_batches([empty_candidate_batch(), src])
+    merged.vertices[0, 0] = 99.0
+    merged.normals[0, 2] = -1.0
+    merged.clearances[0] = 0.0
+    assert src.vertices[0, 0] == pytest.approx(1.0)
+    assert src.normals[0, 2] == pytest.approx(1.0)
+    assert src.clearances[0] == pytest.approx(1.25)
+
+
+def test_topology_tree_margin_helper():
+    """_topology_tree_margin falls back to _SURFACE_COVALENT_RADIUS_FALLBACK on empty radii."""
+    from metalsurfer.placement._constants import _SURFACE_COVALENT_RADIUS_FALLBACK
+    from metalsurfer.placement.site_plugins import _topology_tree_margin
+
+    assert _topology_tree_margin(np.empty(0, dtype=float), 0.8) == pytest.approx(
+        _topology_tree_margin(np.array([_SURFACE_COVALENT_RADIUS_FALLBACK]), 0.8)
+    )
+    assert _topology_tree_margin(np.array([1.1, 1.5]), 0.8) > _topology_tree_margin(
+        np.array([1.1]), 0.8
+    )

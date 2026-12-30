@@ -42,7 +42,7 @@ from .._numeric_defaults import (
     SLAB_VACUUM_FACE_MARGIN_ANG,
     SURFACE_CELL_GEOM_DET_EPS,
 )
-from .._utils import cell_has_volume
+from .._utils import cell_has_volume, check_non_negative_int
 from ..config import (
     SLAB_RELAXATION_MODE,
     SLAB_RELAXATION_OPTIMIZER,
@@ -82,6 +82,9 @@ _VARIANT_DEDUP_MAX_ATTEMPTS: int = 8
 _CELL_C_TILT_COLLINEAR_TOL_ANG: float = 1e-6
 _SLAB_2D_CELL_VOIGT_MASK: tuple[int, ...] = (1, 1, 0, 0, 0, 1)
 _MIN_SURFACE_ATOMS_FOR_ADATOMS: int = 3
+_MIN_UNWRAP_VACUUM_GAP_ANG: float = 4.0
+_UNWRAP_INTERLAYER_GAP_FLOOR_ANG: float = 0.5
+_UNWRAP_VACUUM_GAP_RATIO: float = 1.8
 
 
 def _vacuum_margins_ang(atoms: Atoms) -> np.ndarray:
@@ -220,32 +223,37 @@ def ensure_slab_z_alignment(
 
     # Unwrap slabs that straddle the periodic c-face (vacuum left inside the
     # slab) by shifting split atoms along cell[2] so the slab is contiguous.
-    if c_perp > CELL_DET_EPS and len(pos) > 1:
+    if bool(aligned.pbc[2]) and c_perp > CELL_DET_EPS and len(pos) > 1:
         u_hat = n_hat if c_proj >= 0.0 else -n_hat
         h_u = pos @ u_hat
         raw_span = float(np.max(h_u) - np.min(h_u))
+        k_wrap = np.floor(h_u / c_perp)
+        h_mod = h_u - k_wrap * c_perp
+        h_sorted = np.sort(h_mod)
+        internal_gaps = np.diff(h_sorted)
+        wrap_gap = float((h_sorted[0] + c_perp) - h_sorted[-1])
+        best_idx = int(np.argmax(internal_gaps))
+        best_internal = float(internal_gaps[best_idx])
+        layer_gaps = internal_gaps[internal_gaps > _UNWRAP_INTERLAYER_GAP_FLOOR_ANG]
+        distinct_from_bulk = True
+        if len(layer_gaps) >= 2:
+            second_largest = float(np.partition(layer_gaps, -2)[-2])
+            distinct_from_bulk = best_internal > (
+                _UNWRAP_VACUUM_GAP_RATIO * second_largest
+            )
         if (
-            bool(aligned.pbc[2])
-            or raw_span <= c_perp + DEFAULT_BOTTOM_ANCHOR_TRANSLATE_EPS
+            best_internal >= _MIN_UNWRAP_VACUUM_GAP_ANG
+            and best_internal > wrap_gap + DEFAULT_BOTTOM_ANCHOR_TRANSLATE_EPS
+            and (c_perp - best_internal)
+            < raw_span - DEFAULT_BOTTOM_ANCHOR_TRANSLATE_EPS
+            and distinct_from_bulk
         ):
-            k_wrap = np.floor(h_u / c_perp)
-            h_mod = h_u - k_wrap * c_perp
-            h_sorted = np.sort(h_mod)
-            internal_gaps = np.diff(h_sorted)
-            wrap_gap = float((h_sorted[0] + c_perp) - h_sorted[-1])
-            best_idx = int(np.argmax(internal_gaps))
-            best_internal = float(internal_gaps[best_idx])
-            if (
-                best_internal > wrap_gap + DEFAULT_BOTTOM_ANCHOR_TRANSLATE_EPS
-                and (c_perp - best_internal)
-                < raw_span - DEFAULT_BOTTOM_ANCHOR_TRANSLATE_EPS
-            ):
-                cut = float(h_sorted[best_idx])
-                steps = -k_wrap + np.where(h_mod <= cut, 1.0, 0.0)
-                pos = pos + steps[:, None] * cell[2][None, :]
-                aligned.set_positions(pos, apply_constraint=False)
-                pos_changed = True
-                unwrapped = True
+            cut = float(h_sorted[best_idx])
+            steps = -k_wrap + np.where(h_mod <= cut, 1.0, 0.0)
+            pos = pos + steps[:, None] * cell[2][None, :]
+            aligned.set_positions(pos, apply_constraint=False)
+            pos_changed = True
+            unwrapped = True
 
     heights = pos @ n_hat
     h_min = float(np.min(heights))
@@ -362,7 +370,8 @@ def apply_surface_constraints(
             material_type,
         )
         frozen = list(range(len(result)))
-    result.set_constraint(FixAtoms(indices=frozen))
+    other_constraints = [c for c in result.constraints if not isinstance(c, FixAtoms)]
+    result.set_constraint([*other_constraints, FixAtoms(indices=frozen)])
     if atoms.calc is not None:
         result.calc = atoms.calc
     return result
@@ -670,6 +679,7 @@ def create_slab_from_bulk(
     relaxation_optimizer: SLAB_RELAXATION_OPTIMIZER | None = None,
     relaxation_fmax: float | None = None,
     relaxation_steps: int | None = None,
+    termination_index: int = 0,
 ) -> Substrate:
     """Create a surface slab from a Materials Project bulk entry.
 
@@ -699,15 +709,21 @@ def create_slab_from_bulk(
         Force convergence threshold for slab relaxation.
     relaxation_steps:
         Maximum optimisation steps for slab relaxation.
+    termination_index:
+        Index into the terminations returned by FairChem (default ``0``).
     """
     validate_material_type(material_type)
+    termination_index = check_non_negative_int("termination_index", termination_index)
     miller_tuple, supercell_tuple = _validate_miller_and_supercell(
         miller_indices,
         supercell,
         material_type=material_type,
         slab_c_error_cls=GeometryValidationError,
     )
-    assert miller_tuple is not None and supercell_tuple is not None
+    if miller_tuple is None:
+        raise ValueError("miller_indices must not be None")
+    if supercell_tuple is None:
+        raise ValueError("supercell must not be None")
 
     mode, opt_name, fmax, steps = _resolve_slab_relaxation_settings(
         config,
@@ -750,15 +766,22 @@ def create_slab_from_bulk(
             f"{bulk_id!r}, miller_indices={miller_tuple!r}. "
             "Try a different Miller index, bulk source, or supercell."
         )
+    if termination_index >= len(slabs):
+        raise ValueError(
+            f"termination_index={termination_index} is out of range for "
+            f"{len(slabs)} slab termination(s) returned for {bulk_id!r} "
+            f"Miller {miller_tuple}"
+        )
     if len(slabs) > 1:
-        logger.info(
+        logger.warning(
             "FairChem returned %d slab terminations for %s Miller %s; "
-            "selecting termination 0",
+            "selecting termination %d",
             len(slabs),
             bulk_id,
             miller_tuple,
+            termination_index,
         )
-    slab = slabs[0]
+    slab = slabs[termination_index]
 
     logger.info(
         "Original slab: %d atoms, cell: %s",
@@ -1059,7 +1082,7 @@ def _ensure_stress_calculator(
     if (
         mode in ("cell_only", "full")
         and calculator is not None
-        and getattr(calculator, "_compute_stress", True) is False
+        and not bool(getattr(calculator, "_compute_stress", True))
     ):
         from .. import optimization
 
@@ -1153,7 +1176,7 @@ def _relax_structures_with_torchsim(
         if res is None:
             out.append(None)
             continue
-        relaxed_at, e_val, forces_i = res
+        relaxed_at, e_val, forces_i, stress_i = res
         # Restore caller constraints and PBC BEFORE snapshotting the precomputed
         # calculator state so ``calc.check_state(relaxed_at)`` stays clean on slabs.
         relaxed_at.set_constraint(copy.deepcopy(orig_constraints))
@@ -1163,6 +1186,7 @@ def _relax_structures_with_torchsim(
             relaxed_at,
             energy=e_val,
             forces=forces_i,
+            stress=stress_i,
             model_name=calculator._model_name,
             device=calculator._device,
             task_name=calculator._task_name,
@@ -1969,7 +1993,14 @@ def deposit_adatoms(
             "No candidate hollow sites found for adatom placement"
         )
 
-    n_place = max(1, _round_half_up(coverage_fraction * len(candidate_sites)))
+    n_cand = len(candidate_sites)
+    n_place = _round_half_up(coverage_fraction * n_cand)
+    if n_place == 0:
+        raise ValueError(
+            f"coverage_fraction={coverage_fraction} rounds to 0 adatoms for "
+            f"{n_cand} candidate site(s); increase coverage_fraction or use "
+            "coverage_fraction=0 for no deposition"
+        )
     if min_adatom_separation is None:
         sym_r = _get_covalent_radius(adatom_symbol)
         if sym_r is None:
@@ -2001,7 +2032,6 @@ def deposit_adatoms(
     clashes = pair_dists < min_sep
 
     rng = np.random.RandomState(seed)
-    n_cand = len(candidate_sites)
     candidate_variants: list[Atoms] = []
     variant_counts: list[int] = []
     seen_subsets: set[frozenset[int]] = set()
@@ -2030,12 +2060,15 @@ def deposit_adatoms(
         n_accepted = len(best_indices)
         if n_accepted < n_place:
             logger.warning(
-                "deposit_adatoms: achieved coverage %d/%d sites at min separation "
-                "%.2f A (requested %d); continuing with the achievable count",
+                "deposit_adatoms: placed %d/%d candidate sites (%.1f%%) due to "
+                "min_adatom_separation=%.2f A clashes (target %d from requested "
+                "%.1f%%); continuing with the achievable count",
                 n_accepted,
-                n_place,
+                n_cand,
+                100.0 * n_accepted / n_cand,
                 min_sep,
                 n_place,
+                100.0 * coverage_fraction,
             )
         variant = base.copy()
         adatoms = Atoms(
@@ -2056,12 +2089,14 @@ def deposit_adatoms(
             if cnt == max_accepted
         ]
     logger.info(
-        "deposit_adatoms: placing %d/%d %s adatoms (requested %.1f%%, achieved %.1f%%)",
+        "deposit_adatoms: placing %d/%d %s adatoms (%.1f%% achieved; target %d "
+        "from requested %.1f%%)",
         max_accepted,
         n_cand,
         adatom_symbol,
-        100.0 * coverage_fraction,
         100.0 * max_accepted / n_cand,
+        n_place,
+        100.0 * coverage_fraction,
     )
 
     relaxed_variants, effective_calculator = _relax_variant_batch(
@@ -2106,15 +2141,21 @@ def deposit_adatoms(
         ),
         write_vasp=config.write_vasp_inputs,
     )
+    n_placed = len(best_atoms) - len(base)
     detail = (
         f": E={best_energy:.4f} eV"
         if np.isfinite(best_energy)
         else " without energy ranking"
     )
     logger.info(
-        "Created adatom-deposited slab (%s, %.0f%%)%s",
+        "Created adatom-deposited slab (%s, %d/%d sites = %.1f%% achieved; "
+        "target %d from requested %.1f%%)%s",
         adatom_symbol,
-        coverage_fraction * 100,
+        n_placed,
+        n_cand,
+        100.0 * n_placed / n_cand,
+        n_place,
+        100.0 * coverage_fraction,
         detail,
     )
 
@@ -2174,8 +2215,10 @@ def _minimum_repeats(
     spacings = reciprocal_plane_spacings(basis)
     if np.any(~np.isfinite(spacings)) or np.any(spacings <= SURFACE_CELL_GEOM_DET_EPS):
         raise GeometryValidationError(deg_msg)
-    reps = [*np.maximum(1, np.ceil(required / spacings)).astype(int).tolist(), 1]
-    return (int(reps[0]), int(reps[1]), int(reps[2]))
+    reps = np.maximum(1, np.ceil(required / spacings)).astype(int).tolist()
+    if is_porous:
+        return (int(reps[0]), int(reps[1]), int(reps[2]))
+    return (int(reps[0]), int(reps[1]), 1)
 
 
 def compute_minimum_supercell(

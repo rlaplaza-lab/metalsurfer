@@ -835,6 +835,7 @@ def test_pose_validation_and_pack_agree_with_clearance_helper():
     shell_ads = _h_above_slab(slab, x=x0 + cutoff + 0.05)
     covered = slab + prior
     config = AdsorptionConfig(
+        min_initial_distance=0.5,
         connectivity_multiplier=multiplier,
         placement_clash_descent=False,
     )
@@ -849,6 +850,21 @@ def test_pose_validation_and_pack_agree_with_clearance_helper():
             shell_ads, covered, config, slab_for_sites=slab, material_type="slab"
         )
         != "adsorbate_overlap"
+    )
+    # Default min_initial_distance=1.5 Å acts as a universal floor on pre-adsorbates too (#16).
+    default_floor_cfg = AdsorptionConfig(
+        connectivity_multiplier=multiplier,
+        placement_clash_descent=False,
+    )
+    assert (
+        _validate_posed_adsorbate(
+            shell_ads,
+            covered,
+            default_floor_cfg,
+            slab_for_sites=slab,
+            material_type="slab",
+        )
+        == "adsorbate_overlap"
     )
 
     def _h_winner(x: float, pid: int):

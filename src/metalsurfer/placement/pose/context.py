@@ -12,6 +12,7 @@ from ase import Atoms
 from ..._utils import cell_has_volume
 from ...models import PlacementPose
 from .. import geometry as geom
+from .._cache_key import BoundedFifoCache
 from ..cutoffs import RadiusKind, radii_or_cached
 from ..site_coords import _slab_outward_normal
 from ..site_types import Site
@@ -26,11 +27,28 @@ def default_slab_normal(positions: np.ndarray, cell: np.ndarray) -> np.ndarray:
     )
 
 
-def _require_pose_z_abs(pose: PlacementPose) -> float:
-    """Return absolute z; recovery paths must not invent ``0.0`` for missing pose."""
-    if pose.z_abs is None:
-        raise ValueError("PlacementPose.z_abs is required; no zero fallback")
-    return float(pose.z_abs)
+def no_site_radial_origin(positions: np.ndarray, cell: np.ndarray) -> np.ndarray | None:
+    """Return mean coordinate for non-periodic no-site radial offsets, else ``None``."""
+    if cell_has_volume(cell):
+        return None
+    pos = np.asarray(positions, dtype=float)
+    if len(pos) == 0:
+        return None
+    return np.mean(pos, axis=0)
+
+
+def com_z_offset(
+    placement_xyz: np.ndarray,
+    *,
+    normal: np.ndarray,
+    surface_ref: float,
+    radial_origin: np.ndarray | None = None,
+) -> float:
+    """Return COM height above *surface_ref* along *normal* or radially from *radial_origin*."""
+    placement = np.asarray(placement_xyz, dtype=float)
+    if radial_origin is not None:
+        return float(np.linalg.norm(placement - radial_origin) - surface_ref)
+    return float(np.dot(placement, geom.unit_normal(normal)) - surface_ref)
 
 
 @dataclass
@@ -64,7 +82,7 @@ def pose_cache_matches_slab(
     if pose_cache is None or pose_cache.cell is None:
         return False
     if full:
-        if pose_cache.full_slab is not slab or pose_cache.full_symbols is None:
+        if pose_cache.full_symbols is None:
             return False
         pos, nums = pose_cache.full_positions, pose_cache.full_numbers
         if len(pose_cache.full_symbols) != len(slab):
@@ -186,7 +204,6 @@ class _PoseBatchCache:
     slab_digest: bytes | None = None
     slab_cov_r: np.ndarray | None = None
     slab_vdw_r: np.ndarray | None = None
-    full_slab: Atoms | None = None
     full_positions: np.ndarray | None = None
     full_symbols: list[str] | None = None
     full_numbers: np.ndarray | None = None
@@ -199,9 +216,10 @@ class _PoseBatchCache:
     inplane_radii: dict[tuple[int, float], float] = dataclasses.field(
         default_factory=dict
     )
-    height_intervals: dict[tuple, "_HeightInterval | None"] = dataclasses.field(
-        default_factory=dict
+    height_intervals: BoundedFifoCache["_HeightInterval | None"] = dataclasses.field(
+        default_factory=lambda: BoundedFifoCache(max_entries=4096)
     )
+    degenerate_families: set[tuple] = dataclasses.field(default_factory=set)
     lock: threading.Lock = dataclasses.field(
         default_factory=threading.Lock, repr=False, compare=False
     )
@@ -215,3 +233,4 @@ class _HeightInterval:
     com_nominal: float
     com_hi: float
     contact_fail_reason: str | None = None
+    degenerate: bool = False

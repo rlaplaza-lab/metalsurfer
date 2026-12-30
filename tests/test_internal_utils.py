@@ -566,3 +566,138 @@ def test_require_saturation_activity_and_omega_shift():
     )
     with pytest.raises(KeyError, match="missing saturation omega shift"):
         require_saturation_omega_shift("co", {"water": -0.3})
+
+
+def test_wrap_cartesian_1d_avoids_catastrophic_cancellation():
+    """1-periodic wrap preserves precision for huge coordinates and oblique vectors."""
+    from metalsurfer._geom_pbc import _wrap_unit_interval, wrap_cartesian
+
+    # Axis-aligned 1D wire at huge periodic offset: exact power-of-2 lattice length
+    # keeps fractional coordinate and perpendicular components exact.
+    a_len = 4.0
+    cell_x = np.array([[a_len, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    pt_big = np.array([[1e10 * a_len + 0.125, 1.75, -2.5]], dtype=float)
+    got_big = wrap_cartesian(pt_big, cell_x, [True, False, False])
+    np.testing.assert_allclose(got_big, [[0.125, 1.75, -2.5]], atol=1e-15)
+
+    # Oblique 1D wire vector at huge periodic offset: wrapped fractional coord matches
+    # _wrap_unit_interval(pt @ pinv_p) to machine precision (old pts + (w - f) @ a
+    # suffered ~5e-7 cancellation error).
+    a_vec = np.array([2.0, 1.5, 1.0], dtype=float)
+    rows = a_vec.reshape(1, 3)
+    cell_oblique = np.vstack([a_vec, np.zeros((2, 3))])
+    pt_oblique = np.array(
+        [[1e10 * a_vec[0] + 0.1, 1e10 * a_vec[1] + 0.2, 1e10 * a_vec[2] + 0.3]],
+        dtype=float,
+    )
+    got_oblique = wrap_cartesian(pt_oblique, cell_oblique, [True, False, False])
+    pinv_p = rows.T @ np.linalg.inv(rows @ rows.T)
+    expected_f = float(_wrap_unit_interval(pt_oblique @ pinv_p)[0, 0])
+    got_f = float((got_oblique @ pinv_p)[0, 0])
+    assert got_f == pytest.approx(expected_f, abs=1e-14)
+    assert 0.0 <= got_f < 1.0
+    # Idempotence: wrapping an already-wrapped point is a no-op.
+    np.testing.assert_allclose(
+        wrap_cartesian(got_oblique, cell_oblique, [True, False, False]),
+        got_oblique,
+        atol=1e-15,
+    )
+
+
+def test_geom_pbc_degenerate_fallbacks_emit_warnings(caplog):
+    """Degenerate or non-finite cells log warnings in _slab_ortho_basis and slab_normal."""
+    import logging
+
+    from metalsurfer._geom_pbc import _slab_ortho_basis, slab_normal
+
+    with caplog.at_level(logging.WARNING, logger="metalsurfer._geom_pbc"):
+        caplog.clear()
+        basis = _slab_ortho_basis(np.zeros((3, 3)))
+        assert basis.shape == (2, 3)
+        assert any("_slab_ortho_basis" in r.getMessage() for r in caplog.records)
+
+        caplog.clear()
+        n_deg = slab_normal(
+            np.array([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 10.0]])
+        )
+        np.testing.assert_allclose(n_deg, [0.0, 0.0, 1.0])
+        assert any("slab_normal" in r.getMessage() for r in caplog.records)
+
+
+def test_geom_pbc_fold_cluster_oriented_and_principal_axes():
+    """Verify fold_to_reduced_basis, cluster_heights, oriented_slab_heights, and principal_axes."""
+    from metalsurfer._geom_pbc import (
+        _slab_dense_height_bounds,
+        cluster_heights,
+        fold_to_reduced_basis,
+        inertia_principal_axes,
+        oriented_slab_heights,
+        principal_axes,
+        resolve_reduced_periodic_basis,
+    )
+
+    # fold_to_reduced_basis
+    cell = np.array([[4.0, 0.0, 0.0], [2.0, 3.5, 0.0], [0.0, 0.0, 15.0]])
+    basis = resolve_reduced_periodic_basis(cell, [True, True, False])
+    assert basis is not None
+    empty = fold_to_reduced_basis(np.empty((0, 3)), basis)
+    assert empty.shape == (0, 3)
+    pts = np.array([[5.0, 4.0, 7.25], [-1.0, -0.5, -2.0]])
+    folded = fold_to_reduced_basis(pts, basis)
+    np.testing.assert_allclose(folded[:, 2], pts[:, 2], atol=1e-12)
+    b_red, pinv_b, _, _ = basis
+    frac_red = folded @ pinv_b
+    assert np.all(frac_red >= -1e-12) and np.all(frac_red < 1.0 + 1e-12)
+
+    # Height clustering and dense height bounds with custom layer_tol.
+    assert cluster_heights(np.array([]), 0.5) == []
+    h = np.array([4.0, 0.1, 2.0, 0.0, 4.1, 2.2])
+    clusters = cluster_heights(h, gap_tol=0.5)
+    assert [c.tolist() for c in clusters] == [[3, 1], [2, 5], [0, 4]]
+    h_lo, h_hi = _slab_dense_height_bounds(
+        np.array([0.0, 0.0, 1.2, 1.2, 2.5]), layer_tol=0.5
+    )
+    assert h_lo == pytest.approx(0.0) and h_hi == pytest.approx(1.2)
+    # Larger layer_tol merges all layers so bounds span full range.
+    h_lo2, h_hi2 = _slab_dense_height_bounds(
+        np.array([0.0, 0.0, 1.2, 1.2, 2.5]), layer_tol=1.5
+    )
+    assert h_lo2 == pytest.approx(0.0) and h_hi2 == pytest.approx(2.5)
+
+    # oriented_slab_heights
+    empty_h, empty_sign = oriented_slab_heights(np.empty((0, 3)), cell)
+    assert empty_h.shape == (0,) and empty_sign == 1.0
+    pos = np.array([[0.0, 0.0, 1.0], [1.0, 1.0, 3.0]])
+    oh, sign = oriented_slab_heights(pos, cell)
+    assert sign == 1.0
+    np.testing.assert_allclose(oh, [1.0, 3.0])
+    oh_neg, sign_neg = oriented_slab_heights(pos, cell, face_sign=-1.0)
+    assert sign_neg == -1.0
+    np.testing.assert_allclose(oh_neg, [-1.0, -3.0])
+
+    # principal_axes & inertia_principal_axes
+    ev_empty, vec_empty = principal_axes(np.empty((0, 3)))
+    np.testing.assert_allclose(ev_empty, 0.0)
+    np.testing.assert_allclose(vec_empty, np.eye(3))
+    cloud = np.array(
+        [
+            [3.0, 0.0, 0.0],
+            [-3.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [0.0, -2.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ]
+    )
+    s_evals, s_vecs = principal_axes(cloud)
+    np.testing.assert_allclose(s_evals, [2.0, 8.0, 18.0], atol=1e-12)
+    assert np.linalg.det(s_vecs) == pytest.approx(1.0, abs=1e-12)
+    np.testing.assert_allclose(s_vecs.T @ s_vecs, np.eye(3), atol=1e-12)
+    # Canonical signs on cols 0 and 1 (z -> y -> x > 0)
+    assert s_vecs[2, 0] > 0.0 and s_vecs[1, 1] > 0.0
+
+    i_evals, i_vecs = inertia_principal_axes(cloud)
+    np.testing.assert_allclose(i_evals, [10.0, 20.0, 26.0], atol=1e-12)
+    assert np.linalg.det(i_vecs) == pytest.approx(1.0, abs=1e-12)
+    inertia = float(np.sum(cloud * cloud)) * np.eye(3) - cloud.T @ cloud
+    np.testing.assert_allclose(inertia @ i_vecs, i_vecs * i_evals[None, :], atol=1e-12)

@@ -362,7 +362,9 @@ def _span_ranked_clearances(
         return mixed
 
     def _span(band: list[int]) -> list[int]:
-        if len(band) < 2 or _clearance(band[0]) == _clearance(band[-1]):
+        if len(band) < 2 or policy._clearances_tie(
+            _clearance(band[0]), _clearance(band[-1])
+        ):
             return list(band)
         ordered = sorted(band, key=_clearance)
         clashes = [index for index in ordered if _clearance(index) < 0.0]
@@ -1168,11 +1170,6 @@ def enumerate_placement_specs(
     else:
         parallel_fraction = float(DEFAULT_FLAT_AROMATIC_PARALLEL_FRACTION)
 
-    prefer_pores = (
-        any(info.unique_sites[i].kind == "void" for i in info.site_indices)
-        if info.use_sites and info.site_indices
-        else False
-    )
     if info.occupied_neighbor_counts is not None and not info.is_dissociative:
         return _enumerate_covered_specs(
             info,
@@ -1185,6 +1182,11 @@ def enumerate_placement_specs(
             boltzmann_temperature=config.boltzmann_temperature,
             n_conformers=len(conformers),
         )
+    prefer_pores = (
+        any(info.unique_sites[i].kind == "void" for i in info.site_indices)
+        if info.use_sites and info.site_indices
+        else False
+    )
     return policy.build_batch_placement_specs(
         **_grid_batch_kwargs(
             info,
@@ -1255,7 +1257,7 @@ def estimate_placement_spec_capacity(
 def estimate_conformer_count(conformers: list[Atoms]) -> float:
     """Conformer count for budget distribution.
 
-    Returns the number of unique conformers (with a floor of 1),
+    Returns the conformer count (with a floor of 1),
     directly reflecting the number of conformer-based placement
     enumerations that must be evaluated. Unlike
     :func:`estimate_placement_spec_capacity`, this does not query the
@@ -1452,6 +1454,7 @@ def generate_placement_from_spec_with_reason(
             slab_for_sites=slab_for_sites,
             site_context=resolved_ctx,
             slab_scratch=slab_scratch,
+            pose_cache=pose_cache,
             material_type=material_type,
             pairs=_dissociative_pairs,
         )

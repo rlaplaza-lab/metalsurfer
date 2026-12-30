@@ -30,6 +30,7 @@ from ._constants import (
     _DISSOCIATIVE_PAIR_DIST_TIE_TOL_ANGSTROM,
     _DISSOCIATIVE_PAIR_WINDOW_SPAN_ANGSTROM,
     _DISSOCIATIVE_SLAB_MAX_ADJACENT_SEP_NN_SCALE,
+    _DISTANCE_ZERO_EPS,
     _GRID_AXIS_KEY_DECIMALS,
     _SITE_NEIGHBOR_REL_TOL,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
@@ -47,19 +48,21 @@ from .occupancy import (
 from .pose.checks import (
     _ensure_slab_distance_scratch,
     _scratch_all_fixed_syms_and_cov,
+    _scratch_all_fixed_vdw,
     _validate_posed_adsorbate,
 )
+from .pose.context import _PoseBatchCache, default_slab_normal
 from .pose.finalize import _descriptor_from_placement, _optional_slab_xy_frac
 from .pose.height import (
     _com_height_from_z_fraction,
     _com_hi_for_vdw_landing,
     _feasible_height_interval,
     _height_above_supports,
+    _height_interval_family_key,
 )
 from .site_context import SiteContext
 from .site_coords import (
     _slab_normal,
-    _slab_outward_normal,
     mic_nn_distances,
     mic_support_positions,
     top_layer_mask_by_normal,
@@ -424,7 +427,7 @@ def _dissociative_slab_normal(
     ref_positions: np.ndarray, cell_arr: np.ndarray, material_type: str
 ) -> np.ndarray:
     return (
-        _slab_outward_normal(ref_positions, cell_arr)
+        default_slab_normal(ref_positions, cell_arr)
         if material_type == "slab"
         else _slab_normal(cell_arr)
     )
@@ -599,14 +602,10 @@ def _available_dissociative_pair_indices(
         return list(range(len(pairs)))
     endpoints = np.array([xyz for p in pairs for xyz in (p.xyz1, p.xyz2)], dtype=float)
     normals = np.array([n for p in pairs for n in (p.normal1, p.normal2)], dtype=float)
-    is_void = np.array(
-        [st == "pore" for p in pairs for st in (p.site_type1, p.site_type2)],
-        dtype=bool,
-    )
     mic_vecs, euclid = geom._mol_slab_pairwise_mic(
         endpoints, existing_arr, cell, list(pbc)
     )
-    eff_dists = _lateral_distances(mic_vecs, normals, is_void=is_void, euclid=euclid)
+    eff_dists = _lateral_distances(mic_vecs, normals, euclid=euclid)
     clear_endpoints = np.min(eff_dists, axis=1) >= float(min_separation)
     return [
         idx
@@ -756,7 +755,8 @@ def _place_dissociative_two_sites_with_reason(
         z_offset=z_offset,
         surface_ref=h_surface,
         shape="linear",
-        slab_indices=None,
+        slab_indices=tuple(dict.fromkeys((*site1.slab_indices, *site2.slab_indices)))
+        or None,
         site_source="dissociative_hollow_pair",
         site_reference_frame=site_reference_frame,
         site_xy_frac_a=xy_frac_a,
@@ -780,6 +780,7 @@ def _generate_dissociative_placement_from_spec(
     site_context: SiteContext | None = None,
     *,
     slab_scratch: geom._SlabDistanceScratch | None = None,
+    pose_cache: _PoseBatchCache | None = None,
     material_type: str,
     pairs: list[_DissociativeSitePair] | None = None,
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
@@ -843,15 +844,15 @@ def _generate_dissociative_placement_from_spec(
     clear_pos = np.asarray(slab.get_positions(), dtype=float)
     n_sub = len(sites_slab) if len(slab) > len(sites_slab) else None
     if slab_scratch is not None:
-        _, verified_scratch = _ensure_slab_distance_scratch(
+        _, slab_scratch = _ensure_slab_distance_scratch(
             slab,
             sites_slab,
             material_type,
             slab_scratch,
             include_vdw=bool(config.reject_vdw_overlaps),
         )
-        clear_syms, slab_cov_r = _scratch_all_fixed_syms_and_cov(verified_scratch, slab)
-        slab_vdw_r = verified_scratch.slab_vdw_r
+        clear_syms, slab_cov_r = _scratch_all_fixed_syms_and_cov(slab_scratch, slab)
+        slab_vdw_r = _scratch_all_fixed_vdw(slab_scratch)
     else:
         clear_syms = list(slab.get_chemical_symbols())
         slab_cov_r = None
@@ -909,6 +910,9 @@ def _generate_dissociative_placement_from_spec(
         contact_gap,
         min(_com_hi_for_vdw_landing(contact_gap, shared_standoff), max_allowed_gap),
     )
+    if pose_cache is not None and com_hi <= contact_gap + _DISTANCE_ZERO_EPS:
+        with pose_cache.lock:
+            pose_cache.degenerate_families.add(_height_interval_family_key(spec))
     z_offset = min(
         _com_height_from_z_fraction(
             float(spec.z_fraction),

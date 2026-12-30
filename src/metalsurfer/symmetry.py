@@ -1,11 +1,13 @@
 """Equivalent adsorption sites via `spglib` (periodic cell or padded cluster-in-box).
 
-Slab symmetry follows the 3D ASE supercell (not layer groups). `symmetry_tolerance`
-is `symprec` for spglib and the Cartesian threshold for site matching.
+Slab symmetry follows the 3D ASE supercell filtered to respect ``atoms.get_pbc()``.
+``symmetry_tolerance`` is the Cartesian threshold for site matching and the base
+``symprec`` for spglib, clamped to a ``1e-5`` Å floor for numerical stability.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import warnings
 from itertools import product
@@ -19,7 +21,9 @@ from threadpoolctl import threadpool_limits
 
 from ._geom_pbc import (
     apply_reduced_basis_mic,
+    fold_to_reduced_basis,
     frac_to_cart,
+    inertia_principal_axes,
     project_out_normal,
     reciprocal_plane_spacings,
     resolve_reduced_periodic_basis,
@@ -37,6 +41,8 @@ from ._utils import cell_has_volume, union_find_cluster
 
 if TYPE_CHECKING:
     from .placement.site_types import Site
+
+logger = logging.getLogger(__name__)
 
 
 def _get_spglib_dataset(cell_tuple: Any, **kwargs: Any) -> Any:
@@ -69,8 +75,7 @@ class _SymopKdtreeContext(NamedTuple):
     cart_ref_full: np.ndarray
     periodic: bool
     tree: KDTree
-    b_red: np.ndarray | None = None
-    pinv_b: np.ndarray | None = None
+    reduced_basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
 
 
 SymmetryMode = Literal["periodic", "cluster"]
@@ -96,7 +101,10 @@ class SymmetryAnalyzer:
         atoms
             ASE Atoms object.
         symmetry_tolerance
-            Tolerance for symmetry detection.
+            Cartesian tolerance in Å for site matching and base ``symprec`` for
+            spglib. Values below the ``1e-5`` Å spglib floor clamp ``symprec``
+            to ``1e-5`` Å (with a warning) while site matching keeps the
+            requested value.
         mode
             Symmetry mode (``"periodic"`` or ``"cluster"``). Callers pass
             :func:`~metalsurfer.placement._material.symmetry_mode_for_material`;
@@ -115,6 +123,15 @@ class SymmetryAnalyzer:
             )
         self.atoms = atoms
         self.symmetry_tolerance = tol
+        if self.symmetry_tolerance < _SYMPREC_FLOOR:
+            logger.warning(
+                "symmetry_tolerance=%.3e A is below the spglib symprec floor %.1e A; "
+                "clamping spglib symprec to %.1e A (site matching still uses %.3e A)",
+                self.symmetry_tolerance,
+                _SYMPREC_FLOOR,
+                _SYMPREC_FLOOR,
+                self.symmetry_tolerance,
+            )
         self.symprec = max(self.symmetry_tolerance, _SYMPREC_FLOOR)
         self.pbc = atoms.get_pbc()
         self.cell = np.asarray(atoms.get_cell(), dtype=float)
@@ -150,12 +167,17 @@ class SymmetryAnalyzer:
                 raise ValueError(
                     "Periodic symmetry requires a valid 3x3 cell with non-zero volume"
                 )
+            pbc = self._symmetry_pbc()
+            if not bool(np.any(pbc)):
+                logger.warning(
+                    "SymmetryAnalyzer(mode='periodic') received a structure with "
+                    "pbc=[False, False, False]; use mode='cluster' for non-periodic "
+                    "structures"
+                )
             self._lattice = self.cell.copy()
             self._inv_lattice = np.linalg.inv(self._lattice)
             self._fractional = self.positions @ self._inv_lattice
-            self._reduced_basis = resolve_reduced_periodic_basis(
-                self._lattice, self._symmetry_pbc()
-            )
+            self._reduced_basis = resolve_reduced_periodic_basis(self._lattice, pbc)
             return
 
         # Cluster: isotropic cubic box so cubic/icosahedral rotations are preserved.
@@ -176,14 +198,21 @@ class SymmetryAnalyzer:
             self._maybe_align_rotated_cluster_box(rel, radii, half_scalar)
 
     def _try_spglib_dataset(
-        self, lattice: np.ndarray, fractional: np.ndarray
+        self,
+        lattice: np.ndarray,
+        fractional: np.ndarray,
+        *,
+        error_sink: list[Exception] | None = None,
     ) -> Any | None:
         try:
             return _get_spglib_dataset(
                 (lattice, fractional, self.numbers),
                 symprec=self.symprec,
             )
-        except spglib.SpglibError:
+        except spglib.SpglibError as exc:
+            logger.debug("spglib.get_symmetry_dataset probe failed: %s", exc)
+            if error_sink is not None:
+                error_sink.append(exc)
             return None
 
     def _collect_shell_directions(
@@ -244,19 +273,14 @@ class SymmetryAnalyzer:
         self, rel: np.ndarray, radii: np.ndarray
     ) -> list[np.ndarray]:
         candidates: list[np.ndarray] = []
-        r2 = np.einsum("ij,ij->i", rel, rel)
-        inertia = float(np.sum(r2)) * np.eye(3) - rel.T @ rel
-        evals, evecs = np.linalg.eigh(inertia)
+        evals, evecs = inertia_principal_axes(rel)
         r_max = float(np.max(radii))
         evals_norm = evals / max(len(rel), 1)
         deg_tol = max(
-            self.symprec, _INERTIA_DEG_TOL_RADIUS_SCALE * r_max * self.symprec
+            self.symprec**2, _INERTIA_DEG_TOL_RADIUS_SCALE * r_max * self.symprec
         )
         if float(evals_norm[-1] - evals_norm[0]) > deg_tol:
-            q_in = evecs.copy()
-            if float(np.linalg.det(q_in)) < 0.0:
-                q_in[:, 2] *= -1.0
-            candidates.append(q_in)
+            candidates.append(evecs.copy())
 
         has_degeneracy = (
             float(evals_norm[1] - evals_norm[0]) <= deg_tol
@@ -293,8 +317,16 @@ class SymmetryAnalyzer:
         self, rel: np.ndarray, radii: np.ndarray, half_scalar: float
     ) -> None:
         """Align the cubic cluster box with intrinsic axes when an arbitrary rotation hid symmetry."""
-        ds_base = self._try_spglib_dataset(self._lattice, self._fractional)
+        probe_errors: list[Exception] = []
+        ds_base = self._try_spglib_dataset(
+            self._lattice, self._fractional, error_sink=probe_errors
+        )
         if ds_base is None:
+            if probe_errors:
+                logger.warning(
+                    "Cluster box alignment base spglib probe failed with SpglibError (%s)",
+                    probe_errors[0],
+                )
             return
         self._dataset = ds_base
         best_ops = len(ds_base.rotations)
@@ -302,11 +334,12 @@ class SymmetryAnalyzer:
             return
 
         box_len = 2.0 * half_scalar
-        for q_mat in self._cluster_alignment_candidates(rel, radii):
+        candidates = self._cluster_alignment_candidates(rel, radii)
+        for q_mat in candidates:
             lat_q = box_len * q_mat.T
             inv_q = q_mat / box_len
             frac_q = (rel @ inv_q) + 0.5
-            ds_q = self._try_spglib_dataset(lat_q, frac_q)
+            ds_q = self._try_spglib_dataset(lat_q, frac_q, error_sink=probe_errors)
             if ds_q is None or len(ds_q.rotations) <= best_ops:
                 continue
             best_ops = len(ds_q.rotations)
@@ -316,6 +349,14 @@ class SymmetryAnalyzer:
             self._dataset = ds_q
             if best_ops >= _OH_MAX_POINT_GROUP_ORDER:
                 break
+        if probe_errors:
+            logger.warning(
+                "Cluster box alignment encountered %d/%d spglib probe failure(s) "
+                "(last error: %s)",
+                len(probe_errors),
+                len(candidates),
+                probe_errors[-1],
+            )
 
     def _ensure_dataset(self) -> Any:
         if self._dataset is not None:
@@ -342,6 +383,31 @@ class SymmetryAnalyzer:
             raise SymmetryAnalysisError("spglib.get_symmetry_dataset returned None")
         return self._dataset
 
+    def _op_preserves_non_pbc_atoms(
+        self,
+        r_i: np.ndarray,
+        t_i: np.ndarray,
+        species_groups: list[tuple[np.ndarray, KDTree | None]],
+        check_tol: float,
+    ) -> bool:
+        """Return whether ``(r_i, t_i)`` maps every atom onto same-species atoms under ``_symmetry_pbc``."""
+        basis = self._reduced_basis
+        for g_frac, tree in species_groups:
+            mapped = g_frac @ r_i.T + t_i
+            if tree is not None:
+                cart_q = frac_to_cart(mapped, self._lattice)
+                if basis is not None:
+                    cart_q = fold_to_reduced_basis(cart_q, basis)
+                dists, _ = tree.query(cart_q, k=1)
+                if float(np.max(dists)) > check_tol:
+                    return False
+            else:
+                sep = self._mic_cart_sep(mapped[:, None, :], g_frac[None, :, :])
+                min_dists = np.min(np.linalg.norm(sep, axis=-1), axis=1)
+                if float(np.max(min_dists)) > check_tol:
+                    return False
+        return True
+
     def _frac_ops_from_dataset(self) -> list[tuple[np.ndarray, np.ndarray]]:
         if self._operations_frac is not None:
             return self._operations_frac
@@ -350,20 +416,71 @@ class SymmetryAnalyzer:
         trans = np.asarray(ds.translations, dtype=float)
         ops: list[tuple[np.ndarray, np.ndarray]] = []
         cluster_center = np.full(3, 0.5, dtype=float)
+        pbc = self._symmetry_pbc()
+        non_pbc = ~pbc
+        has_non_pbc = self._mode == "periodic" and bool(np.any(non_pbc))
+        f_mean = self._fractional.mean(axis=0) if has_non_pbc else np.zeros(3)
+        check_tol = 2.0 * self.symprec
+        species_groups: list[tuple[np.ndarray, KDTree | None]] = []
+        if has_non_pbc:
+            basis = self._reduced_basis
+            can_use_tree = True
+            corr_cart: np.ndarray | None = None
+            if basis is not None:
+                b_red, _, corr_cart, _ = basis
+                spacings = reciprocal_plane_spacings(b_red)
+                can_use_tree = bool(np.all(check_tol <= spacings))
+            for z_num in np.unique(self.numbers):
+                g_frac = self._fractional[self.numbers == z_num]
+                tree: KDTree | None = None
+                if len(g_frac) > _SYMMETRY_KDTREE_MIN_SITES and can_use_tree:
+                    cart_full = frac_to_cart(g_frac, self._lattice)
+                    if basis is not None and corr_cart is not None:
+                        cart_ref = fold_to_reduced_basis(cart_full, basis)
+                        pts = (cart_ref[None, :, :] + corr_cart[:, None, :]).reshape(
+                            -1, 3
+                        )
+                    else:
+                        pts = cart_full
+                    tree = KDTree(pts)
+                species_groups.append((g_frac, tree))
+
         for i in range(len(rots)):
             r_i = rots[i]
-            t_i = trans[i]
+            t_i = trans[i].copy()
             if self._mode == "cluster":
                 # Unwrap spglib's box-origin translation so the point-group op
                 # fixes the cluster COM at 0.5 without modular box wrapping.
                 t_i = t_i - np.rint(cluster_center @ r_i.T + t_i - cluster_center)
+            elif has_non_pbc:
+                if bool(np.any(pbc)) and bool(
+                    np.any(np.abs(r_i[np.ix_(non_pbc, pbc)]) > _SYMOP_IDENTITY_ATOL)
+                ):
+                    continue
+                delta = f_mean - (f_mean @ r_i.T + t_i)
+                t_i[non_pbc] += np.rint(delta[non_pbc])
+                if not self._op_preserves_non_pbc_atoms(
+                    r_i, t_i, species_groups, check_tol
+                ):
+                    continue
             ops.append((r_i, t_i))
+        if has_non_pbc and (not ops or (len(rots) > 1 and len(ops) <= 1)):
+            logger.warning(
+                "Non-PBC symmetry filter retained %d of %d spglib operation(s) "
+                "for pbc=%s; symmetry may be reduced to identity (check cell "
+                "orientation, PBC flags, or mode='cluster')",
+                len(ops),
+                len(rots),
+                pbc.tolist(),
+            )
         self._operations_frac = ops
         return self._operations_frac
 
     def _symmetry_pbc(self) -> np.ndarray:
-        """Per-axis periodicity used for site–site MIC folding (3D in periodic, none in cluster)."""
-        return np.full(3, self._mode == "periodic", dtype=bool)
+        """Per-axis periodicity used for site–site MIC folding (``atoms.pbc`` in periodic, none in cluster)."""
+        if self._mode == "periodic":
+            return np.asarray(self.pbc, dtype=bool).reshape(3)
+        return np.zeros(3, dtype=bool)
 
     def _cart_to_frac(self, cart: np.ndarray) -> np.ndarray:
         """Convert Cartesian coordinates to fractional in spglib's frame."""
@@ -373,10 +490,11 @@ class SymmetryAnalyzer:
         return arr @ self._inv_lattice
 
     def _wrap_frac(self, frac: np.ndarray) -> np.ndarray:
-        """Wrap fractional coordinates into ``[0, 1)`` in periodic mode only."""
-        if self._mode == "cluster":
+        """Wrap fractional coordinates into ``[0, 1)`` along periodic axes only."""
+        pbc = self._symmetry_pbc()
+        if not bool(np.any(pbc)):
             return np.asarray(frac, dtype=float)
-        return wrap_fractional(frac, np.array([True, True, True], dtype=bool))
+        return wrap_fractional(frac, pbc)
 
     def _apply_frac_symop(
         self, frac_row: np.ndarray, R: np.ndarray, t: np.ndarray
@@ -729,8 +847,8 @@ class SymmetryAnalyzer:
             )
             return _SymopKdtreeContext(n, cart_ref_full, False, KDTree(cart_ref))
 
-        b_red, pinv_b, corr_cart, _ = basis_entry
-        cart_ref = cart_ref_full - np.floor(cart_ref_full @ pinv_b) @ b_red
+        b_red, _, corr_cart, _ = basis_entry
+        cart_ref = fold_to_reduced_basis(cart_ref_full, basis_entry)
         if n_hat is not None:
             cart_ref = project_out_normal(cart_ref, n_hat)
         tol_3d = max(0.0, float(self.symmetry_tolerance)) * (
@@ -765,8 +883,7 @@ class SymmetryAnalyzer:
             cart_ref_full,
             True,
             KDTree((cart_ref[None, :, :] + offsets[:, None, :]).reshape(-1, 3)),
-            b_red,
-            pinv_b,
+            basis_entry,
         )
 
     def _symop_match_pairs_kdtree(
@@ -793,9 +910,8 @@ class SymmetryAnalyzer:
         transformed = self._apply_frac_symop(frac_pts, R, t)
         cart_query_full = frac_to_cart(transformed, self._lattice)
         cart_query = (
-            cart_query_full
-            - np.floor(cart_query_full @ kdtree_ctx.pinv_b) @ kdtree_ctx.b_red
-            if kdtree_ctx.b_red is not None and kdtree_ctx.pinv_b is not None
+            fold_to_reduced_basis(cart_query_full, kdtree_ctx.reduced_basis)
+            if kdtree_ctx.reduced_basis is not None
             else cart_query_full
         )
         if planar:

@@ -31,7 +31,12 @@ from .._csv_coerce import (
     parse_int_strict as _parse_int_strict,
 )
 from .._utils import require_finite_float as _as_finite_float
-from ..models import PlacementDescriptor, PlacementPose
+from ..models import (
+    OrientationType,
+    PlacementDescriptor,
+    PlacementPose,
+    _coerce_orientation_type,
+)
 from ..placement.geometry import normalize_quaternions
 from .schema import (
     _SPEC_PLACEHOLDER_TAG,
@@ -123,7 +128,10 @@ def placement_pose_from_features(
     Only the 8-D feature block is required. Provenance fields that are not part
     of the BO vector (site index, tilts, …) are filled with replay placeholders
     (``site_index=-1``, default ``z_fraction``); molecular Cartesian replay uses
-    COM + quaternion + conformer.
+    COM + quaternion + conformer. If *row* carries ``orientation_type`` or
+    ``initial_orientation_type``, it is forwarded onto the returned pose, and
+    ``"dissociative"`` rows raise :class:`ValueError` so they cannot silently
+    replay as intact bonded molecules.
 
     Parameters
     ----------
@@ -132,6 +140,18 @@ def placement_pose_from_features(
     placement_index
         Placement index stored on the pose.
     """
+    orientation_type: OrientationType | None = None
+    raw_orient = row.get("orientation_type")
+    if _is_missing(raw_orient):
+        raw_orient = row.get("initial_orientation_type")
+    if not _is_missing(raw_orient):
+        orientation_type = _coerce_orientation_type(str(raw_orient).strip())
+        if orientation_type == "dissociative":
+            raise ValueError(
+                "Cannot build a molecular PlacementPose from a 'dissociative' row; "
+                "replay dissociative placements via PlacementRecord.to_placement_descriptor() "
+                "and fragment_positions instead"
+            )
     quat = require_unit_quaternion(
         row.get("quat_w"),
         row.get("quat_x"),
@@ -151,6 +171,7 @@ def placement_pose_from_features(
         y_abs=_as_finite_float(row.get("y"), "y"),
         z_fraction=_REPLAY_Z_FRACTION,
         z_abs=_as_finite_float(row.get("z"), "z"),
+        orientation_type=orientation_type,
     )
 
 

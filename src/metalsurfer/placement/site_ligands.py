@@ -17,6 +17,7 @@ from scipy.spatial import KDTree
 
 from .._geom_pbc import project_out_normal
 from .._numeric_defaults import CONTACT_COVALENT_SCALE_DEFAULT
+from .._utils import cell_has_volume
 from ._constants import (
     _DISTANCE_ZERO_EPS,
     _MIC_NN_DIRECT_MAX_POINTS,
@@ -92,7 +93,7 @@ def ligand_local_sites(
 
     fallback = unit_normal(
         _slab_outward_normal(sub_pos, cell)
-        if material_type == "slab"
+        if material_type == "slab" and cell_has_volume(cell)
         else np.array([0.0, 0.0, 1.0]),
         eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS,
     )
@@ -262,7 +263,12 @@ def ligand_local_sites(
                         nn_distance=min(float(acc_nn[pos_k]), half_dist),
                     )
                 )
-    if sites and material_type == "slab" and side_policy != "all":
+    if (
+        sites
+        and material_type == "slab"
+        and side_policy != "all"
+        and cell_has_volume(cell)
+    ):
         site_norms = np.asarray([s.normal for s in sites], dtype=float).reshape(-1, 3)
         keep_side = _slab_side_policy_mask(
             site_norms,

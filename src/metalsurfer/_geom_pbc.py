@@ -12,6 +12,7 @@ All routines use the ASE row-vector cell convention: ``r_cart = r_frac @ cell``,
 with ``cell[0]``/``cell[1]``/``cell[2]`` the lattice vectors a/b/c as rows.
 """
 
+import logging
 import threading
 from collections.abc import Sequence
 from itertools import product
@@ -27,6 +28,8 @@ from ._numeric_defaults import (
 )
 from ._utils import cell_has_volume
 from .exceptions import GeometryValidationError
+
+logger = logging.getLogger(__name__)
 
 
 # Precomputed read-only {-1, 0, 1}^d shifts keyed by periodic dimension (1..3).
@@ -306,7 +309,15 @@ def wrap_cartesian(
             pts_perp = (pts @ n_hat)[..., None] * n_hat
             wrapped = pts_perp + wrapped_p @ periodic_rows
         else:
-            wrapped = pts + (wrapped_p - frac_p) @ periodic_rows
+            a_hat = periodic_rows[0] / float(np.linalg.norm(periodic_rows[0]))
+            axis_idx = int(np.argmin(np.abs(a_hat)))
+            trial = np.zeros(3, dtype=float)
+            trial[axis_idx] = 1.0
+            u1_raw = trial - float(np.dot(trial, a_hat)) * a_hat
+            u1 = u1_raw / float(np.linalg.norm(u1_raw))
+            u2 = np.cross(a_hat, u1)
+            pts_perp = (pts @ u1)[..., None] * u1 + (pts @ u2)[..., None] * u2
+            wrapped = pts_perp + wrapped_p @ periodic_rows
         if bool(np.any(in_cell_p)):
             return np.where(in_cell_p[..., None], pts, wrapped)
         return wrapped
@@ -318,6 +329,26 @@ def wrap_cartesian(
     if bool(np.any(in_cell)):
         return np.where(in_cell[..., None], pts, wrapped)
     return wrapped
+
+
+def fold_to_reduced_basis(
+    points: np.ndarray,
+    basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+) -> np.ndarray:
+    """Fold Cartesian points into the reduced periodic basis fundamental cell.
+
+    Parameters
+    ----------
+    points
+        Cartesian coordinates, shape ``(..., 3)``.
+    basis
+        Reduced periodic basis tuple from :func:`resolve_reduced_periodic_basis`.
+    """
+    arr = np.asarray(points, dtype=float)
+    if arr.size == 0:
+        return arr.copy()
+    b_red, pinv_b, _, _ = basis
+    return arr - np.floor(arr @ pinv_b) @ b_red
 
 
 def apply_reduced_basis_mic(
@@ -458,6 +489,11 @@ def _slab_ortho_basis(cell: np.ndarray) -> np.ndarray:
     b = np.asarray(cell[1], dtype=float)
     norm_a = float(np.linalg.norm(a))
     if not np.isfinite(norm_a) or norm_a < SURFACE_NORMAL_FALLBACK_NORM_EPS:
+        logger.warning(
+            "_slab_ortho_basis: degenerate or non-finite cell[0] (norm=%s); "
+            "falling back to [1, 0, 0]",
+            norm_a,
+        )
         e1 = np.array([1.0, 0.0, 0.0])
     else:
         e1 = a / norm_a
@@ -465,6 +501,11 @@ def _slab_ortho_basis(cell: np.ndarray) -> np.ndarray:
     b_perp = b - np.dot(b, e1) * e1
     norm_b_perp = float(np.linalg.norm(b_perp))
     if not np.isfinite(norm_b_perp) or norm_b_perp < SURFACE_NORMAL_FALLBACK_NORM_EPS:
+        logger.warning(
+            "_slab_ortho_basis: degenerate or collinear cell[1] (perp norm=%s); "
+            "falling back to orthogonal Cartesian trial axis",
+            norm_b_perp,
+        )
         trial = np.array([0.0, 0.0, 1.0])
         if abs(np.dot(trial, e1)) > AXIS_ALIGNMENT_SWITCH_DOT:
             trial = np.array([0.0, 1.0, 0.0])
@@ -512,11 +553,41 @@ def slab_normal(cell: np.ndarray) -> np.ndarray:
     n = np.cross(a, b)
     norm_n = float(np.linalg.norm(n))
     if not np.isfinite(norm_n) or norm_n < SURFACE_NORMAL_FALLBACK_NORM_EPS:
+        logger.warning(
+            "slab_normal: degenerate or non-finite cell a x b (norm=%s); "
+            "falling back to [0, 0, 1]",
+            norm_n,
+        )
         return np.array([0.0, 0.0, 1.0])
     return n / norm_n
 
 
 _SLAB_DENSE_LAYER_TOL_ANG: float = 0.5
+
+
+def cluster_heights(heights: np.ndarray, gap_tol: float) -> list[np.ndarray]:
+    """Group atom indices into ascending-height clusters split at gaps ``> gap_tol``.
+
+    Parameters
+    ----------
+    heights
+        1D array of scalar heights along an axis (e.g. slab normal).
+    gap_tol
+        Maximum consecutive height gap within a single cluster.
+
+    Returns
+    -------
+    list[np.ndarray]
+        Index arrays ordered by ascending height, each holding original atom
+        indices belonging to one cluster.
+    """
+    h = np.asarray(heights, dtype=float).ravel()
+    if h.size == 0:
+        return []
+    order = np.argsort(h, kind="stable")
+    sorted_h = h[order]
+    splits = np.flatnonzero(np.diff(sorted_h) > float(gap_tol)) + 1
+    return [np.asarray(chunk, dtype=int) for chunk in np.split(order, splits)]
 
 
 def _slab_dense_height_bounds(
@@ -530,25 +601,24 @@ def _slab_dense_height_bounds(
     of all atoms. Large planar adsorbates or merged oxide sub-layers cannot
     raise the threshold and disqualify bulk layers.
     """
-    sorted_h = np.sort(np.asarray(heights, dtype=float).ravel())
-    if sorted_h.size == 0:
+    h = np.asarray(heights, dtype=float).ravel()
+    if h.size == 0:
         return 0.0, 0.0
-    splits = np.flatnonzero(np.diff(sorted_h) > layer_tol) + 1
-    clusters = np.split(sorted_h, splits)
+    clusters = cluster_heights(h, gap_tol=layer_tol)
     if len(clusters) < 2:
-        return float(sorted_h[0]), float(sorted_h[-1])
+        return float(h[clusters[0][0]]), float(h[clusters[0][-1]])
     counts = [len(c) for c in clusters]
     sparse_max = 0.5 * float(np.median(counts))
     lo, hi = 0, len(clusters) - 1
-    kept_atoms = sorted_h.size
-    min_atoms = max(1, (sorted_h.size + 1) // 2)
+    kept_atoms = h.size
+    min_atoms = max(1, (h.size + 1) // 2)
     while hi > lo and counts[hi] <= sparse_max and kept_atoms - counts[hi] >= min_atoms:
         kept_atoms -= counts[hi]
         hi -= 1
     while hi > lo and counts[lo] <= sparse_max and kept_atoms - counts[lo] >= min_atoms:
         kept_atoms -= counts[lo]
         lo += 1
-    return float(clusters[lo][0]), float(clusters[hi][-1])
+    return float(h[clusters[lo][0]]), float(h[clusters[hi][-1]])
 
 
 def _vacuum_gaps_with_normal(
@@ -576,6 +646,13 @@ def _vacuum_gaps_with_normal(
 
 def _face_sign_from_gaps(vac_minus: float, vac_plus: float) -> float:
     return -1.0 if vac_minus > vac_plus + SLAB_VACUUM_FACE_MARGIN_ANG else 1.0
+
+
+def _face_sign_for_height_bounds(
+    h_lo: float, h_hi: float, cell_arr: np.ndarray, n_hat: np.ndarray
+) -> float:
+    c = (_UNIT_CUBE_CORNERS @ cell_arr) @ n_hat
+    return _face_sign_from_gaps(h_lo - float(np.min(c)), float(np.max(c)) - h_hi)
 
 
 def _vacuum_face_sign_with_normal(
@@ -618,6 +695,110 @@ def height_along_slab_normal(points: np.ndarray, cell: np.ndarray) -> np.ndarray
     n = slab_normal(cell)
     arr = np.asarray(points, dtype=float)
     return arr @ n
+
+
+def oriented_slab_heights(
+    positions: np.ndarray,
+    cell: np.ndarray,
+    *,
+    face_sign: float | None = None,
+) -> tuple[np.ndarray, float]:
+    """Return ``(heights, face_sign)`` along the vacuum-facing slab normal.
+
+    Computes :func:`slab_normal` once, resolves the vacuum-face sign when
+    *face_sign* is ``None``, and projects *positions* onto ``n * sign``.
+
+    Parameters
+    ----------
+    positions
+        Cartesian atom positions, shape ``(N, 3)``.
+    cell
+        3x3 cell matrix.
+    face_sign
+        Optional precomputed face sign (``+1.0`` or ``-1.0``).
+    """
+    pos = np.asarray(positions, dtype=float)
+    cell_arr = np.asarray(cell, dtype=float)
+    n = slab_normal(cell_arr)
+    if pos.size == 0:
+        sign = float(face_sign) if face_sign is not None else 1.0
+        return np.empty((0,), dtype=float), sign
+    pos_2d = pos.reshape(-1, 3)
+    sign = (
+        float(face_sign)
+        if face_sign is not None
+        else _vacuum_face_sign_with_normal(pos_2d, cell_arr, n)
+    )
+    return pos_2d @ (n * sign), sign
+
+
+def _canonicalize_right_handed_axes(eigvecs: np.ndarray) -> np.ndarray:
+    """Canonicalize orthonormal column frame: ``z -> y -> x > 0`` on cols 0..1, ``det = +1``."""
+    vecs = np.asarray(eigvecs, dtype=float).copy()
+    for col in (0, 1):
+        v = vecs[:, col]
+        for comp in (2, 1, 0):
+            if abs(float(v[comp])) > 1e-12:
+                if v[comp] < 0.0:
+                    vecs[:, col] = -v
+                break
+    if float(np.linalg.det(vecs)) < 0.0:
+        vecs[:, 2] = -vecs[:, 2]
+    return vecs
+
+
+def principal_axes(positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return ascending scatter eigenvalues and deterministic right-handed principal axes.
+
+    Centers *positions*, computes the scatter matrix ``C = centered.T @ centered``,
+    diagonalizes with :func:`numpy.linalg.eigh`, and canonicalizes column signs
+    (``z -> y -> x > 0`` on columns 0 and 1, right-handed ``det = +1`` via column 2).
+
+    Parameters
+    ----------
+    positions
+        Cartesian coordinates, shape ``(N, 3)``.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        ``(evals, eigvecs)`` with ascending eigenvalues (shape ``(3,)``) and
+        orthonormal right-handed eigenvector columns (shape ``(3, 3)``).
+    """
+    pos = np.asarray(positions, dtype=float)
+    if pos.size == 0:
+        return np.zeros(3, dtype=float), np.eye(3, dtype=float)
+    pos_2d = pos.reshape(-1, 3)
+    centered = pos_2d - np.mean(pos_2d, axis=0)
+    scatter = centered.T @ centered
+    evals, eigvecs = np.linalg.eigh(scatter)
+    return evals, _canonicalize_right_handed_axes(eigvecs)
+
+
+def inertia_principal_axes(positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return ascending inertia eigenvalues and deterministic right-handed principal axes.
+
+    Derived from :func:`principal_axes` via ``I = tr(C) * I_3 - C``.
+
+    Parameters
+    ----------
+    positions
+        Cartesian coordinates, shape ``(N, 3)``.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        ``(evals, eigvecs)`` with ascending inertia eigenvalues (shape ``(3,)``)
+        and right-handed orthonormal eigenvector columns (shape ``(3, 3)``).
+    """
+    pos = np.asarray(positions, dtype=float)
+    if pos.size == 0:
+        return np.zeros(3, dtype=float), np.eye(3, dtype=float)
+    scatter_evals, scatter_vecs = principal_axes(pos)
+    trace = float(np.sum(scatter_evals))
+    inertia_evals = np.maximum(0.0, trace - scatter_evals[::-1])
+    inertia_vecs = _canonicalize_right_handed_axes(scatter_vecs[:, ::-1])
+    return inertia_evals, inertia_vecs
 
 
 def project_to_slab_plane(points: np.ndarray, cell: np.ndarray) -> np.ndarray:

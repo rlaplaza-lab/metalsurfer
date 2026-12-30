@@ -33,7 +33,7 @@ from functools import lru_cache
 import numpy as np
 from scipy.spatial import KDTree
 
-from .._geom_pbc import slab_normal
+from .._geom_pbc import principal_axes, slab_normal
 from .._numeric_defaults import (
     AXIS_ALIGNMENT_SWITCH_DOT,
     DEFAULT_SITE_CONTACT_TOLERANCE,
@@ -270,8 +270,7 @@ def _surface_normal_and_collinear_axis(
     if n == 2:
         axis = unit_normal(supp[1] - supp[0], fallback=None, eps=_VECTOR_NORM_EPS)
     else:
-        centered = supp - centroid
-        eigvals, eigvecs = np.linalg.eigh(centered.T @ centered)
+        eigvals, eigvecs = principal_axes(supp)
         if float(eigvals[1]) <= max(_GEOM_TOL_H2, _GEOM_TOL_FINE * float(eigvals[2])):
             axis = np.asarray(eigvecs[:, 2], dtype=float)
         else:

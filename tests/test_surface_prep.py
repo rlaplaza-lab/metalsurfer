@@ -1148,3 +1148,82 @@ def test_prepare_substrate_validates_inputs_before_loading_mlip(monkeypatch, tmp
         prepare_substrate(
             slab_file=tmp_path / "missing.xyz", material_type="slab", config=cfg
         )
+
+
+def test_prepare_substrate_rejects_invalid_option_combos_before_mlip(monkeypatch):
+    """Invalid enforce_top_layer_fraction and freeze combos fail fast before MLIP load (#7)."""
+    import metalsurfer.optimization as opt_mod
+
+    monkeypatch.setattr(
+        opt_mod,
+        "setup_single_model",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("setup_single_model must not run on invalid options")
+        ),
+    )
+    cfg = AdsorptionConfig(device="cpu", slab_relaxation_mode="ionic_only")
+    slab = make_slab()
+
+    with pytest.raises(ValueError, match="enforce_top_layer_fraction"):
+        prepare_substrate(
+            slab=slab,
+            material_type="slab",
+            config=cfg,
+            enforce_top_layer_fraction=True,
+        )
+    with pytest.raises(
+        ValueError, match="Cannot combine freeze_symbols with relax_top_layer=True"
+    ):
+        prepare_substrate(
+            slab=slab,
+            material_type="slab",
+            config=cfg,
+            freeze_symbols=["Cu"],
+            relax_top_layer=True,
+        )
+
+
+@pytest.mark.parametrize("vac", [0.5, 1.0])
+@pytest.mark.parametrize("pbc_z", [False, True])
+def test_ensure_slab_z_alignment_does_not_scramble_thin_vacuum_slabs(
+    vac: float, pbc_z: bool
+):
+    """Thin-vacuum slabs must not wrap across bulk interlayer spacing (#42)."""
+    import numpy as np
+    from ase.build import fcc111
+
+    from metalsurfer.surface_prep import _surfaces as surf_mod
+
+    slab = fcc111("Cu", size=(2, 2, 4), vacuum=vac)
+    slab.set_pbc([True, True, pbc_z])
+    orig_z = slab.get_positions()[:, 2]
+    orig_span = float(np.max(orig_z) - np.min(orig_z))
+
+    aligned = surf_mod.ensure_slab_z_alignment(slab, min_top_vacuum=10.0)
+    z = aligned.get_positions()[:, 2]
+    assert float(z.min()) == pytest.approx(0.0, abs=1e-9)
+    assert float(z.max() - z.min()) == pytest.approx(orig_span, abs=1e-9)
+    assert np.allclose(z, orig_z - float(np.min(orig_z)), atol=1e-9)
+
+
+def test_ensure_slab_z_alignment_never_wraps_nonperiodic_c():
+    """A pbc=[True, True, False] slab must never be wrapped modulo c (#42)."""
+    from ase import Atoms
+
+    from metalsurfer.surface_prep import _surfaces as surf_mod
+
+    nonperiodic = Atoms(
+        "Cu4",
+        positions=[
+            [0.0, 0.0, 0.5],
+            [2.5, 0.0, 2.5],
+            [0.0, 2.5, 18.5],
+            [2.5, 2.5, 19.5],
+        ],
+        cell=[[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 20.0]],
+        pbc=[True, True, False],
+    )
+    aligned = surf_mod.ensure_slab_z_alignment(nonperiodic, min_top_vacuum=10.0)
+    z = aligned.get_positions()[:, 2]
+    assert float(z.min()) == pytest.approx(0.0, abs=1e-9)
+    assert float(z.max() - z.min()) == pytest.approx(19.0, abs=1e-9)

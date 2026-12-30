@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -26,8 +26,12 @@ from .._numeric_defaults import (
     MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
     STANDARD_PRESSURE_BAR,
 )
-from .._utils import cell_has_volume, is_finite_number, require_unique_molecule_names
-from ..config import AdsorptionConfig, resolved_bo_eval_budget
+from .._utils import cell_has_volume, require_unique_molecule_names
+from ..config import (
+    AdsorptionConfig,
+    _coerce_float_sequence,
+    resolved_bo_eval_budget,
+)
 from ..conformers import create_conformers_from_smiles
 from ..exceptions import OptimizationError
 from ..filters import (
@@ -37,6 +41,7 @@ from ..filters import (
     filter_results,
 )
 from ..io_results import _read_csv_or_none, _write_clean_xyz, _write_debug_site_overlays
+from ..ml.schema import ComputationContext
 from ..models import (
     BOStepMemory,
     BOTransferInfo,
@@ -51,7 +56,9 @@ from ..optimization import (
     optimize_adsorbate_slab_batched,
     setup_single_model,
 )
+from ..optimization._model import _device_key
 from ..placement._material import (
+    MATERIAL_PBC,
     calculator_pbc_for_atoms,
     material_aware_pbc,
     prepare_atoms_for_calculator,
@@ -73,6 +80,7 @@ from ..reporting import (
 )
 from ..result_paths import (
     ADSORPTION_ENERGIES_DETAILED_CSV,
+    SATURATION_KEY_COLUMNS,
     SATURATION_SUMMARY_CSV,
     molecule_all_xyz_dir,
     results_dir_for,
@@ -97,6 +105,7 @@ def _dump_debug_sites_if_enabled(
     surface_type: str,
     *,
     step: int | None = None,
+    molecule_label: str | None = None,
 ) -> None:
     """Write plugin/final site overlays when ``debug_write_sites`` is set."""
     if not config.debug_write_sites:
@@ -119,6 +128,7 @@ def _dump_debug_sites_if_enabled(
         final_xyz=final_xyz,
         xyz_dir=xyz_dir,
         step=step,
+        molecule_label=molecule_label,
     )
     logger.info(
         "Wrote site debug XYZ (%d plugin, %d final) to %s",
@@ -158,42 +168,19 @@ def _resolve_per_molecule_floats(
     require_positive: bool,
 ) -> dict[str, float]:
     """Resolve optional scalar or per-species finite floats keyed by molecule name."""
-    if values is None:
+    coerced = _coerce_float_sequence(
+        values,
+        name=field_name,
+        allow_scalar=allow_scalar,
+        require_positive=require_positive,
+        allow_ndarray=True,
+        item_labels=molecule_names,
+    )
+    if coerced is None:
         return dict.fromkeys(molecule_names, default)
-    if (
-        allow_scalar
-        and not isinstance(values, (str, bytes))
-        and is_finite_number(values)
-    ):
-        return dict.fromkeys(molecule_names, float(cast(Any, values)))
-    if isinstance(values, np.ndarray):
-        if values.ndim != 1:
-            raise ValueError(
-                f"{field_name} must be a finite number or 1D sequence, "
-                f"got array with shape {values.shape}"
-            )
-    elif isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
-        kind = "a finite number or sequence" if allow_scalar else "a sequence"
-        raise ValueError(f"{field_name} must be {kind}, got {values!r}")
-    if len(values) != len(molecule_names):
-        raise ValueError(
-            f"{field_name} length {len(values)} does not match molecule count "
-            f"{len(molecule_names)} ({list(molecule_names)})"
-        )
-    resolved: dict[str, float] = {}
-    for name, item in zip(molecule_names, values, strict=True):
-        if isinstance(item, (str, bytes)) or not is_finite_number(item):
-            qualifier = "finite and > 0" if require_positive else "a finite number"
-            raise ValueError(
-                f"{field_name} for {name!r} must be {qualifier}, got {item!r}"
-            )
-        val = float(item)
-        if require_positive and val <= 0.0:
-            raise ValueError(
-                f"{field_name} for {name!r} must be finite and > 0, got {item!r}"
-            )
-        resolved[name] = val
-    return resolved
+    if isinstance(coerced, float):
+        return dict.fromkeys(molecule_names, coerced)
+    return dict(zip(molecule_names, coerced, strict=True))
 
 
 def resolve_saturation_omega_shifts(
@@ -688,6 +675,40 @@ def _validate_relaxed_structure_common(
     return True, "", ""
 
 
+def _check_binding_distance(
+    dist: float | None,
+    config: AdsorptionConfig,
+    *,
+    unit_label: str | None = None,
+) -> tuple[bool, str]:
+    """Check one adsorbate-surface minimum distance against binding thresholds."""
+    if dist is None:
+        return False, "no adsorbate atoms"
+    if not np.isfinite(dist):
+        if unit_label is not None:
+            return False, f"desorbed: non-finite distance for {unit_label}"
+        return False, f"non-finite adsorption distance: {dist}"
+    if not config.skip_desorption_check and dist > config.binding_distance_threshold:
+        if unit_label is not None:
+            return False, f"desorbed: {unit_label} ({dist:.2f} A)"
+        return False, f"desorbed ({dist:.2f} A)"
+    return True, ""
+
+
+def _check_adsorption_energy_cap(
+    e_ads: float,
+    config: AdsorptionConfig,
+    *,
+    label: str = "E_ads",
+) -> tuple[bool, str, str]:
+    """Validate finiteness and upper energy cap for an adsorption energy."""
+    if not np.isfinite(e_ads):
+        return False, "geometry", f"non-finite {label}: {e_ads}"
+    if e_ads > config.max_adsorption_energy:
+        return False, "energy_cap", f"{label} too high: {e_ads:.4f} eV"
+    return True, "", ""
+
+
 def _validate_adsorption(
     atoms: Atoms,
     slab: Atoms,
@@ -702,16 +723,11 @@ def _validate_adsorption(
         material_type=material_type,
         surface_prefix_atoms=surface_prefix_atoms,
     )
-    if min_d is None:
-        return False, "no adsorbate atoms", None
-    if not np.isfinite(min_d):
-        return False, f"non-finite adsorption distance: {min_d}", None
-
-    if config.skip_desorption_check:
-        return True, "", float(min_d)
-    if min_d > config.binding_distance_threshold:
-        return False, f"desorbed ({min_d:.2f} A)", min_d
-    return True, "", min_d
+    ok, reason = _check_binding_distance(min_d, config)
+    if not ok:
+        return False, reason, None if min_d is None or not np.isfinite(min_d) else min_d
+    assert min_d is not None
+    return True, "", float(min_d)
 
 
 def _evaluate_optimized_candidate(
@@ -760,12 +776,11 @@ def _evaluate_optimized_candidate(
 
     e_adslab = float(opt_atoms.get_potential_energy())
     e_ads = e_adslab - E_slab - E_mol
-    if not np.isfinite(e_ads):
-        return _fail("validation", f"non-finite E_ads: {e_ads}")
-    if e_ads > config.max_adsorption_energy:
-        reason = f"E_ads too high: {e_ads:.4f} eV"
-        logger.debug("%s", reason)
-        return _fail("energy_cap", reason)
+    ok, stage, reason = _check_adsorption_energy_cap(e_ads, config, label="E_ads")
+    if not ok:
+        if stage == "energy_cap":
+            logger.debug("%s", reason)
+        return _fail("validation" if stage == "geometry" else stage, reason)
 
     assert min_d is not None
     result = ScreeningResult(
@@ -925,7 +940,7 @@ def _filter_adsorbate_unit_count(
     return kept
 
 
-def _finalize_screen_results(
+def _finalize_and_format_screen_results(
     results: list[ScreeningResult],
     *,
     slab_atoms: Atoms,
@@ -937,8 +952,8 @@ def _finalize_screen_results(
     permanent_slab_len: int | None = None,
     already_desorption_checked: bool = False,
     already_topology_checked: bool = False,
-) -> tuple[list[ScreeningResult], float, FilterFailure | None, list[ScreeningResult]]:
-    """Filter results and return ``(filtered, t_filtering, filter_failure, duplicates)``."""
+) -> tuple[list[ScreeningResult], float, FilterFailure | None, str]:
+    """Filter/deduplicate results and format the uniqueness summary line."""
     t0 = time.perf_counter()
     n_before_filter = len(results)
     candidates = results
@@ -970,13 +985,17 @@ def _finalize_screen_results(
         already_topology_checked=already_topology_checked,
     )
     t_filtering = time.perf_counter() - t0
-
     filter_failure = (
         None
         if filtered
         else FilterFailure(n_before_filter=n_before_filter, n_after_filter=0)
     )
-    return filtered, t_filtering, filter_failure, duplicates
+    uniqueness = _unique_relaxed_message(
+        n_unique=len(filtered),
+        n_collapsed=len(duplicates),
+        results=filtered,
+    )
+    return filtered, t_filtering, filter_failure, uniqueness
 
 
 @dataclass
@@ -1601,6 +1620,8 @@ def _normalize_molecules_input(
     multi_molecule_saturation: bool = False,
     warn_skipped: bool = True,
     all_names_out: list[str] | None = None,
+    config: AdsorptionConfig | None = None,
+    material_type: str | None = None,
 ) -> tuple[list[tuple[str, str]], str, str]:
     """Normalize campaign *molecules* input to ``(pairs, load_status, source)``."""
     if isinstance(molecules, str):
@@ -1626,6 +1647,8 @@ def _normalize_molecules_input(
         results_dir=results_dir_or_manual(surface_type),
         multi_molecule_saturation=multi_molecule_saturation,
         warn_skipped=warn_skipped,
+        config=config,
+        material_type=material_type,
     )
     pairs = list(zip(smiles_list, molecule_names, strict=True))
     return pairs, load_status, source
@@ -1672,6 +1695,8 @@ def load_molecules(
     *,
     multi_molecule_saturation: bool = False,
     warn_skipped: bool = True,
+    config: AdsorptionConfig | None = None,
+    material_type: str | None = None,
 ) -> tuple[list[str], list[str], str]:
     """Load molecules from a two-column (smiles, name) CSV.
 
@@ -1693,6 +1718,11 @@ def load_molecules(
         When True with multiple molecules, match the combined saturation label.
     warn_skipped
         Log a warning when existing entries are skipped.
+    config
+        Optional configuration used to verify existing ``context_hash`` rows
+        match when ``skip_existing=True``.
+    material_type
+        Optional substrate material type paired with *config*.
     """
     results_dir = results_dir_or_manual(surface_type)
     all_smiles, all_molecules = _read_molecules_csv(csv_file)
@@ -1705,6 +1735,8 @@ def load_molecules(
         results_dir=results_dir,
         multi_molecule_saturation=multi_molecule_saturation,
         warn_skipped=warn_skipped,
+        config=config,
+        material_type=material_type,
     )
 
 
@@ -1757,6 +1789,8 @@ def _select_molecules_for_processing(
     results_dir: Path | str,
     multi_molecule_saturation: bool = False,
     warn_skipped: bool = True,
+    config: AdsorptionConfig | None = None,
+    material_type: str | None = None,
 ) -> tuple[list[str], list[str], str]:
     if not all_molecules:
         return [], [], "empty_file"
@@ -1766,7 +1800,7 @@ def _select_molecules_for_processing(
     results_path = Path(results_dir)
     if skip_saturation_file:
         summary = results_path / SATURATION_SUMMARY_CSV
-        summary_columns: tuple[str, ...] = ("molecules", "molecule")
+        summary_columns: tuple[str, ...] = SATURATION_KEY_COLUMNS
     else:
         summary = results_path / ADSORPTION_ENERGIES_DETAILED_CSV
         summary_columns = ("molecule",)
@@ -1776,6 +1810,40 @@ def _select_molecules_for_processing(
             logger.debug("No existing summary at %s", summary)
         existing_molecules: set[str] = set()
     else:
+        if config is not None and "context_hash" in existing_df.columns:
+            existing_hashes = {
+                str(v).strip()
+                for v in existing_df["context_hash"].dropna().tolist()
+                if str(v).strip()
+            }
+            if existing_hashes:
+                active_cuda = _device_key("cuda")
+                device_aliases = {config.device}
+                if config.device == "cuda":
+                    device_aliases.add(active_cuda)
+                elif config.device == active_cuda:
+                    device_aliases.add("cuda")
+                candidate_materials = (
+                    (material_type,)
+                    if material_type is not None
+                    else tuple(MATERIAL_PBC)
+                )
+                allowed_hashes = {
+                    ComputationContext.from_config(
+                        replace(config, device=dev), material_type=mt
+                    ).settings_hash()
+                    for dev in device_aliases
+                    for mt in candidate_materials
+                }
+                mismatched = sorted(existing_hashes - allowed_hashes)
+                if mismatched:
+                    raise ValueError(
+                        f"Existing results in {summary} were computed with different "
+                        f"settings (context_hash={mismatched}, expected "
+                        f"{sorted(allowed_hashes)}). Pass a distinct surface_type "
+                        "or set skip_existing=False to avoid mixing incompatible "
+                        "results."
+                    )
         existing_molecules = {
             str(v)
             for col in summary_columns

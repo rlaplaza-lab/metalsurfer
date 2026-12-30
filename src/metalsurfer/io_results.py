@@ -11,16 +11,22 @@ import shutil
 import stat
 import tempfile
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple, cast
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import numpy as np
 import pandas as pd
 from ase import Atoms
 
 from ._csv_coerce import PANDAS_NA_VALUES as _PANDAS_DEFAULT_NA_VALUES
+from ._logging import warn_once
 from ._utils import cell_has_volume
 from .config import AdsorptionConfig
 from .ml.schema import config_to_context_row
@@ -40,6 +46,7 @@ from .result_paths import (
     ADSORPTION_ENERGY_SUMMARY_CSV,
     FINAL_SATURATED_SLAB_XYZ,
     SATURATION_DETAILS_CSV,
+    SATURATION_KEY_COLUMNS,
     SATURATION_PLACEMENTS_DETAILED_CSV,
     SATURATION_SUMMARY_CSV,
     conformer_adsorbate_xyz_name,
@@ -49,6 +56,7 @@ from .result_paths import (
     molecule_all_vasp_dir,
     molecule_all_xyz_dir,
     results_dir_for,
+    saturation_key_col,
     saturation_vasp_dir,
     saturation_xyz_dir,
     step_placements_dirname,
@@ -96,7 +104,63 @@ def _warn_unreadable_existing(path: Path, exc: BaseException) -> None:
 
 
 _UMASK_LOCK = threading.Lock()
-_METADATA_LOCK = threading.Lock()
+_DIR_LOCKS_GUARD = threading.Lock()
+_DIR_LOCKS: dict[Path, list[Any]] = {}
+_FLOCK_UNSUPPORTED_ERRNOS: frozenset[int] = frozenset(
+    code
+    for name in ("ENOSYS", "EOPNOTSUPP", "ENOTSUP", "ENOLCK", "EPERM", "EINVAL")
+    if isinstance(code := getattr(errno, name, None), int)
+)
+
+
+@contextlib.contextmanager
+def _results_dir_lock(results_dir: Path):
+    """Serialize mutating results-directory I/O across threads and processes."""
+    resolved = Path(results_dir).resolve()
+    with _DIR_LOCKS_GUARD:
+        entry = _DIR_LOCKS.get(resolved)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _DIR_LOCKS[resolved] = entry
+        entry[1] += 1
+        thread_lock: threading.Lock = entry[0]
+    try:
+        with thread_lock:
+            resolved.mkdir(parents=True, exist_ok=True)
+            if fcntl is None:
+                yield
+                return
+            lock_path = resolved / ".metalsurfer.lock"
+            with lock_path.open("a+", encoding="utf-8") as lock_file:
+                locked = False
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                    locked = True
+                except OSError as exc:
+                    if exc.errno not in _FLOCK_UNSUPPORTED_ERRNOS:
+                        raise
+                    warn_once(
+                        logger,
+                        f"flock_unsupported:{exc.errno}",
+                        "File locking (flock) unsupported for %s (%s); "
+                        "continuing with in-process locking only",
+                        lock_path,
+                        exc,
+                    )
+                try:
+                    yield
+                finally:
+                    if locked:
+                        try:
+                            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                        except OSError as exc:
+                            if exc.errno not in _FLOCK_UNSUPPORTED_ERRNOS:
+                                raise
+    finally:
+        with _DIR_LOCKS_GUARD:
+            entry[1] -= 1
+            if entry[1] == 0:
+                _DIR_LOCKS.pop(resolved, None)
 
 
 def _read_proc_self_umask() -> int | None:
@@ -291,20 +355,25 @@ def _build_run_metadata(
     return metadata
 
 
+_ATOMIC_REPLACE_METADATA_KEYS: frozenset[str] = frozenset(
+    {"config", "resolved_configs"}
+)
+
+
 def _merge_run_metadata(
     existing: dict[str, Any] | None,
     updates: dict[str, Any],
 ) -> dict[str, Any]:
-    """Merge *updates* into *existing* run metadata (replacing ``config`` atomically)."""
-    if existing is None:
-        return dict(updates)
-    merged = dict(existing)
+    """Merge *updates* into *existing* run metadata (replacing atomic keys wholesale)."""
+    merged = {} if existing is None else dict(existing)
     for key, value in updates.items():
-        if (
-            key != "config"
-            and key in merged
-            and isinstance(merged[key], dict)
-            and isinstance(value, dict)
+        if key in _ATOMIC_REPLACE_METADATA_KEYS:
+            if value is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
+        elif (
+            key in merged and isinstance(merged[key], dict) and isinstance(value, dict)
         ):
             merged[key] = _merge_run_metadata(
                 cast(dict[str, Any], merged[key]),
@@ -319,7 +388,7 @@ def _write_run_metadata_file(results_dir: Path, metadata: dict[str, Any]) -> Pat
     """Write run metadata JSON under *results_dir*, merging with any existing file."""
     results_dir.mkdir(parents=True, exist_ok=True)
     path = results_dir / "run_metadata.json"
-    with _METADATA_LOCK:
+    with _results_dir_lock(results_dir):
         existing: dict[str, Any] | None = None
         if path.is_file():
             try:
@@ -495,10 +564,68 @@ def _write_placement_batch_artifacts(
         )
 
 
-def _merge_and_write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
-    """Merge *rows* into *path* (preserving untouched molecules) and write atomically."""
-    merged = _merge_preserving_existing_molecules(path, pd.DataFrame(rows))
-    _atomic_to_csv(merged, path)
+def _merge_and_write_csv(
+    path: Path,
+    rows: list[dict[str, Any]],
+    *,
+    key_col: str | None = "molecule",
+    prune_keys: Collection[str] | None = None,
+    prune_key_col: str | None = None,
+) -> None:
+    """Merge *rows* into *path* (preserving untouched keys), optionally pruning stale keys."""
+    prune_set = {str(k) for k in prune_keys} if prune_keys else set()
+    if not rows and not prune_set:
+        return
+    with _results_dir_lock(path.parent):
+        if rows:
+            new_df = pd.DataFrame(rows)
+            resolved_key_col = (
+                key_col if key_col is not None else saturation_key_col(new_df.columns)
+            )
+            merged = _merge_preserving_existing_molecules(
+                path, new_df, key_col=resolved_key_col
+            )
+            if prune_set and (
+                prune_key_col is None or resolved_key_col == prune_key_col
+            ):
+                present = (
+                    {
+                        str(v)
+                        for v in new_df[resolved_key_col].dropna().tolist()
+                        if str(v) != ""
+                    }
+                    if resolved_key_col in new_df.columns
+                    else set()
+                )
+                effective_prune = prune_set - present
+            else:
+                effective_prune = set()
+        else:
+            existing = _read_csv_or_none(path)
+            if existing is None or existing.empty:
+                return
+            merged = existing
+            resolved_key_col = prune_key_col or key_col or "molecule"
+            effective_prune = prune_set
+
+        if effective_prune:
+            if resolved_key_col in merged.columns:
+                drop = _matching_csv_key_mask(
+                    merged, effective_prune, key_col=resolved_key_col
+                )
+                if rows or bool(drop.any()):
+                    _atomic_to_csv(merged[~drop], path)
+                return
+            logger.warning(
+                "Cannot prune stale rows for %s from %s: expected key column %r "
+                "is absent (found columns: %s)",
+                sorted(effective_prune),
+                path,
+                resolved_key_col,
+                sorted(str(c) for c in merged.columns),
+            )
+        if rows:
+            _atomic_to_csv(merged, path)
 
 
 def save_molecule_results(
@@ -642,6 +769,11 @@ def _concat_union_frames(*frames: pd.DataFrame) -> pd.DataFrame:
     columns: list[Any] = []
     seen: set[Any] = set()
     for frame in frames:
+        if frame.columns.has_duplicates:
+            dups = sorted({str(c) for c in frame.columns[frame.columns.duplicated()]})
+            raise ValueError(
+                f"Cannot concatenate DataFrame with duplicate column labels: {dups}"
+            )
         for col in frame.columns:
             if col not in seen:
                 seen.add(col)
@@ -690,8 +822,8 @@ def _merge_preserving_existing_molecules(
     if key_col not in new_df.columns:
         return new_df
     if key_col not in existing.columns:
-        other_key = "molecules" if key_col == "molecule" else "molecule"
-        if other_key in existing.columns:
+        other_keys = [c for c in SATURATION_KEY_COLUMNS if c != key_col]
+        if any(other in existing.columns for other in other_keys):
             return _concat_union_frames(existing, new_df)
         logger.warning(
             "Existing %s has no %r column; dropping %d prior row(s) and writing new results only",
@@ -771,7 +903,9 @@ def save_summary_results(
     _merge_and_write_csv(results_dir / ADSORPTION_ENERGIES_DETAILED_CSV, all_rows)
 
     summary_rows = [
-        row for rr in run_results if (row := rr.to_summary_row()) is not None
+        row
+        for rr in run_results
+        if (row := rr.to_summary_row(context_row=context_row)) is not None
     ]
     if summary_rows:
         _merge_and_write_csv(results_dir / ADSORPTION_ENERGY_SUMMARY_CSV, summary_rows)
@@ -793,53 +927,33 @@ def _write_saturation_csv_bundle(
     placement rows for that molecule are pruned from existing CSVs.
     """
     results_root = Path(results_dir)
-    replaced_key_col = (
-        "molecules" if any("molecules" in row for row in summary_rows) else "molecule"
-    )
+    replaced_key_col = saturation_key_col({key for row in summary_rows for key in row})
     replaced_keys = {
         str(row[replaced_key_col])
         for row in summary_rows
         if row.get(replaced_key_col) not in (None, "")
     }
 
-    def _write_or_prune(path: Path, rows: list[dict[str, Any]]) -> None:
-        if rows:
-            new_df = pd.DataFrame(rows)
-            key_col = "molecules" if "molecules" in new_df.columns else "molecule"
-            merged = _merge_preserving_existing_molecules(path, new_df, key_col=key_col)
-            present = {
-                str(v) for v in new_df[key_col].dropna().tolist() if str(v) != ""
-            }
-            prune = replaced_keys - present if key_col == replaced_key_col else set()
-        else:
-            existing = _read_csv_or_none(path)
-            if existing is None or existing.empty:
-                return
-            merged, key_col, prune = existing, replaced_key_col, replaced_keys
-        if prune:
-            if key_col in merged.columns:
-                drop = _matching_csv_key_mask(merged, prune, key_col=key_col)
-                if rows or bool(drop.any()):
-                    _atomic_to_csv(merged[~drop], path)
-                return
-            logger.warning(
-                "Cannot prune stale rows for %s from %s: expected key column %r "
-                "is absent (found columns: %s)",
-                sorted(prune),
-                path,
-                key_col,
-                sorted(str(c) for c in merged.columns),
-            )
-        if rows:
-            _atomic_to_csv(merged, path)
-
-    _write_or_prune(results_root / SATURATION_DETAILS_CSV, detail_rows)
-    _write_or_prune(
+    _merge_and_write_csv(
+        results_root / SATURATION_DETAILS_CSV,
+        detail_rows,
+        key_col=None,
+        prune_keys=replaced_keys,
+        prune_key_col=replaced_key_col,
+    )
+    _merge_and_write_csv(
         results_root / SATURATION_PLACEMENTS_DETAILED_CSV,
         placement_rows if save_all else [],
+        key_col=None,
+        prune_keys=replaced_keys,
+        prune_key_col=replaced_key_col,
     )
     if summary_rows:
-        _write_or_prune(results_root / SATURATION_SUMMARY_CSV, summary_rows)
+        _merge_and_write_csv(
+            results_root / SATURATION_SUMMARY_CSV,
+            summary_rows,
+            key_col=None,
+        )
 
 
 def _write_saturation_step_bundle(
@@ -850,6 +964,7 @@ def _write_saturation_step_bundle(
     vasp_mol_dir: Path | None,
     molecule_name: str,
     config: AdsorptionConfig,
+    system_name: str | None = None,
 ) -> None:
     _write_saturation_step_xyz(best, mol_dir, step)
     if vasp_mol_dir is not None:
@@ -857,7 +972,7 @@ def _write_saturation_step_bundle(
             best.atoms,
             vasp_mol_dir / f"step_{step:03d}",
             molecule_name,
-            system_name=None,
+            system_name=system_name,
             config=config,
         )
 
@@ -869,6 +984,7 @@ def _write_saturation_placement_tree(
     step_vasp: Path | None,
     molecule_name: str,
     config: AdsorptionConfig,
+    system_name: str | None = None,
 ) -> None:
     if not results:
         return
@@ -878,7 +994,7 @@ def _write_saturation_placement_tree(
         adsorbate_xyz_dir=step_xyz,
         vasp_parent=step_vasp,
         molecule_name=molecule_name,
-        system_name=None,
+        system_name=system_name,
         config=config,
         log_save=False,
     )
@@ -892,6 +1008,7 @@ def _write_saturation_run_structures(
     config: AdsorptionConfig,
     save_all: bool,
     molecule_name_for_step,
+    system_name: str | None = None,
 ) -> None:
     """Write per-step best slabs and optional placement trees for a saturation run."""
     for step_result in steps:
@@ -903,6 +1020,7 @@ def _write_saturation_run_structures(
             vasp_mol_dir=vasp_mol_dir,
             molecule_name=molecule_name_for_step(step_result),
             config=config,
+            system_name=system_name,
         )
         if not save_all:
             continue
@@ -920,6 +1038,7 @@ def _write_saturation_run_structures(
                     ),
                     molecule_name=safe_pmol,
                     config=config,
+                    system_name=system_name,
                 )
         else:
             _write_saturation_placement_tree(
@@ -928,6 +1047,7 @@ def _write_saturation_run_structures(
                 step_vasp=(vasp_mol_dir / rel if vasp_mol_dir is not None else None),
                 molecule_name=step_result.molecule,
                 config=config,
+                system_name=system_name,
             )
 
 
@@ -947,6 +1067,7 @@ def _persist_saturation_outputs(
         ]
     ],
     log_message: str,
+    system_name: str | None = None,
 ) -> None:
     """Shared writer for single- and multi-molecule saturation artifacts.
 
@@ -975,6 +1096,7 @@ def _persist_saturation_outputs(
             config=config,
             save_all=save_all,
             molecule_name_for_step=molecule_name_for_step,
+            system_name=system_name,
         )
         if final_slab_atoms is not None:
             _write_clean_xyz(final_slab_atoms, mol_dir / FINAL_SATURATED_SLAB_XYZ)
@@ -1053,6 +1175,7 @@ def _persist_saturation_run(
         ]
     ],
     log_message: str,
+    system_name: str | None = None,
 ) -> None:
     """Shared persistence path for single- and multi-molecule saturation runs.
 
@@ -1069,6 +1192,11 @@ def _persist_saturation_run(
         material_type=material_type,
         include_provenance=include_provenance,
     )
+    context_meta = {
+        key: context_row[key]
+        for key in ("schema_version", "context_hash")
+        if key in context_row
+    }
     detail_rows: list[dict[str, Any]] = []
     placement_rows: list[dict[str, Any]] = []
     save_all = config.saturation_save_all_placements
@@ -1084,14 +1212,18 @@ def _persist_saturation_run(
         )
         detail_rows.extend(d_rows)
         placement_rows.extend(p_rows)
+    summary_rows = [
+        {**row, **context_meta} for row in summary_rows_factory(results_dir)
+    ]
     _persist_saturation_outputs(
         config=config,
         results_dir=results_dir_path,
         detail_rows=detail_rows,
         placement_rows=placement_rows,
-        summary_rows=summary_rows_factory(results_dir),
+        summary_rows=summary_rows,
         structure_runs=structure_runs,
         log_message=log_message,
+        system_name=system_name,
     )
 
 
@@ -1102,6 +1234,7 @@ def save_saturation_results(
     config: AdsorptionConfig,
     material_type: str,
     write_settings: bool = True,
+    system_name: str | None = None,
 ) -> None:
     """Write saturation CSV summaries and per-step structures.
 
@@ -1125,6 +1258,8 @@ def save_saturation_results(
         ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
     write_settings
         Whether to also emit ``run_metadata.json`` alongside the CSV exports.
+    system_name
+        Optional system identifier written into VASP INCAR headers.
     """
     if not saturation_results:
         logger.warning("No saturation results to save")
@@ -1173,6 +1308,7 @@ def save_saturation_results(
                 for mol_label, r in labeled
             ],
             log_message="Saved multi-mol saturation results to %s",
+            system_name=system_name,
         )
 
     if singles:
@@ -1205,6 +1341,7 @@ def save_saturation_results(
                 for sr in singles
             ],
             log_message="Saved saturation results to %s",
+            system_name=system_name,
         )
 
     if write_settings:
@@ -1357,13 +1494,24 @@ def _write_debug_site_overlays(
     final_xyz: np.ndarray | Sequence[Sequence[float]],
     xyz_dir: Path | str,
     step: int | None = None,
+    molecule_label: str | None = None,
 ) -> None:
     """Write ``sites_plugin*.xyz`` / ``sites_final*.xyz`` overlays under *xyz_dir*.
 
-    Binding uses unsuffixed names; saturation passes *step* for
-    ``_stepNNN`` suffixes so each coverage step keeps its own dump.
+    Binding uses unsuffixed names; saturation passes *molecule_label* (the
+    molecule name in singles mode or canonical ``combo_label`` in multi-molecule
+    mode) and *step* so each run and coverage step keeps its own dump
+    (``sites_plugin_{label}_stepNNN.xyz`` / ``sites_final_{label}_stepNNN.xyz``).
     """
-    suffix = f"_step{int(step):03d}" if step is not None else ""
+    parts: list[str] = []
+    if molecule_label is not None:
+        safe_label = validate_safe_path_label(
+            molecule_label, field_name="molecule_label"
+        )
+        parts.append(safe_label)
+    if step is not None:
+        parts.append(f"step{int(step):03d}")
+    suffix = f"_{'_'.join(parts)}" if parts else ""
     out = Path(xyz_dir)
     _write_site_overlay_xyz(slab, plugin_xyz, out / f"sites_plugin{suffix}.xyz")
     _write_site_overlay_xyz(slab, final_xyz, out / f"sites_final{suffix}.xyz")
@@ -1374,13 +1522,19 @@ def _write_saturation_step_xyz(
 ) -> None:
     """Write best-slab, energy-tagged, and adsorbate-only XYZ for one saturation step."""
     mol_dir_path = Path(mol_dir)
+    lock_dir = (
+        mol_dir_path.parent.parent
+        if mol_dir_path.parent.name == "xyz_structures"
+        else mol_dir_path
+    )
     paths = _saturation_step_structure_paths(mol_dir_path, step, best.energy_adsorption)
     primary = paths["step_structure_path"]
     energy_path = Path(paths["step_structure_energy_path"])
-    _write_clean_xyz(best.atoms, primary)
-    _link_or_copy_replace(primary, energy_path)
-    for stale in mol_dir_path.glob(f"step_{step:03d}_Eads_*.xyz"):
-        if stale != energy_path:
-            stale.unlink(missing_ok=True)
-    adsorbate = best.atoms[best.slab_size :]
-    _write_clean_xyz(adsorbate, paths["step_adsorbate_path"])
+    with _results_dir_lock(lock_dir):
+        _write_clean_xyz(best.atoms, primary)
+        _link_or_copy_replace(primary, energy_path)
+        for stale in mol_dir_path.glob(f"step_{step:03d}_Eads_*.xyz"):
+            if stale != energy_path:
+                stale.unlink(missing_ok=True)
+        adsorbate = best.atoms[best.slab_size :]
+        _write_clean_xyz(adsorbate, paths["step_adsorbate_path"])

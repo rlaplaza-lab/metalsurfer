@@ -1375,7 +1375,7 @@ def test_surface_prep_torchsim_relaxation_and_batched_deposit_adatoms(
         items = list(structures)
         batch_calls.append(len(items))
         return [
-            (at.copy(), -10.0 - 0.5 * idx, np.zeros((len(at), 3)))
+            (at.copy(), -10.0 - 0.5 * idx, np.zeros((len(at), 3)), None)
             for idx, at in enumerate(items)
         ]
 
@@ -2221,7 +2221,7 @@ def test_deposit_adatoms_full_mode_stress_upgrade_skips_redundant_batch_static(
     monkeypatch.setattr(
         "metalsurfer.optimization._optimize.relax_structures_batched",
         lambda structures, _model, **_k: [
-            (at.copy(), -25.0 - idx, np.zeros((len(at), 3)))
+            (at.copy(), -25.0 - idx, np.zeros((len(at), 3)), None)
             for idx, at in enumerate(structures)
         ],
     )
@@ -2496,3 +2496,171 @@ def test_substitute_alloy_top_layer_fraction_and_create_slab_from_bulk_relax(
     )
     assert len(out.atoms) > 0
     assert (tmp_path / "clean_slab.xyz").exists()
+
+
+def test_create_slab_from_bulk_termination_index_warning_and_none_guards(
+    monkeypatch, caplog, tmp_path
+):
+    """termination_index selects termination, validates bounds, warns, and guards None args."""
+    s0 = types.SimpleNamespace(atoms=fcc111("Al", size=(2, 2, 2), vacuum=6.0))
+    s1 = types.SimpleNamespace(atoms=fcc111("Cu", size=(2, 2, 2), vacuum=6.0))
+    _install_fake_fairchem_oc(monkeypatch, slab_factory=lambda _b, _m: [s0, s1])
+    cfg = AdsorptionConfig()
+
+    # None miller_indices / supercell raise ValueError (not AssertionError).
+    with pytest.raises(ValueError, match="miller_indices must not be None"):
+        create_slab_from_bulk(
+            "mp-134",
+            miller_indices=None,  # type: ignore[arg-type]
+            supercell=(1, 1, 1),
+            results_dir=str(tmp_path),
+            material_type="slab",
+            relaxation_mode="none",
+            config=cfg,
+        )
+    with pytest.raises(ValueError, match="supercell must not be None"):
+        create_slab_from_bulk(
+            "mp-134",
+            miller_indices=(1, 1, 1),
+            supercell=None,  # type: ignore[arg-type]
+            results_dir=str(tmp_path),
+            material_type="slab",
+            relaxation_mode="none",
+            config=cfg,
+        )
+
+    # Invalid termination_index raises ValueError.
+    for bad_idx in (-1, 2, True):
+        with pytest.raises(ValueError, match="termination_index"):
+            create_slab_from_bulk(
+                "mp-134",
+                miller_indices=(1, 1, 1),
+                supercell=(1, 1, 1),
+                results_dir=str(tmp_path),
+                material_type="slab",
+                relaxation_mode="none",
+                config=cfg,
+                termination_index=bad_idx,  # type: ignore[arg-type]
+            )
+
+    # Valid termination_index=1 selects s1 and emits a WARNING.
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep._surfaces"):
+        caplog.clear()
+        sub = create_slab_from_bulk(
+            "mp-134",
+            miller_indices=(1, 1, 1),
+            supercell=(1, 1, 1),
+            results_dir=str(tmp_path),
+            material_type="slab",
+            relaxation_mode="none",
+            config=cfg,
+            termination_index=1,
+        )
+    assert set(sub.atoms.get_chemical_symbols()) == {"Cu"}
+    assert any(
+        r.levelno == logging.WARNING and "2 slab terminations" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_deposit_adatoms_rounds_to_zero_raises_and_clash_logs_clear(caplog, tmp_path):
+    """Tiny positive coverage_fraction rounding to 0 raises ValueError; logs report ratios."""
+    slab = Substrate(make_slab(nx=2, ny=2, n_layers=3), material_type="slab")
+    cfg = AdsorptionConfig(slab_relaxation_mode="none")
+
+    with pytest.raises(ValueError, match="rounds to 0 adatoms"):
+        deposit_adatoms(
+            slab,
+            "Sn",
+            coverage_fraction=1e-4,
+            config=cfg,
+            results_dir=str(tmp_path),
+        )
+
+    # High coverage + large min_adatom_separation triggers clash loss warning & accurate logs.
+    big_slab = Substrate(make_slab(nx=3, ny=3, n_layers=3), material_type="slab")
+    with caplog.at_level(logging.INFO, logger="metalsurfer.surface_prep._surfaces"):
+        caplog.clear()
+        res = deposit_adatoms(
+            big_slab,
+            "Sn",
+            coverage_fraction=1.0,
+            min_adatom_separation=6.0,
+            seed=0,
+            config=cfg,
+            results_dir=str(tmp_path),
+        )
+    n_placed = len(res.atoms) - len(big_slab.atoms)
+    assert n_placed >= 1
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any(
+        r.levelno == logging.WARNING and "min_adatom_separation=" in r.getMessage()
+        for r in caplog.records
+    )
+    assert any(f"placing {n_placed}/" in m and "target " in m for m in msgs)
+    assert any(f"{n_placed}/" in m and "achieved; target " in m for m in msgs)
+
+
+def test_ensure_stress_calculator_falsy_and_minimum_repeats_porous_vs_slab():
+    """Falsy _compute_stress triggers stress check; _minimum_repeats branches cleanly."""
+    from metalsurfer.surface_prep._surfaces import (
+        _ensure_stress_calculator,
+        _minimum_repeats,
+    )
+
+    # Non-TorchSim calc with falsy _compute_stress=0 still enters guard cleanly (returns calc).
+    stub = StubCalculator(energy=0.0)
+    stub._compute_stress = 0  # type: ignore[attr-defined]
+    assert (
+        _ensure_stress_calculator(stub, mode="full", config=AdsorptionConfig()) is stub
+    )
+
+    cell = np.diag([4.0, 5.0, 6.0])
+    assert _minimum_repeats(cell, 2.0, 6.0, "slab") == (2, 2, 1)
+    assert _minimum_repeats(cell, 2.0, 6.0, "porous") == (2, 2, 2)
+
+
+def test_relax_structures_with_torchsim_forwards_precomputed_stress(monkeypatch):
+    """_relax_structures_with_torchsim calls relax_structures_batched and caches stress (#88)."""
+    from types import SimpleNamespace
+
+    from metalsurfer.optimization import TorchSimCalculator, _optimize
+    from metalsurfer.surface_prep._surfaces import _relax_structures_with_torchsim
+
+    slab = make_slab()
+    expected_stress = np.array([0.1, -0.2, 0.3, 0.01, -0.02, 0.03], dtype=float)
+    ts_calc = TorchSimCalculator(
+        SimpleNamespace(compute_stress=True, device="cpu"),
+        model_name="uma-s-1p1",
+        device="cpu",
+        task_name="oc20",
+        compute_stress=True,
+    )
+
+    calls: list[int] = []
+
+    def _fake_relax(structures, _ts_model, **_kwargs):
+        items = list(structures)
+        calls.append(len(items))
+        return [
+            (at.copy(), -12.5, np.zeros((len(at), 3)), expected_stress.copy())
+            for at in items
+        ]
+
+    monkeypatch.setattr(_optimize, "relax_structures_batched", _fake_relax)
+
+    relaxed_list = _relax_structures_with_torchsim(
+        [slab],
+        ts_calc,
+        mode="full",
+        optimizer_name="lbfgs",
+        fmax=0.05,
+        steps=5,
+        config=AdsorptionConfig(device="cpu", slab_relaxation_mode="full"),
+        material_type="slab",
+    )
+    assert calls == [1]
+    assert len(relaxed_list) == 1 and relaxed_list[0] is not None
+    relaxed = relaxed_list[0]
+    assert isinstance(relaxed.calc, TorchSimCalculator)
+    assert np.allclose(relaxed.get_stress(), expected_stress)

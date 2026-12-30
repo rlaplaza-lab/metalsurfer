@@ -66,8 +66,9 @@ can be positive after dissociation. See
 Settings people mix up
 ----------------------
 
-- Raising ``fmax`` alone does not soften the post-relax force filter — also
-  raise ``max_force_convergence``.
+- Raising ``fmax`` above ``max_force_convergence`` raises ``ValueError`` —
+  raise ``max_force_convergence`` alongside ``fmax`` when intentionally
+  accepting softer convergence.
 - ``bo.total_batches`` counts acquisition **batches**, not total evaluations
   (see the Bayesian section below).
 - Bayesian mode is chosen by calling ``run_*_bo`` (or YAML ``campaign: *_bo``),

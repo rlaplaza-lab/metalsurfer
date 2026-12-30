@@ -353,7 +353,7 @@ def test_principal_axis_rotation_flat_hexagon_stays_near_flat():
 
     hex_pos = make_hex_ring(radius=1.4, symbol="C").get_positions()
     hex_pos -= hex_pos.mean(axis=0)
-    rotated, _score, _R = _principal_axis_rotation(hex_pos, np.array([0.0, 0.0, 1.0]))
+    rotated, _R = _principal_axis_rotation(hex_pos, np.array([0.0, 0.0, 1.0]))
     assert float(np.ptp(rotated[:, 2])) == pytest.approx(0.0, abs=1e-12)
 
 
@@ -365,7 +365,7 @@ def test_principal_axis_rotation_upright_rod_prealigns_flat() -> None:
         [[0.0, 0.0, -1.2], [0.0, 0.0, 0.0], [0.0, 0.0, 1.2]],
         dtype=float,
     )
-    rotated, _score, _R = _principal_axis_rotation(rod, np.array([0.0, 0.0, 1.0]))
+    rotated, _R = _principal_axis_rotation(rod, np.array([0.0, 0.0, 1.0]))
     assert float(np.ptp(rotated[:, 2])) == pytest.approx(0.0, abs=1e-9)
 
 

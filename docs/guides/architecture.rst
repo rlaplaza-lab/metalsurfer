@@ -785,10 +785,13 @@ Root: ``results_{surface_type}/`` (see :func:`~metalsurfer.results_dir_for`).
   ``saturation_save_all_placements=True`` (default); both single- and
   multi-molecule rows emit aligned ``bo_transfer_*`` columns, and
   multi-molecule folder/CSV labels (``saturation_molecule_label``) sort
-  species canonically and escape ``~`` / ``_``.
+  species canonically, escape ``~`` / ``_``, and hash-truncate with ``~h<16hex>``
+  at 180 UTF-8 bytes (within ``validate_safe_path_label``'s 200-byte UTF-8
+  path-label cap).
 - ``xyz_structures/`` (including optional ``sites_plugin*.xyz`` /
-  ``sites_final*.xyz`` when ``debug_write_sites=True`` with ``_stepNNN``
-  saturation suffixes, and ``initial_*.xyz`` / ``stepNN_*initial_*.xyz`` when
+  ``sites_final*.xyz`` when ``debug_write_sites=True`` — written as
+  ``sites_plugin_{label}_stepNNN.xyz`` / ``sites_final_{label}_stepNNN.xyz``
+  for saturation — and ``initial_*.xyz`` / ``stepNN_*initial_*.xyz`` when
   ``debug_write_initial_placements=True``), optional ``vasp_inputs/``,
   ``run_metadata.json`` (serialized read-modify-write). Atomic writers
   ``fsync`` both the temporary file and its parent directory before/after

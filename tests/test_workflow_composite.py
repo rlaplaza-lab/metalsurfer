@@ -305,7 +305,7 @@ class TestEvaluateCompositeBatch:
         assert len(rewritten) == 2
 
         first, second = rewritten
-        assert "pack_size" not in winners[0].to_row()
+        assert winners[0].to_row()["pack_size"] == 1
         for row in (first, second):
             assert row.pack_size == 2
             assert row.to_row()["pack_size"] == 2

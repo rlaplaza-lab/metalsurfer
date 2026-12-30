@@ -11,12 +11,13 @@ import threading
 import warnings
 import weakref
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 from ase import Atoms
 from ase.constraints import FixAtoms
+from ase.stress import full_3x3_to_voigt_6_stress
 
 from .._logging import log_prefix_context, torchsim_output_capture
 from .._numeric_defaults import (
@@ -87,6 +88,9 @@ class _BatchOptimizeResult:
     model_device: str
     converged: list[bool]
     cell_forces_list: list[np.ndarray | None] | None = None
+    stress_list: list[np.ndarray | None] | None = None
+    max_ionic_forces: list[float | None] = field(default_factory=list)
+    max_cell_forces: list[float | None] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -121,16 +125,22 @@ def _scaler_key(
     mode: str = "optimize",
     periodic_3d: bool = True,
     include_cell_forces: bool = False,
-    optimizer_name: str = "fire",
+    optimizer_name: str | None = None,
 ) -> _ScalerKey:
+    mode_str = str(mode)
+    resolved_opt = (
+        ("none" if mode_str == "static" else "fire")
+        if optimizer_name is None
+        else str(optimizer_name)
+    )
     return _ScalerKey(
         model_id=id(ts_model),
         device=_device_key(device),
         padding=float(padding),
-        mode=str(mode),
+        mode=mode_str,
         periodic_3d=bool(periodic_3d),
         include_cell_forces=bool(include_cell_forces),
-        optimizer_name=str(optimizer_name),
+        optimizer_name=resolved_opt,
     )
 
 
@@ -345,7 +355,15 @@ def _resolve_autobatcher_max_atoms_to_try(
     config: AdsorptionConfig,
     default_cap: int | None = None,
 ) -> tuple[int, str]:
-    """Resolve ``(max_atoms_to_try, source)`` for TorchSim memory probing."""
+    """Resolve ``(max_atoms_to_try, source)`` for TorchSim memory probing.
+
+    Returns source ``"config_override"`` when
+    ``config.autobatcher_max_atoms_to_try`` is set, ``"default_cap"`` when a
+    caller-supplied *default_cap* is used (for example,
+    :func:`estimate_parallel_relaxation_capacity` passes
+    ``_DYNAMIC_AUTOBATCHER_CAP_MAX`` to probe full GPU capacity rather than
+    runtime batch size), and ``"dynamic"`` for the bucketed runtime batch cap.
+    """
     override = config.autobatcher_max_atoms_to_try
     if override is not None:
         if isinstance(override, bool) or not isinstance(override, (int, np.integer)):
@@ -360,7 +378,7 @@ def _resolve_autobatcher_max_atoms_to_try(
             )
         return val, "config_override"
     if default_cap is not None:
-        return int(default_cap), "dynamic"
+        return int(default_cap), "default_cap"
     return _dynamic_max_atoms_to_try(max_n_atoms, n_systems), "dynamic"
 
 
@@ -757,8 +775,8 @@ def _prepare_autobatcher(
     padding: float,
     mode: str,
     context: str,
+    optimizer_name: str,
     include_cell_forces: bool = False,
-    optimizer_name: str = "none",
     config: AdsorptionConfig | None = None,
     require_batcher_cls: bool = False,
     log_prefix: str | None = None,
@@ -893,6 +911,7 @@ def batch_static(
         padding=padding,
         mode="static",
         context="batch_static",
+        optimizer_name="none",
         config=config,
     )
 
@@ -1064,26 +1083,72 @@ def _unpack_per_system_forces(
     return list(np.split(ordered, splits))
 
 
+def _unpack_per_system_3x3(
+    state: Any,
+    attr: str,
+    n_systems: int,
+    *,
+    warn_msg: str,
+    debug_only: bool = False,
+) -> list[np.ndarray] | None:
+    """Split a batched TorchSim ``(n_systems, 3, 3)`` tensor attribute per system."""
+    tensor = getattr(state, attr, None)
+    if tensor is None:
+        return None
+    arr = _to_numpy(tensor, dtype=float)
+    if arr.shape == (n_systems, 3, 3):
+        return [arr[i] for i in range(n_systems)]
+    if n_systems == 1 and arr.shape == (3, 3):
+        return [arr]
+    log_fn = logger.debug if debug_only else logger.warning
+    log_fn(warn_msg, arr.shape, n_systems)
+    return None
+
+
 def _unpack_per_system_cell_forces(
     state: Any,
     n_systems: int,
 ) -> list[np.ndarray | None]:
     """Split a batched TorchSim ``(n_systems, 3, 3)`` cell_forces tensor per system."""
-    cell_forces = getattr(state, "cell_forces", None)
-    if cell_forces is None:
-        return [None] * n_systems
-    cf_np = _to_numpy(cell_forces, dtype=float)
-    if cf_np.shape == (n_systems, 3, 3):
-        return [cf_np[i] for i in range(n_systems)]
-    if n_systems == 1 and cf_np.shape == (3, 3):
-        return [cf_np]
-    logger.warning(
-        "Unexpected batched cell_forces shape %s (expected (%d, 3, 3)); "
-        "skipping cell-force convergence check",
-        cf_np.shape,
+    tensors = _unpack_per_system_3x3(
+        state,
+        "cell_forces",
         n_systems,
+        warn_msg=(
+            "Unexpected batched cell_forces shape %s (expected (%d, 3, 3)); "
+            "skipping cell-force convergence check"
+        ),
     )
-    return [None] * n_systems
+    return [None] * n_systems if tensors is None else [*tensors]
+
+
+def _unpack_per_system_stress(
+    state: Any,
+    n_systems: int,
+) -> list[np.ndarray | None] | None:
+    """Split a batched TorchSim ``(n_systems, 3, 3)`` stress tensor into Voigt-6 arrays."""
+    tensors = _unpack_per_system_3x3(
+        state,
+        "stress",
+        n_systems,
+        warn_msg=(
+            "Unexpected batched stress shape %s (expected (%d, 3, 3)); "
+            "omitting precomputed stress"
+        ),
+        debug_only=True,
+    )
+    if tensors is None:
+        return None
+    out: list[np.ndarray | None] = []
+    for i, s_i in enumerate(tensors):
+        if bool(np.all(np.isfinite(s_i))):
+            out.append(full_3x3_to_voigt_6_stress(s_i))
+        else:
+            logger.debug(
+                "Omitting non-finite precomputed stress tensor for system %d", i
+            )
+            out.append(None)
+    return out
 
 
 def _copy_atoms_info(src_info: dict[str, Any]) -> dict[str, Any]:
@@ -1134,9 +1199,10 @@ def _compute_batch_converged(
     fmax: float,
     frozen_indices_per_system: Sequence[Sequence[int]] | None = None,
     cell_forces_list: Sequence[np.ndarray | None] | None = None,
+    check_ionic_forces: bool = True,
     include_cell_forces: bool = False,
-) -> list[bool]:
-    """Evaluate per-system force (and optional cell-force) convergence against *fmax*."""
+) -> tuple[list[bool], list[float | None], list[float | None]]:
+    """Evaluate per-system convergence and precompute ionic/cell max force norms."""
     n = len(forces_list)
     frozen_seq: Sequence[Sequence[int] | None] = (
         frozen_indices_per_system
@@ -1146,14 +1212,26 @@ def _compute_batch_converged(
     cf_seq: Sequence[np.ndarray | None] = (
         cell_forces_list if cell_forces_list is not None else [None] * n
     )
-    return [
-        math.isfinite(float(e_val))
-        and _forces_within_fmax(forces_i, fmax, frozen=frozen_i)
-        and (not include_cell_forces or _forces_within_fmax(cf_i, fmax))
-        for e_val, forces_i, frozen_i, cf_i in zip(
-            energy_arr, forces_list, frozen_seq, cf_seq, strict=True
+    converged: list[bool] = []
+    max_ionic_forces: list[float | None] = []
+    max_cell_forces: list[float | None] = []
+    for e_val, forces_i, frozen_i, cf_i in zip(
+        energy_arr, forces_list, frozen_seq, cf_seq, strict=True
+    ):
+        max_f = (
+            _max_force_norm(forces_i, frozen=frozen_i) if check_ionic_forces else None
         )
-    ]
+        max_cf = _max_force_norm(cf_i) if include_cell_forces else None
+        ionic_ok = (not check_ionic_forces) or (
+            max_f is not None and math.isfinite(max_f) and max_f <= fmax
+        )
+        cell_ok = (not include_cell_forces) or (
+            max_cf is not None and math.isfinite(max_cf) and max_cf <= fmax
+        )
+        converged.append(math.isfinite(float(e_val)) and ionic_ok and cell_ok)
+        max_ionic_forces.append(max_f)
+        max_cell_forces.append(max_cf)
+    return converged, max_ionic_forces, max_cell_forces
 
 
 def _stamp_batch_convergence(
@@ -1164,7 +1242,7 @@ def _stamp_batch_convergence(
     fmax: float,
     steps: int,
     warn: bool = True,
-) -> int:
+) -> None:
     """Stamp ``atoms.info['converged']`` on finite entries and optionally warn."""
     n_ok = 0
     n_unconverged = 0
@@ -1184,7 +1262,39 @@ def _stamp_batch_convergence(
             fmax,
             steps,
         )
-    return n_unconverged
+
+
+def _finalize_batch_result(
+    opt_res: _BatchOptimizeResult,
+    *,
+    label: str,
+    fmax: float,
+    steps: int,
+    require_forces: bool = False,
+    include_cell_forces: bool = False,
+    label_prefix: str = "",
+    warn_unconverged: bool = True,
+) -> list[tuple[Atoms, float, np.ndarray | None] | None]:
+    """Filter non-finite entries from *opt_res* and stamp ``atoms.info['converged']``."""
+    cf_buf = opt_res.cell_forces_list or []
+    has_cf = include_cell_forces and len(cf_buf) == len(opt_res.atoms_list)
+    filtered = _filter_finite_batch(
+        opt_res.atoms_list,
+        opt_res.energy_arr,
+        opt_res.forces_list,
+        require_forces=require_forces,
+        cell_forces_list=cf_buf if has_cf else None,
+        label_prefix=label_prefix,
+    )
+    _stamp_batch_convergence(
+        filtered,
+        opt_res.converged,
+        label=label,
+        fmax=fmax,
+        steps=steps,
+        warn=warn_unconverged,
+    )
+    return filtered
 
 
 def _run_batched_optimize(
@@ -1197,6 +1307,7 @@ def _run_batched_optimize(
     context: str,
     optimizer_name: str | None = None,
     frozen_indices_per_system: Sequence[Sequence[int]] | None = None,
+    check_ionic_forces: bool = True,
     include_cell_forces: bool = False,
     init_kwargs: dict[str, Any] | None = None,
     require_constraints: bool = False,
@@ -1210,6 +1321,8 @@ def _run_batched_optimize(
             [],
             _resolve_model_device(ts_model, config),
             converged=[],
+            max_ionic_forces=[],
+            max_cell_forces=[],
         )
     items = list(systems)
     resolved_opt_name = _validate_ts_optimizer(
@@ -1237,18 +1350,22 @@ def _run_batched_optimize(
         )
         e_arr = np.asarray([e for e, _ in static_res], dtype=float)
         f_list = [f for _, f in static_res]
+        converged_list, max_ionic_list, max_cell_list = _compute_batch_converged(
+            e_arr,
+            f_list,
+            fmax=fmax,
+            frozen_indices_per_system=frozen_indices_per_system,
+            check_ionic_forces=check_ionic_forces,
+            include_cell_forces=include_cell_forces,
+        )
         return _BatchOptimizeResult(
             [a.copy() for a in items],
             e_arr,
             f_list,
             model_device,
-            converged=_compute_batch_converged(
-                e_arr,
-                f_list,
-                fmax=fmax,
-                frozen_indices_per_system=frozen_indices_per_system,
-                include_cell_forces=include_cell_forces,
-            ),
+            converged=converged_list,
+            max_ionic_forces=max_ionic_list,
+            max_cell_forces=max_cell_list,
         )
 
     optimizer = _resolve_ts_optimizer(resolved_opt_name)
@@ -1333,12 +1450,14 @@ def _run_batched_optimize(
         if include_cell_forces
         else None
     )
-    converged_list = _compute_batch_converged(
+    stress_list = _unpack_per_system_stress(final_state, len(atoms_list))
+    converged_list, max_ionic_list, max_cell_list = _compute_batch_converged(
         energy_arr,
         forces_list,
         fmax=fmax,
         frozen_indices_per_system=frozen_indices_per_system,
         cell_forces_list=cell_forces_list,
+        check_ionic_forces=check_ionic_forces,
         include_cell_forces=include_cell_forces,
     )
     return _BatchOptimizeResult(
@@ -1348,6 +1467,9 @@ def _run_batched_optimize(
         model_device,
         converged=converged_list,
         cell_forces_list=cell_forces_list,
+        stress_list=stress_list,
+        max_ionic_forces=max_ionic_list,
+        max_cell_forces=max_cell_list,
     )
 
 
@@ -1390,18 +1512,12 @@ def optimize_isolated_molecules_batched(
         context="optimize_isolated_molecules_batched",
         log_prefix="Isolated autobatcher probe",
     )
-    filtered = _filter_finite_batch(
-        opt_res.atoms_list,
-        opt_res.energy_arr,
-        opt_res.forces_list,
-        label_prefix="isolated",
-    )
-    _stamp_batch_convergence(
-        filtered,
-        opt_res.converged,
+    filtered = _finalize_batch_result(
+        opt_res,
         label="Isolated optimisation",
         fmax=fmax,
         steps=steps,
+        label_prefix="isolated",
     )
     results: list[tuple[Atoms, float] | None] = [
         None if item is None else (item[0], item[1]) for item in filtered
@@ -1470,25 +1586,25 @@ def optimize_adsorbate_slab_batched(
         fmax=config.fmax,
         max_steps=config.relaxation_steps,
         context="optimize_adsorbate_slab_batched",
-        frozen_indices_per_system=[frozen_indices] * len(combined_atoms_list),
+        frozen_indices_per_system=[tuple(frozen_indices)] * len(combined_atoms_list),
         require_constraints=True,
     )
 
-    filtered = _filter_finite_batch(
-        opt_res.atoms_list,
-        opt_res.energy_arr,
-        opt_res.forces_list,
-        require_forces=True,
-    )
-    _stamp_batch_convergence(
-        filtered,
-        opt_res.converged,
+    filtered = _finalize_batch_result(
+        opt_res,
         label="Autobatcher optimisation",
         fmax=config.fmax,
         steps=config.relaxation_steps,
+        require_forces=True,
+    )
+    stress_buf = (
+        opt_res.stress_list
+        if opt_res.stress_list is not None
+        and len(opt_res.stress_list) == len(opt_res.atoms_list)
+        else None
     )
     out: list[Atoms | None] = []
-    for item in filtered:
+    for i, item in enumerate(filtered):
         if item is None:
             out.append(None)
             continue
@@ -1501,6 +1617,7 @@ def optimize_adsorbate_slab_batched(
             atoms,
             energy=e_val,
             forces=forces_i,
+            stress=stress_buf[i] if stress_buf is not None else None,
             model_name=config.model_name,
             device=opt_res.model_device,
             task_name=config.task_name,
@@ -1520,53 +1637,47 @@ def optimize_adsorbate_slab_batched(
 
 def _warn_unconverged_relaxed_structures(
     filtered: Sequence[tuple[Atoms, float, np.ndarray | None] | None],
-    cell_forces_res: Sequence[np.ndarray | None],
     *,
     converged: Sequence[bool],
-    mode: SLAB_RELAXATION_MODE,
-    frozen_indices_per_system: Sequence[Sequence[int]] | None,
+    max_ionic_forces: Sequence[float | None],
+    max_cell_forces: Sequence[float | None],
+    check_ionic_forces: bool,
+    include_cell_forces: bool,
     fmax: float,
     steps: int,
     context: str,
 ) -> None:
     """Log one per-structure warning naming every unconverged ionic/cell force term."""
-    frozen_iter: Sequence[Sequence[int] | None] = (
-        [None] * len(filtered)
-        if frozen_indices_per_system is None
-        else frozen_indices_per_system
-    )
-    for res, cf_i, frozen_i, is_conv in zip(
-        filtered, cell_forces_res, frozen_iter, converged, strict=True
+    for res, is_conv, max_f, max_cf in zip(
+        filtered, converged, max_ionic_forces, max_cell_forces, strict=True
     ):
-        if res is None:
+        if res is None or is_conv:
             continue
-        _atoms_i, _energy_i, forces_i = res
-        unconv_terms: list[str] = []
-        if mode in ("ionic_only", "full"):
-            max_f = _max_force_norm(forces_i, frozen=frozen_i)
-            if max_f is not None and (not math.isfinite(max_f) or max_f > fmax):
-                unconv_terms.append(f"max force {max_f:.4f}")
-        if mode in ("cell_only", "full"):
-            max_cf = _max_force_norm(cf_i)
-            if max_cf is not None and (not math.isfinite(max_cf) or max_cf > fmax):
-                unconv_terms.append(f"max cell force {max_cf:.4f}")
-        if unconv_terms:
-            logger.warning(
-                "%s TorchSim relaxation did not converge within %d steps "
-                "(%s > fmax %.4f eV/A)",
-                context,
-                steps,
-                ", ".join(unconv_terms),
-                fmax,
-            )
-        elif not is_conv:
-            logger.warning(
-                "%s TorchSim relaxation did not converge within %d steps "
-                "(fmax %.4f eV/A)",
-                context,
-                steps,
-                fmax,
-            )
+        exceeded_terms: list[str] = []
+        unverified_terms: list[str] = []
+        if check_ionic_forces:
+            if max_f is None:
+                unverified_terms.append("ionic forces unavailable")
+            elif not math.isfinite(max_f) or max_f > fmax:
+                exceeded_terms.append(f"max force {max_f:.4f}")
+        if include_cell_forces:
+            if max_cf is None:
+                unverified_terms.append("cell forces unavailable")
+            elif not math.isfinite(max_cf) or max_cf > fmax:
+                exceeded_terms.append(f"max cell force {max_cf:.4f}")
+        parts: list[str] = []
+        if exceeded_terms:
+            parts.append(f"{', '.join(exceeded_terms)} > fmax {fmax:.4f} eV/A")
+        if unverified_terms:
+            parts.append(", ".join(unverified_terms))
+        if not exceeded_terms:
+            parts.append(f"fmax {fmax:.4f} eV/A")
+        logger.warning(
+            "%s TorchSim relaxation did not converge within %d steps (%s)",
+            context,
+            steps,
+            "; ".join(parts),
+        )
 
 
 def relax_structures_batched(
@@ -1580,10 +1691,12 @@ def relax_structures_batched(
     steps: int = DEFAULT_SLAB_RELAXATION_STEPS,
     frozen_indices_per_system: Sequence[Sequence[int]] | None = None,
     context: str = "slab",
-) -> list[tuple[Atoms, float, np.ndarray | None] | None]:
+) -> list[tuple[Atoms, float, np.ndarray | None, np.ndarray | None] | None]:
     """Batch-relax substrate or adatom variants via native ``ts.optimize()``.
 
-    Supports ``ionic_only``, ``cell_only``, and ``full`` (unmasked 3D
+    Returns 4-tuples ``(atoms, energy, forces, stress)`` per structure (with
+    Voigt-6 ``stress`` when precomputed, else ``None``). Supports
+    ``ionic_only``, ``cell_only``, and ``full`` (unmasked 3D
     ``CellFilter.unit``). Individual structures whose energy, forces, or cell
     forces become non-finite return ``None`` at their slot so multi-variant
     callers can skip failed variants while single-structure callers raise
@@ -1622,10 +1735,13 @@ def relax_structures_batched(
     _validate_ts_optimizer(str(optimizer_name))
     if ts_model is None:
         raise ValueError("ts_model must not be None")
+    check_ionic = mode != "cell_only"
     include_cell = mode in ("cell_only", "full")
     init_kwargs: dict[str, Any] | None = None
     if include_cell:
-        if getattr(ts_model, "compute_stress", None) is False:
+        if (cs := getattr(ts_model, "compute_stress", None)) is not None and not bool(
+            cs
+        ):
             raise ValueError(
                 f"{context}: mode={mode!r} requires stress computation, but "
                 "ts_model has compute_stress=False"
@@ -1659,6 +1775,7 @@ def relax_structures_batched(
             context=context,
             optimizer_name=optimizer_name,
             frozen_indices_per_system=frozen_indices_per_system,
+            check_ionic_forces=check_ionic,
             include_cell_forces=include_cell,
             init_kwargs=init_kwargs,
             log_prefix=f"{context} autobatcher probe",
@@ -1670,39 +1787,39 @@ def relax_structures_batched(
             f"{context} relaxation failed in mode={mode!r}: {exc}"
         ) from exc
 
-    cf_buf = opt_res.cell_forces_list or []
-    has_cf = include_cell and len(cf_buf) == len(opt_res.atoms_list)
-    filtered = _filter_finite_batch(
-        opt_res.atoms_list,
-        opt_res.energy_arr,
-        opt_res.forces_list,
-        cell_forces_list=cf_buf if has_cf else None,
-        label_prefix=context,
-    )
-    _stamp_batch_convergence(
-        filtered,
-        opt_res.converged,
+    filtered = _finalize_batch_result(
+        opt_res,
         label=f"{context} TorchSim relaxation",
         fmax=fmax,
         steps=steps,
-        warn=False,
-    )
-    cell_forces_res: list[np.ndarray | None] = (
-        [
-            None if res is None else cf_i
-            for res, cf_i in zip(filtered, cf_buf, strict=True)
-        ]
-        if has_cf
-        else [None] * len(filtered)
+        include_cell_forces=include_cell,
+        label_prefix=context,
+        warn_unconverged=False,
     )
     _warn_unconverged_relaxed_structures(
         filtered,
-        cell_forces_res,
         converged=opt_res.converged,
-        mode=mode,
-        frozen_indices_per_system=frozen_indices_per_system,
+        max_ionic_forces=opt_res.max_ionic_forces,
+        max_cell_forces=opt_res.max_cell_forces,
+        check_ionic_forces=check_ionic,
+        include_cell_forces=include_cell,
         fmax=fmax,
         steps=steps,
         context=context,
     )
-    return filtered
+    stress_buf = (
+        opt_res.stress_list
+        if opt_res.stress_list is not None and len(opt_res.stress_list) == len(filtered)
+        else None
+    )
+    return [
+        None
+        if item is None
+        else (
+            item[0],
+            item[1],
+            item[2],
+            stress_buf[i] if stress_buf is not None else None,
+        )
+        for i, item in enumerate(filtered)
+    ]

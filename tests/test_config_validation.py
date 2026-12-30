@@ -1101,3 +1101,25 @@ def test_bo_penalty_reason_tokens_default_transfer_and_unhashable_campaign_doc()
     assert not isinstance(doc, Hashable)
     with pytest.raises(TypeError, match="unhashable"):
         hash(doc)
+
+
+def test_fmax_must_not_exceed_max_force_convergence():
+    """AdsorptionConfig rejects fmax > max_force_convergence (#26)."""
+    with pytest.raises(ValueError, match="fmax must be <= max_force_convergence"):
+        AdsorptionConfig(fmax=0.1)
+    cfg = AdsorptionConfig(fmax=0.1, max_force_convergence=0.1)
+    assert cfg.fmax == pytest.approx(0.1)
+    assert cfg.max_force_convergence == pytest.approx(0.1)
+
+
+def test_from_dict_rejects_non_string_unknown_keys_cleanly():
+    """Non-string unknown keys raise ValueError instead of TypeError (#50)."""
+    with pytest.raises(ValueError, match="unknown keys"):
+        AdsorptionConfig.from_dict(cast(Any, {1: "bad", "z_unknown": 2}))
+
+
+@pytest.mark.parametrize("bad_device", ["cuda:00", "cuda:007", "cuda:01"])
+def test_cuda_device_rejects_leading_zeros(bad_device: str):
+    """Non-canonical leading-zero CUDA device indices are rejected (#51)."""
+    with pytest.raises(ValueError, match="device must be"):
+        AdsorptionConfig(device=bad_device)

@@ -12,6 +12,7 @@ void candidates (empty ``atom_indices``). Classification is therefore exact:
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 
 import numpy as np
@@ -33,6 +34,8 @@ from .site_coords import (
     wrap_if_periodic,
 )
 from .site_types import Site, site_kind_from_type_and_supports
+
+logger = logging.getLogger(__name__)
 
 
 def site_env_fingerprint(
@@ -172,6 +175,7 @@ def build_site_records(
     rows: list[
         tuple[int, np.ndarray, np.ndarray, str, tuple[int, ...], tuple[float, ...]]
     ] = []
+    dropped_degenerate = 0
     for i in range(n):
         raw_supp = tuple(int(j) for j in atom_indices[i] if 0 <= int(j) < n_pos)
         site_type = _site_type_from_support_count(len(raw_supp))
@@ -188,6 +192,7 @@ def build_site_records(
                 norms[i], fallback=None, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS
             )
             if float(np.linalg.norm(normal)) <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+                dropped_degenerate += 1
                 continue
             if (
                 support_positions is not None
@@ -218,6 +223,12 @@ def build_site_records(
                     pbc_arr,
                 )
         rows.append((i, xyz, normal, site_type, raw_supp, dists))
+
+    if dropped_degenerate > 0:
+        logger.warning(
+            "build_site_records dropped %d wall candidate(s) with degenerate normals",
+            dropped_degenerate,
+        )
 
     if not rows:
         return []

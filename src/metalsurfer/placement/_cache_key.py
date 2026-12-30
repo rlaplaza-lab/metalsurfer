@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 import threading
 from collections.abc import Hashable
+from typing import Any, overload
 
 import numpy as np
 from ase import Atoms
@@ -94,10 +95,16 @@ class BoundedFifoCache[T]:
         self._store: dict[Hashable, T] = {}
         self._lock = threading.Lock()
 
-    def get(self, key: Hashable) -> T | None:
-        """Return the cached value for *key*, or ``None`` if absent."""
+    @overload
+    def get(self, key: Hashable) -> T | None: ...
+
+    @overload
+    def get[D](self, key: Hashable, default: D) -> T | D: ...
+
+    def get(self, key: Hashable, default: Any = None) -> Any:
+        """Return the cached value for *key*, or *default* if absent."""
         with self._lock:
-            return self._store.get(key)
+            return self._store.get(key, default)
 
     def store(self, key: Hashable, value: T) -> T:
         """Insert *value* under *key* (evicting oldest on overflow) and return the stored value."""

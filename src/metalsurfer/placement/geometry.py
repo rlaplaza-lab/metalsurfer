@@ -10,6 +10,7 @@ from ase import Atoms
 
 from .._geom_pbc import (
     apply_reduced_basis_mic,
+    inertia_principal_axes,
     mic_pairwise_deltas_and_distances,
     resolve_reduced_periodic_basis,
 )
@@ -71,7 +72,39 @@ class _SlabDistanceScratch:
     pre_ads_pos: np.ndarray | None = None
     pre_ads_syms: list[str] | None = None
     pre_ads_cov_r: np.ndarray | None = None
+    pre_ads_vdw_r: np.ndarray | None = None
     slab_numbers: np.ndarray | None = None
+
+
+def _slab_scratch_matches(
+    slab: Atoms,
+    exclude_n: int | None,
+    mat_type: str,
+    slab_scratch: _SlabDistanceScratch,
+) -> bool:
+    """Return True when *slab_scratch* matches *slab* cell, PBC, positions, and numbers."""
+    expected_sub = len(slab) if exclude_n is None else int(exclude_n)
+    expected_pre = 0 if exclude_n is None else len(slab) - int(exclude_n)
+    actual_pre = (
+        0 if slab_scratch.pre_ads_pos is None else len(slab_scratch.pre_ads_pos)
+    )
+    if (
+        slab_scratch.pbc != material_aware_pbc(mat_type)
+        or len(slab_scratch.slab_pos) != expected_sub
+        or actual_pre != expected_pre
+        or slab_scratch.slab_numbers is None
+        or not np.array_equal(slab_scratch.slab_numbers, slab.numbers)
+        or not np.array_equal(slab_scratch.cell, slab.cell.array)
+    ):
+        return False
+    pos = slab.positions
+    if exclude_n is None:
+        return np.array_equal(slab_scratch.slab_pos, pos)
+    return (
+        np.array_equal(slab_scratch.slab_pos, pos[:exclude_n])
+        and slab_scratch.pre_ads_pos is not None
+        and np.array_equal(slab_scratch.pre_ads_pos, pos[exclude_n:])
+    )
 
 
 def normalize_quaternion(quat: np.ndarray) -> np.ndarray:
@@ -792,15 +825,7 @@ def _compute_inertia_tensor(
     positions: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute inertia tensor and return ``(eigenvalues, eigenvectors)`` ordered ascending."""
-    pos = np.asarray(positions, dtype=float)
-    n = len(pos)
-    if n == 0:
-        return np.zeros(3, dtype=float), np.eye(3, dtype=float)
-    r = pos - np.mean(pos, axis=0)
-    inertia = float(np.sum(r * r)) * np.eye(3) - (r.T @ r)
-    eigenvals, eigenvecs = np.linalg.eigh(inertia)
-    order = np.argsort(eigenvals)
-    return eigenvals[order], eigenvecs[:, order]
+    return inertia_principal_axes(positions)
 
 
 def _classify_molecule_shape(
@@ -944,7 +969,7 @@ def _surface_aligned_rotation(
         if nv > _BINDER_VECTOR_MIN_NORM:
             R = _rotation_to_align_vector_to_target(-(v / nv), normal)
             return (R @ pos.T).T, R
-    rotated, _, best_R = _principal_axis_rotation(pos, normal)
+    rotated, best_R = _principal_axis_rotation(pos, normal)
     return rotated, best_R
 
 
@@ -1024,11 +1049,11 @@ def _vertical_orientation_from_principal_axis(
 def _principal_axis_rotation(
     adsorbate_positions: np.ndarray,
     normal_vector: np.ndarray,
-) -> tuple[np.ndarray, float, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Rotate centered adsorbate around tangent principal axes to maximize normal clearance."""
     pos = np.asarray(adsorbate_positions, dtype=float).copy()
     if len(pos) == 0:
-        return pos.reshape(0, 3), 0.0, np.eye(3, dtype=float)
+        return pos.reshape(0, 3), np.eye(3, dtype=float)
     com = np.mean(pos, axis=0)
     normal = unit_normal(normal_vector)
 
@@ -1079,11 +1104,10 @@ def _principal_axis_rotation(
     best_ax, best_step = divmod(best_k, n_steps)
     R_win = _rotation_around_axis(rot_axes[best_ax], float(angles_deg[best_step]))
     best_positions = (R_win @ centered.T).T
-    best_score = float(((best_positions + com) @ normal).min())
     best_R = R_win @ R_total
     best_positions = best_positions - np.mean(best_positions, axis=0)
 
-    return best_positions, best_score, best_R
+    return best_positions, best_R
 
 
 def _mol_slab_contact_arrays(
@@ -1094,6 +1118,7 @@ def _mol_slab_contact_arrays(
     exclude_slab_atoms: int | None = None,
     pairwise_distances: np.ndarray | None = None,
     slab_scratch: _SlabDistanceScratch | None = None,
+    _scratch_verified: bool = False,
 ) -> tuple[
     np.ndarray, np.ndarray, list[str], list[str], np.ndarray, list[bool], np.ndarray
 ]:
@@ -1106,25 +1131,27 @@ def _mol_slab_contact_arrays(
     mol_syms = list(molecule_atoms.get_chemical_symbols())
     mol_pos = molecule_atoms.get_positions()
     pbc = material_aware_pbc(material_type)
-    expected_n = (
-        len(slab)
-        if exclude_slab_atoms is None
-        else min(len(slab), int(exclude_slab_atoms))
+    effective_exclude = (
+        None
+        if exclude_slab_atoms is None or int(exclude_slab_atoms) >= len(slab)
+        else int(exclude_slab_atoms)
     )
-    if (
-        slab_scratch is not None
-        and len(slab_scratch.slab_pos) == expected_n
-        and slab_scratch.pbc == pbc
-    ):
-        slab_pos = slab_scratch.slab_pos
-        slab_syms = slab_scratch.slab_syms
-        cell = slab_scratch.cell
+    matched = _validated_slab_scratch(
+        slab,
+        effective_exclude,
+        material_type,
+        slab_scratch,
+        scratch_verified=_scratch_verified,
+    )
+    if matched is not None:
+        slab_pos = matched.slab_pos
+        slab_syms = matched.slab_syms
+        cell = matched.cell
     else:
         slab_syms = list(slab.get_chemical_symbols())
-        if exclude_slab_atoms is not None:
-            n_keep = int(exclude_slab_atoms)
-            slab_pos = slab.get_positions()[:n_keep]
-            slab_syms = slab_syms[:n_keep]
+        if effective_exclude is not None:
+            slab_pos = slab.get_positions()[:effective_exclude]
+            slab_syms = slab_syms[:effective_exclude]
         else:
             slab_pos = slab.get_positions()
         cell = np.asarray(slab.get_cell(), dtype=float)
@@ -1137,6 +1164,37 @@ def _mol_slab_contact_arrays(
     return mol_pos, slab_pos, mol_syms, slab_syms, cell, pbc, dists
 
 
+def _validated_slab_scratch(
+    slab: Atoms,
+    exclude_slab_atoms: int | None,
+    material_type: str,
+    slab_scratch: _SlabDistanceScratch | None,
+    *,
+    scratch_verified: bool,
+) -> _SlabDistanceScratch | None:
+    """Return *slab_scratch* when verified or matching *slab*, else ``None``."""
+    if slab_scratch is None:
+        return None
+    effective_exclude = (
+        None
+        if exclude_slab_atoms is None or int(exclude_slab_atoms) >= len(slab)
+        else int(exclude_slab_atoms)
+    )
+    if scratch_verified:
+        expected_n = len(slab) if effective_exclude is None else effective_exclude
+        return (
+            slab_scratch
+            if len(slab_scratch.slab_pos) == expected_n
+            and slab_scratch.pbc == material_aware_pbc(material_type)
+            else None
+        )
+    return (
+        slab_scratch
+        if _slab_scratch_matches(slab, effective_exclude, material_type, slab_scratch)
+        else None
+    )
+
+
 def calculate_contact_quality(
     molecule_atoms: Atoms,
     slab: Atoms,
@@ -1147,6 +1205,7 @@ def calculate_contact_quality(
     pairwise_distances: np.ndarray | None = None,
     slab_scratch: _SlabDistanceScratch | None = None,
     mol_cov_r: np.ndarray | None = None,
+    _scratch_verified: bool = False,
 ) -> dict[str, float | int]:
     """Contact metrics: min distance, covalent ratio at closest pair, and pair counts.
 
@@ -1173,6 +1232,13 @@ def calculate_contact_quality(
     mol_cov_r
         Optional precomputed adsorbate covalent radii array.
     """
+    active_scratch = _validated_slab_scratch(
+        slab,
+        exclude_slab_atoms,
+        material_type,
+        slab_scratch,
+        scratch_verified=_scratch_verified,
+    )
     _mol_pos, _slab_pos, mol_syms, slab_syms, _cell, _pbc, dists = (
         _mol_slab_contact_arrays(
             molecule_atoms,
@@ -1180,7 +1246,8 @@ def calculate_contact_quality(
             material_type=material_type,
             exclude_slab_atoms=exclude_slab_atoms,
             pairwise_distances=pairwise_distances,
-            slab_scratch=slab_scratch,
+            slab_scratch=active_scratch,
+            _scratch_verified=active_scratch is not None,
         )
     )
     mol_size, slab_size = dists.shape
@@ -1199,7 +1266,7 @@ def calculate_contact_quality(
     mol_r = radii_or_cached(mol_syms, mol_cov_r, kind="covalent")
     slab_r = radii_or_cached(
         slab_syms,
-        None if slab_scratch is None else slab_scratch.slab_cov_r,
+        None if active_scratch is None else active_scratch.slab_cov_r,
         kind="covalent",
     )
     r1 = float(mol_r[i_closest])
@@ -1352,6 +1419,7 @@ def check_initial_placement_distance(
     slab_scratch: _SlabDistanceScratch | None = None,
     mol_cov_r: np.ndarray | None = None,
     mol_vdw_r: np.ndarray | None = None,
+    _scratch_verified: bool = False,
 ) -> tuple[bool, float, str | None]:
     r"""Check if the initial placement satisfies distance constraints.
 
@@ -1395,6 +1463,13 @@ def check_initial_placement_distance(
     mol_vdw_r
         Optional precomputed adsorbate van der Waals radii array.
     """
+    active_scratch = _validated_slab_scratch(
+        slab,
+        exclude_slab_atoms,
+        material_type,
+        slab_scratch,
+        scratch_verified=_scratch_verified,
+    )
     mol_pos, slab_pos, mol_syms, slab_syms, _cell, _pbc, dists = (
         _mol_slab_contact_arrays(
             molecule_atoms,
@@ -1402,7 +1477,8 @@ def check_initial_placement_distance(
             material_type=material_type,
             exclude_slab_atoms=exclude_slab_atoms,
             pairwise_distances=pairwise_distances,
-            slab_scratch=slab_scratch,
+            slab_scratch=active_scratch,
+            _scratch_verified=active_scratch is not None,
         )
     )
     if dists.size == 0 or dists.shape[0] == 0 or dists.shape[1] == 0:
@@ -1411,7 +1487,7 @@ def check_initial_placement_distance(
     mol_r = radii_or_cached(mol_syms, mol_cov_r, kind="covalent")
     slab_r = radii_or_cached(
         slab_syms,
-        None if slab_scratch is None else slab_scratch.slab_cov_r,
+        None if active_scratch is None else active_scratch.slab_cov_r,
         kind="covalent",
     )
     clears, actual_min, _, _ = covalent_floor_contact_metrics(
@@ -1433,7 +1509,7 @@ def check_initial_placement_distance(
             radii_or_cached(mol_syms, mol_vdw_r, kind="vdw"),
             radii_or_cached(
                 slab_syms,
-                None if slab_scratch is None else slab_scratch.slab_vdw_r,
+                None if active_scratch is None else active_scratch.slab_vdw_r,
                 kind="vdw",
             ),
             float(vdw_overlap_scale),
@@ -1458,6 +1534,7 @@ def check_initial_contact_quality(
     pairwise_distances: np.ndarray | None = None,
     slab_scratch: _SlabDistanceScratch | None = None,
     mol_cov_r: np.ndarray | None = None,
+    _scratch_verified: bool = False,
 ) -> tuple[bool, str]:
     """Return contact-quality gate result as ``(ok, reason_token)``.
 
@@ -1493,6 +1570,7 @@ def check_initial_contact_quality(
         pairwise_distances=pairwise_distances,
         slab_scratch=slab_scratch,
         mol_cov_r=mol_cov_r,
+        _scratch_verified=_scratch_verified,
     )
 
     contact_dist = float(metrics["contact_distance"])

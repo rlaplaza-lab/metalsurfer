@@ -1522,3 +1522,99 @@ def test_close_packed_slab_dissociative_pairs_include_same_sublattice_hollows():
     assert any(abs(d - 2.700) < 0.05 for d in dists)
     assert all(d < 3.0 for d in dists)
     assert all(p.site_type1 == "hollow" and p.site_type2 == "hollow" for p in pairs)
+
+
+@pytest.mark.parametrize("include_vdw", [True, False])
+def test_dissociative_covered_vdw_scratch_caching_and_forwarding(
+    monkeypatch, include_vdw
+):
+    """#29/#36/#77: dissociative descriptors populate slab_indices and avoid redundant vdW tabulation."""
+    from metalsurfer.placement import cutoffs as cutoffs_mod
+    from metalsurfer.placement import dissociative as dissoc_mod
+    from metalsurfer.placement.pose import checks as checks_mod
+
+    bare = make_slab()
+    z_top = float(np.max(bare.positions[:, 2]))
+    covered = bare + Atoms("O", positions=[[0.0, 0.0, z_top + 2.2]])
+    cfg = AdsorptionConfig(
+        enable_dissociative_placement=True,
+        reject_vdw_overlaps=True,
+        vdw_overlap_scale=0.85,
+    )
+    pairs = _get_dissociative_site_pairs(
+        bare, cfg, material_type="slab", adsorbate_symbols=["H", "H"]
+    )
+    assert pairs
+    scratch = checks_mod._build_slab_distance_scratch(
+        covered, len(bare), "slab", include_vdw=include_vdw
+    )
+    if include_vdw:
+        assert scratch.slab_vdw_r is not None and scratch.pre_ads_vdw_r is not None
+    else:
+        assert scratch.slab_vdw_r is None and scratch.pre_ads_vdw_r is None
+
+    real_tabulated = cutoffs_mod.tabulated_radii
+    slab_vdw_recomputes = 0
+    checks_vdw_calls: list[int] = []
+
+    def _spy_cutoffs_tabulated(symbols, *, kind):
+        nonlocal slab_vdw_recomputes
+        if kind == "vdw" and len(symbols) == len(covered):
+            slab_vdw_recomputes += 1
+        return real_tabulated(symbols, kind=kind)
+
+    def _spy_checks_tabulated(symbols, *, kind):
+        if kind == "vdw":
+            checks_vdw_calls.append(len(symbols))
+        return real_tabulated(symbols, kind=kind)
+
+    real_validate = dissoc_mod._validate_posed_adsorbate
+    forwarded_scratches = []
+
+    def _spy_validate(*args, **kwargs):
+        forwarded_scratches.append(kwargs.get("slab_scratch"))
+        return real_validate(*args, **kwargs)
+
+    monkeypatch.setattr(cutoffs_mod, "tabulated_radii", _spy_cutoffs_tabulated)
+    monkeypatch.setattr(
+        "metalsurfer.placement.pose.height.tabulated_radii", _spy_cutoffs_tabulated
+    )
+    monkeypatch.setattr(checks_mod, "tabulated_radii", _spy_checks_tabulated)
+    monkeypatch.setattr(dissoc_mod, "_validate_posed_adsorbate", _spy_validate)
+
+    placed = None
+    chosen_pair = None
+    for idx, pair in enumerate(pairs):
+        checks_vdw_calls.clear()
+        forwarded_scratches.clear()
+        res, _ = _generate_dissociative_placement_from_spec(
+            make_h2(),
+            dissoc_placement_spec(site_index=idx),
+            covered,
+            cfg,
+            slab_for_sites=bare,
+            slab_scratch=scratch,
+            material_type="slab",
+            pairs=pairs,
+        )
+        if res is not None:
+            placed = res
+            chosen_pair = pair
+            break
+
+    assert placed is not None and chosen_pair is not None
+    _, desc = placed
+    expected_indices = tuple(
+        dict.fromkeys((*chosen_pair.indices1, *chosen_pair.indices2))
+    )
+    assert desc.slab_indices == expected_indices
+    assert len(forwarded_scratches) == 1
+    fwd = forwarded_scratches[0]
+    assert (
+        fwd is not None and fwd.slab_vdw_r is not None and fwd.pre_ads_vdw_r is not None
+    )
+    if include_vdw:
+        assert slab_vdw_recomputes == 0
+        assert checks_vdw_calls == []
+    else:
+        assert checks_vdw_calls == [len(bare), len(covered) - len(bare)]

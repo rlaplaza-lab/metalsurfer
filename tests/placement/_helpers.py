@@ -123,7 +123,7 @@ def _identity_round_pose(
     *,
     x_abs: float,
     y_abs: float,
-    z_abs: float | None = 0.0,
+    z_abs: float = 0.0,
     z_fraction: float = 0.5,
     site_type: str = "atop",
     site_index: int = 0,

@@ -180,6 +180,37 @@ class SiteCandidateBatch:
     accessibility_tree_margin: float | None = None
     support_positions: list[np.ndarray] | None = None
 
+    def __post_init__(self) -> None:
+        """Validate parallel array shapes and sequence lengths."""
+        self.vertices = np.asarray(self.vertices, dtype=float)
+        self.normals = np.asarray(self.normals, dtype=float)
+        self.clearances = np.asarray(self.clearances, dtype=float)
+        if self.vertices.ndim != 2 or self.vertices.shape[1] != 3:
+            raise ValueError(
+                "SiteCandidateBatch.vertices must have shape (n, 3), "
+                f"got {self.vertices.shape}"
+            )
+        n = int(self.vertices.shape[0])
+        if self.normals.shape != (n, 3):
+            raise ValueError(
+                f"SiteCandidateBatch.normals must have shape ({n}, 3), "
+                f"got {self.normals.shape}"
+            )
+        if self.clearances.shape != (n,):
+            raise ValueError(
+                f"SiteCandidateBatch.clearances must have shape ({n},), "
+                f"got {self.clearances.shape}"
+            )
+        for field_name, seq in (
+            ("source_hints", self.source_hints),
+            ("atom_indices", self.atom_indices),
+            ("support_positions", self.support_positions),
+        ):
+            if seq is not None and len(seq) != n:
+                raise ValueError(
+                    f"SiteCandidateBatch.{field_name} length {len(seq)} != {n}"
+                )
+
 
 def is_ligand_site(site: Site, n_substrate: int) -> bool:
     """Return True when *site* indexes any pre-adsorbed ligand atom."""

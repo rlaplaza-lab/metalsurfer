@@ -21,7 +21,6 @@ from .checks import (
 from .context import (
     _PlacementContext,
     _PoseBatchCache,
-    _require_pose_z_abs,
     canonical_frame_for_conformer,
     pose_cache_cell,
     resolve_pose_cache_mol_radii,
@@ -113,9 +112,6 @@ def _finalize_placement(
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
     """Translate the pre-rotated positions, validate, and build a descriptor."""
     pose = ctx.pose
-    if pose.z_abs is None:
-        logger.warning("Pose replay requires z_abs for deterministic reconstruction")
-        return None, "missing_z_abs"
     z_abs = float(pose.z_abs)
 
     _set_adsorbate_at_center(
@@ -135,7 +131,7 @@ def _finalize_placement(
     mol_syms = adsorbate.get_chemical_symbols()
     mol_cov_r = (
         resolve_pose_cache_mol_radii(
-            mol_syms, pose_cache, int(pose.conformer_index), "covalent"
+            mol_syms, pose_cache, int(pose.conformer_index), "covalent", store=True
         )
         if mol_syms
         else None
@@ -184,7 +180,7 @@ def _finalize_placement(
             pose = ctx.pose
             if fail_reason is not None:
                 return None, fail_reason
-            z_abs = _require_pose_z_abs(pose)
+            z_abs = float(pose.z_abs)
         else:
             return None, fail_reason
 
@@ -226,8 +222,14 @@ def generate_placement_from_pose(
     pose_cache: _PoseBatchCache | None = None,
     *,
     material_type: str,
+    allow_distance_recovery: bool = False,
 ) -> tuple[Atoms, PlacementDescriptor] | None:
-    """Generate adsorbate placement using universal pose semantics.
+    """Generate adsorbate placement using universal single-body rigid-pose semantics.
+
+    :class:`~metalsurfer.models.PlacementPose` is a single-body rigid-pose
+    representation and rejects ``orientation_type == "dissociative"`` (returning
+    ``None``; replay dissociative placements via
+    ``PlacementDescriptor.fragment_positions`` instead).
 
     Parameters
     ----------
@@ -247,6 +249,12 @@ def generate_placement_from_pose(
     pose_cache
         Optional batch cache (planarity, surface ref) shared across poses on
         the same substrate; see :func:`build_pose_batch_cache`.
+    material_type
+        Material type (``"slab"``, ``"nanoparticle"``, or ``"porous"``).
+    allow_distance_recovery
+        When True (opt-in), allow analytic height recovery and clash descent
+        to rescue recoverable distance failures on replayed poses; defaults to
+        False for exact deterministic replay.
     """
     if not conformers:
         return None
@@ -257,11 +265,8 @@ def generate_placement_from_pose(
             len(conformers),
         )
         return None
-    if not _is_finite_number(pose.x_abs) or not _is_finite_number(pose.y_abs):
-        logger.warning("Pose must provide finite x_abs and y_abs")
-        return None
-    if pose.z_abs is None or not _is_finite_number(pose.z_abs):
-        logger.warning("Pose must provide a finite z_abs")
+    if not all(_is_finite_number(v) for v in (pose.x_abs, pose.y_abs, pose.z_abs)):
+        logger.warning("Pose must provide finite x_abs, y_abs, and z_abs")
         return None
 
     adsorbate = conformers[pose.conformer_index].copy()
@@ -280,6 +285,7 @@ def generate_placement_from_pose(
         material_type=material_type,
         shape=shape,
         conformers=conformers,
+        allow_distance_recovery=allow_distance_recovery,
     )
     if ctx is None:
         return None
@@ -289,6 +295,7 @@ def generate_placement_from_pose(
         slab,
         config,
         slab_for_sites=slab_for_sites,
+        allow_distance_recovery=allow_distance_recovery,
         pose_cache=pose_cache,
     )
     if result is None:

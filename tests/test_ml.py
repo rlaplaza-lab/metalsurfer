@@ -1064,10 +1064,10 @@ def test_placeholder_record_and_pose_scaler_quats_floor_nan_parity():
 def test_computation_context_coerces_int_float_fields_and_roundtrips():
     """AdsorptionConfig(fmax=1) and fmax=1.0 must produce identical settings_hash."""
     ctx_int = ComputationContext.from_config(
-        AdsorptionConfig(fmax=1), material_type="slab"
+        AdsorptionConfig(fmax=1, max_force_convergence=1.0), material_type="slab"
     )
     ctx_flt = ComputationContext.from_config(
-        AdsorptionConfig(fmax=1.0), material_type="slab"
+        AdsorptionConfig(fmax=1.0, max_force_convergence=1.0), material_type="slab"
     )
     assert isinstance(ctx_int.fmax, float)
     assert ctx_int.settings_hash() == ctx_flt.settings_hash()
@@ -1407,3 +1407,80 @@ def test_extract_features_from_dataset_validates_schema_version():
         }
     )
     assert lean_desc.site_xy_frac_a is None and lean_desc.site_xy_frac_b is None
+
+
+def test_ml_schema_label_source_lean_merge_and_dissociative_pose():
+    """Cover label_source validation, lean+rich CSV merge, and dissociative pose guards."""
+    # #28: placement_pose_from_features forwards orientation_type and rejects dissociative rows.
+    desc = make_placement_descriptor(orientation_type="parallel")
+    rec = PlacementRecord.from_descriptor(desc, material_type="slab")
+    feat = extract_features(rec)
+    pose_plain = placement_pose_from_features(feat)
+    assert pose_plain.orientation_type is None
+    pose_with_orient = placement_pose_from_features(
+        {**feat, "orientation_type": "parallel"}
+    )
+    assert pose_with_orient.orientation_type == "parallel"
+    pose_with_init_orient = placement_pose_from_features(
+        {**feat, "initial_orientation_type": "EN-down"}
+    )
+    assert pose_with_init_orient.orientation_type == "EN-down"
+    with pytest.raises(ValueError, match="dissociative"):
+        placement_pose_from_features({**feat, "orientation_type": "dissociative"})
+    with pytest.raises(ValueError, match="dissociative"):
+        placement_pose_from_features(
+            {**feat, "initial_orientation_type": "dissociative"}
+        )
+
+    # #42: reference_optimization_steps is export-only provenance (not hashed / restored).
+    cfg_a = AdsorptionConfig(reference_optimization_steps=50)
+    cfg_b = AdsorptionConfig(reference_optimization_steps=250)
+    row_a = config_to_context_row(cfg_a, material_type="slab", include_provenance=True)
+    row_b = config_to_context_row(cfg_b, material_type="slab", include_provenance=True)
+    assert row_a["reference_optimization_steps"] == 50
+    assert row_b["reference_optimization_steps"] == 250
+    assert row_a["context_hash"] == row_b["context_hash"]
+
+    # #43: label_source is validated in __post_init__ and from_flat_dict.
+    for bad_source in ("", "   ", "unknown_source"):
+        with pytest.raises(ValueError, match="Invalid label_source"):
+            PlacementRecord(
+                molecule="H2O",
+                smiles="O",
+                surface_id="s1",
+                placement_id=0,
+                descriptor=desc,
+                label_source=bad_source,
+            )
+    valid_pen = PlacementRecord(
+        molecule="H2O",
+        smiles="O",
+        surface_id="s1",
+        placement_id=0,
+        descriptor=desc,
+        label_source="bo_failure_penalty",
+    )
+    assert valid_pen.label_source == "bo_failure_penalty"
+    bad_flat = rec.to_flat_dict(include_provenance=False)
+    bad_flat["label_source"] = "invalid_source"
+    with pytest.raises(ValueError, match="Invalid label_source"):
+        PlacementRecord.from_flat_dict(bad_flat)
+
+    # #49: Union-merged lean+rich CSV row (all ctx_* and initial_* cells missing)
+    # deserializes as lean, while half-rich rows are still rejected.
+    lean_row = rec.to_flat_dict(include_provenance=False)
+    rich_row = rec.to_flat_dict(include_provenance=True)
+    union_df = pd.DataFrame([lean_row, rich_row])
+    rebuilt_lean = PlacementRecord.from_flat_dict(union_df.iloc[0].to_dict())
+    rebuilt_rich = PlacementRecord.from_flat_dict(union_df.iloc[1].to_dict())
+    assert rebuilt_lean.context == ComputationContext(material_type="slab")
+    assert rebuilt_rich.context == rec.context
+    assert rebuilt_rich.descriptor.orientation_type == "parallel"
+
+    # Half-rich: initial_* present, ctx_* all missing -> still rejected.
+    half_rich_no_ctx = dict(rich_row)
+    for k in list(half_rich_no_ctx):
+        if k.startswith("ctx_"):
+            half_rich_no_ctx[k] = None
+    with pytest.raises(ValueError):
+        PlacementRecord.from_flat_dict(half_rich_no_ctx)

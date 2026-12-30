@@ -1,5 +1,6 @@
 """YAML campaign schema parsing for the Python campaign API."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, get_args
@@ -14,6 +15,7 @@ from .config import (
     _check_choice,
     _check_non_empty_str,
     _reject_unknown_keys,
+    _require_mapping,
     _validate_miller_and_supercell,
     _validate_relaxation_settings,
     _validate_substrate_prep_options,
@@ -76,12 +78,6 @@ class CampaignDocument:
     def results_dir(self) -> str:
         """Campaign results directory name."""
         return results_dir_for(self.surface_type).as_posix()
-
-
-def _require_mapping(data: Any, *, context: str) -> dict[str, Any]:
-    if not isinstance(data, dict):
-        raise ValueError(f"{context} must be a mapping, got {type(data).__name__}")
-    return data
 
 
 _MOLECULE_KEYS = frozenset({"smiles", "name"})
@@ -149,9 +145,6 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
                 "substrate.freeze_symbols entries must be non-empty strings"
             )
         substrate["freeze_symbols"] = [sym.strip() for sym in fs]
-    for bool_key in ("relax_top_layer", "enforce_top_layer_fraction"):
-        if bool_key in substrate:
-            _check_bool(f"substrate.{bool_key}", substrate[bool_key])
     if "align" in substrate and substrate["align"] is not None:
         _check_bool("substrate.align", substrate["align"])
     for str_key in (
@@ -184,7 +177,7 @@ def _parse_campaign_kind(raw: Any) -> CampaignKind:
     return raw
 
 
-def parse_campaign_dict(data: dict[str, Any]) -> CampaignDocument:
+def parse_campaign_dict(data: Mapping[str, Any]) -> CampaignDocument:
     """Validate a campaign mapping and return a :class:`CampaignDocument`.
 
     Parameters
@@ -192,23 +185,23 @@ def parse_campaign_dict(data: dict[str, Any]) -> CampaignDocument:
     data
         Campaign dictionary parsed from YAML or constructed in memory.
     """
-    data = _require_mapping(data, context="campaign")
+    mapping = _require_mapping(data, context="campaign")
     _reject_unknown_keys(
-        data,
+        mapping,
         _ROOT_KEYS,
         context="campaign",
         suffix=f"Allowed root keys: {sorted(_ROOT_KEYS)}",
     )
-    campaign = _parse_campaign_kind(data.get("campaign"))
+    campaign = _parse_campaign_kind(mapping.get("campaign"))
     safe_surface_type = validate_safe_path_label(
-        data.get("surface_type"),
+        mapping.get("surface_type"),
         field_name="surface_type",
     )
 
-    substrate = _normalize_substrate(data.get("substrate", {}))
+    substrate = _normalize_substrate(mapping.get("substrate", {}))
 
-    molecules = _parse_molecules(data.get("molecules"))
-    raw_cfg = data.get("config")
+    molecules = _parse_molecules(mapping.get("molecules"))
+    raw_cfg = mapping.get("config")
     config_raw = (
         {} if raw_cfg is None else dict(_require_mapping(raw_cfg, context="config"))
     )
@@ -229,6 +222,7 @@ def parse_campaign_dict(data: dict[str, Any]) -> CampaignDocument:
         supercell=substrate.get("supercell"),
         alloy_fraction=substrate.get("alloy_fraction", 0.0),
         alloy_guest=substrate.get("alloy_guest"),
+        enforce_top_layer_fraction=substrate.get("enforce_top_layer_fraction", False),
         adatom_coverage=substrate.get("adatom_coverage", 0.0),
         adatom_symbol=substrate.get("adatom_symbol"),
         top_layer_tolerance=substrate.get("top_layer_tolerance"),
@@ -238,6 +232,8 @@ def parse_campaign_dict(data: dict[str, Any]) -> CampaignDocument:
         adatom_relaxation_mode=(
             substrate.get("adatom_relaxation_mode") or config.slab_relaxation_mode
         ),
+        freeze_symbols=substrate.get("freeze_symbols"),
+        relax_top_layer=substrate.get("relax_top_layer", False),
         prefix="substrate.",
     )
     validate_site_generator_for_material(

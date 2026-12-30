@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Callable, Mapping, Sequence
@@ -36,7 +37,7 @@ from ._csv_coerce import (
 from ._csv_coerce import (
     require_row_value as _require_row_value,
 )
-from ._utils import cell_has_volume
+from ._utils import cell_has_volume, require_real
 from .reporting import (
     FailureSummary,
 )
@@ -138,13 +139,22 @@ class PlacementPose:
     x_abs: float
     y_abs: float
     z_fraction: float
-    z_abs: float | None = None
+    z_abs: float
     orientation_type: OrientationType | None = None
     face_flip: bool = False
     en_atom_index: int | None = None
     tilt_deg: float = 0.0
     azimuth_deg: float = 0.0
     azimuth_in_plane_deg: float = 0.0
+
+    def __post_init__(self) -> None:
+        """Validate that ``z_abs`` is a finite float."""
+        val = require_real("PlacementPose.z_abs", self.z_abs)
+        if not math.isfinite(val):
+            raise ValueError(
+                f"PlacementPose.z_abs must be a finite float, got {self.z_abs!r}"
+            )
+        self.z_abs = val
 
 
 # In-memory attribute name -> rich CSV column (pre-relax provenance only).
@@ -535,9 +545,8 @@ class ScreeningResult:
             "energy_adsorption": self.energy_adsorption,
             "distance": self.distance,
             "converged": self.converged,
+            "pack_size": self.pack_size,
         }
-        if self.pack_size > 1:
-            row["pack_size"] = self.pack_size
         if xyz_path is not None:
             row["xyz_path"] = xyz_path
         if poscar_path is not None:
@@ -661,12 +670,23 @@ class ScreeningRunResult:
             extra={"molecule": self.molecule},
         )
 
-    def to_summary_row(self) -> dict[str, Any] | None:
-        """Return one summary row for this molecule."""
+    def to_summary_row(
+        self,
+        *,
+        context_row: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Return one summary row for this molecule.
+
+        Parameters
+        ----------
+        context_row
+            Optional computation-context row from which ``schema_version`` and
+            ``context_hash`` are copied when present.
+        """
         if self.summary is None:
             return None
         s = self.summary
-        return {
+        row: dict[str, Any] = {
             "molecule": s.molecule,
             "n_configurations": s.n_configurations,
             "E_ads_min": s.e_ads_min,
@@ -677,6 +697,11 @@ class ScreeningRunResult:
             "best_placement_id": s.best_placement_id,
             "E_ads_best": s.e_ads_best,
         }
+        if context_row is not None:
+            for key in ("schema_version", "context_hash"):
+                if key in context_row:
+                    row[key] = context_row[key]
+        return row
 
 
 @dataclass
@@ -814,12 +839,18 @@ def _committed_step_results(
 ) -> list[ScreeningResult]:
     """Placements folded into the coverage slab by one saturation step.
 
-    Explicit ``committed_results`` win when present. ``n_added <= 0`` is an
-    unbound final step and never invents a winner from the pool best. When
-    ``committed_results`` is empty and ``n_added > 0``, falls back to
+    ``n_added <= 0`` takes precedence: it marks an unbound final step and
+    returns ``[]`` (raising :class:`ValueError` if *committed_results* is
+    contradictorily non-empty). When ``n_added > 0``, explicit
+    *committed_results* win when present; otherwise falls back to
     ``[best_result]`` (preserving positive-``E_ads`` reservoir-bound steps).
     """
     if n_added <= 0:
+        if committed_results:
+            raise ValueError(
+                f"Contradictory saturation step state: n_added={n_added} "
+                f"with {len(committed_results)} committed_results"
+            )
         return []
     if committed_results:
         return list(committed_results)
@@ -1175,9 +1206,12 @@ class MultiMolSaturationStepResult:
         include_provenance
             If True, include pre-relax provenance columns.
         """
+        transfer = self.transfer_by_molecule.get(
+            self.winning_molecule
+        ) or self.transfer_by_molecule.get(self.best_result.molecule)
         info = _require_step_transfer(
             self.bo_transfer_enabled,
-            self.transfer_by_molecule.get(self.winning_molecule),
+            transfer,
         )
         return _saturation_detail_row(
             best=self.best_result,
@@ -1256,13 +1290,31 @@ class MultiMolSaturationStepResult:
         return rows
 
 
+_MAX_SATURATION_LABEL_BYTES: int = 180
+
+
 def saturation_molecule_label(molecules: Sequence[str]) -> str:
-    """Canonical, collision-free directory/CSV label for a multi-molecule saturation run."""
+    """Canonical, collision-free directory/CSV label for a multi-molecule saturation run.
+
+    When the escaped joined label exceeds 180 UTF-8 bytes, it is truncated on a
+    UTF-8 character boundary and suffixed with ``~h<16hex>`` (SHA-256 of the
+    full joined label) so the result stays path-safe and deterministic.
+    """
     escaped = [
         str(m).replace("~", "~0").replace("_", "~1")
         for m in sorted(str(x) for x in molecules)
     ]
-    return "_".join(escaped)
+    joined = "_".join(escaped)
+    encoded = joined.encode("utf-8")
+    if len(encoded) <= _MAX_SATURATION_LABEL_BYTES:
+        return joined
+    digest = hashlib.sha256(encoded).hexdigest()[:16]
+    suffix = f"~h{digest}"
+    max_prefix = _MAX_SATURATION_LABEL_BYTES - len(suffix)
+    prefix = encoded[:max_prefix].decode("utf-8", errors="ignore")
+    if prefix.endswith("~"):
+        prefix = prefix[:-1]
+    return f"{prefix}{suffix}"
 
 
 @dataclass
@@ -1274,8 +1326,9 @@ class MultiMolSaturationRunResult:
     split the placement budget by molecular complexity and advance the
     lowest-``Ω`` single binder. n-tuplet steps fund pure packs before
     mixtures; ``per_molecule_budgets`` are pose-slot counts from those
-    shares, and ``winning_molecule`` may be a pack label such as
-    ``water+hydroxide``.
+    shares, and ``winning_molecule`` is ``"+"``-joined in pack order,
+    preserving duplicate species (e.g. ``water+water`` or
+    ``water+water+hydroxide``).
     """
 
     molecules: list[str]

@@ -1052,12 +1052,12 @@ def test_dedupe_same_height_specs_collapses_wall_contact_preserves_void_and_diss
             orientation_type="dissociative",
             z_fraction=zf,
         )
-        for i, zf in enumerate((0.1, 0.3, 0.5))
+        for i, zf in enumerate((0.1, 0.3, 0.5, 0.7, 0.9))
     ]
     assert [s.z_fraction for s in _dedupe_same_height_specs(dissoc_specs)] == [
-        0.1,
-        0.3,
         0.5,
+        0.7,
+        0.9,
     ]
 
 

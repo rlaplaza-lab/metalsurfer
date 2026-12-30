@@ -38,7 +38,6 @@ BO_FAILURE_PENALTY_REASONS: tuple[str, ...] = (
     "invalid_conformer_index",
     "invalid_dissociative_input",
     "invalid_site_index",
-    "missing_z_abs",
     "no_conformers",
     "no_hollow_site_pairs",
     "no_sites_found",

@@ -372,7 +372,16 @@ def test_substrate_floor_uses_contact_ratio_not_full_sum():
         absolute_floor=1.5,
     )
     assert thresh[0, 0] == pytest.approx(max(1.5, 0.8 * (0.76 + 1.36)))
-    assert thresh[0, 1] == pytest.approx(1.3 * (0.76 + 0.31))
+    assert thresh[0, 1] == pytest.approx(max(1.5, 1.3 * (0.76 + 0.31)))
+    thresh_low_floor = mixed_covalent_thresholds(
+        moving,
+        fixed,
+        n_substrate=1,
+        substrate_scale=0.8,
+        adsorbate_scale=1.3,
+        absolute_floor=1.0,
+    )
+    assert thresh_low_floor[0, 1] == pytest.approx(1.3 * (0.76 + 0.31))
 
 
 def test_resolve_rigid_clash_final_coords_use_one_mic(monkeypatch):
@@ -611,7 +620,7 @@ def test_cutoffs_mixed_covalent_vdw_thresholds(enforce_vdw):
     mov_cov = np.array([0.76])
     fix_cov = np.array([1.36, 0.31])
     mov_vdw = np.array([1.70])
-    sub_vdw = np.array([2.00])
+    fix_vdw = np.array([2.00, 1.20])
     out = mixed_covalent_vdw_thresholds(
         mov_cov,
         fix_cov,
@@ -621,14 +630,16 @@ def test_cutoffs_mixed_covalent_vdw_thresholds(enforce_vdw):
         absolute_floor=1.5,
         enforce_vdw=enforce_vdw,
         moving_vdw_radii=mov_vdw if enforce_vdw else None,
-        fixed_sub_vdw_radii=sub_vdw if enforce_vdw else None,
+        fixed_vdw_radii=fix_vdw if enforce_vdw else None,
         vdw_scale=0.9,
     )
     expected_sub = max(1.5, 0.8 * (0.76 + 1.36))
+    expected_ads = max(1.5, 1.3 * (0.76 + 0.31))
     if enforce_vdw:
         expected_sub = max(expected_sub, 0.9 * (1.70 + 2.00))
+        expected_ads = max(expected_ads, 0.9 * (1.70 + 1.20))
     assert out[0, 0] == pytest.approx(expected_sub)
-    assert out[0, 1] == pytest.approx(1.3 * (0.76 + 0.31))
+    assert out[0, 1] == pytest.approx(expected_ads)
 
     if enforce_vdw:
         with pytest.raises(ValueError, match="moving_vdw_radii"):
@@ -730,7 +741,7 @@ def test_cutoffs_vdw_bool_scale_length_mismatch_and_max_pair_gate_validation():
     cov_m = np.array([0.66], dtype=float)
     cov_s = np.array([1.36, 0.66], dtype=float)
     vdw_m = np.array([1.52], dtype=float)
-    vdw_s = np.array([1.75], dtype=float)
+    vdw_f = np.array([1.75, 1.52], dtype=float)
 
     with pytest.raises(ValueError, match="number"):
         mixed_covalent_vdw_thresholds(
@@ -742,7 +753,7 @@ def test_cutoffs_vdw_bool_scale_length_mismatch_and_max_pair_gate_validation():
             absolute_floor=1.0,
             enforce_vdw=True,
             moving_vdw_radii=vdw_m,
-            fixed_sub_vdw_radii=vdw_s,
+            fixed_vdw_radii=vdw_f,
             vdw_scale=True,  # type: ignore[arg-type]
         )
     with pytest.raises(ValueError, match="moving_vdw_radii"):
@@ -755,10 +766,10 @@ def test_cutoffs_vdw_bool_scale_length_mismatch_and_max_pair_gate_validation():
             absolute_floor=1.0,
             enforce_vdw=True,
             moving_vdw_radii=np.array([1.52, 1.52]),
-            fixed_sub_vdw_radii=vdw_s,
+            fixed_vdw_radii=vdw_f,
             vdw_scale=0.8,
         )
-    with pytest.raises(ValueError, match="fixed_sub_vdw_radii"):
+    with pytest.raises(ValueError, match="fixed_vdw_radii"):
         mixed_covalent_vdw_thresholds(
             cov_m,
             cov_s,
@@ -768,7 +779,7 @@ def test_cutoffs_vdw_bool_scale_length_mismatch_and_max_pair_gate_validation():
             absolute_floor=1.0,
             enforce_vdw=True,
             moving_vdw_radii=vdw_m,
-            fixed_sub_vdw_radii=np.array([1.75, 1.75]),
+            fixed_vdw_radii=np.array([1.75]),
             vdw_scale=0.8,
         )
 
@@ -827,3 +838,65 @@ def test_resolve_rigid_clash_smooth_at_small_azimuth():
             moving_radii=mov_r,
         )
     assert float(np.linalg.norm(new_pos[1] - fixed_pos[0])) > 1.5
+
+
+@pytest.mark.parametrize("reject_vdw", [False, True])
+@pytest.mark.parametrize("covered", [False, True])
+def test_solver_validator_lower_bound_parity(reject_vdw: bool, covered: bool):
+    """_validate_posed_adsorbate lower bounds match _config_mixed_thresholds on bare and covered slabs."""
+    from metalsurfer.placement.cutoffs import tabulated_radii
+    from metalsurfer.placement.pose.checks import (
+        _config_mixed_thresholds,
+        _validate_posed_adsorbate,
+    )
+
+    cell = np.diag([20.0, 20.0, 25.0])
+    bare = Atoms("Pt", positions=[[2.0, 2.0, 0.0]], cell=cell, pbc=[True, True, False])
+    slab = bare + Atoms("H", positions=[[12.0, 12.0, 0.0]]) if covered else bare.copy()
+    slab_for_sites = bare if covered else None
+    cfg = AdsorptionConfig(
+        min_initial_distance=1.5,
+        min_contact_ratio=0.8,
+        connectivity_multiplier=1.25,
+        reject_vdw_overlaps=reject_vdw,
+        vdw_overlap_scale=0.85,
+    )
+    mol_syms = ["H"]
+    fix_syms = list(slab.get_chemical_symbols())
+    thresholds = _config_mixed_thresholds(
+        tabulated_radii(mol_syms, kind="covalent"),
+        tabulated_radii(fix_syms, kind="covalent"),
+        n_substrate=len(bare),
+        config=cfg,
+        enforce_vdw=reject_vdw,
+        moving_vdw_radii=tabulated_radii(mol_syms, kind="vdw") if reject_vdw else None,
+        fixed_vdw_radii=tabulated_radii(fix_syms, kind="vdw") if reject_vdw else None,
+    )
+    eps = 1e-3
+    for j in range(len(slab)):
+        anchor = slab.positions[j]
+        thresh = float(thresholds[0, j])
+        inside = Atoms("H", positions=[anchor + np.array([0.0, 0.0, thresh - eps])])
+        clear = Atoms("H", positions=[anchor + np.array([0.0, 0.0, thresh + eps])])
+        fail_inside = _validate_posed_adsorbate(
+            inside,
+            slab,
+            cfg,
+            slab_for_sites=slab_for_sites,
+            material_type="slab",
+        )
+        fail_clear = _validate_posed_adsorbate(
+            clear,
+            slab,
+            cfg,
+            slab_for_sites=slab_for_sites,
+            material_type="slab",
+        )
+        assert fail_inside is not None, (
+            f"Expected rejection at d={thresh - eps:.4f} <= {thresh:.4f} "
+            f"(col={j}, reject_vdw={reject_vdw}, covered={covered})"
+        )
+        assert fail_clear is None, (
+            f"Expected acceptance at d={thresh + eps:.4f} > {thresh:.4f} "
+            f"(col={j}, reject_vdw={reject_vdw}, covered={covered}), got {fail_clear}"
+        )

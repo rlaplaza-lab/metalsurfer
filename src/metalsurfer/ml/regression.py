@@ -158,12 +158,23 @@ def _quat_to_half_rotmat_vec(quats: np.ndarray) -> np.ndarray:
 class _PoseMetricScaler(BaseEstimator, TransformerMixin):
     """Z-score spatial/conformer columns and embed pose quaternions as ``R(q)/2``.
 
-    Leading non-quaternion features use variance-floored standardization
-    (``std >= scale_floor``), while trailing ``[quat_w, quat_x, quat_y, quat_z]``
-    columns map to ``0.5 * vec(R(q))`` without column-wise z-scoring so
-    Euclidean distance equals the antipodal-invariant chordal metric
-    ``sqrt(2) * sin(theta / 2)`` on ``SO(3)``. Non-pose feature matrices fall
-    back to variance-floored z-scoring across all columns.
+    Non-quaternion features use variance-floored standardization with a smooth
+    ``C^1`` transition in log-std from unit scale ``1.0`` (for constant /
+    machine-epsilon columns) to ``max(std, scale_floor)`` for physical
+    variation. Pose quaternion columns ``[quat_w, quat_x, quat_y, quat_z]`` are
+    embedded as ``0.5 * vec(R(q))`` in ``R^9`` (appended after the z-scored
+    non-quaternion columns) without column-wise z-scoring so Euclidean distance
+    equals the antipodal-invariant chordal metric ``sqrt(2) * sin(theta / 2)``
+    on ``SO(3)``.
+
+    For :class:`pandas.DataFrame` inputs, quaternion columns are detected by
+    name at any column position. For raw :class:`numpy.ndarray` inputs, pose
+    embedding activates heuristically only when ``X`` has ``len(FEATURE_NAMES)``
+    columns (8), column 3 (``conformer_index``) holds non-negative integers,
+    and the trailing 4 columns have unit norm within tolerance; callers with
+    generic 8-column arrays or custom column order should pass a DataFrame.
+    Non-pose feature matrices fall back to variance-floored z-scoring across
+    all columns.
     """
 
     def __init__(
@@ -175,7 +186,9 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
         Parameters
         ----------
         scale_floor
-            Minimum standard deviation before substituting unit scale ``1.0``.
+            Target minimum standard deviation for non-constant features (near-
+            constant columns smoothly blend toward unit scale ``1.0`` in
+            log-std to avoid a discontinuity at machine epsilon).
         """
         self.scale_floor = scale_floor
 
@@ -186,6 +199,11 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
         sample_weight: np.ndarray | None = None,
     ) -> "_PoseMetricScaler":
         """Fit leading-column mean and variance-floored scale from *X*.
+
+        Detects pose quaternion columns by name for DataFrames (at any column
+        position) or by the 8-column ``FEATURE_NAMES`` unit-norm/conformer-index
+        heuristic for ndarrays. Leading non-quaternion column moments respect
+        finite rows and optional positive ``sample_weight``.
 
         Parameters
         ----------

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any, Literal, cast
 
-from .campaign_schema import CampaignDocument
+from .campaign_schema import CampaignDocument, CampaignKind
 from .config import AdsorptionConfig
 from .io_results import (
     _timing_extra_fields,
@@ -25,6 +25,7 @@ from .models import (
     SaturationCampaignResult,
     SaturationRunResult,
 )
+from .placement._material import validate_material_type
 from .reporting import FailureSummary
 from .result_paths import ADSORPTION_ENERGIES_DETAILED_CSV, SATURATION_SUMMARY_CSV
 from .surface_prep import Substrate, prepare_substrate
@@ -83,6 +84,7 @@ def _write_campaign_run_settings(
     config: AdsorptionConfig,
     *,
     campaign: str,
+    campaign_kind: CampaignKind,
     mode: Literal["bo", "non_bo"],
     molecule_names: list[str],
     n_configurations: int | None = None,
@@ -90,12 +92,15 @@ def _write_campaign_run_settings(
     total_configs: int | None = None,
     t_ref_s: float | None = None,
     t_total_s: float | None = None,
+    resolved_configs: dict[str, Any] | None = None,
 ) -> None:
     """Write campaign settings (and optional timing) in one metadata RMW."""
     run_info: dict[str, Any] = {
         "campaign": campaign,
+        "campaign_kind": campaign_kind,
         "n_molecules": len(molecule_names),
         "molecules": molecule_names,
+        "resolved_configs": resolved_configs or None,
     }
     if n_configurations is not None:
         run_info["n_configurations"] = n_configurations
@@ -144,6 +149,22 @@ def _ensure_campaign_directories(
         )
 
 
+def _populate_empty_run_metadata(
+    run_metadata_out: dict[str, Any] | None, *, is_saturation: bool
+) -> None:
+    if run_metadata_out is None:
+        return
+    meta: dict[str, Any] = {
+        "n_molecules": 0,
+        "total_configs": 0,
+        "t_ref_s": 0.0,
+        "t_total_s": 0.0,
+    }
+    if is_saturation:
+        meta["molecules"] = []
+    run_metadata_out.update(meta)
+
+
 def _empty_campaign_result(
     *,
     is_saturation: bool,
@@ -172,6 +193,7 @@ def _preflight_worklist(
     surface_type: str,
     config: AdsorptionConfig,
     skip_existing: bool,
+    material_type: str,
 ) -> tuple[
     list[tuple[str, str]] | str,
     bool,
@@ -200,6 +222,8 @@ def _preflight_worklist(
         skip_saturation_file=(is_saturation and skip_existing),
         multi_molecule_saturation=config.multi_molecule_saturation,
         warn_skipped=can_forward,
+        config=config,
+        material_type=material_type,
     )
     if empty_worklist_early_exit(
         remaining,
@@ -243,6 +267,8 @@ def _run_binding_campaign(
         molecules,
         skip_existing=skip_existing,
         surface_type=surface_type,
+        config=config,
+        material_type=substrate.material_type,
     )
     if empty_worklist_early_exit(
         molecule_pairs,
@@ -250,13 +276,7 @@ def _run_binding_campaign(
         surface_type=surface_type,
         listed_csv_name=ADSORPTION_ENERGIES_DETAILED_CSV,
     ):
-        if run_metadata_out is not None:
-            run_metadata_out.update(
-                n_molecules=0,
-                total_configs=0,
-                t_ref_s=0.0,
-                t_total_s=0.0,
-            )
+        _populate_empty_run_metadata(run_metadata_out, is_saturation=False)
         return cast(
             BindingCampaignResult,
             _empty_campaign_result(
@@ -330,6 +350,7 @@ def _run_binding_campaign(
             surface_type,
             config,
             campaign="multi_molecule_binding",
+            campaign_kind="adsorption_bo" if mode == "bo" else "adsorption",
             mode=mode,
             molecule_names=[name for _, name in molecule_pairs],
             n_configurations=total_configurations,
@@ -493,6 +514,16 @@ def _save_benchmark_dataset_if_requested(
         )
 
 
+_PUBLIC_SATURATION_METADATA_KEYS: tuple[str, ...] = (
+    "molecules",
+    "n_molecules",
+    "total_configs",
+    "t_ref_s",
+    "t_total_s",
+    "resolved_configs",
+)
+
+
 def _run_saturation_campaign(
     *,
     substrate: Substrate,
@@ -505,6 +536,7 @@ def _run_saturation_campaign(
     skip_existing: bool,
     run_metadata_out: dict[str, Any] | None,
     process_kwargs: dict[str, Any] | None = None,
+    system_name: str | None = None,
 ) -> SaturationCampaignResult:
     substrate = accept_substrate_for_api(substrate, config=config)
     if _CAMPAIGN_PREFLIGHT_DONE.get():
@@ -517,21 +549,13 @@ def _run_saturation_campaign(
             surface_type=surface_type,
             config=config,
             skip_existing=skip_existing,
+            material_type=substrate.material_type,
         )
     if empty is not None:
-        if run_metadata_out is not None:
-            run_metadata_out.update(
-                molecules=[],
-                n_molecules=0,
-                total_configs=0,
-                t_ref_s=0.0,
-                t_total_s=0.0,
-            )
+        _populate_empty_run_metadata(run_metadata_out, is_saturation=True)
         return cast(SaturationCampaignResult, empty)
 
-    run_metadata: dict[str, Any] = (
-        run_metadata_out if run_metadata_out is not None else {}
-    )
+    local_metadata: dict[str, Any] = {}
     _ensure_campaign_directories(
         surface_type=surface_type,
         config=config,
@@ -546,33 +570,36 @@ def _run_saturation_campaign(
         surface_type=surface_type,
         skip_existing=forwarded_skip,
         failure_summary_out=failure_summary,
-        run_metadata_out=run_metadata,
+        run_metadata_out=local_metadata,
         bo_enabled=(mode == "bo"),
         process_kwargs=process_kwargs,
     )
+    if run_metadata_out is not None:
+        for key in _PUBLIC_SATURATION_METADATA_KEYS:
+            if key in local_metadata:
+                run_metadata_out[key] = local_metadata[key]
     runs = cast(
         list[SaturationRunResult | MultiMolSaturationRunResult],
         list(results),
     )
-    effective_config = cast(
-        AdsorptionConfig, run_metadata.pop("resolved_config", config)
-    )
+    resolved_configs = local_metadata.get("resolved_configs")
     if save_results:
         save_saturation_results(
             runs,
             surface_type=surface_type,
-            config=effective_config,
+            config=config,
             material_type=substrate.material_type,
             write_settings=False,
+            system_name=system_name,
         )
         _save_benchmark_dataset_if_requested(
             runs,
             surface_type=surface_type,
-            config=effective_config,
+            config=config,
             material_type=substrate.material_type,
         )
     if write_settings:
-        screened_names = run_metadata.get("molecules")
+        screened_names = local_metadata.get("molecules")
         if isinstance(screened_names, list) and all(
             isinstance(n, str) for n in screened_names
         ):
@@ -589,11 +616,15 @@ def _run_saturation_campaign(
             ]
         _write_campaign_run_settings(
             surface_type,
-            effective_config,
+            config,
             campaign="saturation",
+            campaign_kind="saturation_bo" if mode == "bo" else "saturation",
             mode=mode,
             molecule_names=molecule_names,
-            **_timing_kwargs_from_run_metadata(run_metadata, molecules),
+            resolved_configs=(
+                resolved_configs if isinstance(resolved_configs, dict) else None
+            ),
+            **_timing_kwargs_from_run_metadata(local_metadata, molecules),
         )
 
     return SaturationCampaignResult(
@@ -601,8 +632,8 @@ def _run_saturation_campaign(
         surface_type=surface_type,
         runs=runs,
         failure_summary=failure_summary,
-        t_ref_s=float(run_metadata.get("t_ref_s", 0.0)),
-        t_total_s=float(run_metadata.get("t_total_s", 0.0)),
+        t_ref_s=float(local_metadata.get("t_ref_s", 0.0)),
+        t_total_s=float(local_metadata.get("t_total_s", 0.0)),
     )
 
 
@@ -612,6 +643,7 @@ def run_saturation(
     molecules: list[tuple[str, str]] | str,
     config: AdsorptionConfig,
     surface_type: str = "manual",
+    system_name: str | None = None,
     save_results: bool = True,
     write_settings: bool = True,
     skip_existing: bool = True,
@@ -634,6 +666,8 @@ def run_saturation(
         Screening configuration.
     surface_type:
         Label for the ``results_{surface_type}/`` output directory.
+    system_name:
+        Optional system identifier written into VASP INCAR headers.
     save_results:
         Whether to write CSV/XYZ output files. VASP bundles require
         ``config.write_vasp_inputs=True``.
@@ -666,6 +700,7 @@ def run_saturation(
         skip_existing=skip_existing,
         run_metadata_out=run_metadata_out,
         process_kwargs=process_kwargs,
+        system_name=system_name,
     )
 
 
@@ -675,6 +710,7 @@ def run_saturation_bo(
     molecules: list[tuple[str, str]] | str,
     config: AdsorptionConfig,
     surface_type: str = "manual",
+    system_name: str | None = None,
     save_results: bool = True,
     write_settings: bool = True,
     skip_existing: bool = True,
@@ -697,6 +733,8 @@ def run_saturation_bo(
         Screening configuration.
     surface_type
         Label for the ``results_{surface_type}/`` output directory.
+    system_name
+        Optional system identifier written into VASP INCAR headers.
     save_results
         Whether to write CSV/XYZ output files.
     write_settings
@@ -719,6 +757,7 @@ def run_saturation_bo(
         skip_existing=skip_existing,
         run_metadata_out=run_metadata_out,
         process_kwargs=process_kwargs,
+        system_name=system_name,
     )
 
 
@@ -730,7 +769,16 @@ _RUNNERS: dict[str, Callable[..., Any]] = {
 }
 
 
-def run_campaign(document: CampaignDocument, *, skip_existing: bool = True) -> Any:
+def run_campaign(
+    document: CampaignDocument,
+    *,
+    skip_existing: bool = True,
+    save_results: bool = True,
+    write_settings: bool = True,
+    run_metadata_out: dict[str, Any] | None = None,
+    process_kwargs: dict[str, Any] | None = None,
+    system_name: str | None = None,
+) -> Any:
     """Prepare substrate from a YAML campaign document and dispatch the runner.
 
     Parameters
@@ -740,7 +788,18 @@ def run_campaign(document: CampaignDocument, *, skip_existing: bool = True) -> A
         :func:`~metalsurfer.campaign_schema.parse_campaign_dict`.
     skip_existing:
         Skip molecules already present in prior result CSVs (default: True).
+    save_results:
+        Whether to write CSV/XYZ output files (default: True).
+    write_settings:
+        Whether to write ``run_metadata.json`` (default: True).
+    run_metadata_out:
+        Optional dict populated with JSON-safe timing and count metadata.
+    process_kwargs:
+        Optional extra keyword arguments forwarded to the underlying runner.
+    system_name:
+        Optional system identifier written into VASP INCAR headers.
     """
+    material_type = validate_material_type(document.substrate.get("material_type"))
     is_sat = document.campaign in ("saturation", "saturation_bo")
     mode: Literal["bo", "non_bo"] = (
         "bo" if document.campaign.endswith("_bo") else "non_bo"
@@ -752,8 +811,10 @@ def run_campaign(document: CampaignDocument, *, skip_existing: bool = True) -> A
         surface_type=document.surface_type,
         config=document.config,
         skip_existing=skip_existing,
+        material_type=material_type,
     )
     if empty is not None:
+        _populate_empty_run_metadata(run_metadata_out, is_saturation=is_sat)
         return empty
     substrate = prepare_substrate(
         **document.substrate,
@@ -767,4 +828,9 @@ def run_campaign(document: CampaignDocument, *, skip_existing: bool = True) -> A
             config=document.config,
             surface_type=document.surface_type,
             skip_existing=forwarded_skip,
+            save_results=save_results,
+            write_settings=write_settings,
+            run_metadata_out=run_metadata_out,
+            process_kwargs=process_kwargs,
+            system_name=system_name,
         )

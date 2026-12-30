@@ -53,7 +53,16 @@ def _resolve_scaled_features(
     features: pd.DataFrame | np.ndarray,
     scaled_features: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Validate precomputed *scaled_features* or fit ``_PoseMetricScaler``."""
+    """Validate precomputed *scaled_features* or fit ``_PoseMetricScaler``.
+
+    Pool diversity operates in this pool-fitted ``_PoseMetricScaler`` space
+    (fitted on the full candidate pool, including ``conformer_index`` so picks
+    spread across conformers as well as Cartesian/orientation coordinates).
+    This metric space is intentionally distinct from the training-fitted
+    surrogate residual-sigma space (``surrogate._attach_residual_uncertainty``)
+    and the joint prior+current transfer similarity space
+    (``transfer._min_feature_distances``, which excludes ``conformer_index``).
+    """
     n_pool = len(features)
     if scaled_features is not None:
         scaled = np.asarray(scaled_features, dtype=float)
@@ -620,7 +629,8 @@ def select_candidates_batch_diverse(
     Picks the best remaining score, then down-weights (or up-penalizes for
     minimisation) candidates near the chosen point so a single batch does not
     collapse onto a tight cluster of near-duplicates. ``NaN`` scores are
-    ranked last behind all finite candidates.
+    ranked last behind all finite candidates. Distances use the pool-fitted
+    metric space documented on :func:`_resolve_scaled_features`.
 
     Parameters
     ----------
@@ -903,13 +913,14 @@ def score_and_select(
     """
     if acquisition not in ("lcb", "ei", "pi"):
         raise ValueError(f"Unknown acquisition: {acquisition!r}")
+    f_best_val: float = 0.0
     if acquisition == "lcb":
         if require_finite_float(kappa, "kappa") < 0.0:
             raise ValueError(f"kappa must be >= 0, got {kappa!r}")
     else:
         if f_best is None:
             raise ValueError("f_best is required for EI and PI acquisition")
-        require_finite_float(f_best, "f_best")
+        f_best_val = require_finite_float(f_best, "f_best")
         if require_finite_float(xi, "xi") < 0.0:
             raise ValueError(f"xi must be >= 0, got {xi!r}")
 
@@ -948,9 +959,8 @@ def score_and_select(
         scores = lcb_scores(mu, sigma, kappa=kappa)
         higher_is_better = False
     else:
-        assert f_best is not None
         scores, used_log_tail = _improvement_scores(
-            acquisition, mu, sigma, f_best=f_best, xi=xi
+            acquisition, mu, sigma, f_best=f_best_val, xi=xi
         )
         higher_is_better = True
     mixed_log_tail = used_log_tail and bool(

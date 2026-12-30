@@ -31,6 +31,7 @@ from .conftest import (
     make_water,
     place_molecule_on_slab,
 )
+from .factories import make_saturation_run
 
 
 def _tiny_cu_slab() -> Atoms:
@@ -1019,11 +1020,6 @@ def test_write_saturation_csv_bundle_warns_when_prune_key_column_missing(
     tmp_path, caplog
 ):
     """Prune path logs a warning when key column changed between single and multi runs."""
-    import logging
-
-    import pandas as pd
-
-    from metalsurfer.io_results import _write_saturation_csv_bundle
     from metalsurfer.result_paths import SATURATION_DETAILS_CSV
 
     details_path = tmp_path / SATURATION_DETAILS_CSV
@@ -1090,3 +1086,282 @@ def test_run_metadata_config_round_trip_and_json_budgets():
         AdsorptionConfig.from_dict({"not_a_real_field": 1})
     with pytest.raises(ValueError, match="must be a mapping"):
         AdsorptionConfig.from_dict(["bad"])  # type: ignore[arg-type]
+
+
+def test_concat_union_frames_rejects_duplicate_columns():
+    """_concat_union_frames raises ValueError on duplicate column labels (#11)."""
+    from metalsurfer.io_results import _concat_union_frames
+
+    dup_df = pd.DataFrame([[1, 2]], columns=["a", "a"])
+    with pytest.raises(ValueError, match="duplicate column labels"):
+        _concat_union_frames(dup_df)
+
+
+def test_summary_csvs_record_context_hash_and_skip_existing_detects_conflict(workdir):
+    """Summary CSVs carry schema_version/context_hash; skip_existing raises on settings conflict (#35)."""
+    from metalsurfer.io_results import (
+        save_saturation_results,
+        save_summary_results,
+        screening_run_result,
+    )
+    from metalsurfer.ml.schema import ComputationContext
+    from metalsurfer.result_paths import ADSORPTION_ENERGY_SUMMARY_CSV
+    from metalsurfer.workflow.shared import _select_molecules_for_processing
+
+    cfg_a = AdsorptionConfig(seed=1, fmax=0.05)
+    cfg_b = AdsorptionConfig(seed=2, fmax=0.05)
+    expected_hash = ComputationContext.from_config(
+        cfg_a, material_type="slab"
+    ).settings_hash()
+
+    sr = make_screening_result(molecule="water", placement_id=0, energy_adsorption=-0.8)
+    save_summary_results(
+        [screening_run_result("water", [sr])],
+        surface_type="ctx_summary",
+        config=cfg_a,
+        material_type="slab",
+    )
+    sum_df = pd.read_csv(
+        workdir / "results_ctx_summary" / ADSORPTION_ENERGY_SUMMARY_CSV,
+        dtype=object,
+    )
+    assert sum_df.loc[0, "context_hash"] == expected_hash
+    assert str(sum_df.loc[0, "schema_version"]) == "4.0"
+
+    # Matching config skips water; conflicting config raises ValueError.
+    mols, _, status = _select_molecules_for_processing(
+        all_molecules=["water", "methane"],
+        all_smiles=["O", "C"],
+        skip_existing=True,
+        skip_saturation_file=False,
+        results_dir=workdir / "results_ctx_summary",
+        config=cfg_a,
+        material_type="slab",
+    )
+    assert (mols, status) == (["methane"], "ok")
+
+    with pytest.raises(ValueError, match="different settings.*context_hash"):
+        _select_molecules_for_processing(
+            all_molecules=["water", "methane"],
+            all_smiles=["O", "C"],
+            skip_existing=True,
+            skip_saturation_file=False,
+            results_dir=workdir / "results_ctx_summary",
+            config=cfg_b,
+            material_type="slab",
+        )
+
+    # Saturation summary CSV also carries schema_version/context_hash and checks conflicts.
+    save_saturation_results(
+        [
+            make_saturation_run(
+                molecule="water",
+                best_result=sr,
+                final_slab_atoms=sr.atoms.copy(),
+            )
+        ],
+        surface_type="ctx_sat",
+        config=cfg_a,
+        material_type="slab",
+        write_settings=False,
+    )
+    sat_df = pd.read_csv(
+        workdir / "results_ctx_sat" / SATURATION_SUMMARY_CSV, dtype=object
+    )
+    assert sat_df.loc[0, "context_hash"] == expected_hash
+    assert str(sat_df.loc[0, "schema_version"]) == "4.0"
+
+    with pytest.raises(ValueError, match="different settings.*context_hash"):
+        _select_molecules_for_processing(
+            all_molecules=["water"],
+            all_smiles=["O"],
+            skip_existing=True,
+            skip_saturation_file=True,
+            results_dir=workdir / "results_ctx_sat",
+            config=cfg_b,
+            material_type="slab",
+        )
+
+
+def test_debug_site_overlays_molecule_label_and_saturation_vasp_system_name(workdir):
+    """_write_debug_site_overlays supports molecule_label (#37); save_saturation_results forwards system_name (#54)."""
+    import numpy as np
+
+    from metalsurfer.io_results import (
+        _write_debug_site_overlays,
+        save_saturation_results,
+    )
+
+    slab = make_slab()
+    xyz_dir = workdir / "overlay_test"
+    _write_debug_site_overlays(
+        slab,
+        plugin_xyz=np.array([[0.0, 0.0, 5.0]]),
+        final_xyz=np.array([[1.0, 1.0, 5.0]]),
+        xyz_dir=xyz_dir,
+        step=1,
+        molecule_label="water",
+    )
+    assert (xyz_dir / "sites_plugin_water_step001.xyz").exists()
+    assert (xyz_dir / "sites_final_water_step001.xyz").exists()
+    with pytest.raises(ValueError, match="molecule_label"):
+        _write_debug_site_overlays(
+            slab,
+            plugin_xyz=np.empty((0, 3)),
+            final_xyz=np.empty((0, 3)),
+            xyz_dir=xyz_dir,
+            step=1,
+            molecule_label="../escape",
+        )
+
+    sr = make_screening_result(molecule="water", placement_id=0, energy_adsorption=-0.9)
+    save_saturation_results(
+        [
+            make_saturation_run(
+                molecule="water",
+                best_result=sr,
+                final_slab_atoms=sr.atoms.copy(),
+            )
+        ],
+        surface_type="sat_vasp_sysname",
+        config=AdsorptionConfig(write_vasp_inputs=True),
+        material_type="slab",
+        write_settings=False,
+        system_name="Cu111_demo",
+    )
+    incar = (
+        workdir
+        / "results_sat_vasp_sysname"
+        / "vasp_inputs"
+        / "water_saturation"
+        / "step_001"
+        / "INCAR"
+    ).read_text(encoding="utf-8")
+    assert "SYSTEM = water on Cu111_demo" in incar
+
+
+def test_skip_existing_accepts_cuda_device_alias_and_rejects_mismatch(
+    workdir, monkeypatch
+):
+    """Resume matches bare 'cuda' against active 'cuda:0' alias while still rejecting real mismatches (#1)."""
+    from metalsurfer.io_results import save_summary_results, screening_run_result
+    from metalsurfer.workflow import shared as shared_mod
+
+    monkeypatch.setattr(
+        shared_mod,
+        "_device_key",
+        lambda dev: "cuda:0" if str(dev).strip().lower() == "cuda" else str(dev),
+    )
+
+    cfg_cuda0 = AdsorptionConfig(seed=1, fmax=0.05, device="cuda:0")
+    cfg_cuda = AdsorptionConfig(seed=1, fmax=0.05, device="cuda")
+    cfg_cpu = AdsorptionConfig(seed=1, fmax=0.05, device="cpu")
+    cfg_fmax = AdsorptionConfig(seed=1, fmax=0.04, device="cuda")
+
+    sr = make_screening_result(molecule="water", placement_id=0, energy_adsorption=-0.8)
+    save_summary_results(
+        [screening_run_result("water", [sr])],
+        surface_type="cuda_alias_resume",
+        config=cfg_cuda0,
+        material_type="slab",
+    )
+    results_dir = workdir / "results_cuda_alias_resume"
+
+    mols, _, status = shared_mod._select_molecules_for_processing(
+        all_molecules=["water", "methane"],
+        all_smiles=["O", "C"],
+        skip_existing=True,
+        skip_saturation_file=False,
+        results_dir=results_dir,
+        config=cfg_cuda,
+        material_type="slab",
+    )
+    assert (mols, status) == (["methane"], "ok")
+
+    for bad_cfg in (cfg_cpu, cfg_fmax):
+        with pytest.raises(ValueError, match="different settings.*context_hash"):
+            shared_mod._select_molecules_for_processing(
+                all_molecules=["water", "methane"],
+                all_smiles=["O", "C"],
+                skip_existing=True,
+                skip_saturation_file=False,
+                results_dir=results_dir,
+                config=bad_cfg,
+                material_type="slab",
+            )
+
+
+def test_results_dir_lock_fallback_and_refcount_cleanup(tmp_path, monkeypatch, caplog):
+    """_results_dir_lock locks with fcntl, degrades on ENOSYS/None, re-raises EIO, and cleans _DIR_LOCKS."""
+    import metalsurfer._logging as log_mod
+    import metalsurfer.io_results as io_mod
+
+    io_mod._DIR_LOCKS.clear()
+    with io_mod._results_dir_lock(tmp_path):
+        assert (tmp_path / ".metalsurfer.lock").exists()
+        assert tmp_path.resolve() in io_mod._DIR_LOCKS
+    assert io_mod._DIR_LOCKS == {}
+
+    if io_mod.fcntl is not None:
+        warn_key = f"flock_unsupported:{errno.ENOSYS}"
+        log_mod._warned_once.discard(warn_key)
+
+        def _enosys(_fd, _op):
+            raise OSError(errno.ENOSYS, "not supported")
+
+        monkeypatch.setattr(io_mod.fcntl, "flock", _enosys)
+        with (
+            caplog.at_level(logging.WARNING, logger=io_mod.__name__),
+            io_mod._results_dir_lock(tmp_path),
+        ):
+            assert tmp_path.resolve() in io_mod._DIR_LOCKS
+        assert any("flock" in rec.message for rec in caplog.records)
+        assert io_mod._DIR_LOCKS == {}
+
+        def _eio(_fd, _op):
+            raise OSError(errno.EIO, "io failure")
+
+        monkeypatch.setattr(io_mod.fcntl, "flock", _eio)
+        with (
+            pytest.raises(OSError, match="io failure"),
+            io_mod._results_dir_lock(tmp_path),
+        ):
+            pass
+        assert io_mod._DIR_LOCKS == {}
+
+    monkeypatch.setattr(io_mod, "fcntl", None)
+    sub = tmp_path / "no_fcntl"
+    with io_mod._results_dir_lock(sub):
+        assert sub.is_dir()
+    assert io_mod._DIR_LOCKS == {}
+
+
+def test_merge_run_metadata_replaces_and_clears_resolved_configs(workdir):
+    """resolved_configs is replaced atomically and cleared when set to None (#20)."""
+    from metalsurfer.io_results import write_run_settings
+
+    cfg = AdsorptionConfig(num_placements=None, seed=3)
+    write_run_settings(
+        surface_type="resolved_merge_test",
+        config=cfg,
+        resolved_configs={
+            "water": {"num_placements": 8},
+            "methane": {"num_placements": 12},
+        },
+    )
+    write_run_settings(
+        surface_type="resolved_merge_test",
+        config=cfg,
+        resolved_configs={"ethanol": {"num_placements": 10}},
+    )
+    meta_path = workdir / "results_resolved_merge_test" / "run_metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["resolved_configs"] == {"ethanol": {"num_placements": 10}}
+
+    write_run_settings(
+        surface_type="resolved_merge_test",
+        config=AdsorptionConfig(num_placements=5, seed=3),
+        resolved_configs=None,
+    )
+    meta_cleared = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert "resolved_configs" not in meta_cleared

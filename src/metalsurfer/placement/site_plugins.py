@@ -99,6 +99,15 @@ class SiteGenerationContext:
         return self.framework_radii
 
 
+_TOPOLOGY_TREE_MARGIN_PAD_ANG: float = 1.0
+
+
+def _topology_tree_margin(radii: np.ndarray, probe_radius: float) -> float:
+    """Return accessibility tree margin covering framework radii plus probe."""
+    max_r = float(np.max(radii)) if len(radii) else _SURFACE_COVALENT_RADIUS_FALLBACK
+    return 2.0 * max_r + 2.0 * float(probe_radius) + _TOPOLOGY_TREE_MARGIN_PAD_ANG
+
+
 def bounding_box_cell(
     positions: np.ndarray,
     pad: float = _BOUNDING_BOX_CELL_PAD_ANGSTROM,
@@ -130,11 +139,11 @@ def concat_candidate_batches(
     if len(non_empty) == 1:
         only = non_empty[0]
         return SiteCandidateBatch(
-            vertices=only.vertices,
+            vertices=only.vertices.copy(),
             source_hints=list(only.source_hints),
             atom_indices=list(only.atom_indices),
-            normals=only.normals,
-            clearances=only.clearances,
+            normals=only.normals.copy(),
+            clearances=only.clearances.copy(),
             accessibility_tree=best_tree,
             accessibility_tree_margin=best_margin,
             support_positions=(
@@ -244,10 +253,7 @@ class TopologyGenerator:
         pbc = ctx.pbc
         symbols = ctx.symbols
         radii = ctx.resolved_framework_radii()
-        max_r = (
-            float(np.max(radii)) if len(radii) else _SURFACE_COVALENT_RADIUS_FALLBACK
-        )
-        tree_margin = 2.0 * max_r + 2.0 * float(ctx.probe_radius) + 1.0
+        tree_margin = _topology_tree_margin(radii, ctx.probe_radius)
         accessibility_tree = periodic_accessibility_tree(
             positions, cell, pbc, tree_margin
         )
@@ -317,12 +323,7 @@ class TopologyGenerator:
         pbc = ctx.pbc
         local_tree = KDTree(positions)
         radii = ctx.resolved_framework_radii()
-        max_r = (
-            float(np.max(radii)) if len(radii) else _SURFACE_COVALENT_RADIUS_FALLBACK
-        )
-        margin = (
-            2.0 * max_r + 2.0 * float(ctx.probe_radius) + _PERIODIC_IMAGE_MARGIN_PAD_ANG
-        )
+        margin = _topology_tree_margin(radii, ctx.probe_radius)
 
         hull = _try_convex_hull(positions)
         surface_idx: np.ndarray | None = None
