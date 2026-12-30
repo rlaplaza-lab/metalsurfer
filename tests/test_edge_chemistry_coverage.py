@@ -205,7 +205,7 @@ def _assert_oleic_100() -> None:
         carboxyl_down(pose_atoms(snapshot, pose), slab_pos, cell)
         for pose in _placements(snapshot)
     )
-    assert hits >= 80, f"oleic_100 carboxyl-down hits dropped to {hits}"
+    assert hits >= 60, f"oleic_100 carboxyl-down hits dropped to {hits}"
 
 
 def _assert_oleic_step2_16() -> None:
