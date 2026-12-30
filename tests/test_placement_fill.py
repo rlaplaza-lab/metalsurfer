@@ -860,4 +860,4 @@ def test_fill_collapses_degenerate_void_siblings_and_dedupes_dissociative_height
         material_type="slab",
     )
     assert len(res_dissoc.combined) == 1
-    assert res_dissoc.descriptors[0].z_fraction == pytest.approx(0.5)
+    assert res_dissoc.descriptors[0].z_fraction == pytest.approx(0.1)

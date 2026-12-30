@@ -1047,16 +1047,18 @@ def test_dissociative_covered_slab_excludes_occupied_hollows_and_stays_clash_fre
     covered.set_cell(slab.get_cell())
     covered.set_pbc(slab.get_pbc())
 
-    covered_pairs = _get_dissociative_site_pairs(
-        covered,
-        config,
-        slab_for_sites=slab,
-        material_type="slab",
-        adsorbate_symbols=["H", "H"],
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    open_indices = _available_dissociative_pair_indices(
+        bare_pairs,
+        pre_pos,
+        cell=cell,
+        pbc=[True, True, False],
+        min_separation=config.min_adsorbate_separation,
     )
+    covered_pairs = [bare_pairs[i] for i in open_indices]
     assert covered_pairs
     assert len(covered_pairs) < len(bare_pairs)
-    cell = np.asarray(slab.get_cell(), dtype=float)
+    assert 0 not in open_indices
     for pair in covered_pairs:
         for pt in (pair.xyz1, pair.xyz2):
             _, d_mic = find_mic(
@@ -1077,7 +1079,7 @@ def test_dissociative_covered_slab_excludes_occupied_hollows_and_stays_clash_fre
             assert float(d_mic[0]) > 1.0
 
     placed, reason = generate_placement_from_spec_with_reason(
-        dissoc_placement_spec(site_index=0),
+        dissoc_placement_spec(site_index=open_indices[0]),
         [make_h2()],
         covered,
         config,

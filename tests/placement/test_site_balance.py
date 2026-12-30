@@ -274,7 +274,7 @@ def test_ligand_sites_and_occupancy_and_clearance():
         slab,
         config,
         "O",
-        n_desired=128,
+        n_desired=256,
         site_context=ctx,
         full_slab=covered,
         material_type="slab",

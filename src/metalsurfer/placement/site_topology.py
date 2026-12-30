@@ -753,7 +753,6 @@ def _generate_slab_topology_sites(
     atoms = [candidate_atoms[i] for i in kept_idx]
     supports = [candidate_supports[i] for i in kept_idx]
     probe_pts = np.empty_like(verts)
-    cand_normals = np.empty_like(verts)
     for k in range(len(verts)):
         site_r = float(np.max(radii[list(atoms[k])])) if atoms[k] else max_r
         lift_dir = n_hat
@@ -766,7 +765,6 @@ def _generate_slab_topology_sites(
                 perp_norm = float(np.linalg.norm(n_perp))
                 if perp_norm > _SURFACE_NORMAL_FALLBACK_NORM_EPS:
                     lift_dir = n_perp / perp_norm
-        cand_normals[k] = lift_dir
         probe_pts[k] = verts[k] + (site_r + float(probe_radius)) * lift_dir
     probe_pts = wrap_if_periodic(probe_pts, cell, pbc)
     clears = batch_clearances(probe_pts, accessibility_tree, radii, len(positions))
@@ -779,7 +777,7 @@ def _generate_slab_topology_sites(
     atoms = [atoms[i] for i in acc_idx]
     supports = [supports[i] for i in acc_idx]
     clears = clears[keep_acc]
-    normals = cand_normals[keep_acc]
+    normals = np.tile(n_hat.reshape(1, 3), (len(verts), 1))
     return SiteCandidateBatch(
         vertices=verts,
         source_hints=sources,

@@ -118,7 +118,6 @@ def test_hollow_pairs_recover_with_site_base_cut():
         config,
         slab_for_sites=site_base,
         material_type="slab",
-        existing_adsorbate_positions=existing_adsorbate_positions(site_base, covered),
     )
     assert len(pairs_cut) > 0
     # Cutting to site_base restricts pairs to pure terrace atoms and excludes suffix.

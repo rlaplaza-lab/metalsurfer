@@ -240,7 +240,6 @@ class _StubHarness:
                     sites=list(ctx.sites[:max_sites]),
                     use_sites=True,
                     source=ctx.source,
-                    raw_unclustered=ctx.raw_unclustered,
                     clustered_sites=ctx.clustered_sites,
                 )
             return ctx

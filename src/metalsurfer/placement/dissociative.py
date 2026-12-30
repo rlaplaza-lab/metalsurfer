@@ -44,8 +44,6 @@ from .cutoffs import tabulated_radii
 from .occupancy import (
     _lateral_distances,
     _normalize_existing_positions,
-    bound_existing_adsorbate_cloud,
-    filter_sites_by_occupancy,
 )
 from .pose.checks import (
     _ensure_slab_distance_scratch,
@@ -260,18 +258,6 @@ def _get_dissociative_site_pairs(
     # Calculator copies store [T, T, T]; slab geometry stays open along z.
     pbc = material_aware_pbc(material_type)
 
-    existing_pos: np.ndarray | None = None
-    if slab_for_sites is not None and len(slab) > len(slab_for_sites):
-        existing_pos, _ = bound_existing_adsorbate_cloud(
-            slab_for_sites,
-            slab,
-            cell=cell_arr,
-            pbc=pbc,
-            connectivity_multiplier=float(config.connectivity_multiplier),
-        )
-        if existing_pos is not None and len(existing_pos) == 0:
-            existing_pos = None
-
     pre_resolved: list[Site] | None = None
     if site_context is not None:
         pre_resolved = _resolve_dissociative_site_entries(
@@ -286,13 +272,6 @@ def _get_dissociative_site_pairs(
     else:
         sites_tag = "default"
 
-    occ_tag = (
-        hashlib.blake2b(
-            _pack_f64_bytes(existing_pos, decimals=XYZ_HASH_DECIMALS), digest_size=16
-        ).hexdigest()
-        if existing_pos is not None
-        else "none"
-    )
     ads_tag = (
         f"ads={','.join(str(s) for s in adsorbate_symbols)}|"
         f"cm={round(float(config.connectivity_multiplier), _GRID_AXIS_KEY_DECIMALS)}"
@@ -303,7 +282,7 @@ def _get_dissociative_site_pairs(
         sites_slab, config, material_type=material_type, cell=cell_arr
     )
     cache_key = hashlib.blake2b(
-        f"{base}|sites={sites_tag}|occ={occ_tag}|{ads_tag}".encode(), digest_size=16
+        f"{base}|sites={sites_tag}|{ads_tag}".encode(), digest_size=16
     ).hexdigest()
 
     cached = _DISSOCIATIVE_PAIR_CACHE.get(cache_key)
@@ -319,14 +298,6 @@ def _get_dissociative_site_pairs(
             material_type=material_type,
         )
     )
-    if existing_pos is not None and site_entries:
-        site_entries = filter_sites_by_occupancy(
-            site_entries,
-            existing_pos,
-            min_separation=float(config.min_adsorbate_separation),
-            cell=cell_arr,
-            pbc=pbc,
-        )
     if len(site_entries) < 2:
         pairs: list[_DissociativeSitePair] = []
     else:
