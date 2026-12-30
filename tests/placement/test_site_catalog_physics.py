@@ -12,7 +12,6 @@ from scipy.spatial import ConvexHull, KDTree
 
 from metalsurfer._geom_pbc import (
     cart_to_frac,
-    height_along_slab_normal,
     slab_normal,
     wrap_cartesian,
 )
@@ -147,14 +146,14 @@ def _assert_slab(
     cell = np.asarray(atoms.get_cell(), dtype=float)
     pos = np.asarray(atoms.get_positions(), dtype=float)
     n_hat = slab_normal(cell)
-    heights = height_along_slab_normal(pos, cell)
+    heights = pos @ n_hat
     h_min, h_max = float(np.min(heights)), float(np.max(heights))
     wall = [s for s in sites if str(s.site_type) != "pore"]
     pores = [s for s in sites if str(s.site_type) == "pore"]
     assert wall, label
     assert not pores, f"{label}: unexpected pores on a metal slab"
     wall_h = np.asarray(
-        [height_along_slab_normal(np.asarray(s.xyz, dtype=float), cell) for s in wall]
+        [float(np.asarray(s.xyz, dtype=float) @ n_hat) for s in wall]
     ).ravel()
     depth = max(2.5, 0.45 * (h_max - h_min))
     near_face = (np.abs(wall_h - h_max) <= depth) | (np.abs(wall_h - h_min) <= depth)

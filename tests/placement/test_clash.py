@@ -7,8 +7,8 @@ import pytest
 from ase import Atoms
 from ase.data import atomic_numbers, covalent_radii
 
+import metalsurfer._logging as _ms_logging
 from metalsurfer._geom_pbc import resolve_reduced_periodic_basis
-from metalsurfer._logging import reset_warned_once
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.placement import (
     generate_placement_from_pose,
@@ -26,7 +26,6 @@ from metalsurfer.placement.clash import (
 )
 from metalsurfer.placement.cutoffs import (
     max_pair_gate,
-    mixed_covalent_thresholds,
     mixed_covalent_vdw_thresholds,
     radii_or_cached,
     radius_for_symbol,
@@ -313,7 +312,8 @@ def test_tabulated_radii_fails_loud_on_unknown_symbol():
 def test_vdw_hole_is_interpolated_once(caplog):
     """Fe and Ru have no ASE van der Waals radius; fill within the period."""
     radius_for_symbol.cache_clear()
-    reset_warned_once()
+    with _ms_logging._warned_once_lock:
+        _ms_logging._warned_once.clear()
     with caplog.at_level(logging.WARNING):
         assert radius_for_symbol("Fe", "vdw") == pytest.approx(1.80)
         assert radius_for_symbol("Ru", "vdw") == pytest.approx(1.845)
@@ -363,7 +363,7 @@ def test_equality_on_cutoff_is_not_a_successful_descent():
 def test_substrate_floor_uses_contact_ratio_not_full_sum():
     moving = np.array([0.76])
     fixed = np.array([1.36, 0.31])
-    thresh = mixed_covalent_thresholds(
+    thresh = mixed_covalent_vdw_thresholds(
         moving,
         fixed,
         n_substrate=1,
@@ -373,7 +373,7 @@ def test_substrate_floor_uses_contact_ratio_not_full_sum():
     )
     assert thresh[0, 0] == pytest.approx(max(1.5, 0.8 * (0.76 + 1.36)))
     assert thresh[0, 1] == pytest.approx(max(1.5, 1.3 * (0.76 + 0.31)))
-    thresh_low_floor = mixed_covalent_thresholds(
+    thresh_low_floor = mixed_covalent_vdw_thresholds(
         moving,
         fixed,
         n_substrate=1,
@@ -708,7 +708,8 @@ def test_cutoffs_max_pair_gate_rejects_invalid_n_substrate(bad_n_sub):
 def test_cutoffs_radius_for_symbol_one_sided_period_anchor_fill(caplog):
     """Actinides beyond U (Z=92) lack right-hand period-7 vdW anchors; copy U."""
     radius_for_symbol.cache_clear()
-    reset_warned_once()
+    with _ms_logging._warned_once_lock:
+        _ms_logging._warned_once.clear()
     r_u = radius_for_symbol("U", "vdw")
     with caplog.at_level(logging.WARNING):
         r_pu = radius_for_symbol("Pu", "vdw")

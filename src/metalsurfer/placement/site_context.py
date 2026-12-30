@@ -24,7 +24,7 @@ from ._cache_key import (
     pack_atoms_geometry_bytes,
     pack_site_config_bytes,
 )
-from ._constants import _CONTACT_CLEARANCE_PAD_ANGSTROM, _XYZ_HASH_DECIMALS
+from ._constants import _CONTACT_CLEARANCE_PAD_ANGSTROM
 from ._material import material_aware_pbc, validate_material_type
 from .cutoffs import tabulated_radii
 from .site_coords import SidePolicy
@@ -50,15 +50,13 @@ class SiteContext:
     Coverage, n-tuplet mode, and a broken substrate make
     ``site_context_for_sampling`` rebuild the full clustered catalog on the
     current atoms. ``clustered_sites`` is always the fingerprint-aware geometric
-    clustering result (full translational lattice). ``raw_unclustered`` is the
-    pre-clustering ``get_unified_sites`` output. ``plugin_vertices`` is the
+    clustering result (full translational lattice). ``plugin_vertices`` is the
     raw plugin candidate coordinates before shared post-processing.
     """
 
     sites: list[Site]
     use_sites: bool
     source: str
-    raw_unclustered: list[Site] | None = None
     clustered_sites: list[Site] | None = None
     plugin_vertices: np.ndarray | None = None
     ligand_geometry_key: bytes | None = None
@@ -79,9 +77,6 @@ def _clone_context(ctx: SiteContext) -> SiteContext:
     return replace(
         ctx,
         sites=list(ctx.sites),
-        raw_unclustered=(
-            None if ctx.raw_unclustered is None else list(ctx.raw_unclustered)
-        ),
         clustered_sites=(
             None if ctx.clustered_sites is None else list(ctx.clustered_sites)
         ),
@@ -143,18 +138,9 @@ def _site_context_cache_key(
     config: AdsorptionConfig,
     *,
     material_type: str,
-    symmetry_broken: bool,
 ) -> str:
-    effective_broken = _sampling_symmetry_broken(
-        config, symmetry_broken=symmetry_broken
-    )
     base = _unique_sites_cache_key(slab, config, material_type=material_type)
-    sym_tol = 0.0 if effective_broken else float(config.symmetry_tolerance) + 0.0
-    sym_bytes = struct.pack(
-        "<?d",
-        effective_broken,
-        sym_tol,
-    )
+    sym_bytes = struct.pack("<d", float(config.symmetry_tolerance) + 0.0)
     return hashlib.sha256(base.encode("ascii") + sym_bytes).hexdigest()
 
 
@@ -205,7 +191,6 @@ def resolve_site_context_for_sampling(
         slab_atoms,
         config,
         material_type=material_type,
-        symmetry_broken=False,
     )
 
     cached = _SITE_CONTEXT_CACHE.get(cache_key)
@@ -293,28 +278,15 @@ def _digest_site_list(site_list: Sequence[Site] | None) -> bytes:
         hasher.update(repr(s.env_fingerprint).encode("utf-8") + b"\x00")
         hasher.update(
             struct.pack(
-                "<i?d?dii",
+                "<i?d?di",
                 -1 if s.hollow_order is None else int(s.hollow_order),
                 s.clearance is not None,
                 0.0 if s.clearance is None else float(s.clearance) + 0.0,
                 s.nn_distance is not None,
                 0.0 if s.nn_distance is None else float(s.nn_distance) + 0.0,
                 -1 if s.symmetry_multiplicity is None else int(s.symmetry_multiplicity),
-                -1
-                if s.symmetry_equivalent_sites is None
-                else len(s.symmetry_equivalent_sites),
             )
         )
-        if (
-            s.symmetry_equivalent_sites is not None
-            and len(s.symmetry_equivalent_sites) > 0
-        ):
-            hasher.update(
-                _pack_f64_bytes(
-                    np.asarray(s.symmetry_equivalent_sites, dtype=float),
-                    decimals=_XYZ_HASH_DECIMALS,
-                )
-            )
     return hasher.digest()
 
 
@@ -399,22 +371,16 @@ def attach_ligand_sites(
     if cached_lig is not None:
         return replace(
             _clone_context(cached_lig),
-            raw_unclustered=(
-                list(base_ctx.raw_unclustered)
-                if base_ctx.raw_unclustered is not None
-                else None
-            ),
             plugin_vertices=base_ctx.plugin_vertices,
         )
 
     def _store_lig(out_ctx: SiteContext) -> SiteContext:
         cached_entry = replace(
             _clone_context(out_ctx),
-            raw_unclustered=None,
             plugin_vertices=None,
         )
         _LIGAND_CONTEXT_CACHE.store(cache_key, cached_entry)
-        return _clone_context(out_ctx)
+        return out_ctx
 
     extra = ligand_local_sites(
         slab, full_slab, material_type=material_type, side_policy=side_policy
@@ -660,7 +626,6 @@ def _get_unique_sites_for_specs(
             sites=unique_sites,
             use_sites=True,
             source=plugin_source,
-            raw_unclustered=raw_sites,
             clustered_sites=unique_sites,
             plugin_vertices=plugin_vertices,
         ),

@@ -120,25 +120,6 @@ def _z_fraction_from_com_height(
     return float(max(z0, min(1.0, z0 + (1.0 - z0) * (h - nom_f) / span)))
 
 
-def _framework_plane_height(
-    site: Site,
-    positions: np.ndarray,
-    n_hat: np.ndarray,
-    *,
-    cell: np.ndarray | None = None,
-    pbc: list[bool] | np.ndarray | None = None,
-) -> float | None:
-    """Return max height of coordinating framework atoms along *n_hat*, or ``None``."""
-    if not site.slab_indices:
-        return None
-    supp = mic_support_positions(
-        site.xyz, positions, site.slab_indices, cell=cell, pbc=pbc
-    )
-    if len(supp) == 0:
-        return None
-    return float(np.max(supp @ geom.unit_normal(n_hat)))
-
-
 def _height_above_supports(
     site: Site,
     positions: np.ndarray,
@@ -149,8 +130,14 @@ def _height_above_supports(
     pbc: list[bool] | np.ndarray | None = None,
 ) -> float:
     """Support-plane height along *n_hat*, or *fallback* when supports are empty."""
-    fw = _framework_plane_height(site, positions, n_hat, cell=cell, pbc=pbc)
-    return float(fallback) if fw is None else fw
+    if not site.slab_indices:
+        return float(fallback)
+    supp = mic_support_positions(
+        site.xyz, positions, site.slab_indices, cell=cell, pbc=pbc
+    )
+    if len(supp) == 0:
+        return float(fallback)
+    return float(np.max(supp @ geom.unit_normal(n_hat)))
 
 
 class _ContactFrame(NamedTuple):
@@ -569,6 +556,8 @@ class _ContactShell(NamedTuple):
     is_tilted_2d_pbc: bool = False
     mol_extent: float | None = None
     min_spacing: float | None = None
+    max_gate: float = 0.0
+    tilted_reach: float = 0.0
 
 
 def _vdw_clearances_for_shell(shell: _ContactShell, base_cov: np.ndarray) -> np.ndarray:
@@ -610,25 +599,24 @@ def _void_height_interval(
     """Return ``(com_lo, com_nominal, com_hi, degenerate)`` for a void site in closed form."""
     if cov_allowed is None:
         local_vdw_gap = 0.0
-    elif shell.config.reject_vdw_overlaps:
-        # Compare vdW against the pure covalent floor (cov_allowed already has
-        # max(cov, vdw) baked into fixed columns when reject_vdw_overlaps=True).
-        cov_m = radii_or_cached(shell.mol_syms, shell.cov_m, kind="covalent")
-        cov_s = radii_or_cached(shell.symbols, shell.shell_cov_r, kind="covalent")
-        n_sub = (
-            shell.n_sub
-            if shell.has_pre_ads and shell.n_sub is not None
-            else len(shell.symbols)
-        )
-        pure_cov = _config_mixed_thresholds(
-            cov_m, cov_s, n_substrate=n_sub, config=shell.config, enforce_vdw=False
-        )
-        local_vdw_gap = float(
-            np.median(_vdw_clearances_for_shell(shell, pure_cov) - pure_cov)
-        )
     else:
+        if shell.config.reject_vdw_overlaps:
+            # Compare vdW against the pure covalent floor (cov_allowed already has
+            # max(cov, vdw) baked into fixed columns when reject_vdw_overlaps=True).
+            cov_m = radii_or_cached(shell.mol_syms, shell.cov_m, kind="covalent")
+            cov_s = radii_or_cached(shell.symbols, shell.shell_cov_r, kind="covalent")
+            n_sub = (
+                shell.n_sub
+                if shell.has_pre_ads and shell.n_sub is not None
+                else len(shell.symbols)
+            )
+            base_cov = _config_mixed_thresholds(
+                cov_m, cov_s, n_substrate=n_sub, config=shell.config, enforce_vdw=False
+            )
+        else:
+            base_cov = cov_allowed
         local_vdw_gap = float(
-            np.median(_vdw_clearances_for_shell(shell, cov_allowed) - cov_allowed)
+            np.median(_vdw_clearances_for_shell(shell, base_cov) - base_cov)
         )
     # Bound void diversity cleanly by local vdW-cov shell width and pore
     # clearance (never by un-floored wall solves that can jump by c/2).
@@ -721,15 +709,20 @@ def _contact_shell_indices(
     slab_vdw_r: np.ndarray | None = None,
     mol_extent: float | None = None,
     min_spacing: float | None = None,
-    _margin_out: list[tuple[float, bool, bool]] | None = None,
+    _margin_out: list[tuple[float, bool, bool, float, float]] | None = None,
 ) -> np.ndarray:
     """Return substrate indices that can affect contact along *place_normal*."""
 
     def _ret(
-        idx: np.ndarray, margin: float, is_3d: bool, is_tilted_2d: bool = False
+        idx: np.ndarray,
+        margin: float,
+        is_3d: bool,
+        is_tilted_2d: bool = False,
+        gate: float = 0.0,
+        t_reach: float = 0.0,
     ) -> np.ndarray:
         if _margin_out is not None:
-            _margin_out.append((margin, is_3d, is_tilted_2d))
+            _margin_out.append((margin, is_3d, is_tilted_2d, gate, t_reach))
         return idx
 
     if len(slab_positions) == 0:
@@ -755,9 +748,14 @@ def _contact_shell_indices(
             if (config.strict_initial_placement or config.require_multiple_contact)
             else None
         )
-        have_cov = mol_cov_r is not None and slab_cov_r is not None
-        m_syms = symbols if have_cov else list(dict.fromkeys(symbols))
-        s_syms = slab_symbols if have_cov else list(dict.fromkeys(slab_symbols))
+        have_all_r = (
+            mol_cov_r is not None
+            and slab_cov_r is not None
+            and mol_vdw_r is not None
+            and slab_vdw_r is not None
+        )
+        m_syms = symbols if have_all_r else list(dict.fromkeys(symbols))
+        s_syms = slab_symbols if have_all_r else list(dict.fromkeys(slab_symbols))
         # Always include vdW radii in the contact-shell gate: wall vdW landing
         # heights (z_fraction=0.9) and void gap widths require vdW clearances
         # even when reject_vdw_overlaps=False.
@@ -771,10 +769,10 @@ def _contact_shell_indices(
             include_vdw=True,
             vdw_overlap_scale=float(config.vdw_overlap_scale),
             contact_covalent_scale=contact_scale,
-            moving_cov_radii=mol_cov_r if have_cov else None,
-            fixed_cov_radii=slab_cov_r if have_cov else None,
-            moving_vdw_radii=mol_vdw_r if have_cov else None,
-            fixed_vdw_radii=slab_vdw_r if have_cov else None,
+            moving_cov_radii=mol_cov_r if have_all_r else None,
+            fixed_cov_radii=slab_cov_r if have_all_r else None,
+            moving_vdw_radii=mol_vdw_r if have_all_r else None,
+            fixed_vdw_radii=slab_vdw_r if have_all_r else None,
         )
     shell_margin = max_gate + _CONTACT_SHELL_MARGIN_ANGSTROM
     radius = extent + shell_margin
@@ -798,6 +796,8 @@ def _contact_shell_indices(
                 ),
                 max_gate + max_travel,
                 True,
+                False,
+                max_gate,
             )
         lat_d = np.linalg.norm(project_out_normal(mic, n_hat), axis=1)
         is_tilted_2d = (
@@ -821,10 +821,16 @@ def _contact_shell_indices(
             shell_margin,
             False,
             is_tilted_2d,
+            max_gate,
+            tilted_reach,
         )
     lat_d = np.linalg.norm(project_out_normal(deltas, n_hat), axis=1)
     return _ret(
-        np.asarray(np.nonzero(lat_d <= radius)[0], dtype=int), shell_margin, False
+        np.asarray(np.nonzero(lat_d <= radius)[0], dtype=int),
+        shell_margin,
+        False,
+        False,
+        max_gate,
     )
 
 
@@ -859,19 +865,16 @@ def _wall_cleared_height_bounds(
             if shell.mol_extent is not None
             else float(np.max(np.linalg.norm(shell.rot_arr, axis=1)))
         )
-        max_gate = float(max(float(np.max(cov_allowed)), float(np.max(vdw_allowed))))
+        max_gate = (
+            shell.max_gate
+            if shell.max_gate > 0.0
+            else float(max(float(np.max(cov_allowed)), float(np.max(vdw_allowed))))
+        )
         if bool(np.all(pbc_arr)):
             max_travel = _pbc3d_max_travel(mol_extent, max_gate)
             reach, wall_max_shift = mol_extent + max_gate + max_travel, max_travel
-        else:
-            reach = _tilted_2d_pbc_expand_reach(
-                shell.n_hat,
-                cell_arr,
-                pbc_arr,
-                mol_extent,
-                max_gate,
-                min_spacing=shell.min_spacing,
-            )
+        elif shell.is_tilted_2d_pbc:
+            reach = shell.tilted_reach
             if reach > 0.0:
                 wall_max_shift = float(_pbc3d_max_travel(mol_extent, max_gate))
     wall_frame, orig_idx = _resolve_pbc_contact_frame(
@@ -939,14 +942,6 @@ def _resolved_xy_recovery_bounds(
     return (x_lo_f, x_hi_f, y_lo_f, y_hi_f)
 
 
-def _has_lateral_xy_recovery(config: AdsorptionConfig) -> bool:
-    """Return True when distance recovery is on and lateral XY range is non-zero."""
-    return bool(
-        config.placement_distance_recovery
-        and _resolved_xy_recovery_bounds(config) is not None
-    )
-
-
 def _wall_nominal_cap_and_contact(
     com_nominal: float,
     landing: float,
@@ -975,12 +970,29 @@ def _wall_nominal_cap_and_contact(
             if (shell.is_3d_pbc or shell.is_tilted_2d_pbc)
             else shell.margin
         )
+        shell_need = max(upper_targets)
+        if need_contact and shell.mol_syms and slab_symbols:
+            n_sv_cov = shell.n_sub_val if shell.has_pre_ads else len(slab_symbols)
+            sub_cov_all = (
+                shell.cov_s[:n_sv_cov]
+                if shell.cov_s is not None and len(shell.cov_s) >= n_sv_cov
+                else tabulated_radii(
+                    list(dict.fromkeys(slab_symbols[:n_sv_cov])), kind="covalent"
+                )
+            )
+            mol_cov_all = radii_or_cached(shell.mol_syms, shell.cov_m, kind="covalent")
+            if mol_cov_all.size > 0 and sub_cov_all.size > 0:
+                shell_need = max(
+                    shell_need,
+                    float(config.contact_covalent_scale)
+                    * (float(np.max(mol_cov_all)) + float(np.max(sub_cov_all))),
+                )
         sub_n = (
             shell.n_sub
             if shell.has_pre_ads and shell.n_sub is not None
             else len(shell.pos)
         )
-        if max(upper_targets) <= safe_bound:
+        if shell_need <= safe_bound:
             nom_sub_pos, nom_sub_syms = shell.pos[:sub_n], shell.symbols[:sub_n]
             nom_sub_cov = (
                 None if shell.shell_cov_r is None else shell.shell_cov_r[:sub_n]
@@ -1033,9 +1045,11 @@ def _wall_nominal_cap_and_contact(
     if n_contact < min_contacts:
         # Wall sites sit at com_lo == com_nominal, so downward height nudging
         # cannot improve contact; defer only when lateral XY recovery can act.
-        return com_hi, (
-            None if _has_lateral_xy_recovery(config) else "insufficient_contact_atoms"
+        has_xy = bool(
+            config.placement_distance_recovery
+            and _resolved_xy_recovery_bounds(config) is not None
         )
+        return com_hi, (None if has_xy else "insufficient_contact_atoms")
     return com_hi, None
 
 
@@ -1077,7 +1091,7 @@ def _feasible_height_interval(
     cell_arr = np.asarray(cell, dtype=float)
     pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
     min_spacing = _periodic_min_spacing(cell_arr, pbc_arr)
-    shell_meta: list[tuple[float, bool, bool]] = []
+    shell_meta: list[tuple[float, bool, bool, float, float]] = []
     shell_idx = _contact_shell_indices(
         base,
         rotated_pos=rot_arr,
@@ -1097,7 +1111,13 @@ def _feasible_height_interval(
         min_spacing=min_spacing,
         _margin_out=shell_meta,
     )
-    shell_margin, shell_is_3d_pbc, shell_is_tilted_2d_pbc = shell_meta[0]
+    (
+        shell_margin,
+        shell_is_3d_pbc,
+        shell_is_tilted_2d_pbc,
+        shell_max_gate,
+        shell_tilted_reach,
+    ) = shell_meta[0]
     shell_n_sub: int | None = n_substrate
     shell_cov_r = shell_vdw_r = None
     if shell_idx.size > 0:
@@ -1141,6 +1161,8 @@ def _feasible_height_interval(
         shell_is_tilted_2d_pbc,
         mol_extent,
         min_spacing,
+        shell_max_gate,
+        shell_tilted_reach,
     )
     cov_allowed = (
         None
@@ -1194,15 +1216,13 @@ def _resolve_surface_ref(
     cell: np.ndarray | None = None,
     positions: np.ndarray | None = None,
     normal: np.ndarray | None = None,
-) -> tuple[float, bool]:
-    """Return *(surface_ref, is_local_ref)* for height / z-offset calculations.
+) -> float:
+    """Return ``surface_ref`` for height / z-offset calculations in the site frame.
 
-    Placement always uses the **site frame**: ``surface_ref`` is the
-    coordinating-atom plane along the resolved placement normal (max of
-    supports), or the site vertex for pores / empty supports. Never a
-    plugin-lifted ``site.xyz``. ``is_local_ref`` is always ``True`` when a
-    site is present. Slab-cell ``+z`` is only the fallback when *site* is
-    ``None`` or the site normal is degenerate.
+    ``surface_ref`` is the coordinating-atom plane along the resolved placement
+    normal (max of supports), or the site vertex for pores / empty supports.
+    Slab-cell outward normal / radial COM distance is only used when *site* is
+    ``None``.
     """
     cell_arr = (
         np.asarray(cell, dtype=float)
@@ -1216,44 +1236,39 @@ def _resolve_surface_ref(
     )
     if site is not None:
         site_xyz = np.asarray(site.xyz, dtype=float)
-        raw_n = (
-            np.asarray(normal, dtype=float)
-            if normal is not None and float(np.linalg.norm(normal)) > _VECTOR_NORM_EPS
-            else np.asarray(site.normal, dtype=float)
-        )
-        nrm = float(np.linalg.norm(raw_n))
-        n_hat = (
-            raw_n / nrm
-            if nrm > _VECTOR_NORM_EPS
-            else default_slab_normal(pos, cell_arr)
-        )
+        if normal is not None:
+            n_hat = np.asarray(normal, dtype=float)
+        else:
+            raw_n = np.asarray(site.normal, dtype=float)
+            nrm = float(np.linalg.norm(raw_n))
+            n_hat = (
+                raw_n / nrm
+                if nrm > _VECTOR_NORM_EPS
+                else default_slab_normal(pos, cell_arr)
+            )
         vertex_h = float(np.dot(site_xyz, n_hat))
         if site.kind == "void":
-            return vertex_h, True
-        return (
-            _height_above_supports(
-                site,
-                pos,
-                n_hat,
-                fallback=vertex_h,
-                cell=cell_arr,
-                pbc=material_aware_pbc(mat_type),
-            ),
-            True,
+            return vertex_h
+        return _height_above_supports(
+            site,
+            pos,
+            n_hat,
+            fallback=vertex_h,
+            cell=cell_arr,
+            pbc=material_aware_pbc(mat_type),
         )
-    # No site: Cartesian / radial fallback (intentional no-site generators).
     if len(pos) == 0:
-        return 0.0, False
+        return 0.0
     if cell_has_volume(cell_arr):
         outward = (
-            geom.unit_normal(normal)
-            if normal is not None and float(np.linalg.norm(normal)) > _VECTOR_NORM_EPS
+            np.asarray(normal, dtype=float)
+            if normal is not None
             else default_slab_normal(pos, cell_arr)
         )
-        return float(np.max(pos @ outward)), False
+        return float(np.max(pos @ outward))
     com = np.mean(pos, axis=0)
     logger.debug(
         "Resolving surface reference for %s without a site; using radial distance from COM",
         mat_type,
     )
-    return float(np.max(np.linalg.norm(pos - com, axis=1))), False
+    return float(np.max(np.linalg.norm(pos - com, axis=1)))

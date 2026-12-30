@@ -18,7 +18,6 @@ from metalsurfer.placement import (
 from metalsurfer.placement._material import (
     MATERIAL_PBC,
     calculator_pbc_for_atoms,
-    material_type_for_placement,
 )
 from metalsurfer.placement.pose import (
     _finalize_placement,
@@ -53,29 +52,6 @@ from ._helpers import (
 
 
 @pytest.mark.parametrize(
-    ("site_material", "expected"),
-    [
-        (None, "slab"),
-        ("porous", "porous"),
-        ("nanoparticle", "nanoparticle"),
-        ("crystal", ValueError),
-    ],
-    ids=["no_site", "porous", "nanoparticle", "invalid"],
-)
-def test_material_type_for_placement(site_material, expected):
-    site = (
-        None
-        if site_material is None
-        else _make_site([0.0, 0.0, 1.0], site_type="atop", material_type=site_material)
-    )
-    if expected is ValueError:
-        with pytest.raises(ValueError, match="material_type"):
-            material_type_for_placement(site, when_no_site="slab")
-    else:
-        assert material_type_for_placement(site, when_no_site="slab") == expected
-
-
-@pytest.mark.parametrize(
     ("material_type", "expected"),
     [
         ("slab", [True, True, False]),
@@ -106,14 +82,6 @@ def test_material_aware_pbc(material_type, expected):
 def test_calculator_pbc_for_atoms(symbol, cell, pbc, expected):
     atoms = Atoms(symbol, positions=[[0, 0, 0]], cell=cell, pbc=pbc)
     assert calculator_pbc_for_atoms(atoms) == expected
-
-
-def test_prepare_atoms_for_calculator_maps_slab_pbc():
-    from metalsurfer.workflow.shared import _prepare_atoms_for_calculator
-
-    atoms = Atoms("Cu", positions=[[0, 0, 0]], cell=[5, 5, 20], pbc=[True, True, False])
-    _prepare_atoms_for_calculator(atoms, label="test slab")
-    assert list(atoms.get_pbc()) == [True, True, True]
 
 
 def test_slab_placements_are_above_surface_reference():
@@ -277,8 +245,7 @@ def test_local_site_material_placement_center_matches_site_geometry(
         site = unique_sites[spec.site_index]
         n_hat = np.asarray(site.normal, dtype=float)
         n_hat = n_hat / float(np.linalg.norm(n_hat))
-        surface_ref, is_local = _resolve_surface_ref(site, structure, material_type)
-        assert is_local
+        surface_ref = _resolve_surface_ref(site, structure, material_type)
         base = np.asarray(site.xyz, dtype=float)
         if material_type == "nanoparticle":
             # Absolute height above coordinating metals; site supplies lateral pos.
@@ -359,7 +326,7 @@ def test_local_site_distance_recovery_height_direction(
         site = sites[0]
     n_hat = np.asarray(site.normal, dtype=float)
     n_hat = n_hat / float(np.linalg.norm(n_hat))
-    surface_ref, _ = _resolve_surface_ref(site, structure, material_type)
+    surface_ref = _resolve_surface_ref(site, structure, material_type)
     zf0 = 0.4
     center = np.asarray(site.xyz, dtype=float) + 2.0 * n_hat
     pose = _identity_round_pose(
@@ -377,8 +344,6 @@ def test_local_site_distance_recovery_height_direction(
         source="test",
         use_sites=True,
         rotated_pos=pos,
-        z_base_lo=0.5,
-        z_base_hi=3.5,
         normal=n_hat,
         # Interval around the posed COM so recovery can move either way and
         # z_fraction round-trips the nudged height.
@@ -437,8 +402,6 @@ def test_local_site_distance_recovery_height_direction(
 
 def test_resolve_surface_ref_uses_local_supports_not_lifted_vertex():
     """Local support planes win over lifted site vertices across materials; empty supports fall back."""
-    from metalsurfer.placement.pose.height import _framework_plane_height
-
     # Stepped slab: lower-terrace support at z=2.7, higher terrace at z=5.4.
     positions = [
         [ix * 2.7, iy * 2.7, z]
@@ -454,8 +417,7 @@ def test_resolve_surface_ref_uses_local_supports_not_lifted_vertex():
     )
     assert float(stepped.positions[1][2]) == pytest.approx(2.7)
     site_low = _make_site([0.0, 0.0, 3.5], slab_indices=(1,))
-    ref_low, is_local = _resolve_surface_ref(site_low, stepped, "slab")
-    assert is_local is True
+    ref_low = _resolve_surface_ref(site_low, stepped, "slab")
     assert ref_low == pytest.approx(2.7, abs=1e-9)
     assert ref_low < float(site_low.xyz[2]) - 0.5
 
@@ -473,10 +435,8 @@ def test_resolve_surface_ref_uses_local_supports_not_lifted_vertex():
         slab_indices=(0, 1, 2),
         material_type="nanoparticle",
     )
-    fw = _framework_plane_height(np_site, np_pos, n_hat)
-    assert fw == pytest.approx(0.0, abs=1e-9)
-    ref_np, is_local_np = _resolve_surface_ref(np_site, cluster, "nanoparticle")
-    assert is_local_np and ref_np == pytest.approx(fw, abs=1e-9)
+    ref_np = _resolve_surface_ref(np_site, cluster, "nanoparticle")
+    assert ref_np == pytest.approx(0.0, abs=1e-9)
     assert ref_np < float(np_site.xyz[2]) - 1.0
 
     # Empty supports (void/pore): fall back to the site vertex projection.
@@ -488,7 +448,7 @@ def test_resolve_surface_ref_uses_local_supports_not_lifted_vertex():
         slab_indices=(),
         material_type="porous",
     )
-    ref_pore, _ = _resolve_surface_ref(pore, cluster, "porous")
+    ref_pore = _resolve_surface_ref(pore, cluster, "porous")
     assert ref_pore == pytest.approx(float(np.dot(pore.xyz, n_hat)), abs=1e-9)
 
 
@@ -584,9 +544,10 @@ def test_distance_recovery_rescues_too_close_and_respects_zero_xy_range():
         source="test",
         use_sites=False,
         rotated_pos=pos,
-        z_base_lo=0.5,
-        z_base_hi=3.5,
         normal=np.array([0.0, 0.0, 1.0]),
+        com_lo=surface_z + 0.35,
+        com_nominal=surface_z + 1.5,
+        com_hi=surface_z + 3.5,
     )
 
     fail, reason = _finalize_placement(

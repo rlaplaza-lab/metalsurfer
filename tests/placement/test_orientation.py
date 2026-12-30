@@ -13,7 +13,6 @@ from metalsurfer.placement.orientation import (
     _adsorbate_binder_indices,
     _estimate_parallel_fraction,
     _is_flat_aromatic,
-    _is_flat_aromatic_with_en,
     _marked_binders,
     _parse_smiles_metadata,
     orient_from_spec,
@@ -27,9 +26,14 @@ from ._helpers import make_hex_ring
 
 
 def test_flat_aromatic_detection_requires_ring_and_en_atoms():
-    assert _is_flat_aromatic_with_en("c1(C=O)cc(OC)c(O)cc1") is True
-    assert _is_flat_aromatic_with_en("c1ccccc1") is False
-    assert _is_flat_aromatic_with_en("CCO") is False
+    for smi, expected in (
+        ("c1(C=O)cc(OC)c(O)cc1", True),
+        ("c1ccccc1", False),
+        ("CCO", False),
+    ):
+        meta = _parse_smiles_metadata(smi)
+        assert meta is not None
+        assert _is_flat_aromatic("flat", smi, list(meta[0])) is expected
 
 
 def test_flat_aromatic_specs_include_parallel_and_en_down_when_applicable():
@@ -164,9 +168,12 @@ def test_atom_map_tag_counts_as_binder_for_parallel_fraction():
 def test_flat_aromatic_charged_ring_counts_as_en_for_parallel_detection():
     """A charged aromatic ring heteroatom satisfies the EN gate (pyrylium)."""
     # Pyrylium: aromatic O+ ring — flat_aromatic even without a neutral binder.
-    assert _is_flat_aromatic_with_en("c1cc[o+]cc1") is True
+    pyr_meta = _parse_smiles_metadata("c1cc[o+]cc1")
+    benz_meta = _parse_smiles_metadata("c1ccccc1")
+    assert pyr_meta is not None and benz_meta is not None
+    assert _is_flat_aromatic("flat", "c1cc[o+]cc1", list(pyr_meta[0]))
     # Neutral benzene stays excluded.
-    assert _is_flat_aromatic_with_en("c1ccccc1") is False
+    assert not _is_flat_aromatic("flat", "c1ccccc1", list(benz_meta[0]))
 
 
 @pytest.mark.parametrize(

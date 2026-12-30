@@ -86,13 +86,6 @@ class TestMissingRDKit:
                 "O", config=AdsorptionConfig(num_conformers=1)
             )
 
-    def test_filter_helpers_degrade_gracefully(self):
-        """RDKit-dependent filter helpers should return None, not crash."""
-        import metalsurfer.filters as fmod
-
-        with _reload_with_missing_rdkit(fmod):
-            assert fmod._mol_from_smiles("O") is None
-
     def test_check_decomposition_raises_when_rdkit_missing(self):
         """check_decomposition must raise DependencyMissingError when RDKit missing and reference_smiles provided."""
         import metalsurfer.filters as fmod
@@ -105,20 +98,19 @@ class TestMissingRDKit:
                 fmod.check_decomposition(
                     atoms,
                     reference_smiles="O",
-                    surface_symbols=None,
                     connectivity_multiplier=1.3,
                     material_type="nanoparticle",
                 )
 
-    def test_is_flat_aromatic_with_en_raises_when_rdkit_missing(self):
-        """_is_flat_aromatic_with_en must raise DependencyMissingError when RDKit missing."""
+    def test_is_flat_aromatic_raises_when_rdkit_missing(self):
+        """_is_flat_aromatic must raise DependencyMissingError when RDKit missing."""
         import metalsurfer.placement.orientation as omod
 
         with (
             _reload_with_missing_rdkit(omod),
             pytest.raises(DependencyMissingError, match="rdkit"),
         ):
-            omod._is_flat_aromatic_with_en("c1ccccc1O")
+            omod._is_flat_aromatic("flat", "c1ccccc1O", ["C"] * 6 + ["O"])
 
 
 # ---------------------------------------------------------------------------

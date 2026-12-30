@@ -64,7 +64,6 @@ substrate (:doc:`surface_prep`). See :doc:`../guides/configuration`.
 
    Minimum periodic-image separation (in-plane for 2D slabs, 3D for porous
    frameworks). Used by
-   :func:`~metalsurfer.surface_prep.auto_resize_substrate_for_molecule` and
    :func:`~metalsurfer.surface_prep.resize_substrate_for_molecule` during prep,
    and by :func:`~metalsurfer.surface_prep.validate_substrate` during campaign
    molecule preamble checks (nanoparticle vacuum margins and supercell sizing
@@ -604,8 +603,7 @@ Post-relaxation validation
    Covalent-contact cutoff: bonded when
    ``d <= multiplier × (r_i + r_j)``, clear when ``d`` is strictly greater.
    Shared by intramolecular connectivity and adsorbate–adsorbate fusion
-   (clash descent, n-tuplet packing, occupancy sigma) via
-   :func:`~metalsurfer.filters.interadsorbate_clearance`. The default is
+   (clash descent, n-tuplet packing, occupancy sigma). The default is
    intentionally lenient so stabilizing lateral contacts outside the covalent
    shell remain allowed. Predictive ``sigma`` peaks just outside this cutoff
    and returns to 1 at twice the value. In-plane site occupancy still uses

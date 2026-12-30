@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal, assert_never
 
 FailureStage = Literal[
@@ -70,15 +71,34 @@ class ConformerFailure:
     stage: Literal["conformers"] = "conformers"
 
 
+_EMPTY_COUNTS: Mapping[str, int] = MappingProxyType({})
+
+
+def _freeze_counts(counts: Mapping[str, int]) -> Mapping[str, int]:
+    return (
+        counts
+        if isinstance(counts, MappingProxyType)
+        else MappingProxyType(dict(counts))
+    )
+
+
 @dataclass(frozen=True)
 class PlacementFailure:
     """Core placement-generation bailout (no valid initial placements)."""
 
     n_placements_attempted: int
     n_initial_placements: int
-    generation_failures: dict[str, int] = field(default_factory=dict)
+    generation_failures: Mapping[str, int] = field(
+        default_factory=lambda: _EMPTY_COUNTS
+    )
     n_retry_attempts: int | None = None
     stage: Literal["placement"] = "placement"
+
+    def __post_init__(self) -> None:
+        """Freeze generation_failures mapping."""
+        object.__setattr__(
+            self, "generation_failures", _freeze_counts(self.generation_failures)
+        )
 
 
 @dataclass(frozen=True)
@@ -98,8 +118,16 @@ class OptimizationFailure:
     n_initial_placements: int
     n_optimized: int = 0
     n_optimization_failed: int = 0
-    validation_failures: dict[str, int] = field(default_factory=dict)
+    validation_failures: Mapping[str, int] = field(
+        default_factory=lambda: _EMPTY_COUNTS
+    )
     stage: Literal["optimization"] = "optimization"
+
+    def __post_init__(self) -> None:
+        """Freeze validation_failures mapping."""
+        object.__setattr__(
+            self, "validation_failures", _freeze_counts(self.validation_failures)
+        )
 
 
 @dataclass(frozen=True)
@@ -109,8 +137,16 @@ class ValidationFailure:
     n_initial_placements: int
     n_optimized: int
     n_optimization_failed: int
-    validation_failures: dict[str, int] = field(default_factory=dict)
+    validation_failures: Mapping[str, int] = field(
+        default_factory=lambda: _EMPTY_COUNTS
+    )
     stage: Literal["validation"] = "validation"
+
+    def __post_init__(self) -> None:
+        """Freeze validation_failures mapping."""
+        object.__setattr__(
+            self, "validation_failures", _freeze_counts(self.validation_failures)
+        )
 
 
 @dataclass(frozen=True)
@@ -222,7 +258,9 @@ def format_failures_by_molecule(
     return "\n".join(lines)
 
 
-def _append_count_lines(lines: list[str], header: str, counts: dict[str, int]) -> None:
+def _append_count_lines(
+    lines: list[str], header: str, counts: Mapping[str, int]
+) -> None:
     if not counts:
         return
     lines.append(header)

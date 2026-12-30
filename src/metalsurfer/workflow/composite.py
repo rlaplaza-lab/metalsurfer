@@ -35,7 +35,7 @@ from .._geom_pbc import (
     minimum_image_cartesian_delta,
     slab_normal,
 )
-from .._logging import log_prefix_context
+from .._logging import log_context
 from .._utils import cell_has_volume
 from ..config import AdsorptionConfig
 from ..filters import (
@@ -46,7 +46,6 @@ from ..models import PlacementDescriptor, ScreeningResult, saturation_molecule_l
 from ..optimization import optimize_adsorbate_slab_batched
 from ..placement._constants import (
     _CONTACT_CLEARANCE_PAD_ANGSTROM,
-    _CONTACT_SHELL_MARGIN_ANGSTROM,
     _GEOM_TOL_FINE,
     _MOTIF_NOVELTY_WEIGHT,
     _VECTOR_NORM_EPS,
@@ -59,8 +58,6 @@ from ..placement.clash import (
     tuplet_clash_rescue_floor,
 )
 from ..placement.cutoffs import (
-    max_pair_gate,
-    mixed_covalent_vdw_thresholds,
     pair_thresholds,
     tabulated_radii,
     within_cutoff,
@@ -78,7 +75,7 @@ from ..placement.occupancy import incoming_inplane_radius, lateral_contact_shell
 from ..placement.pose.checks import _validate_posed_adsorbate
 from ..placement.pose.context import com_z_offset, no_site_radial_origin
 from ..placement.pose.finalize import _optional_slab_xy_frac
-from ..placement.pose.recovery import cull_fixed_cloud_within_radius
+from ..placement.pose.recovery import prepare_culled_clash_inputs
 from ..placement.site_context import SiteContext
 from ..surface_prep.freeze import frozen_indices_from_constraints
 from .shared import (
@@ -91,8 +88,8 @@ from .shared import (
 )
 
 logger = logging.getLogger(__name__)
-_BOUNDING_SPHERE_PAD_ANG: float = _CONTACT_CLEARANCE_PAD_ANGSTROM
-_SHELL_HALF_RATIO_FLOOR: float = _GEOM_TOL_FINE
+
+TopologyCheck = Callable[[Atoms, list[str], list[tuple[int, int]]], tuple[bool, str]]
 
 __all__ = [
     "assemble_quota_joint_configs",
@@ -240,29 +237,21 @@ def _fixed_cloud_from_coverage_and_results(
     results: Sequence[ScreeningResult],
     suffixes: Sequence[np.ndarray],
     *,
-    slab_cloud: _SlabRescueCloud | None = None,
+    slab_cloud: _SlabRescueCloud,
     include_vdw: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Return positions, covalent radii, and optional vdW radii for *slab_atoms* concatenated with packed *suffixes*."""
-    if slab_cloud is not None:
-        pos_chunks = [slab_cloud.positions]
-        rad_chunks = [slab_cloud.covalent_radii]
-        vdw_chunks = (
-            [
-                slab_cloud.vdw_radii
-                if slab_cloud.vdw_radii is not None
-                else tabulated_radii(
-                    list(slab_atoms.get_chemical_symbols()), kind="vdw"
-                )
-            ]
-            if include_vdw
-            else []
-        )
-    else:
-        slab_syms = list(slab_atoms.get_chemical_symbols())
-        pos_chunks = [np.asarray(slab_atoms.get_positions(), dtype=float)]
-        rad_chunks = [tabulated_radii(slab_syms, kind="covalent")]
-        vdw_chunks = [tabulated_radii(slab_syms, kind="vdw")] if include_vdw else []
+    """Return positions, covalent radii, and optional vdW radii for *slab_cloud* plus packed *suffixes*."""
+    pos_chunks = [slab_cloud.positions]
+    rad_chunks = [slab_cloud.covalent_radii]
+    vdw_chunks = (
+        [
+            slab_cloud.vdw_radii
+            if slab_cloud.vdw_radii is not None
+            else tabulated_radii(list(slab_atoms.get_chemical_symbols()), kind="vdw")
+        ]
+        if include_vdw
+        else []
+    )
     for other, prev in zip(suffixes, results, strict=True):
         prev_syms = list(prev.atoms.get_chemical_symbols()[prev.slab_size :])
         pos_chunks.append(other)
@@ -399,56 +388,26 @@ def _try_rescue_suffix(
     moving_r = tabulated_radii(ads_syms, kind="covalent")
     n_sub = int(n_substrate)
     enforce_vdw = bool(config.reject_vdw_overlaps) and len(fixed_radii) > 0
-    fix_vdw = fixed_vdw_radii if enforce_vdw else None
     moving_vdw = tabulated_radii(ads_syms, kind="vdw") if enforce_vdw else None
-    x_range, y_range, dz_bound = bounds
-    max_shift = math.hypot(
-        max(abs(float(x_range[0])), abs(float(x_range[1]))),
-        max(abs(float(y_range[0])), abs(float(y_range[1]))),
-        abs(float(dz_bound)),
-    )
     mol_extent = (
         float(np.max(np.linalg.norm(unwrapped_pos - origin, axis=1)))
         if len(unwrapped_pos) > 0
         else 0.0
     )
-    max_gate = max_pair_gate(
-        None,
-        None,
-        min_distance=float(config.min_initial_distance),
-        min_contact_ratio=float(config.min_contact_ratio),
-        connectivity_multiplier=float(config.connectivity_multiplier),
-        n_substrate=n_sub,
-        include_vdw=enforce_vdw,
-        vdw_overlap_scale=float(config.vdw_overlap_scale),
-        moving_cov_radii=moving_r,
-        fixed_cov_radii=fixed_radii,
-        moving_vdw_radii=moving_vdw,
-        fixed_vdw_radii=fix_vdw,
-    )
-    cutoff = mol_extent + max_shift + max_gate + _CONTACT_SHELL_MARGIN_ANGSTROM
-    culled_pos, culled_radii, culled_n_sub, culled_vdw = cull_fixed_cloud_within_radius(
+    culled_pos, culled_radii, thresholds = prepare_culled_clash_inputs(
         origin,
-        fixed_pos,
-        fixed_radii,
+        mol_extent,
+        bounds,
+        moving_cov_r=moving_r,
+        fixed_pos=fixed_pos,
+        fixed_cov_r=fixed_radii,
         n_substrate=n_sub,
         cell=cell,
         pbc=pbc,
-        cutoff=cutoff,
-        fixed_vdw_radii=fix_vdw,
-    )
-    use_vdw = enforce_vdw and len(culled_radii) > 0
-    thresholds = mixed_covalent_vdw_thresholds(
-        moving_r,
-        culled_radii,
-        n_substrate=culled_n_sub,
-        substrate_scale=float(config.min_contact_ratio),
-        adsorbate_scale=float(config.connectivity_multiplier),
-        absolute_floor=float(config.min_initial_distance),
-        enforce_vdw=use_vdw,
-        moving_vdw_radii=moving_vdw if use_vdw else None,
-        fixed_vdw_radii=culled_vdw if use_vdw else None,
-        vdw_scale=float(config.vdw_overlap_scale),
+        config=config,
+        enforce_vdw=enforce_vdw,
+        moving_vdw_r=moving_vdw,
+        fixed_vdw_r=fixed_vdw_radii,
     )
     new_pos, az_delta, ok = resolve_rigid_clash(
         ads,
@@ -706,11 +665,17 @@ def _append_to_packed_tuplet(
     ) < tuplet_clash_rescue_floor(list(cand_frag.get_chemical_symbols()), fixed_syms):
         return None
 
+    slab_cloud = (
+        pack_ctx.slab_cloud
+        if pack_ctx.slab_cloud is not None
+        else _maybe_slab_rescue_cloud(pack_ctx.slab_atoms, config)
+    )
+    assert slab_cloud is not None
     fixed_pos, fixed_radii, fixed_vdw = _fixed_cloud_from_coverage_and_results(
         pack_ctx.slab_atoms,
         packed,
         suffixes,
-        slab_cloud=pack_ctx.slab_cloud,
+        slab_cloud=slab_cloud,
         include_vdw=bool(config.reject_vdw_overlaps),
     )
     rescued = _try_rescue_suffix(
@@ -957,7 +922,7 @@ def _pose_lateral_frame(
             max_cov_r=float(np.max(cov)),
             rot=rot,
             isotropic=(len(pos) <= 1)
-            or (radius <= _BOUNDING_SPHERE_PAD_ANG)
+            or (radius <= _CONTACT_CLEARANCE_PAD_ANGSTROM)
             or (not has_rot),
         )
     cache[key] = (frag, frame)
@@ -1010,7 +975,7 @@ def _lateral_contact_geometry(
             cand_frame.radius
             + g_frame.radius
             + outer * (cand_frame.max_cov_r + g_frame.max_cov_r)
-            + _BOUNDING_SPHERE_PAD_ANG
+            + _CONTACT_CLEARANCE_PAD_ANGSTROM
         )
         if dist > bound:
             continue
@@ -1081,7 +1046,7 @@ def _select_packing_partner(
     cell, pbc, ratio_pbc = pack_ctx.cell, pack_ctx.pbc, pack_ctx.ratio_pbc
     inner, outer = pack_ctx.inner, pack_ctx.outer
     shell_mid = 0.5 * (inner + outer)
-    shell_half = max(0.5 * (outer - inner), _SHELL_HALF_RATIO_FLOOR)
+    shell_half = max(0.5 * (outer - inner), _GEOM_TOL_FINE)
     f_cache = pack_ctx.frame_cache
     motifs_history = pack_ctx.seen_motifs
     group_mols = [pose.molecule for pose in group]
@@ -1473,54 +1438,22 @@ def _composite_adsorption_energies(
     return e_adslab, e_mol_sum, e_ads_total, e_ads_per_mol
 
 
-def _rewrite_relaxed_composite(
+def _finalize_relaxed_composite(
     winners: Sequence[ScreeningResult],
-    opt_atoms: Atoms,
-    *,
-    slab_atoms: Atoms,
-    E_slab: float,
-    material_type: str,
-    unit_distances: Sequence[float],
-    energies: tuple[float, float, float, float] | None = None,
-) -> tuple[list[ScreeningResult], float, float]:
-    """Map a validated relaxed composite onto ``(rewritten, e_ads_total, e_ads_per_mol)``."""
-    n_substrate = len(slab_atoms)
-    resolved_adslab, resolved_mol_sum, e_ads_total, e_ads_per_mol = (
-        _composite_adsorption_energies(winners, opt_atoms, E_slab=E_slab)
-        if energies is None
-        else energies
-    )
-    # Give each winner row an independent copy of the relaxed composite geometry.
-    rewritten = [
-        replace(
-            winner,
-            energy_adslab=resolved_adslab,
-            energy_slab=E_slab,
-            energy_adsorbate=resolved_mol_sum,
-            energy_adsorption=e_ads_per_mol,
-            atoms=_copy_with_material_pbc(opt_atoms, material_type),
-            slab_size=n_substrate,
-            distance=float(dist),
-            converged=bool(opt_atoms.info.get("converged", True)),
-            pack_size=len(winners),
-        )
-        for winner, dist in zip(winners, unit_distances, strict=True)
-    ]
-    return rewritten, e_ads_total, e_ads_per_mol
-
-
-def _validate_relaxed_composite(
-    opt_atoms: Atoms,
-    winners: Sequence[ScreeningResult],
+    opt_atoms: Atoms | None,
     *,
     slab_atoms: Atoms,
     base_slab: Atoms,
     config: AdsorptionConfig,
     material_type: str,
+    E_slab: float,
+    topology_check: TopologyCheck | None,
     site_base: Atoms | None = None,
     frozen_indices: list[int] | None = None,
-) -> tuple[list[float], list[int], str]:
-    """Return ``(unit_distances, unit_sizes, '')`` or ``([], [], reason)`` on geometry/desorption failure."""
+) -> tuple[list[ScreeningResult], str]:
+    """Validate + rewrite one relaxed composite; ``([], reason)`` on failure."""
+    if opt_atoms is None:
+        return [], "optimizer_returned_none"
     ok, kind, reason = _validate_relaxed_structure_common(
         opt_atoms,
         base_slab,
@@ -1529,13 +1462,14 @@ def _validate_relaxed_composite(
         frozen_indices=frozen_indices,
     )
     if not ok:
-        return [], [], f"{kind}: {reason}"
+        return [], f"{kind}: {reason}"
 
+    n_substrate = len(slab_atoms)
     surface_prefix = site_base if site_base is not None else base_slab
     unit_sizes = [len(w.atoms) - w.slab_size for w in winners]
     unit_distances = _per_unit_surface_distances(
         opt_atoms,
-        n_substrate=len(slab_atoms),
+        n_substrate=n_substrate,
         unit_sizes=unit_sizes,
         material_type=material_type,
         surface_prefix_atoms=len(surface_prefix),
@@ -1551,43 +1485,11 @@ def _validate_relaxed_composite(
                     winners[k].molecule,
                     dist,
                 )
-            return [], [], dist_reason
+            return [], dist_reason
 
-    return unit_distances, unit_sizes, ""
-
-
-def _finalize_relaxed_composite(
-    winners: Sequence[ScreeningResult],
-    opt_atoms: Atoms | None,
-    *,
-    slab_atoms: Atoms,
-    base_slab: Atoms,
-    config: AdsorptionConfig,
-    material_type: str,
-    E_slab: float,
-    topology_check: (
-        Callable[[Atoms, list[str], list[tuple[int, int]]], tuple[bool, str]] | None
-    ),
-    site_base: Atoms | None = None,
-    frozen_indices: list[int] | None = None,
-) -> tuple[list[ScreeningResult], str]:
-    """Validate + rewrite one relaxed composite; ``([], reason)`` on failure."""
-    if opt_atoms is None:
-        return [], "optimizer_returned_none"
-    unit_distances, unit_sizes, failure = _validate_relaxed_composite(
-        opt_atoms,
-        winners,
-        slab_atoms=slab_atoms,
-        base_slab=base_slab,
-        config=config,
-        material_type=material_type,
-        site_base=site_base,
-        frozen_indices=frozen_indices,
+    e_adslab, e_mol_sum, e_ads_total, e_ads_per_mol = _composite_adsorption_energies(
+        winners, opt_atoms, E_slab=E_slab
     )
-    if failure:
-        return [], failure
-    energies = _composite_adsorption_energies(winners, opt_atoms, E_slab=E_slab)
-    e_ads_per_mol = energies[3]
     ok, stage, cap_reason = _check_adsorption_energy_cap(
         e_ads_per_mol, config, label="E_ads per molecule"
     )
@@ -1595,25 +1497,33 @@ def _finalize_relaxed_composite(
         return [], f"{stage}: {cap_reason}"
     if topology_check is not None:
         unit_ranges: list[tuple[int, int]] = []
-        cursor = len(slab_atoms)
+        cursor = n_substrate
         for size in unit_sizes:
             unit_ranges.append((cursor, cursor + size))
             cursor += size
-        ok, reason = topology_check(
+        ok, topo_reason = topology_check(
             opt_atoms, [w.molecule for w in winners], unit_ranges
         )
         if not ok:
-            logger.debug("composite topology rearrangement guard: %s", reason)
-            return [], f"topology: {reason}"
-    rewritten, e_ads_total, e_ads_per_mol = _rewrite_relaxed_composite(
-        winners,
-        opt_atoms,
-        slab_atoms=slab_atoms,
-        E_slab=E_slab,
-        material_type=material_type,
-        unit_distances=unit_distances,
-        energies=energies,
-    )
+            logger.debug("composite topology rearrangement guard: %s", topo_reason)
+            return [], f"topology: {topo_reason}"
+
+    # Give each winner row an independent copy of the relaxed composite geometry.
+    rewritten = [
+        replace(
+            winner,
+            energy_adslab=e_adslab,
+            energy_slab=E_slab,
+            energy_adsorbate=e_mol_sum,
+            energy_adsorption=e_ads_per_mol,
+            atoms=_copy_with_material_pbc(opt_atoms, material_type),
+            slab_size=n_substrate,
+            distance=float(dist),
+            converged=bool(opt_atoms.info.get("converged", True)),
+            pack_size=len(winners),
+        )
+        for winner, dist in zip(winners, unit_distances, strict=True)
+    ]
     logger.info(
         "composite relaxed: %d units, E_ads/mol = %.4f eV (total %.4f eV)",
         len(rewritten),
@@ -1641,12 +1551,10 @@ def evaluate_composite_batch(
     config: AdsorptionConfig,
     material_type: str,
     E_slab: float,
-    topology_check: (
-        Callable[[Atoms, list[str], list[tuple[int, int]]], tuple[bool, str]] | None
-    ) = None,
+    topology_check: TopologyCheck | None = None,
     log_prefix: str = "",
     site_base: Atoms | None = None,
-    surface_type: str = "manual",
+    surface_type: str = "default",
     molecule_name: str | None = None,
     debug_sites_step: int | None = None,
     debug_batch_index: int | None = None,
@@ -1693,7 +1601,7 @@ def evaluate_composite_batch(
     valid: list[list[ScreeningResult]] = []
     failures: list[str] = []
     failed_groups: list[tuple[list[ScreeningResult], str]] = []
-    with log_prefix_context(log_prefix):
+    with log_context(phase=log_prefix.strip() or None):
         optimized = optimize_adsorbate_slab_batched(
             composites,
             slab_atoms,

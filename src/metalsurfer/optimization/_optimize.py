@@ -19,7 +19,7 @@ from ase import Atoms
 from ase.constraints import FixAtoms
 from ase.stress import full_3x3_to_voigt_6_stress
 
-from .._logging import log_prefix_context, torchsim_output_capture
+from .._logging import log_context, torchsim_output_capture
 from .._numeric_defaults import (
     AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT,
     DEFAULT_FMAX,
@@ -294,11 +294,12 @@ def _validate_ts_optimizer(name: str) -> str:
 
 
 def _resolve_ts_optimizer(name: str) -> Any:
-    """Map optimizer name (``'fire'``, ``'lbfgs'``, ``'bfgs'``) to ``ts.Optimizer``."""
+    """Map validated optimizer name (``'fire'``, ``'lbfgs'``, ``'bfgs'``) to ``ts.Optimizer``."""
+    _validate_ts_optimizer(name)
     ts = _deps.ts
     if ts is None:
         raise _deps.missing_torch_sim("_resolve_ts_optimizer")
-    return getattr(ts.Optimizer, _validate_ts_optimizer(name))
+    return getattr(ts.Optimizer, name)
 
 
 def _is_cuda_oom_error(exc: BaseException) -> bool:
@@ -327,7 +328,7 @@ def _is_autobatcher_oom_or_capacity(exc: BaseException) -> bool:
 
 def _is_capacity_probe_error(exc: BaseException) -> bool:
     """Return True when *exc* is a memory/capacity failure during batch-size probing."""
-    if isinstance(exc, (MemoryError, OSError)) or _is_autobatcher_oom_or_capacity(exc):
+    if isinstance(exc, OSError) or _is_autobatcher_oom_or_capacity(exc):
         return True
     return isinstance(exc, RuntimeError) and (
         re.search(r"\boom\b|memory|alloc", str(exc).lower()) is not None
@@ -501,7 +502,6 @@ def estimate_parallel_relaxation_capacity(
     if (
         _deps.ts is None
         or _deps.ts_constraints is None
-        or _deps.calculate_memory_scalers is None
         or (frozen_indices and _deps.torch is None)
         or ts_model is None
     ):
@@ -524,6 +524,11 @@ def estimate_parallel_relaxation_capacity(
                 model_device,
             )
             return ParallelCapacity(n_systems=1, max_memory_scaler=None)
+        if max_n_atoms <= 0:
+            raise OptimizationError(
+                f"Invalid representative_atoms length for capacity probe: {max_n_atoms}"
+            )
+        first_metric = float(max_n_atoms)
         padding = float(config.autobatcher_max_memory_padding)
         key = _scaler_key(
             ts_model,
@@ -534,20 +539,6 @@ def estimate_parallel_relaxation_capacity(
             include_cell_forces=False,
             optimizer_name=config.ts_optimizer,
         )
-
-        with torchsim_output_capture():
-            state = _build_constrained_sim_state(
-                [representative_atoms],
-                ts_model=ts_model,
-                device=model_device,
-                frozen_indices_per_system=[frozen_indices],
-            )
-
-        first_metric = float(_deps.calculate_memory_scalers(state, "n_atoms")[0])
-        if first_metric <= 0 or not np.isfinite(first_metric):
-            raise OptimizationError(
-                f"Invalid memory scaler metric from probe: {first_metric!r}"
-            )
 
         configured_cap = _valid_positive_scaler(config.autobatcher_max_atoms_to_try)
         resolved_scaler = _resolve_effective_scaler(
@@ -567,6 +558,13 @@ def estimate_parallel_relaxation_capacity(
                 if configured_cap is not None
                 else _DYNAMIC_AUTOBATCHER_CAP_MAX
             )
+            with torchsim_output_capture():
+                state = _build_constrained_sim_state(
+                    [representative_atoms],
+                    ts_model=ts_model,
+                    device=model_device,
+                    frozen_indices_per_system=[frozen_indices],
+                )
             try:
                 with torchsim_output_capture():
                     probed = _deps.determine_max_batch_size(
@@ -583,9 +581,7 @@ def estimate_parallel_relaxation_capacity(
                     "using capacity=1 (not cached)",
                     probed,
                 )
-                return ParallelCapacity(
-                    n_systems=1, max_memory_scaler=float(max(1, max_n_atoms))
-                )
+                return ParallelCapacity(n_systems=1, max_memory_scaler=None)
             scaler = max(
                 min(
                     float(probed_val) * padding * first_metric,
@@ -609,25 +605,17 @@ def estimate_parallel_relaxation_capacity(
     except _CAPACITY_PROBE_ERRORS as exc:
         if not _is_capacity_probe_error(exc):
             raise
-        serial = ParallelCapacity(
-            n_systems=1,
-            max_memory_scaler=float(max(1, max_n_atoms)),
-        )
         logger.warning(
-            "Parallel capacity probe failed (%s); using capacity=%d with "
-            "scaler=max_n_atoms=%d (not cached)",
+            "Parallel capacity probe failed (%s); using capacity=1 (not cached)",
             exc,
-            serial.n_systems,
-            max_n_atoms,
         )
-        return serial
+        return ParallelCapacity(n_systems=1, max_memory_scaler=None)
 
 
 def _invoke_with_autobatcher_backoff(
     invoke_fn: Callable[[Any], Any],
     *,
-    initial_batcher: Any,
-    make_retry_batcher: Callable[[float], Any],
+    make_batcher: Callable[[float | None], Any] | None,
     key: _ScalerKey | None,
     seeded_scaler: float | None,
     max_n_atoms: int,
@@ -636,9 +624,11 @@ def _invoke_with_autobatcher_backoff(
     context: str,
 ) -> Any:
     """Invoke *invoke_fn* with progressive ``0.5 * failed -> max_n_atoms`` OOM backoff."""
-    if initial_batcher is None:
+    if make_batcher is None:
         return invoke_fn(None)
+    initial_batcher: Any = None
     try:
+        initial_batcher = make_batcher(seeded_scaler)
         out = invoke_fn(initial_batcher)
         if record_cache:
             _record_scaler(
@@ -650,27 +640,29 @@ def _invoke_with_autobatcher_backoff(
     except (RuntimeError, ValueError, MemoryError) as exc:
         if not _is_autobatcher_oom_or_capacity(exc):
             raise
+        failed = (
+            _valid_positive_scaler(getattr(initial_batcher, "max_memory_scaler", None))
+            or seeded_scaler
+        )
+        initial_batcher = None
+        floor = float(max(1, max_n_atoms))
+        retry_targets: list[float] = []
+        if failed is None or failed > floor:
+            if failed is not None:
+                target = failed
+                for _ in range(OOM_BACKOFF_STEPS):
+                    target = max(floor, OOM_BACKOFF_FACTOR * target)
+                    if target <= floor:
+                        break
+                    retry_targets.append(target)
+            retry_targets.append(floor)
+        elif failed < floor and _is_batcher_capacity_error(exc):
+            retry_targets.append(floor)
+        _pop_scaler(key)
+        if not retry_targets:
+            raise
         last_exc: Exception = exc.with_traceback(None)
 
-    failed = (
-        _valid_positive_scaler(getattr(initial_batcher, "max_memory_scaler", None))
-        or seeded_scaler
-    )
-    initial_batcher = None
-    floor = float(max(1, max_n_atoms))
-    retry_targets: list[float] = []
-    if failed is None or failed > floor:
-        if failed is not None:
-            target = failed
-            for _ in range(OOM_BACKOFF_STEPS):
-                target = max(floor, OOM_BACKOFF_FACTOR * target)
-                if target <= floor:
-                    break
-                retry_targets.append(target)
-        retry_targets.append(floor)
-    elif failed < floor and _is_batcher_capacity_error(last_exc):
-        retry_targets.append(floor)
-    _pop_scaler(key)
     for idx, attempt_scaler in enumerate(retry_targets):
         _drain_cuda()
         logger.warning(
@@ -680,8 +672,9 @@ def _invoke_with_autobatcher_backoff(
             str(last_exc)[:_OOM_ERROR_LOG_MAX_CHARS],
             attempt_scaler,
         )
-        retry_ab = make_retry_batcher(attempt_scaler)
+        retry_ab: Any = None
         try:
+            retry_ab = make_batcher(attempt_scaler)
             out = invoke_fn(retry_ab)
         except (RuntimeError, ValueError, MemoryError) as exc2:
             retry_ab = None
@@ -716,15 +709,15 @@ def _prepare_autobatcher(
     config: AdsorptionConfig | None = None,
     require_batcher_cls: bool = False,
     log_prefix: str | None = None,
-) -> tuple[Any, Callable[[float | None], Any], _ScalerKey | None, float | None, int]:
-    """Prepare a CUDA autobatcher, retry factory, cache key, and seeded scaler."""
+) -> tuple[Callable[[float | None], Any] | None, _ScalerKey | None, float | None, int]:
+    """Prepare a CUDA autobatcher factory, cache key, and seeded scaler."""
     max_n_atoms = max(len(a) for a in items)
     if len(items) <= 1 or not _device_is_cuda(device):
-        return None, (lambda _s: None), None, None, max_n_atoms
+        return None, None, None, max_n_atoms
     if batcher_cls is None:
         if require_batcher_cls:
             raise _deps.missing_torch_sim(context)
-        return None, (lambda _s: None), None, None, max_n_atoms
+        return None, None, None, max_n_atoms
 
     periodic_3d = any(bool(np.any(a.get_pbc())) for a in items)
     if config is not None:
@@ -734,7 +727,7 @@ def _prepare_autobatcher(
             config=config,
         )
         if log_prefix is not None:
-            with log_prefix_context(log_prefix):
+            with log_context(phase=log_prefix):
                 logger.info(
                     "cap=%d (source=%s, max_n_atoms=%d, n_systems=%d)",
                     max_atoms_to_try,
@@ -776,11 +769,84 @@ def _prepare_autobatcher(
         except DependencyMissingError:
             raise
         except RuntimeError as exc:
+            if _is_autobatcher_oom_or_capacity(exc):
+                raise
             raise OptimizationError(
                 f"Failed to create {cls_name} on CUDA device {device!r}: {exc}"
             ) from exc
 
-    return _make_batcher(seeded_scaler), _make_batcher, key, seeded_scaler, max_n_atoms
+    return _make_batcher, key, seeded_scaler, max_n_atoms
+
+
+def _run_batch_static_raw(
+    atoms_list: list[Atoms],
+    ts_model: Any,
+    *,
+    validate_pbc: bool = True,
+    max_memory_padding: float | None = None,
+    config: AdsorptionConfig | None = None,
+) -> tuple[list[dict[str, Any]], _ScalerKey | None]:
+    """Run ``ts.static()`` with CUDA autobatching and return raw per-system dicts."""
+    ts = _deps.ts
+    if ts is None:
+        raise _deps.missing_torch_sim("batch_static")
+    if ts_model is None:
+        raise ValueError("ts_model must not be None")
+    if max_memory_padding is not None:
+        validated_padding = _valid_positive_scaler(max_memory_padding)
+        if validated_padding is None:
+            raise ValueError(
+                "max_memory_padding must be a positive finite number, "
+                f"got {max_memory_padding!r}"
+            )
+        padding = validated_padding
+    elif config is not None:
+        padding = float(config.autobatcher_max_memory_padding)
+    else:
+        padding = float(AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT)
+    if not atoms_list:
+        return [], None
+    if validate_pbc:
+        _validate_systems_pbc(atoms_list, "batch_static system")
+
+    model_dev = _resolve_model_device(ts_model, config)
+    dtype = getattr(ts_model, "dtype", None)
+    make_binning, key, seeded_scaler, max_n_atoms = _prepare_autobatcher(
+        _deps.BinningAutoBatcher,
+        ts_model=ts_model,
+        items=atoms_list,
+        device=model_dev,
+        padding=padding,
+        mode="static",
+        context="batch_static",
+        optimizer_name="none",
+        config=config,
+    )
+
+    def _invoke_static(batcher: Any) -> Any:
+        state = _atoms_to_sim_state(atoms_list, device=model_dev, dtype=dtype)
+        with torchsim_output_capture():
+            if batcher is not None:
+                return ts.static(system=state, model=ts_model, autobatcher=batcher)
+            return ts.static(system=state, model=ts_model)
+
+    result_list = _invoke_with_autobatcher_backoff(
+        _invoke_static,
+        make_batcher=make_binning,
+        key=key,
+        seeded_scaler=seeded_scaler,
+        max_n_atoms=max_n_atoms,
+        ts_model=ts_model,
+        record_cache=config is None or config.autobatcher_max_memory_scaler is None,
+        context="batch_static",
+    )
+
+    if len(result_list) != len(atoms_list):
+        raise OptimizationError(
+            "ML model returned mismatched batch size in ts.static: "
+            f"expected {len(atoms_list)}, got {len(result_list)}."
+        )
+    return result_list, key
 
 
 def batch_static(
@@ -819,66 +885,15 @@ def batch_static(
     config
         Optional configuration forwarding explicit memory-scaler / atom-try caps.
     """
-    ts = _deps.ts
-    if ts is None:
-        raise _deps.missing_torch_sim("batch_static")
-    if ts_model is None:
-        raise ValueError("ts_model must not be None")
-    if max_memory_padding is not None:
-        validated_padding = _valid_positive_scaler(max_memory_padding)
-        if validated_padding is None:
-            raise ValueError(
-                "max_memory_padding must be a positive finite number, "
-                f"got {max_memory_padding!r}"
-            )
-        padding = validated_padding
-    elif config is not None:
-        padding = float(config.autobatcher_max_memory_padding)
-    else:
-        padding = float(AUTOBATCHER_MAX_MEMORY_PADDING_DEFAULT)
-    if not atoms_list:
-        return []
-    if validate_pbc:
-        _validate_systems_pbc(atoms_list, "batch_static system")
-
-    model_dev = _resolve_model_device(ts_model, config)
-    dtype = getattr(ts_model, "dtype", None)
-    binning_ab, make_binning, key, seeded_scaler, max_n_atoms = _prepare_autobatcher(
-        _deps.BinningAutoBatcher,
-        ts_model=ts_model,
-        items=atoms_list,
-        device=model_dev,
-        padding=padding,
-        mode="static",
-        context="batch_static",
-        optimizer_name="none",
+    result_list, key = _run_batch_static_raw(
+        atoms_list,
+        ts_model,
+        validate_pbc=validate_pbc,
+        max_memory_padding=max_memory_padding,
         config=config,
     )
-
-    def _invoke_static(batcher: Any) -> Any:
-        state = _atoms_to_sim_state(atoms_list, device=model_dev, dtype=dtype)
-        with torchsim_output_capture():
-            if batcher is not None:
-                return ts.static(system=state, model=ts_model, autobatcher=batcher)
-            return ts.static(system=state, model=ts_model)
-
-    result_list = _invoke_with_autobatcher_backoff(
-        _invoke_static,
-        initial_batcher=binning_ab,
-        make_retry_batcher=make_binning,
-        key=key,
-        seeded_scaler=seeded_scaler,
-        max_n_atoms=max_n_atoms,
-        ts_model=ts_model,
-        record_cache=config is None or config.autobatcher_max_memory_scaler is None,
-        context="batch_static",
-    )
-
-    if len(result_list) != len(atoms_list):
-        raise OptimizationError(
-            "ML model returned mismatched batch size in ts.static: "
-            f"expected {len(atoms_list)}, got {len(result_list)}."
-        )
+    if not result_list:
+        return []
     enforce_finite = bool(require_energy and require_finite_energy)
     out = [
         _unpack_static_energy_forces(
@@ -1176,10 +1191,10 @@ def _finalize_batch_result(
     warn_unconverged: bool = True,
 ) -> list[tuple[Atoms, float, np.ndarray | None] | None]:
     """Filter non-finite entries from *opt_res* and stamp ``atoms.info['converged']``."""
-    cf_buf = opt_res.cell_forces_list or []
-    has_cf = include_cell_forces and len(cf_buf) == len(opt_res.atoms_list)
     cf_iter: Sequence[np.ndarray | None] = (
-        cf_buf if has_cf else [None] * len(opt_res.atoms_list)
+        opt_res.cell_forces_list
+        if include_cell_forces and opt_res.cell_forces_list is not None
+        else [None] * len(opt_res.atoms_list)
     )
     bad_energy_idxs: list[int] = []
     bad_force_idxs: list[int] = []
@@ -1286,21 +1301,52 @@ def _run_batched_optimize(
 
     model_device = _resolve_model_device(ts_model, config)
     if max_steps <= 0:
-        static_res = batch_static(
+        raw_static, static_key = _run_batch_static_raw(
             items,
             ts_model,
             validate_pbc=False,
-            require_energy=False,
-            require_finite_energy=False,
             config=config,
         )
-        e_arr = np.asarray([e for e, _ in static_res], dtype=float)
-        f_list = [f for _, f in static_res]
+        unpacked = [
+            _unpack_static_energy_forces(
+                res, require_energy=False, require_finite_energy=False
+            )
+            for res in raw_static
+        ]
+        e_arr = np.asarray([e for e, _ in unpacked], dtype=float)
+        f_list = [f for _, f in unpacked]
+        if static_key is not None and not bool(np.any(np.isfinite(e_arr))):
+            _pop_scaler(static_key)
+        static_stress_list: list[np.ndarray | None] = []
+        static_cf_list: list[np.ndarray | None] = []
+        for i, res in enumerate(raw_static):
+            st = res.get("stress")
+            if st is None:
+                static_stress_list.append(None)
+                static_cf_list.append(None)
+                continue
+            s_arr = _to_numpy(st, dtype=float)
+            if s_arr.shape == (1, 3, 3):
+                s_arr = s_arr[0]
+            if s_arr.shape == (3, 3) and bool(np.all(np.isfinite(s_arr))):
+                static_stress_list.append(full_3x3_to_voigt_6_stress(s_arr))
+                static_cf_list.append(s_arr if include_cell_forces else None)
+            else:
+                logger.debug("Omitting invalid static stress tensor for system %d", i)
+                static_stress_list.append(None)
+                static_cf_list.append(None)
+        cell_forces_0 = static_cf_list if include_cell_forces else None
+        stress_0 = (
+            static_stress_list
+            if any(s is not None for s in static_stress_list)
+            else None
+        )
         converged_list, max_ionic_list, max_cell_list = _compute_batch_converged(
             e_arr,
             f_list,
             fmax=fmax,
             frozen_indices_per_system=frozen_indices_per_system,
+            cell_forces_list=cell_forces_0,
             check_ionic_forces=check_ionic_forces,
             include_cell_forces=include_cell_forces,
         )
@@ -1310,6 +1356,8 @@ def _run_batched_optimize(
             f_list,
             model_device,
             converged=converged_list,
+            cell_forces_list=cell_forces_0,
+            stress_list=stress_0,
             max_ionic_forces=max_ionic_list,
             max_cell_forces=max_cell_list,
         )
@@ -1318,7 +1366,7 @@ def _run_batched_optimize(
     conv = _make_convergence_fn(ts, fmax=fmax, include_cell_forces=include_cell_forces)
 
     effective_swaps = max(1, min(int(config.steps_between_swaps), int(max_steps)))
-    ab, make_inflight, key, seeded_scaler, max_n_atoms = _prepare_autobatcher(
+    make_inflight, key, seeded_scaler, max_n_atoms = _prepare_autobatcher(
         _deps.InFlightAutoBatcher,
         ts_model=ts_model,
         items=items,
@@ -1362,8 +1410,7 @@ def _run_batched_optimize(
 
     final_state = _invoke_with_autobatcher_backoff(
         _invoke,
-        initial_batcher=ab,
-        make_retry_batcher=make_inflight,
+        make_batcher=make_inflight,
         key=key,
         seeded_scaler=seeded_scaler,
         max_n_atoms=max_n_atoms,
@@ -1543,12 +1590,7 @@ def optimize_adsorbate_slab_batched(
         steps=config.relaxation_steps,
         require_forces=True,
     )
-    stress_buf = (
-        opt_res.stress_list
-        if opt_res.stress_list is not None
-        and len(opt_res.stress_list) == len(opt_res.atoms_list)
-        else None
-    )
+    stress_buf = opt_res.stress_list
     out: list[Atoms | None] = []
     for i, item in enumerate(filtered):
         if item is None:
@@ -1753,11 +1795,7 @@ def relax_structures_batched(
         steps=steps,
         context=context,
     )
-    stress_buf = (
-        opt_res.stress_list
-        if opt_res.stress_list is not None and len(opt_res.stress_list) == len(filtered)
-        else None
-    )
+    stress_buf = opt_res.stress_list
     return [
         None
         if item is None

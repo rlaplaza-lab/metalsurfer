@@ -6,11 +6,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import ase.io
-import numpy as np
 from ase import Atoms
 
 from .._numeric_defaults import (
-    DEFAULT_BOTTOM_ANCHOR_TRANSLATE_EPS,
     DEFAULT_BULK_MILLER_INDICES,
     DEFAULT_BULK_SUPERCELL,
 )
@@ -22,17 +20,16 @@ from ..config import (
     _validate_substrate_prep_options,
     validate_site_generator_for_material,
 )
-from ..exceptions import GeometryValidationError
 from ..placement._material import material_aware_pbc, validate_material_type
 from ._surfaces import (
     Substrate,
+    _auto_resize_substrate_for_molecule,
     _has_valid_cached_energy,
     _reference_slab_stem,
     _relax_slab_structure,
     _resolve_slab_relaxation_settings,
     _save_reference_slab_artifacts,
     apply_surface_constraints,
-    auto_resize_substrate_for_molecule,
     coerce_substrate,
     create_slab_from_atoms,
     create_slab_from_bulk,
@@ -47,7 +44,6 @@ if TYPE_CHECKING:
     from ..optimization import TorchSimCalculator
 
 __all__ = [
-    "apply_material_pbc",
     "finalize_substrate",
     "prepare_substrate",
     "relax_substrate",
@@ -78,36 +74,6 @@ def _matching_attached_calculator(
     return None
 
 
-def _anchor_atoms_bottom(atoms: Atoms) -> Atoms:
-    """Translate *atoms* so the lowest atom sits at z = 0."""
-    if len(atoms) == 0:
-        raise GeometryValidationError("Substrate has no atoms")
-    result = atoms.copy()
-    if atoms.calc is not None:
-        result.calc = atoms.calc
-    z_min = float(np.min(result.get_positions()[:, 2]))
-    if abs(z_min) > DEFAULT_BOTTOM_ANCHOR_TRANSLATE_EPS:
-        result.translate((0.0, 0.0, -z_min))
-    return result
-
-
-def apply_material_pbc(atoms: Atoms, material_type: str) -> None:
-    """Set ASE boundary conditions expected for *material_type*.
-
-    Slabs use ``[True, True, False]``, porous frameworks ``[True, True, True]``,
-    and nanoparticles ``[False, False, False]``. Uses the shared
-    :func:`~metalsurfer.placement._material.material_aware_pbc` map.
-
-    Parameters
-    ----------
-    atoms
-        ASE Atoms object.
-    material_type
-        Type of material.
-    """
-    atoms.set_pbc(material_aware_pbc(material_type))
-
-
 def relax_substrate(
     substrate: Substrate | Atoms,
     calculator,
@@ -122,7 +88,7 @@ def relax_substrate(
 ) -> Substrate:
     """Equilibrate a substrate using prep-time relaxation presets.
 
-    Normalizes periodic boundary conditions via :func:`apply_material_pbc` and
+    Normalizes periodic boundary conditions via ``material_aware_pbc`` and
     runs batched TorchSim ``ts.optimize()`` when given a
     :class:`~metalsurfer.optimization.TorchSimCalculator` (falling back to ASE
     for plain ASE calculators, non-``FixAtoms`` constraints, or 2D
@@ -155,7 +121,7 @@ def relax_substrate(
         Label for logging.
     """
     container = coerce_substrate(substrate, material_type=material_type, copy=True)
-    apply_material_pbc(container.atoms, container.material_type)
+    container.atoms.set_pbc(material_aware_pbc(container.material_type))
     mode, opt_name, fmax, steps = _resolve_slab_relaxation_settings(
         config,
         relaxation_mode=relaxation_mode,
@@ -238,7 +204,7 @@ def finalize_substrate(
     )
     if material_type == "slab" and should_align:
         container.atoms = ensure_slab_z_alignment(container.atoms)
-    apply_material_pbc(container.atoms, material_type)
+    container.atoms.set_pbc(material_aware_pbc(material_type))
     if top_layer_tolerance is not None:
         _check_positive("top_layer_tolerance", top_layer_tolerance)
         tol = float(top_layer_tolerance)
@@ -281,8 +247,9 @@ def _reattach_calculator(
             finalized.atoms.calc = fallback_calc
         return
     is_ts = isinstance(candidate_calc, optimization.TorchSimCalculator)
-    allow_pbc_flip = (is_ts or fallback_calc is not None) and (
-        finalized.material_type == "slab"
+    # TorchSimCalculator.check_state already ignores slab (T,T,T) <-> (T,T,F) flips.
+    allow_pbc_flip = (
+        not is_ts and fallback_calc is not None and finalized.material_type == "slab"
     )
     if not was_resized and _has_valid_cached_energy(
         finalized.atoms,
@@ -312,7 +279,7 @@ def prepare_substrate(
     termination_index: int = 0,
     slab_file: str | None = None,
     slab: Substrate | Atoms | None = None,
-    results_dir: str = "results_manual",
+    results_dir: str = "results_default",
     alloy_host: str | None = None,
     alloy_guest: str | None = None,
     alloy_fraction: float = 0.0,
@@ -471,13 +438,13 @@ def prepare_substrate(
     calculator: TorchSimCalculator | None = None
     slab_container: Substrate | None = None
     if slab is not None:
-        slab_container = coerce_substrate(slab, material_type=material_type, copy=True)
-        calculator = _matching_attached_calculator(
-            slab, config, require_stress=needs_stress
+        if isinstance(slab, (Atoms, Substrate)):
+            calculator = _matching_attached_calculator(
+                slab, config, require_stress=needs_stress
+            )
+        slab_container = create_slab_from_atoms(
+            slab, material_type=material_type, align=should_align
         )
-        if material_type == "slab" and should_align:
-            slab_container.atoms = ensure_slab_z_alignment(slab_container.atoms)
-        apply_material_pbc(slab_container.atoms, material_type)
     elif slab_file is not None:
         slab_path = Path(slab_file)
         if not slab_path.is_file():
@@ -561,7 +528,6 @@ def prepare_substrate(
             guest_symbol=alloy_guest,
             guest_fraction=alloy_fraction,
             calculator=calculator,
-            relax=slab_relax_mode != "none",
             enforce_top_layer_fraction=enforce_top_layer_fraction,
             config=config,
             results_dir=results_dir,
@@ -592,8 +558,6 @@ def prepare_substrate(
 
     if material_type == "slab" and should_align and geometry_modified:
         slab_container.atoms = ensure_slab_z_alignment(slab_container.atoms)
-    elif material_type == "nanoparticle" and align is not False:
-        slab_container.atoms = _anchor_atoms_bottom(slab_container.atoms)
 
     precomputed_calc = slab_container.atoms.calc
     finalized = finalize_substrate(
@@ -606,7 +570,16 @@ def prepare_substrate(
         freeze_symbols=freeze_symbols,
         top_layer_tolerance=top_layer_tolerance,
     )
-    if ref_stem is not None and (Path(results_dir) / f"{ref_stem}.xyz").is_file():
+    if (
+        ref_stem is not None
+        and (
+            geometry_modified
+            or relax_top_layer
+            or bool(freeze_symbols)
+            or top_layer_tolerance is not None
+        )
+        and (Path(results_dir) / f"{ref_stem}.xyz").is_file()
+    ):
         _save_reference_slab_artifacts(
             finalized.atoms,
             results_dir=results_dir,
@@ -658,20 +631,19 @@ def resize_substrate_for_molecule(
     explicit_policy = (
         relax_top_layer or bool(freeze_symbols) or (top_layer_tolerance is not None)
     )
+    was_finalized = isinstance(substrate, Substrate) and substrate.finalized
 
-    resized, was_resized = auto_resize_substrate_for_molecule(
+    resized, was_resized = _auto_resize_substrate_for_molecule(
         substrate,
         conformers,
         config.min_pbc_image_separation,
         material_type=material_type,
     )
 
-    if (
-        not was_resized
-        and isinstance(substrate, Substrate)
-        and substrate.finalized
-        and not explicit_policy
-    ):
+    if not was_resized and was_finalized and not explicit_policy:
+        validate_site_generator_for_material(
+            config.site_generator, resized.material_type
+        )
         if resized.material_type == "nanoparticle":
             validate_substrate_conformer_sizing(
                 resized.atoms,
@@ -686,7 +658,10 @@ def resize_substrate_for_molecule(
         config,
         material_type=resized.material_type,
         conformers=conformers,
-        align=False,
+        align=not was_finalized and resized.material_type == "slab",
+        require_bottom_anchor=(
+            False if was_finalized else resized.material_type == "slab"
+        ),
         relax_top_layer=relax_top_layer,
         freeze_symbols=freeze_symbols,
         top_layer_tolerance=top_layer_tolerance,

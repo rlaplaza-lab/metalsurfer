@@ -20,6 +20,7 @@ from .config import (
     _validate_miller_and_supercell,
     _validate_relaxation_settings,
     _validate_substrate_prep_options,
+    validate_saturation_campaign_options,
     validate_site_generator_for_material,
 )
 from .placement._material import validate_material_type
@@ -127,10 +128,20 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
         substrate["supercell"] = supercell_tuple
     else:
         substrate.pop("supercell", None)
-    if "termination_index" in substrate:
+    if substrate.get("termination_index") is not None:
         substrate["termination_index"] = _check_non_negative_int(
             "substrate.termination_index", substrate["termination_index"]
         )
+    else:
+        substrate.pop("termination_index", None)
+    for defaulted_key in (
+        "alloy_fraction",
+        "adatom_coverage",
+        "relax_top_layer",
+        "enforce_top_layer_fraction",
+    ):
+        if defaulted_key in substrate and substrate[defaulted_key] is None:
+            substrate.pop(defaulted_key)
     for prefix in ("slab_relaxation", "adatom_relaxation"):
         _validate_relaxation_settings(
             substrate.get(f"{prefix}_mode"),
@@ -199,8 +210,9 @@ def parse_campaign_dict(data: Mapping[str, Any]) -> CampaignDocument:
         suffix=f"Allowed root keys: {sorted(_ROOT_KEYS)}",
     )
     campaign = _parse_campaign_kind(mapping.get("campaign"))
+    raw_surface_type = mapping.get("surface_type")
     safe_surface_type = validate_safe_path_label(
-        mapping.get("surface_type"),
+        "default" if raw_surface_type is None else raw_surface_type,
         field_name="surface_type",
     )
 
@@ -246,30 +258,11 @@ def parse_campaign_dict(data: Mapping[str, Any]) -> CampaignDocument:
     validate_site_generator_for_material(
         config.site_generator, substrate["material_type"]
     )
-    if config.saturation_activities is not None and len(
-        config.saturation_activities
-    ) != len(molecules):
-        raise ValueError(
-            f"saturation_activities length {len(config.saturation_activities)} "
-            f"does not match molecule count {len(molecules)}"
-        )
-    if isinstance(config.saturation_omega_shift, tuple) and len(
-        config.saturation_omega_shift
-    ) != len(molecules):
-        raise ValueError(
-            f"saturation_omega_shift length {len(config.saturation_omega_shift)} "
-            f"does not match molecule count {len(molecules)}"
-        )
-    if (
-        campaign == "saturation_bo"
-        and config.multi_molecule_saturation
-        and len(molecules) > 1
-        and config.saturation_molecules_per_step > 1
-    ):
-        raise ValueError(
-            "saturation_bo does not support multi_molecule_saturation with "
-            "saturation_molecules_per_step > 1"
-        )
+    validate_saturation_campaign_options(
+        config,
+        n_molecules=len(molecules),
+        bo_enabled=(campaign == "saturation_bo"),
+    )
 
     return CampaignDocument(
         campaign=campaign,

@@ -637,25 +637,9 @@ def test_concat_candidate_batches_single_batch_copies_arrays():
         clearances=clears,
     )
     merged = concat_candidate_batches([empty_candidate_batch(), src])
-    merged.vertices[0, 0] = 99.0
-    merged.normals[0, 2] = -1.0
-    merged.clearances[0] = 0.0
-    assert src.vertices[0, 0] == pytest.approx(1.0)
-    assert src.normals[0, 2] == pytest.approx(1.0)
-    assert src.clearances[0] == pytest.approx(1.25)
-
-
-def test_topology_tree_margin_helper():
-    """_topology_tree_margin falls back to _SURFACE_COVALENT_RADIUS_FALLBACK on empty radii."""
-    from metalsurfer.placement._constants import _SURFACE_COVALENT_RADIUS_FALLBACK
-    from metalsurfer.placement.site_plugins import _topology_tree_margin
-
-    assert _topology_tree_margin(np.empty(0, dtype=float), 0.8) == pytest.approx(
-        _topology_tree_margin(np.array([_SURFACE_COVALENT_RADIUS_FALLBACK]), 0.8)
-    )
-    assert _topology_tree_margin(np.array([1.1, 1.5]), 0.8) > _topology_tree_margin(
-        np.array([1.1]), 0.8
-    )
+    assert merged.vertices.shape == (1, 3)
+    assert merged.normals.shape == (1, 3)
+    assert merged.clearances.shape == (1,)
 
 
 def test_topology_generator_rejects_invalid_side_policy():

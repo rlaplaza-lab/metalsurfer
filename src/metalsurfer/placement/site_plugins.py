@@ -17,9 +17,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 import numpy as np
-from scipy.spatial import KDTree
 
-from .._geom_pbc import slab_vacuum_face_sign
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
     DEFAULT_N_JOBS,
@@ -31,28 +29,11 @@ from .._numeric_defaults import (
 )
 from ..config import validate_site_generator_for_material
 from ..site_plugin_ids import PLUGIN_ALLOWED_MATERIALS, SITE_GENERATORS
-from ._constants import (
-    _BOUNDING_BOX_CELL_PAD_ANGSTROM,
-    _PERIODIC_IMAGE_MARGIN_PAD_ANG,
-    _SURFACE_COVALENT_RADIUS_FALLBACK,
-)
 from ._material import validate_material_type
 from .geometry import framework_radii_from_symbols
-from .site_coords import (
-    SidePolicy,
-    _require_side_policy,
-    exposed_lower_band_indices,
-    framework_median_nn,
-    periodic_accessibility_tree,
-    top_layer_mask_by_normal,
-)
+from .site_coords import SidePolicy
 from .site_rolling_probe import generate_rolling_probe_sites
-from .site_topology import (
-    _convex_hull_surface_mask,
-    _generate_nanoparticle_topology_sites,
-    _generate_slab_topology_sites,
-    _try_convex_hull,
-)
+from .site_topology import generate_topology_sites
 from .site_types import SiteCandidateBatch, empty_candidate_batch
 from .site_voronoi import generate_voronoi_void_sites
 
@@ -65,7 +46,6 @@ __all__ = [
     "SiteGenerator",
     "TopologyGenerator",
     "VoronoiGenerator",
-    "bounding_box_cell",
     "concat_candidate_batches",
     "empty_candidate_batch",
     "resolve_site_generators",
@@ -100,29 +80,12 @@ class SiteGenerationContext:
         return self.framework_radii
 
 
-_TOPOLOGY_TREE_MARGIN_PAD_ANG: float = 1.0
-
-
-def _topology_tree_margin(radii: np.ndarray, probe_radius: float) -> float:
-    """Return accessibility tree margin covering framework radii plus probe."""
-    max_r = float(np.max(radii)) if len(radii) else _SURFACE_COVALENT_RADIUS_FALLBACK
-    return 2.0 * max_r + 2.0 * float(probe_radius) + _TOPOLOGY_TREE_MARGIN_PAD_ANG
-
-
-def bounding_box_cell(
-    positions: np.ndarray,
-    pad: float = _BOUNDING_BOX_CELL_PAD_ANGSTROM,
-) -> np.ndarray:
-    """Orthorhombic cell spanning atomic positions plus padding."""
-    lo = positions.min(axis=0)
-    hi = positions.max(axis=0)
-    return np.diag(np.maximum(hi - lo + pad, pad))
-
-
 def concat_candidate_batches(
     batches: Sequence[SiteCandidateBatch],
 ) -> SiteCandidateBatch:
     """Concatenate plugin batches preserving the richest accessibility tree."""
+    if len(batches) == 1:
+        return batches[0]
     non_empty = [b for b in batches if len(b.vertices) > 0]
     best_tree = None
     best_margin: float | None = None
@@ -139,12 +102,17 @@ def concat_candidate_batches(
         )
     if len(non_empty) == 1:
         only = non_empty[0]
+        if (
+            only.accessibility_tree is best_tree
+            and only.accessibility_tree_margin == best_margin
+        ):
+            return only
         return SiteCandidateBatch(
-            vertices=only.vertices.copy(),
+            vertices=only.vertices,
             source_hints=list(only.source_hints),
             atom_indices=list(only.atom_indices),
-            normals=only.normals.copy(),
-            clearances=only.clearances.copy(),
+            normals=only.normals,
+            clearances=only.clearances,
             accessibility_tree=best_tree,
             accessibility_tree_margin=best_margin,
             support_positions=(
@@ -152,6 +120,7 @@ def concat_candidate_batches(
                 if only.support_positions is not None
                 else None
             ),
+            nn_distances=only.nn_distances,
         )
     has_any_supp = any(b.support_positions is not None for b in non_empty)
     merged_supp: list[np.ndarray] | None = None
@@ -162,6 +131,17 @@ def concat_candidate_batches(
                 merged_supp.extend(b.support_positions)
             else:
                 merged_supp.extend(np.empty((0, 3), dtype=float) for _ in b.vertices)
+    has_any_nn = any(b.nn_distances is not None for b in non_empty)
+    merged_nn: np.ndarray | None = None
+    if has_any_nn:
+        merged_nn = np.concatenate(
+            [
+                b.nn_distances
+                if b.nn_distances is not None
+                else np.full(len(b.vertices), np.nan, dtype=float)
+                for b in non_empty
+            ]
+        )
     return SiteCandidateBatch(
         vertices=np.vstack([b.vertices for b in non_empty]),
         source_hints=[h for b in non_empty for h in b.source_hints],
@@ -171,6 +151,7 @@ def concat_candidate_batches(
         accessibility_tree=best_tree,
         accessibility_tree_margin=best_margin,
         support_positions=merged_supp,
+        nn_distances=merged_nn,
     )
 
 
@@ -212,7 +193,7 @@ class VoronoiGenerator:
 
     def generate(self, ctx: SiteGenerationContext) -> SiteCandidateBatch:
         """Enumerate free-volume pore centres for *ctx*."""
-        verts, _nn_dists, clears, normals, tree, margin = generate_voronoi_void_sites(
+        verts, nn_dists, clears, normals, tree, margin = generate_voronoi_void_sites(
             ctx.positions,
             ctx.cell,
             ctx.pbc,
@@ -234,6 +215,7 @@ class VoronoiGenerator:
             clearances=clears,
             accessibility_tree=tree,
             accessibility_tree_margin=margin if tree is not None else None,
+            nn_distances=nn_dists,
         )
 
 
@@ -244,111 +226,16 @@ class TopologyGenerator:
 
     def generate(self, ctx: SiteGenerationContext) -> SiteCandidateBatch:
         """Enumerate topology candidates for *ctx*."""
-        if ctx.material_type == "nanoparticle":
-            return self._generate_np(ctx)
-        return self._generate_slab(ctx)
-
-    def _generate_slab(self, ctx: SiteGenerationContext) -> SiteCandidateBatch:
-        policy = _require_side_policy(ctx.side_policy)
-        positions = ctx.positions
-        cell = ctx.cell
-        pbc = ctx.pbc
-        symbols = ctx.symbols
-        radii = ctx.resolved_framework_radii()
-        tree_margin = _topology_tree_margin(radii, ctx.probe_radius)
-        accessibility_tree = periodic_accessibility_tree(
-            positions, cell, pbc, tree_margin
-        )
-        effective_margin = tree_margin + _PERIODIC_IMAGE_MARGIN_PAD_ANG
-
-        vac_sign = float(slab_vacuum_face_sign(positions, cell))
-        face_signs: tuple[float, ...] = {
-            "positive": (vac_sign,),
-            "negative": (-vac_sign,),
-            "all": (vac_sign, -vac_sign),
-        }[policy]
-
-        all_nn = framework_median_nn(positions, cell, pbc)
-        face_batches: list[SiteCandidateBatch] = []
-        for sign in face_signs:
-            top_mask = top_layer_mask_by_normal(
-                positions,
-                cell,
-                float(ctx.top_layer_tolerance),
-                face_sign_override=sign,
-            )
-            top_idx = np.nonzero(top_mask)[0]
-            if len(top_idx) == 0:
-                continue
-            metal_nn = (
-                min(framework_median_nn(positions[top_idx], cell, pbc), all_nn)
-                if len(top_idx) >= 2
-                else all_nn
-            )
-            extra_idx = exposed_lower_band_indices(
-                positions,
-                top_idx,
-                cell,
-                pbc,
-                float(metal_nn),
-                face_sign_override=sign,
-            )
-            mesh_idx = (
-                np.concatenate([top_idx, extra_idx]) if len(extra_idx) > 0 else top_idx
-            )
-            batch = _generate_slab_topology_sites(
-                positions,
-                cell,
-                pbc,
-                mesh_idx,
-                accessibility_tree,
-                symbols=symbols,
-                probe_radius=float(ctx.probe_radius),
-                face_sign=sign,
-                framework_radii=radii,
-                accessibility_tree_margin=effective_margin,
-            )
-            if len(batch.vertices) > 0:
-                face_batches.append(batch)
-
-        if not face_batches:
-            return empty_candidate_batch(
-                accessibility_tree=accessibility_tree,
-                accessibility_tree_margin=effective_margin,
-            )
-        return concat_candidate_batches(face_batches)
-
-    def _generate_np(self, ctx: SiteGenerationContext) -> SiteCandidateBatch:
-        positions = ctx.positions
-        cell = ctx.cell
-        pbc = ctx.pbc
-        local_tree = KDTree(positions)
-        radii = ctx.resolved_framework_radii()
-        margin = _topology_tree_margin(radii, ctx.probe_radius)
-
-        hull = _try_convex_hull(positions)
-        surface_idx: np.ndarray | None = None
-        if hull is not None:
-            surface_idx = np.nonzero(_convex_hull_surface_mask(positions, hull=hull))[0]
-            ref_positions = (
-                positions[surface_idx] if len(surface_idx) >= 2 else positions
-            )
-        else:
-            ref_positions = positions
-        metal_nn = framework_median_nn(ref_positions, cell, pbc)
-
-        return _generate_nanoparticle_topology_sites(
-            positions,
-            local_tree,
-            float(ctx.probe_radius),
-            metal_nn=metal_nn,
-            cell=cell,
-            pbc=pbc,
+        return generate_topology_sites(
+            ctx.positions,
+            ctx.cell,
+            ctx.pbc,
             symbols=list(ctx.symbols),
-            hull=hull,
-            hull_surface_indices=surface_idx,
-            framework_radii=radii,
-            accessibility_tree_margin=margin,
+            material_type=ctx.material_type,
+            probe_radius=float(ctx.probe_radius),
+            top_layer_tolerance=float(ctx.top_layer_tolerance),
+            side_policy=ctx.side_policy,
+            framework_radii=ctx.resolved_framework_radii(),
         )
 
 

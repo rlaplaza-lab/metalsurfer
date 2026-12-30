@@ -12,14 +12,15 @@ from ase import Atoms
 from .._geom_pbc import (
     _wrap_unit_interval,
     cart_to_frac,
-    height_along_slab_normal,
-    slab_plane_projectors,
+    slab_ab_pinv,
+    slab_normal,
     wrap_cartesian,
     wrap_fractional,
 )
 from .._messages import no_accessible_sites_message
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
+    BOUNDING_BOX_CELL_PAD_ANGSTROM,
     DEFAULT_N_JOBS,
     DEFAULT_SITE_CONTACT_TOLERANCE,
     DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
@@ -33,7 +34,7 @@ from ..config import AdsorptionConfig
 from ..exceptions import GeometryValidationError
 from ..symmetry import SymmetryAnalyzer
 from ._material import (
-    material_aware_pbc,
+    MATERIAL_PBC,
     require_atoms_pbc_matches_material,
     symmetry_mode_for_material,
     validate_material_type,
@@ -50,9 +51,6 @@ from .site_plugins import (
     SiteGenerationContext,
     concat_candidate_batches,
     resolve_site_generators,
-)
-from .site_plugins import (
-    bounding_box_cell as _bounding_box_cell,
 )
 from .site_types import Site, _rounded_normal_key, site_sort_key
 
@@ -128,33 +126,14 @@ def enumeration_options_from_config(
     )
 
 
-def _build_options(
-    material_type: str,
-    site_generator: str,
-    probe_radius: float,
-    contact_tolerance: float,
-    include_voids: bool,
-    void_min_clearance: float,
-    void_max_distance: float | None,
-    top_layer_tolerance: float,
-    equivalence_tolerance: float,
-    n_jobs: int,
-    side_policy: SidePolicy,
-) -> _EnumerationOptions:
-    """Construct :class:`_EnumerationOptions` from explicit public-API parameters."""
-    return _EnumerationOptions(
-        material_type=material_type,
-        site_generator=site_generator,
-        probe_radius=probe_radius,
-        contact_tolerance=contact_tolerance,
-        include_voids=include_voids,
-        void_min_clearance=void_min_clearance,
-        void_max_distance=void_max_distance,
-        top_layer_tolerance=top_layer_tolerance,
-        equivalence_tolerance=equivalence_tolerance,
-        n_jobs=n_jobs,
-        side_policy=side_policy,
-    )
+def _bounding_box_cell(
+    positions: np.ndarray,
+    pad: float = BOUNDING_BOX_CELL_PAD_ANGSTROM,
+) -> np.ndarray:
+    """Orthorhombic cell spanning atomic positions plus padding."""
+    lo = positions.min(axis=0)
+    hi = positions.max(axis=0)
+    return np.diag(np.maximum(hi - lo + pad, pad))
 
 
 def get_unified_sites(
@@ -181,18 +160,18 @@ def get_unified_sites(
     - **voronoi**: 3D periodic free-volume pore centres only (``porous``).
     - **topology**: fast Delaunay / covalent-hull motifs (``slab`` / ``nanoparticle``).
     """
-    opts = _build_options(
-        material_type,
-        site_generator,
-        probe_radius,
-        contact_tolerance,
-        include_voids,
-        void_min_clearance,
-        void_max_distance,
-        top_layer_tolerance,
-        equivalence_tolerance,
-        n_jobs,
-        side_policy,
+    opts = _EnumerationOptions(
+        material_type=material_type,
+        site_generator=site_generator,
+        probe_radius=probe_radius,
+        contact_tolerance=contact_tolerance,
+        include_voids=include_voids,
+        void_min_clearance=void_min_clearance,
+        void_max_distance=void_max_distance,
+        top_layer_tolerance=top_layer_tolerance,
+        equivalence_tolerance=equivalence_tolerance,
+        n_jobs=n_jobs,
+        side_policy=side_policy,
     )
     sites, _ = _get_unified_sites_with_plugin_vertices(atoms, opts)
     return sites
@@ -265,23 +244,39 @@ def _get_unified_sites_with_plugin_vertices(
         )
         return [], plugin_vertices
 
-    req_margin = max(opts.probe_radius, opts.void_min_clearance) + (
-        opts.void_max_distance
-        if opts.void_max_distance is not None
-        else BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM
+    needs_tree = batch.nn_distances is None or not bool(
+        np.all(np.isfinite(batch.nn_distances))
     )
     local_tree = batch.accessibility_tree
-    if local_tree is None or (
-        bool(np.any(pbc_for_sites))
-        and batch.accessibility_tree_margin is not None
-        and batch.accessibility_tree_margin < req_margin
-    ):
-        local_tree = periodic_accessibility_tree(
-            positions,
-            cell,
-            pbc_for_sites,
-            req_margin,
+    if needs_tree:
+        max_r = float(np.max(ctx.resolved_framework_radii())) if len(positions) else 0.0
+        has_uncomputed_void = any(
+            len(supp) == 0
+            and (batch.nn_distances is None or not np.isfinite(batch.nn_distances[i]))
+            for i, supp in enumerate(batch.atom_indices)
         )
+        req_margin = max_r + float(opts.probe_radius) + float(opts.contact_tolerance)
+        if has_uncomputed_void:
+            req_margin = max(
+                req_margin,
+                max(float(opts.probe_radius), float(opts.void_min_clearance))
+                + (
+                    float(opts.void_max_distance)
+                    if opts.void_max_distance is not None
+                    else BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM
+                ),
+            )
+        if local_tree is None or (
+            bool(np.any(pbc_for_sites))
+            and batch.accessibility_tree_margin is not None
+            and batch.accessibility_tree_margin < req_margin
+        ):
+            local_tree = periodic_accessibility_tree(
+                positions,
+                cell,
+                pbc_for_sites,
+                req_margin,
+            )
 
     sites = build_site_records(
         batch.vertices,
@@ -296,6 +291,7 @@ def _get_unified_sites_with_plugin_vertices(
         normals=batch.normals,
         clearances=batch.clearances,
         support_positions=batch.support_positions,
+        nn_distances=batch.nn_distances,
     )
     if sort_output and cell_has_volume(cell) and sites:
         all_xyz = np.asarray([s.xyz for s in sites], dtype=float).reshape(-1, 3)
@@ -379,7 +375,7 @@ def _cluster_equivalent_sites(
 
     n = len(sites)
     mat_type = validate_material_type(str(sites[0].material_type))
-    pbc = np.asarray(material_aware_pbc(mat_type), dtype=bool)
+    pbc = np.asarray(MATERIAL_PBC[mat_type], dtype=bool)
     n_periodic = int(np.count_nonzero(pbc))
 
     def _dedup_order_key(i: int) -> tuple:
@@ -434,9 +430,9 @@ def _cluster_equivalent_sites(
 
         return sorted(result, key=_void_priority)
 
-    pinv_ab_T, _ = slab_plane_projectors(cell)
+    pinv_ab_T = slab_ab_pinv(cell)
     rep_xyz = np.asarray([s.xyz for s in result], dtype=float).reshape(-1, 3)
-    rep_heights = height_along_slab_normal(rep_xyz, cell)
+    rep_heights = rep_xyz @ slab_normal(cell)
     rep_frac2 = _wrap_unit_interval(rep_xyz @ pinv_ab_T)
 
     def _slab_key(i: int) -> tuple:
@@ -470,18 +466,18 @@ def get_symmetry_aware_sites(
     n_jobs: int = DEFAULT_N_JOBS,
 ) -> list[Site]:
     """Return symmetry-reduced adsorption sites using spglib."""
-    opts = _build_options(
-        material_type,
-        site_generator,
-        probe_radius,
-        contact_tolerance,
-        include_voids,
-        void_min_clearance,
-        void_max_distance,
-        top_layer_tolerance,
-        equivalence_tolerance,
-        n_jobs,
-        side_policy,
+    opts = _EnumerationOptions(
+        material_type=material_type,
+        site_generator=site_generator,
+        probe_radius=probe_radius,
+        contact_tolerance=contact_tolerance,
+        include_voids=include_voids,
+        void_min_clearance=void_min_clearance,
+        void_max_distance=void_max_distance,
+        top_layer_tolerance=top_layer_tolerance,
+        equivalence_tolerance=equivalence_tolerance,
+        n_jobs=n_jobs,
+        side_policy=side_policy,
     )
     validated_side_policy = opts.validate()
 

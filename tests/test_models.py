@@ -341,7 +341,7 @@ def _make_binding_campaign(
 ) -> BindingCampaignResult:
     kwargs: dict = {
         "mode": "non_bo",
-        "surface_type": "manual",
+        "surface_type": "default",
         "run_results": [],
         "molecule_summaries": summaries,
         "total_configurations": total_configurations,
@@ -363,17 +363,13 @@ def test_binding_campaign_result_formatters():
         ],
         total_configurations=42,
     )
-    saved_line = campaign.format_results_saved_line(results_dir="results_manual")
-    assert saved_line.startswith("Results saved to results_manual/")
-    assert "(XYZ, CSV)" in saved_line and "POSCAR" not in saved_line
-    assert "POSCAR" in campaign.format_results_saved_line(
-        results_dir="results_manual", write_vasp_inputs=True
-    )
     summary = campaign.format_summary(
-        title="Binding summary", results_dir="results_manual"
+        title="Binding summary", results_dir="results_default"
     )
     assert "Binding summary" in summary and "water" in summary
     assert "(3 unique relaxed structures)" in summary
+    assert "Results saved to results_default/" in summary
+    assert "(XYZ, CSV)" in summary and "POSCAR" not in summary
 
     default_summary = _make_binding_campaign(
         [
@@ -382,11 +378,12 @@ def test_binding_campaign_result_formatters():
             )
         ],
         total_configurations=1,
-    ).format_summary(results_dir="results_manual")
+    ).format_summary(results_dir="results_default", write_vasp_inputs=True)
     assert "Binding energy summary" in default_summary and "H2" in default_summary
+    assert "POSCAR" in default_summary
 
     empty_summary = _make_binding_campaign([]).format_summary(
-        results_dir="results_manual"
+        results_dir="results_default"
     )
     assert "No molecules processed" in empty_summary and "(XYZ, CSV)" in empty_summary
 
@@ -403,7 +400,7 @@ def test_binding_campaign_format_summary_includes_failures():
         },
     )
     summary = campaign.format_summary(
-        title="Binding summary", results_dir="results_manual"
+        title="Binding summary", results_dir="results_default"
     )
     assert "(no unique relaxed structures)" in summary
     assert "Failures for bad" in summary and "conformers" in summary
@@ -727,7 +724,6 @@ def test_multi_mol_to_flattened_runs_preserves_species_and_merge_memory_clones_r
 
 
 def test_converged_transfer_cols_orientation_validation_and_label_escaping():
-    from metalsurfer.ml.schema import PlacementRecord
     from metalsurfer.models import (
         BOTransferInfo,
         PlacementDescriptor,
@@ -739,10 +735,6 @@ def test_converged_transfer_cols_orientation_validation_and_label_escaping():
     sr_unconv = dataclasses.replace(sr, converged=False)
     assert sr.to_row()["converged"] is True
     assert sr_unconv.to_row()["converged"] is False
-    rec = PlacementRecord.from_screening_result(
-        sr_unconv, "O", "cu111", material_type="slab"
-    )
-    assert rec.converged is False
 
     # SaturationStepResult.to_rows includes bo_transfer_* columns matching multi-mol.
     step = SaturationStepResult(

@@ -4,7 +4,7 @@ import logging
 import math
 import warnings
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import joblib
 import numpy as np
@@ -40,6 +40,7 @@ from ..._numeric_defaults import (
     RESIDUAL_STD_RELATIVE_FLOOR,
 )
 from ..._utils import check_non_negative_int
+from ...config import BOSurrogate
 from ..regression import (
     TreeSurrogateKind,
     _build_estimator,
@@ -52,24 +53,19 @@ from ..regression import (
     clamp_tree_min_samples_leaf,
     tree_regressor_for_bayesian_surrogate,
 )
-from .types import DEFAULT_ENSEMBLE_MEMBERS, SurrogateType
 
 logger = logging.getLogger(__name__)
 
 _PARALLEL_TREE_PREDICT_MIN_WORK = 250_000
 
-
-def matern_length_scale_for_n_features(n_features: int) -> float:
-    """Characteristic length scale for BO GP: sqrt(number of features).
-
-    Parameters
-    ----------
-    n_features
-        Number of features.
-    """
-    if n_features < 1:
-        raise ValueError(f"n_features must be >= 1, got {n_features}")
-    return float(np.sqrt(n_features))
+DEFAULT_ENSEMBLE_MEMBERS: tuple[
+    TreeSurrogateKind | Literal["ridge", "gaussian_process"], ...
+] = (
+    "random_forest",
+    "extra_trees",
+    "ridge",
+    "gaussian_process",
+)
 
 
 def _gaussian_process_regressor(
@@ -83,7 +79,9 @@ def _gaussian_process_regressor(
     Initialized at ``sqrt(n_features)`` from the intrinsic pose feature count;
     the length scale is optimized within ``GP_LENGTH_SCALE_BOUNDS`` during ``fit``.
     """
-    length_scale = matern_length_scale_for_n_features(n_features)
+    if n_features < 1:
+        raise ValueError(f"n_features must be >= 1, got {n_features}")
+    length_scale = math.sqrt(n_features)
     kernel = ConstantKernel(1.0, constant_value_bounds=GP_CONSTANT_BOUNDS) * Matern(
         length_scale=length_scale,
         length_scale_bounds=GP_LENGTH_SCALE_BOUNDS,
@@ -208,7 +206,7 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
             active_specs = tuple(self.member_surrogates)
         self.active_member_surrogates_: tuple[str, ...] = active_specs
 
-        X_fit, y_fit, w_fit, pen_fit, oof_fit, grp_fit = _drop_zero_weight_rows(
+        X_fit, y_fit, w_fit, pen_fit, _, grp_fit = _drop_zero_weight_rows(
             X, y, w_arr, is_penalty, precomputed_oof_residuals, groups
         )
         self.scaler_ = _PoseMetricScaler()
@@ -217,17 +215,20 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
 
         for idx, spec in enumerate(active_specs):
             member_seed = None if base_seed is None else (base_seed + idx) % (2**32)
+            # Do not forward ensemble-level OOF residuals into individual
+            # deterministic members: averaged ensemble errors underestimate
+            # per-member residual std.
             self.members_.append(
                 train_surrogate(
                     X_scaled,
                     y_fit,
-                    surrogate=cast(SurrogateType, spec),
+                    surrogate=cast(BOSurrogate, spec),
                     n_estimators=self.n_estimators,
                     random_state=member_seed,
                     sample_weight=w_fit,
                     attach_uncertainty=attach_uncertainty,
                     n_jobs=self.n_jobs,
-                    precomputed_oof_residuals=oof_fit,
+                    precomputed_oof_residuals=None,
                     is_penalty=pen_fit,
                     groups=grp_fit,
                     _pre_scaled=True,
@@ -323,25 +324,6 @@ def _pipeline_fit_kwargs(
     ):
         kwargs["scaler__sample_weight"] = weights
     return kwargs
-
-
-def _residual_oof_kfold(
-    n: int,
-    random_state: int | None,
-    groups: Sequence[int] | np.ndarray | None = None,
-) -> KFold | GroupKFold:
-    """Shuffled K-fold (or GroupKFold when *groups* has duplicates) for OOF estimation."""
-    n_splits = min(RESIDUAL_OOF_MAX_FOLDS, n)
-    grp_arr = _sanitize_groups(groups, n, target_name="n")
-    if grp_arr is not None:
-        n_unique = int(np.unique(grp_arr).size)
-        if n_unique < 2:
-            raise ValueError(
-                f"Need at least 2 unique groups for grouped OOF CV, got {n_unique}"
-            )
-        if n_unique < n:
-            return GroupKFold(n_splits=min(n_splits, n_unique))
-    return KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
 
 
 def _median_nn_lengthscale(
@@ -476,11 +458,16 @@ def _oof_splits(
 ) -> list[tuple[np.ndarray, np.ndarray]] | None:
     """Validate optional *groups* and return K-fold/GroupKFold index splits, or ``None``."""
     grp_arr = _sanitize_groups(groups, n_samples, target_name=target_name)
-    if grp_arr is not None and int(np.unique(grp_arr).size) < 2:
-        return None
-    cv = _residual_oof_kfold(n_samples, random_state, groups=grp_arr)
-    split_groups = None if isinstance(cv, KFold) else grp_arr
-    return list(cv.split(np.arange(n_samples), groups=split_groups))
+    n_splits = min(RESIDUAL_OOF_MAX_FOLDS, n_samples)
+    if grp_arr is not None:
+        n_unique = int(np.unique(grp_arr).size)
+        if n_unique < 2:
+            return None
+        if n_unique < n_samples:
+            cv: KFold | GroupKFold = GroupKFold(n_splits=min(n_splits, n_unique))
+            return list(cv.split(np.arange(n_samples), groups=grp_arr))
+    cv = KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    return list(cv.split(np.arange(n_samples)))
 
 
 def _out_of_fold_residual_std(
@@ -491,29 +478,25 @@ def _out_of_fold_residual_std(
     random_state: int | None,
     sample_weight: np.ndarray | None = None,
     eval_mask: np.ndarray | None = None,
-    groups: Sequence[int] | np.ndarray | None = None,
+    groups: np.ndarray | None = None,
     _failure_flag: list[bool] | None = None,
 ) -> float | None:
     """Return cross-validated residual RMSE, or None when not estimable.
 
-    Invoked by :func:`_attach_residual_uncertainty` for Ridge,
-    HistGradientBoostingRegressor, and interpolating learners when no
-    precomputed OOF residuals were supplied.
+    Callers pass pre-sanitized positive-weight arrays ``(X, y_arr, sample_weight,
+    eval_mask, groups)``.
     """
-    n_raw = int(y_arr.size)
-    w_arr = _sanitize_sample_weight(sample_weight, n_raw)
-    grp_arr = _sanitize_groups(groups, n_raw, target_name="y")
-    if w_arr is not None:
-        pos = w_arr > 0.0
+    if sample_weight is not None:
+        pos = sample_weight > 0.0
         if not bool(np.all(pos)):
             pos_idx = np.flatnonzero(pos)
             X = _slice_rows(X, pos_idx)
             y_arr = y_arr[pos_idx]
-            w_arr = w_arr[pos_idx]
+            sample_weight = sample_weight[pos_idx]
             if eval_mask is not None:
                 eval_mask = eval_mask[pos_idx]
-            if grp_arr is not None:
-                grp_arr = grp_arr[pos_idx]
+            if groups is not None:
+                groups = groups[pos_idx]
     n = int(y_arr.size)
     if n < RESIDUAL_OOF_MIN_SAMPLES:
         return None
@@ -521,20 +504,16 @@ def _out_of_fold_residual_std(
         return None
     oof = np.empty(n, dtype=float)
     try:
-        splits = _oof_splits(n, random_state, grp_arr, target_name="y")
+        splits = _oof_splits(n, random_state, groups, target_name="y")
         if splits is None:
             return None
         for train_idx, test_idx in splits:
-            w_tr = _subset_weights(w_arr, train_idx)
-            if w_arr is not None and w_tr is None:
+            w_tr = _subset_weights(sample_weight, train_idx)
+            if sample_weight is not None and w_tr is None:
                 return None
             fold_pipe = clone(pipeline)
             fold_reg = fold_pipe.named_steps.get("regressor")
-            if (
-                fold_reg is not None
-                and hasattr(fold_reg, "min_samples_leaf")
-                and isinstance(fold_reg.min_samples_leaf, int)
-            ):
+            if isinstance(fold_reg, HistGradientBoostingRegressor):
                 fold_reg.min_samples_leaf = clamp_tree_min_samples_leaf(
                     len(train_idx), fold_reg.min_samples_leaf
                 )
@@ -556,11 +535,11 @@ def _out_of_fold_residual_std(
             _failure_flag.append(True)
         return None
     resid = y_arr - oof
-    w_eval = w_arr
+    w_eval = sample_weight
     if eval_mask is not None:
         resid = resid[eval_mask]
-        w_eval = _subset_weights(w_arr, eval_mask)
-        if resid.size == 0 or (w_arr is not None and w_eval is None):
+        w_eval = _subset_weights(sample_weight, eval_mask)
+        if resid.size == 0 or (sample_weight is not None and w_eval is None):
             return None
     if not np.all(np.isfinite(resid)):
         logger.warning(
@@ -639,13 +618,11 @@ def _attach_residual_uncertainty(
         w_sum = float(np.sum(w_norm))
         w_sq_sum = float(np.sum(np.square(w_norm)))
         n_eff = (w_sum * w_sum / w_sq_sum) if w_sq_sum > 0.0 else 1.0
-        bessel = n_eff / max(n_eff - 1.0, 1.0)
-        weighted_mse = float(np.average(np.square(resid_eval), weights=w_norm))
-        in_sample_std = float(np.sqrt(weighted_mse * bessel))
+        bessel = math.sqrt(n_eff / max(n_eff - 1.0, 1.0))
+        in_sample_std = _weighted_rms(resid_eval, w_norm) * bessel
     else:
-        in_sample_std = float(
-            np.sqrt(np.sum(np.square(resid_eval)) / max(int(resid_eval.size) - 1, 1))
-        )
+        bessel = math.sqrt(int(resid_eval.size) / max(int(resid_eval.size) - 1, 1))
+        in_sample_std = _weighted_rms(resid_eval) * bessel
 
     floor = max(RESIDUAL_STD_FLOOR, RESIDUAL_STD_RELATIVE_FLOOR * spread)
     residual_std = in_sample_std
@@ -684,6 +661,7 @@ def _attach_residual_uncertainty(
         if pre_scaled and oof_X is not None:
             oof_pipe = _wrap_surrogate_pipeline(clone(regressor), include_scaler=True)
             oof_input = oof_X
+        grp_arr = _sanitize_groups(groups, n, target_name="y")
         oof_std = _out_of_fold_residual_std(
             oof_pipe,
             oof_input,
@@ -691,7 +669,7 @@ def _attach_residual_uncertainty(
             random_state=random_state,
             sample_weight=w_arr,
             eval_mask=eval_mask,
-            groups=groups,
+            groups=grp_arr,
             _failure_flag=oof_failed,
         )
     if oof_std is not None:
@@ -777,7 +755,7 @@ def _sigma_from_residual(
 def train_surrogate(
     X: pd.DataFrame | np.ndarray,
     y: pd.Series | np.ndarray,
-    surrogate: SurrogateType = "random_forest",
+    surrogate: BOSurrogate = "random_forest",
     n_estimators: int = DEFAULT_BO_N_ESTIMATORS,
     random_state: int | None = DEFAULT_SEED,
     sample_weight: np.ndarray | None = None,
@@ -963,7 +941,7 @@ def train_surrogate(
             len(np.asarray(y)),
             fitted_ls,
             n_features,
-            matern_length_scale_for_n_features(n_features),
+            math.sqrt(n_features),
         )
     else:
         raise ValueError(f"Unknown surrogate: {surrogate!r}")

@@ -6,8 +6,9 @@ from ase import Atoms
 
 from metalsurfer._geom_pbc import slab_normal
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.filters import adsorbates_mutually_disconnected
+from metalsurfer.filters import _min_covalent_ratio_from_arrays, _pbc_for_cell
 from metalsurfer.models import PlacementDescriptor, ScreeningResult
+from metalsurfer.placement.cutoffs import tabulated_radii
 from metalsurfer.workflow.composite import (
     _apply_suffix_to_result,
     _per_unit_surface_distances,
@@ -152,13 +153,18 @@ class TestAssembleQuotaJointConfigs:
                 orig.atoms.positions[orig.slab_size :],
                 atol=1e-9,
             )
-        assert adsorbates_mutually_disconnected(
-            packed[0].atoms[packed[0].slab_size :],
-            packed[1].atoms[packed[1].slab_size :],
-            float(config.connectivity_multiplier),
-            cell=slab.get_cell(),
-            material_type="slab",
-        )
+        cell_arr = np.asarray(slab.get_cell(), dtype=float)
+        pbc = _pbc_for_cell("slab", cell_arr)
+        a0 = packed[0].atoms[packed[0].slab_size :]
+        a1 = packed[1].atoms[packed[1].slab_size :]
+        assert _min_covalent_ratio_from_arrays(
+            np.asarray(a0.positions, dtype=float),
+            tabulated_radii(a0.get_chemical_symbols(), kind="covalent"),
+            np.asarray(a1.positions, dtype=float),
+            tabulated_radii(a1.get_chemical_symbols(), kind="covalent"),
+            cell=cell_arr,
+            pbc=pbc,
+        ) > float(config.connectivity_multiplier)
 
     def test_edge_cases_empty_single_and_overlapping_no_descent(self):
         slab = make_slab()
@@ -230,13 +236,18 @@ class TestAssembleQuotaJointConfigs:
             winners[1].atoms.positions[winners[1].slab_size :],
             atol=1e-4,
         )
-        assert adsorbates_mutually_disconnected(
-            packed[0].atoms[packed[0].slab_size :],
-            packed[1].atoms[packed[1].slab_size :],
-            float(config.connectivity_multiplier),
-            cell=slab.get_cell(),
-            material_type="slab",
-        )
+        cell_arr = np.asarray(slab.get_cell(), dtype=float)
+        pbc = _pbc_for_cell("slab", cell_arr)
+        a0 = packed[0].atoms[packed[0].slab_size :]
+        a1 = packed[1].atoms[packed[1].slab_size :]
+        assert _min_covalent_ratio_from_arrays(
+            np.asarray(a0.positions, dtype=float),
+            tabulated_radii(a0.get_chemical_symbols(), kind="covalent"),
+            np.asarray(a1.positions, dtype=float),
+            tabulated_radii(a1.get_chemical_symbols(), kind="covalent"),
+            cell=cell_arr,
+            pbc=pbc,
+        ) > float(config.connectivity_multiplier)
 
 
 def test_apply_suffix_to_result_recomputes_z_offset():
@@ -647,9 +658,10 @@ def test_apply_suffix_to_result_uses_site_normal_and_updates_slab_xy_frac():
 def test_composite_skip_desorption_check_emits_warning(monkeypatch, caplog):
     import logging
 
-    from metalsurfer._logging import reset_warned_once
+    import metalsurfer._logging as _ms_logging
 
-    reset_warned_once()
+    with _ms_logging._warned_once_lock:
+        _ms_logging._warned_once.clear()
     with caplog.at_level(logging.WARNING, logger="metalsurfer.workflow.shared"):
         _, _, batch = _evaluate_two_clear_winners(
             monkeypatch,

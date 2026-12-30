@@ -19,18 +19,15 @@ import numpy as np
 from scipy.spatial import KDTree
 
 from .._geom_pbc import slab_normal
+from .._numeric_defaults import SURFACE_NORMAL_FALLBACK_NORM_EPS
 from .._utils import cell_has_volume
 from ._cache_key import _pack_f64_bytes
-from ._constants import (
-    _SITE_ENV_FP_DIST_BIN,
-    _SURFACE_NORMAL_FALLBACK_NORM_EPS,
-)
+from ._constants import _SITE_ENV_FP_DIST_BIN
 from .geometry import tangent_basis_from_normal, unit_normal
 from .site_coords import (
     _as_pts64,
     anchor_wall_vertex,
     mic_support_positions,
-    project_supported_anchor_with_supports,
     wrap_if_periodic,
 )
 from .site_types import Site, site_kind_from_type_and_supports
@@ -72,7 +69,7 @@ def _side_label_from_normal(
     if material_type == "slab" and (slab_n is not None or cell_has_volume(cell)):
         n_ref = slab_normal(cell) if slab_n is None else slab_n
         dot = float(np.dot(normal, n_ref))
-        if abs(dot) <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+        if abs(dot) <= SURFACE_NORMAL_FALLBACK_NORM_EPS:
             return 0
         return 1 if dot > 0.0 else -1
     return 0
@@ -88,58 +85,11 @@ def _site_type_from_support_count(n_support: int) -> str:
     return "hollow"
 
 
-def _canonical_wall_anchor_and_dists(
-    xyz: np.ndarray,
-    normal: np.ndarray,
-    site_type: str,
-    support_idx: np.ndarray,
-    positions: np.ndarray,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-) -> tuple[np.ndarray, tuple[float, ...]]:
-    """Anchor wall site on atom / MIC midpoint / MIC support plane and return support dists."""
-    if site_type == "atop" and len(support_idx) == 1:
-        supp = mic_support_positions(xyz, positions, support_idx, cell=cell, pbc=pbc)
-        return (
-            (anchor_wall_vertex(xyz, normal, supp), (0.0,))
-            if len(supp) == 1
-            else (xyz, ())
-        )
-    if (
-        site_type == "bridge"
-        and len(support_idx) == 2
-        and int(support_idx[0]) != int(support_idx[1])
-    ):
-        supp = mic_support_positions(xyz, positions, support_idx, cell=cell, pbc=pbc)
-        if len(supp) != 2:
-            return xyz, ()
-        anchor = anchor_wall_vertex(xyz, normal, supp)
-    else:
-        anchor, supp = project_supported_anchor_with_supports(
-            xyz,
-            normal,
-            positions,
-            support_idx,
-            cell=cell,
-            pbc=pbc,
-        )
-        if len(supp) == 0:
-            return anchor, ()
-    diff = supp - anchor
-    dists = tuple(
-        float(d)
-        for d in np.sqrt(
-            diff[:, 0] * diff[:, 0] + diff[:, 1] * diff[:, 1] + diff[:, 2] * diff[:, 2]
-        )
-    )
-    return anchor, dists
-
-
 def build_site_records(
     vertices: np.ndarray,
     positions: np.ndarray,
     symbols: list[str],
-    accessibility_tree: KDTree,
+    accessibility_tree: KDTree | None,
     material_type: str,
     *,
     cell: np.ndarray,
@@ -149,15 +99,16 @@ def build_site_records(
     normals: np.ndarray,
     clearances: np.ndarray | None = None,
     support_positions: Sequence[np.ndarray] | None = None,
+    nn_distances: np.ndarray | None = None,
 ) -> list[Site]:
     """Build immutable :class:`Site` records from plugin candidate arrays.
 
     Every candidate's ``site_type`` is determined strictly by the number of
     coordinating framework atoms in ``atom_indices`` (0 → ``pore``,
-    1 → ``atop``, 2 → ``bridge``, ≥3 → ``hollow``). When *support_positions*
-    are supplied (exact shifted support coordinates in the anchor frame),
-    pre-anchored vertices and support distances are preserved directly without
-    lossy MIC re-projection (essential for 1×1 and skewed periodic cells).
+    1 → ``atop``, 2 → ``bridge``, ≥3 → ``hollow``). Wall candidates supply
+    pre-anchored *support_positions* in the anchor frame; standalone callers
+    without *support_positions* anchor via MIC support positions directly.
+    Precomputed finite *nn_distances* skip redundant KDTree queries.
     """
     verts = np.asarray(vertices, dtype=float).reshape(-1, 3)
     n = len(verts)
@@ -183,15 +134,15 @@ def build_site_records(
             normal = unit_normal(
                 norms[i],
                 fallback=np.array([0.0, 0.0, 1.0], dtype=float),
-                eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS,
+                eps=SURFACE_NORMAL_FALLBACK_NORM_EPS,
             )
             xyz = verts[i]
             dists: tuple[float, ...] = ()
         else:
             normal = unit_normal(
-                norms[i], fallback=None, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS
+                norms[i], fallback=None, eps=SURFACE_NORMAL_FALLBACK_NORM_EPS
             )
-            if float(np.linalg.norm(normal)) <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+            if float(np.linalg.norm(normal)) <= SURFACE_NORMAL_FALLBACK_NORM_EPS:
                 dropped_degenerate += 1
                 continue
             if (
@@ -200,28 +151,28 @@ def build_site_records(
                 and len(raw_supp) > 0
             ):
                 xyz = verts[i]
-                if site_type == "atop":
-                    dists = (0.0,)
-                else:
-                    supp_arr_pos = np.asarray(support_positions[i], dtype=float)
-                    diff = supp_arr_pos - xyz
-                    dists = tuple(
-                        float(d)
-                        for d in np.sqrt(
-                            diff[:, 0] ** 2 + diff[:, 1] ** 2 + diff[:, 2] ** 2
-                        )
-                    )
+                supp_arr_pos = np.asarray(support_positions[i], dtype=float)
             else:
-                supp_arr = np.asarray(raw_supp, dtype=int)
-                xyz, dists = _canonical_wall_anchor_and_dists(
-                    verts[i],
-                    normal,
-                    site_type,
-                    supp_arr,
-                    pos,
-                    cell_arr,
-                    pbc_arr,
+                supp_arr_pos = mic_support_positions(
+                    verts[i], pos, raw_supp, cell=cell_arr, pbc=pbc_arr
                 )
+                xyz = (
+                    anchor_wall_vertex(verts[i], normal, supp_arr_pos)
+                    if len(supp_arr_pos) > 0
+                    else verts[i]
+                )
+            if site_type == "atop" and len(supp_arr_pos) == 1:
+                dists = (0.0,)
+            elif len(supp_arr_pos) > 0:
+                diff = supp_arr_pos - xyz
+                dists = tuple(
+                    float(d)
+                    for d in np.sqrt(
+                        diff[:, 0] ** 2 + diff[:, 1] ** 2 + diff[:, 2] ** 2
+                    )
+                )
+            else:
+                dists = ()
         rows.append((i, xyz, normal, site_type, raw_supp, dists))
 
     if dropped_degenerate > 0:
@@ -239,9 +190,25 @@ def build_site_records(
         if periodic
         else raw_final_xyz
     )
-    nn_all = np.asarray(
-        accessibility_tree.query(final_xyz, k=1)[0], dtype=float
-    ).ravel()
+    if nn_distances is not None:
+        nn_all = np.asarray(
+            [float(nn_distances[item[0]]) for item in rows], dtype=float
+        )
+        need_query = ~np.isfinite(nn_all)
+        if np.any(need_query):
+            if accessibility_tree is None:
+                raise ValueError(
+                    "accessibility_tree is required when nn_distances has non-finite entries"
+                )
+            nn_all[need_query] = np.asarray(
+                accessibility_tree.query(final_xyz[need_query], k=1)[0], dtype=float
+            ).ravel()
+    else:
+        if accessibility_tree is None:
+            raise ValueError("accessibility_tree is required when nn_distances is None")
+        nn_all = np.asarray(
+            accessibility_tree.query(final_xyz, k=1)[0], dtype=float
+        ).ravel()
 
     slab_n = (
         slab_normal(cell_arr)

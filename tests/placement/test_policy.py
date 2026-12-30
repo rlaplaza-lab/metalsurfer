@@ -1001,86 +1001,22 @@ def test_boltzmann_working_set_preserves_dominant_conformer_under_cap():
     assert all(s.conformer_index == 0 for s in specs)
 
 
-def test_dedupe_same_height_specs_collapses_wall_contact_preserves_void_and_dissoc():
-    """Wall z_fraction <= 0.5 collapses to closest-to-0.5; >0.5, void/pore, dissoc stay distinct."""
-    from metalsurfer.placement.spec_height_policy import (
-        _dedupe_same_height_specs,
-        _same_height_key,
+def test_same_height_key_collapses_wall_contact_preserves_void():
+    """Wall z_fraction <= 0.5 share one height key; >0.5 and void/pore stay distinct."""
+    from metalsurfer.placement.spec_height_policy import _same_height_key
+
+    wall_low = make_placement_spec(0, site_index=0, site_type="atop", z_fraction=0.1)
+    wall_mid = make_placement_spec(1, site_index=0, site_type="atop", z_fraction=0.5)
+    wall_high = make_placement_spec(2, site_index=0, site_type="atop", z_fraction=0.7)
+    assert _same_height_key(wall_low) == _same_height_key(wall_mid)
+    assert _same_height_key(wall_mid) != _same_height_key(wall_high)
+
+    pore_low = make_placement_spec(0, site_index=1, site_type="pore", z_fraction=0.1)
+    pore_mid = make_placement_spec(1, site_index=1, site_type="pore", z_fraction=0.5)
+    assert _same_height_key(pore_low) != _same_height_key(pore_mid)
+    assert _same_height_key(wall_low, is_void=True) != _same_height_key(
+        wall_mid, is_void=True
     )
-
-    wall_specs = [
-        make_placement_spec(0, site_index=0, site_type="atop", z_fraction=0.1),
-        make_placement_spec(1, site_index=0, site_type="atop", z_fraction=0.5),
-        make_placement_spec(2, site_index=0, site_type="atop", z_fraction=0.3),
-        make_placement_spec(3, site_index=0, site_type="atop", z_fraction=0.7),
-        make_placement_spec(4, site_index=0, site_type="atop", z_fraction=0.9),
-    ]
-    assert _same_height_key(wall_specs[0]) == _same_height_key(wall_specs[1])
-    assert _same_height_key(wall_specs[1]) != _same_height_key(wall_specs[3])
-    deduped = _dedupe_same_height_specs(wall_specs)
-    assert [s.z_fraction for s in deduped] == [0.5, 0.7, 0.9]
-    # Without 0.5 present, closest to 0.5 (0.3 over 0.1) wins.
-    deduped_sub = _dedupe_same_height_specs([wall_specs[0], wall_specs[2]])
-    assert [s.z_fraction for s in deduped_sub] == [0.3]
-
-    # Pore / void sites and dissociative specs stay distinct across all z_fractions.
-    pore_specs = [
-        make_placement_spec(i, site_index=1, site_type="pore", z_fraction=zf)
-        for i, zf in enumerate((0.1, 0.3, 0.5, 0.7))
-    ]
-    assert [s.z_fraction for s in _dedupe_same_height_specs(pore_specs)] == [
-        0.1,
-        0.3,
-        0.5,
-        0.7,
-    ]
-    void_flagged = [
-        make_placement_spec(i, site_index=2, site_type="hollow", z_fraction=zf)
-        for i, zf in enumerate((0.1, 0.3, 0.5))
-    ]
-    assert [
-        s.z_fraction
-        for s in _dedupe_same_height_specs(
-            void_flagged, site_is_void=lambda idx: idx == 2
-        )
-    ] == [0.1, 0.3, 0.5]
-    dissoc_specs = [
-        make_placement_spec(
-            i,
-            site_index=0,
-            site_type="hollow",
-            orientation_type="dissociative",
-            z_fraction=zf,
-        )
-        for i, zf in enumerate((0.1, 0.3, 0.5, 0.7, 0.9))
-    ]
-    assert [s.z_fraction for s in _dedupe_same_height_specs(dissoc_specs)] == [
-        0.5,
-        0.7,
-        0.9,
-    ]
-
-
-def test_build_batch_placement_specs_honors_z_fraction_target():
-    """Caller z_fraction_target overrides prioritize the requested height shell."""
-    for round_robin in (False, True):
-        high = _build_specs(
-            n_desired=6, round_robin_sites=round_robin, z_fraction_target=0.9
-        )
-        assert high[0].z_fraction == pytest.approx(0.9)
-
-        mid = _build_specs(
-            n_desired=6, round_robin_sites=round_robin, z_fraction_target=0.7
-        )
-        assert mid[0].z_fraction == pytest.approx(0.7)
-
-    dissoc = _build_specs(
-        n_desired=6,
-        dissociative=True,
-        n_hollow_pairs=4,
-        z_fraction_target=0.9,
-    )
-    assert dissoc[0].z_fraction == pytest.approx(0.9)
 
 
 def test_apportion_conformer_draws_fills_zero_weight_on_saturation():
@@ -1160,11 +1096,11 @@ def test_resolve_conformer_weights_warn_once_branches_and_require_num_placements
 ):
     import logging
 
-    from metalsurfer._logging import reset_warned_once
+    from metalsurfer._logging import _warned_once
     from metalsurfer.placement.policy import resolve_conformer_weights
     from metalsurfer.workflow.shared import require_num_placements
 
-    reset_warned_once()
+    _warned_once.clear()
     with caplog.at_level(logging.WARNING, logger="metalsurfer.placement.policy"):
         assert (
             resolve_conformer_weights(

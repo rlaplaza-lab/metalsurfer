@@ -6,7 +6,6 @@ from ase import Atoms
 from ase.build import fcc100, fcc111, hcp0001
 
 from metalsurfer._geom_pbc import (
-    height_along_slab_normal,
     slab_normal,
     slab_outward_normal,
 )
@@ -293,7 +292,7 @@ def test_top_layer_mask_unchanged_for_bulk_slab():
     positions = slab.get_positions()
     cell = np.array(slab.get_cell())
     tol = 0.5
-    heights = height_along_slab_normal(positions, cell)
+    heights = positions @ slab_normal(cell)
     legacy = heights >= (float(np.max(heights)) - tol)
     layered = top_layer_mask_by_normal(positions, cell, tol)
     assert np.array_equal(legacy, layered)
@@ -454,53 +453,40 @@ def test_cluster_equivalent_sites_orders_by_slab_normal_height():
     representatives must be keyed on height along the slab normal (as computed by
     the fixed ``_slab_coord``), reproduced here independently.
     """
-    from metalsurfer._geom_pbc import height_along_slab_normal, slab_plane_projectors
-
     slab = _tilted_make_slab()
     sites = get_unified_sites(slab, material_type="slab")
     cell = np.asarray(slab.get_cell(), dtype=float)
     clustered = _cluster_equivalent_sites(sites, cell, tolerance=0.5)
     assert len(clustered) > 0
 
-    pinv_ab_T, _ = slab_plane_projectors(cell)
+    pinv_ab_T = np.linalg.pinv(cell[:2])
+    n_hat = slab_normal(cell)
 
     def slab_key(s):
         xyz = np.asarray(s.xyz, dtype=float)
         frac = xyz @ pinv_ab_T
         frac = frac - np.floor(frac)
-        h = float(height_along_slab_normal(xyz.reshape(1, 3), cell)[0])
+        h = float(xyz @ n_hat)
         return (float(frac[0]), float(frac[1]), h, str(s.site_type))
 
     # The output must already be in slab-normal-height order.
     assert clustered == sorted(clustered, key=slab_key)
 
 
-def test_median_nn_or_fallback_elongated_cell_includes_periodic_self_image():
+def test_framework_median_nn_elongated_cell_includes_periodic_self_image():
     """Periodic cells include shortest non-zero self-image lattice vector in NN."""
-    from metalsurfer.placement.site_coords import (
-        median_nn_or_fallback as _median_nn_or_fallback,
-    )
+    from metalsurfer.placement.site_coords import framework_median_nn
 
     pbc = np.array([True, True, False], dtype=bool)
     elong_cell = np.diag([3.0, 20.0, 30.0])
     # Two atoms 10 Å apart along y, with periodic self-image at a = 3.0 Å.
     elong_points = np.array([[0.0, 0.0, 5.0], [0.0, 10.0, 5.0]], dtype=float)
-    got = _median_nn_or_fallback(
-        np.empty(0, dtype=float),
-        reference_positions=elong_points,
-        cell=elong_cell,
-        pbc=pbc,
-    )
+    got = framework_median_nn(elong_points, elong_cell, pbc)
     assert abs(got - 3.0) < 1e-9
 
     # When another atom is closer than the shortest lattice vector, it wins.
     close_points = np.array([[0.0, 0.0, 5.0], [0.0, 2.0, 5.0]], dtype=float)
-    got_close = _median_nn_or_fallback(
-        np.empty(0, dtype=float),
-        reference_positions=close_points,
-        cell=elong_cell,
-        pbc=pbc,
-    )
+    got_close = framework_median_nn(close_points, elong_cell, pbc)
     assert abs(got_close - 2.0) < 1e-9
 
 
@@ -643,11 +629,8 @@ def test_cluster_equivalent_sites_preserves_opposing_porous_faces():
 
 def test_topology_rejects_occupied_111_hexagons_and_handles_sheared_cell():
     """Buckled (111) emits no spurious 6-fold hollows; sheared cell stays invariant."""
-
-    from metalsurfer.surface_prep import apply_material_pbc
-
     slab = fcc111("Cu", size=(3, 3, 3), vacuum=10.0, periodic=True)
-    apply_material_pbc(slab, "slab")
+    slab.set_pbc([True, True, False])
     pos = slab.get_positions()
     top_z = float(np.max(pos[:, 2]))
     top_idx = [i for i, z in enumerate(pos[:, 2]) if abs(z - top_z) < 0.2]
@@ -665,7 +648,7 @@ def test_topology_rejects_occupied_111_hexagons_and_handles_sheared_cell():
 
     for size, expected_n in (((1, 1, 3), 6), ((2, 2, 3), 24)):
         unit = fcc111("Cu", size=size, vacuum=10.0, periodic=True)
-        apply_material_pbc(unit, "slab")
+        unit.set_pbc([True, True, False])
         base_sites = get_unified_sites(
             unit, material_type="slab", site_generator="topology", n_jobs=1
         )

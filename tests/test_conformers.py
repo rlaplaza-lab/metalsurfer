@@ -431,6 +431,9 @@ def test_create_conformers_embed_retry_uff_fallback_and_nonfinite_filter(monkeyp
             return np.full((3, 3), np.nan)
 
     class _NanMol:
+        def GetNumAtoms(self):
+            return 3
+
         def GetConformer(self, _cid):
             return _NanConf()
 
@@ -611,3 +614,14 @@ def test_create_conformers_warns_on_ff_length_mismatch_and_logs_uff_nonconvergen
         res2 = create_conformers_from_smiles("CCO", config=cfg)
     assert res2 is not None and len(res2[0]) >= 1
     assert any("UFF did not converge" in r.message for r in caplog.records)
+
+
+def test_radium_single_atom_spin_is_singlet():
+    """Alkaline-earth [Ra] (even Z=88) must get spin=1, not doublet spin=2."""
+    cfg = AdsorptionConfig(num_conformers=1, seed=0)
+    res = create_conformers_from_smiles("[Ra]", config=cfg)
+    assert res is not None
+    atoms = res[0][0]
+    assert atoms.get_chemical_symbols() == ["Ra"]
+    assert atoms.info["charge"] == 0
+    assert atoms.info["spin"] == 1

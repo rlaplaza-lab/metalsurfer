@@ -33,7 +33,6 @@ _PERIOD_HI: tuple[int, ...] = (2, 10, 18, 36, 54, 86, 118)
 
 __all__ = [
     "max_pair_gate",
-    "mixed_covalent_thresholds",
     "mixed_covalent_vdw_thresholds",
     "pair_thresholds",
     "radius_for_symbol",
@@ -212,37 +211,6 @@ def substrate_floor_thresholds(
     return np.maximum(floor, pair_thresholds(moving_radii, fixed_radii, scale))
 
 
-def mixed_covalent_thresholds(
-    moving_radii: np.ndarray,
-    fixed_radii: np.ndarray,
-    *,
-    n_substrate: int,
-    substrate_scale: float,
-    adsorbate_scale: float,
-    absolute_floor: float,
-) -> np.ndarray:
-    """Apply *absolute_floor* to all columns with substrate/adsorbate covalent scales."""
-    fixed = np.asarray(fixed_radii, dtype=float).reshape(-1)
-    n_fixed = int(fixed.shape[0])
-    n_sub = int(n_substrate)
-    if n_sub < 0 or n_sub > n_fixed:
-        raise ValueError(f"n_substrate ({n_sub}) must be in [0, {n_fixed}] (n_fixed)")
-    thresholds = substrate_floor_thresholds(
-        moving_radii,
-        fixed,
-        scale=adsorbate_scale,
-        absolute_floor=absolute_floor,
-    )
-    if n_sub:
-        thresholds[:, :n_sub] = substrate_floor_thresholds(
-            moving_radii,
-            fixed[:n_sub],
-            scale=substrate_scale,
-            absolute_floor=absolute_floor,
-        )
-    return thresholds
-
-
 def mixed_covalent_vdw_thresholds(
     moving_cov_radii: np.ndarray,
     fixed_cov_radii: np.ndarray,
@@ -257,16 +225,24 @@ def mixed_covalent_vdw_thresholds(
     vdw_scale: float = 1.0,
 ) -> np.ndarray:
     """Mixed covalent cutoffs with optional van der Waals floor across all fixed columns."""
+    mov = np.asarray(moving_cov_radii, dtype=float).reshape(-1)
+    fix = np.asarray(fixed_cov_radii, dtype=float).reshape(-1)
+    n_mov, n_fixed = int(mov.shape[0]), int(fix.shape[0])
     n_sub = int(n_substrate)
-    n_fixed = int(np.asarray(fixed_cov_radii, dtype=float).reshape(-1).shape[0])
-    thresholds = mixed_covalent_thresholds(
-        moving_cov_radii,
-        fixed_cov_radii,
-        n_substrate=n_sub,
-        substrate_scale=substrate_scale,
-        adsorbate_scale=adsorbate_scale,
-        absolute_floor=absolute_floor,
-    )
+    if n_sub < 0 or n_sub > n_fixed:
+        raise ValueError(f"n_substrate ({n_sub}) must be in [0, {n_fixed}] (n_fixed)")
+    sub_s = check_positive("scale", substrate_scale)
+    ads_s = check_positive("scale", adsorbate_scale)
+    floor = check_non_negative("absolute_floor", absolute_floor)
+    if n_sub == n_fixed:
+        thresholds = np.maximum(floor, sub_s * (mov[:, None] + fix[None, :]))
+    elif n_sub == 0:
+        thresholds = np.maximum(floor, ads_s * (mov[:, None] + fix[None, :]))
+    else:
+        scales = np.empty(n_fixed, dtype=float)
+        scales[:n_sub] = sub_s
+        scales[n_sub:] = ads_s
+        thresholds = np.maximum(floor, (mov[:, None] + fix[None, :]) * scales[None, :])
     if enforce_vdw and n_fixed > 0:
         if moving_vdw_radii is None or fixed_vdw_radii is None:
             raise ValueError(
@@ -275,7 +251,6 @@ def mixed_covalent_vdw_thresholds(
             )
         mov_vdw = np.asarray(moving_vdw_radii, dtype=float).reshape(-1)
         fix_vdw = np.asarray(fixed_vdw_radii, dtype=float).reshape(-1)
-        n_mov = int(np.asarray(moving_cov_radii, dtype=float).reshape(-1).shape[0])
         if mov_vdw.shape[0] != n_mov:
             raise ValueError(
                 f"moving_vdw_radii length ({mov_vdw.shape[0]}) must match "
@@ -286,8 +261,9 @@ def mixed_covalent_vdw_thresholds(
                 f"fixed_vdw_radii length ({fix_vdw.shape[0]}) must match "
                 f"fixed_cov_radii ({n_fixed})"
             )
-        vdw_thresh = pair_thresholds(mov_vdw, fix_vdw, vdw_scale)
-        thresholds = np.maximum(thresholds, vdw_thresh)
+        thresholds = np.maximum(
+            thresholds, pair_thresholds(mov_vdw, fix_vdw, vdw_scale)
+        )
     return thresholds
 
 

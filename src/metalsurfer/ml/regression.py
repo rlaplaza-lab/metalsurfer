@@ -29,7 +29,6 @@ from .._utils import check_non_negative
 from ..placement.geometry import normalize_quaternions
 from .features import _QUAT_FEATURE_NAMES
 
-ModelType = Literal["ridge", "gradient_boost"]
 TreeSurrogateKind = Literal["random_forest", "extra_trees"]
 
 _SCALER_FLOOR_MIN = 1e-12
@@ -109,7 +108,7 @@ def _sanitize_sample_weight(
     sample_weight: Any,
     n: int,
 ) -> np.ndarray | None:
-    """Validate finite sample weights, clip negatives, and return ``None`` if absent/zero."""
+    """Validate finite non-negative sample weights with positive total weight."""
     if sample_weight is None:
         return None
     w = np.asarray(sample_weight, dtype=float).ravel()
@@ -119,9 +118,10 @@ def _sanitize_sample_weight(
         )
     if not bool(np.all(np.isfinite(w))):
         raise ValueError("sample_weight must contain finite values")
-    w = np.clip(w, 0.0, None)
+    if bool(np.any(w < 0.0)):
+        raise ValueError("sample_weight must be non-negative")
     if float(np.sum(w)) <= 0.0:
-        return None
+        raise ValueError("sample_weight must have positive total weight")
     return w
 
 
@@ -421,7 +421,7 @@ def tree_regressor_for_bayesian_surrogate(
 
 
 def _build_estimator(
-    model_type: ModelType,
+    model_type: Literal["ridge", "gradient_boost"],
     random_state: int | None = DEFAULT_SEED,
     *,
     max_iter: int = DEFAULT_BO_N_ESTIMATORS,

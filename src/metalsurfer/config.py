@@ -1,11 +1,10 @@
 """Configuration for adsorption screening workflows."""
 
 import difflib
-import functools
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from math import isfinite
-from numbers import Integral, Real
+from numbers import Real
 from typing import Any, Literal, cast, get_args
 
 import numpy as np
@@ -79,6 +78,9 @@ from ._numeric_defaults import (
     STANDARD_TEMPERATURE_K,
 )
 from ._utils import (
+    check_bool as _check_bool,
+)
+from ._utils import (
     check_in_range as _check_in_range,
 )
 from ._utils import (
@@ -89,6 +91,12 @@ from ._utils import (
 )
 from ._utils import (
     check_positive as _check_positive,
+)
+from ._utils import (
+    check_positive_int as _check_positive_int,
+)
+from ._utils import (
+    is_exact_int as _is_exact_int,
 )
 from ._utils import (
     require_real as _require_real,
@@ -195,25 +203,7 @@ class BOTransferConfig:
         _validate_bo_transfer(self)
 
 
-_ORIG_BO_TRANSFER_INIT = BOTransferConfig.__init__
-
-
-@functools.wraps(_ORIG_BO_TRANSFER_INIT)
-def _bo_transfer_init(self: BOTransferConfig, *args: Any, **kwargs: Any) -> None:
-    """Stamp zero-arg default instances so non-transfer surrogates auto-disable them.
-
-    ``dataclasses.__post_init__`` cannot distinguish ``BOTransferConfig()`` from
-    an explicit ``BOTransferConfig(enabled=True)``. Stamping only zero-arg calls
-    lets ``BOConfig(surrogate="gaussian_process")`` and ``BOTransferConfig()``
-    auto-disable transfer while explicit kwargs (and ``dataclasses.replace``)
-    treat transfer as user-requested and validate loudly.
-    """
-    _ORIG_BO_TRANSFER_INIT(self, *args, **kwargs)
-    if not args and not kwargs:
-        object.__setattr__(self, "_is_default_transfer", True)
-
-
-BOTransferConfig.__init__ = _bo_transfer_init  # type: ignore[method-assign]
+_UNSET_BO_TRANSFER: Any = object()
 
 
 @dataclass
@@ -235,18 +225,14 @@ class BOConfig:
     failure_penalty_overrides: dict[str, float] = field(
         default_factory=lambda: dict(DEFAULT_BO_FAILURE_PENALTY_OVERRIDES)
     )
-    transfer: BOTransferConfig = field(default_factory=BOTransferConfig)
+    transfer: BOTransferConfig = _UNSET_BO_TRANSFER
 
     def __post_init__(self) -> None:
         """Validate BO hyperparameters on standalone construction."""
-        if self.transfer is None:
-            self.transfer = BOTransferConfig()
-        if (
-            isinstance(self.transfer, BOTransferConfig)
-            and getattr(self.transfer, "_is_default_transfer", False)
-            and self.surrogate not in BO_TRANSFER_CAPABLE_SURROGATES
-        ):
-            self.transfer = BOTransferConfig(enabled=False)
+        if self.transfer is _UNSET_BO_TRANSFER or self.transfer is None:
+            self.transfer = BOTransferConfig(
+                enabled=self.surrogate in BO_TRANSFER_CAPABLE_SURROGATES
+            )
         _validate_bo_fields(self)
 
 
@@ -330,21 +316,6 @@ def _bo_config_from_mapping(data: Mapping[str, Any] | None) -> BOConfig:
         ),
         **extra,
     )
-
-
-def _check_bool(name: str, value: Any) -> None:
-    if not isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"{name} must be a bool, got {type(value).__name__}")
-
-
-def _is_exact_int(value: Any) -> bool:
-    """Return whether *value* is a non-boolean integer (including numpy integers)."""
-    return not isinstance(value, (bool, np.bool_)) and isinstance(value, Integral)
-
-
-def _check_positive_int(name: str, value: int) -> None:
-    if not _is_exact_int(value) or value <= 0:
-        raise ValueError(f"{name} must be a positive integer, got {value!r}")
 
 
 def _validate_relaxation_settings(
@@ -1057,6 +1028,41 @@ def _validate_bo_fields(bo: BOConfig) -> None:
         )
         _check_non_negative(
             f"bo.failure_penalty_overrides[{penalty_key!r}]", penalty_value
+        )
+
+
+def validate_saturation_campaign_options(
+    config: "AdsorptionConfig",
+    *,
+    n_molecules: int,
+    bo_enabled: bool,
+) -> None:
+    """Validate saturation options that depend on molecule count and BO mode."""
+    if (
+        config.saturation_activities is not None
+        and len(config.saturation_activities) != n_molecules
+    ):
+        raise ValueError(
+            f"saturation_activities length {len(config.saturation_activities)} "
+            f"does not match molecule count {n_molecules}"
+        )
+    if (
+        isinstance(config.saturation_omega_shift, tuple)
+        and len(config.saturation_omega_shift) != n_molecules
+    ):
+        raise ValueError(
+            f"saturation_omega_shift length {len(config.saturation_omega_shift)} "
+            f"does not match molecule count {n_molecules}"
+        )
+    if (
+        bo_enabled
+        and config.multi_molecule_saturation
+        and n_molecules > 1
+        and config.saturation_molecules_per_step > 1
+    ):
+        raise ValueError(
+            "saturation_bo does not support multi_molecule_saturation with "
+            "saturation_molecules_per_step > 1"
         )
 
 

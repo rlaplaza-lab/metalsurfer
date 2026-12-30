@@ -38,7 +38,7 @@ def process_molecule(
     ts_model=None,
     *,
     config: AdsorptionConfig,
-    surface_type: str = "manual",
+    surface_type: str = "default",
     reference_smiles: str | None = None,
     base_slab_for_frozen: Atoms | None = None,
     base_slab_for_sites: Atoms | None = None,
@@ -258,7 +258,6 @@ def process_molecule(
                 surface_prefix_atoms=surface_prefix_atoms,
                 expected_adsorbate_units=expected_adsorbate_units,
                 permanent_slab_len=permanent_slab_len,
-                already_desorption_checked=True,
             )
         )
 

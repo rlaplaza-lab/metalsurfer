@@ -16,8 +16,9 @@ import numpy as np
 import pytest
 
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.filters import min_interadsorbate_covalent_ratio
+from metalsurfer.filters import _min_covalent_ratio_from_arrays, _pbc_for_cell
 from metalsurfer.models import ScreeningResult
+from metalsurfer.placement.cutoffs import tabulated_radii
 from metalsurfer.placement.geometry import occupied_neighbor_counts
 from metalsurfer.placement.occupancy import lateral_contact_shell
 from metalsurfer.workflow.composite import assemble_quota_joint_configs
@@ -84,10 +85,18 @@ def _shell_hbond_edges(
 ) -> int:
     mols = [pose.atoms[pose.slab_size :] for pose in group]
     hits = 0
+    pbc = _pbc_for_cell("slab", cell)
     for index, left in enumerate(mols):
+        left_r = tabulated_radii(left.get_chemical_symbols(), kind="covalent")
         for right in mols[index + 1 :]:
-            ratio = min_interadsorbate_covalent_ratio(
-                left, right, material_type="slab", cell=cell
+            right_r = tabulated_radii(right.get_chemical_symbols(), kind="covalent")
+            ratio = _min_covalent_ratio_from_arrays(
+                left.get_positions(),
+                left_r,
+                right.get_positions(),
+                right_r,
+                cell=cell,
+                pbc=pbc,
             )
             if inner < ratio <= outer and has_hbond_contact(left, right, cell=cell):
                 hits += 1

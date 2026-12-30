@@ -12,10 +12,12 @@ from metalsurfer.surface_prep import (
     apply_surface_constraints,
     check_frozen_substrate_displacement,
     compute_frozen_indices,
-    format_atom_index_ranges,
     frozen_indices_from_constraints,
     identify_relaxable_surface_indices,
     log_substrate_freeze_policy,
+)
+from metalsurfer.surface_prep.freeze import (
+    format_atom_index_ranges,
     max_frozen_substrate_displacement,
 )
 
@@ -593,3 +595,20 @@ def test_identify_relaxable_surface_bottom_passivated_and_symmetric_overlayers()
     assert identify_relaxable_surface_indices(
         oxide, material_type="slab", tolerance=0.5
     ) == [16, 17, 18, 19]
+
+
+def test_identify_relaxable_surface_indices_inverted_slab_picks_bottom_face():
+    """Inverted slab (vacuum below, atoms near top of cell) frees the bottom face."""
+    slab = make_slab(nx=2, ny=2, n_layers=3, spacing=2.0)
+    cell = slab.get_cell().array.copy()
+    cell[2, 2] = 24.0
+    slab.set_cell(cell, scale_atoms=False)
+    pos = slab.get_positions().copy()
+    pos[:, 2] += 16.0
+    slab.set_positions(pos, apply_constraint=False)
+    free = set(
+        identify_relaxable_surface_indices(slab, material_type="slab", tolerance=0.5)
+    )
+    z = slab.get_positions()[:, 2]
+    bottom_indices = {i for i, zi in enumerate(z) if zi == pytest.approx(z.min())}
+    assert free == bottom_indices

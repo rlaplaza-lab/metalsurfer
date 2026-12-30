@@ -100,19 +100,12 @@ def _resolve_fairchem_atom_refs(
 
 def _optimize_isolated_conformers_ase(
     conformers: Sequence[Atoms],
-    raw_energies: Sequence[float],
     calculator,
     *,
     fmax: float,
     steps: int,
 ) -> list[tuple[Atoms, float] | None]:
     """Relax isolated conformers with a non-TorchSim ASE calculator."""
-    if calculator is None:
-        return [
-            (conf.copy(), float(energy))
-            for conf, energy in zip(conformers, raw_energies, strict=True)
-        ]
-
     impl_props = getattr(calculator, "implemented_properties", None)
     supports_forces = impl_props is None or "forces" in impl_props
     results: list[tuple[Atoms, float] | None] = []
@@ -302,7 +295,6 @@ def calculate_reference_energies(
                 assert raw_pack is not None
                 opt_by_smiles[smiles] = _optimize_isolated_conformers_ase(
                     raw_pack[0],
-                    raw_pack[1],
                     calculator,
                     fmax=config.fmax,
                     steps=config.reference_optimization_steps,

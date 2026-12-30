@@ -57,7 +57,7 @@ def _patch_saturation_screening(monkeypatch, slab_container, processed):
         ),
     )
     monkeypatch.setattr(
-        "metalsurfer.workflow.saturation.create_conformers_from_smiles",
+        "metalsurfer.workflow.shared.create_conformers_from_smiles",
         lambda *_args, **_kwargs: ([make_water()], [0.0]),
     )
 
@@ -126,7 +126,7 @@ def test_run_saturation_passes_config_to_save_saturation_results(monkeypatch):
 
     def fake_save(
         results: list[SaturationRunResult],
-        surface_type: str = "manual",
+        surface_type: str = "default",
         config: AdsorptionConfig | None = None,
         *,
         material_type: str = "slab",
@@ -169,7 +169,7 @@ def test_run_saturation_save_benchmark_dataset(monkeypatch, multi_mol, expected_
 
     def fake_save_summary(
         run_results,
-        surface_type="manual",
+        surface_type="default",
         config=None,
         *,
         material_type="slab",
@@ -280,7 +280,7 @@ def test_run_adsorption_csv_path_unified_with_inline(workdir, monkeypatch):
     slab_container = make_substrate()
 
     def fake_save_summary(
-        run_results, surface_type="manual", config=None, *, material_type="slab"
+        run_results, surface_type="default", config=None, *, material_type="slab"
     ):
         del material_type
         saved_summary["run_results"] = run_results

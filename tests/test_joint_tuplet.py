@@ -9,9 +9,10 @@ import pytest
 from ase import Atoms
 
 from metalsurfer.config import AdsorptionConfig, BOConfig
-from metalsurfer.filters import min_interadsorbate_covalent_ratio
+from metalsurfer.filters import _min_covalent_ratio_from_arrays
 from metalsurfer.models import BOTransferInfo, ReferenceEnergies, ScreeningResult
 from metalsurfer.placement._material import material_aware_pbc
+from metalsurfer.placement.cutoffs import tabulated_radii
 from metalsurfer.placement.geometry import occupied_neighbor_counts
 from metalsurfer.placement.occupancy import lateral_contact_shell
 from metalsurfer.reporting import ConformerFailure, PlacementFailure
@@ -133,7 +134,7 @@ def test_homogeneous_pool_size_uses_slot_oversample(monkeypatch):
 
     def _fake_materialize(**kwargs):
         captured["pool_size"] = kwargs["pool_size"]
-        return []
+        return [], kwargs.get("site_context"), None
 
     monkeypatch.setattr(
         "metalsurfer.workflow.joint_tuplet.site_context_for_sampling",
@@ -189,7 +190,7 @@ def test_homogeneous_empty_pool_returns_placement_failure(monkeypatch):
     )
     monkeypatch.setattr(
         "metalsurfer.workflow.joint_tuplet._materialize_pose_pool",
-        lambda **_k: [],
+        lambda **kw: ([], kw.get("site_context"), None),
     )
     monkeypatch.setattr(
         "metalsurfer.workflow.joint_tuplet._relax_groups",
@@ -305,8 +306,14 @@ def _h2_contact_layout(slab: Atoms, config: AdsorptionConfig, *, mode: str = "mi
     cell = np.asarray(slab.get_cell(), dtype=float)
     probe = Atoms("H", positions=[[0.0, 0.0, 0.0]], cell=cell, pbc=slab.get_pbc())
     other = Atoms("H", positions=[[1.0, 0.0, 0.0]], cell=cell, pbc=slab.get_pbc())
-    r_sum = 1.0 / min_interadsorbate_covalent_ratio(
-        probe, other, material_type="slab", cell=cell
+    r_h = tabulated_radii(["H"], kind="covalent")
+    r_sum = 1.0 / _min_covalent_ratio_from_arrays(
+        np.asarray(probe.positions, dtype=float),
+        r_h,
+        np.asarray(other.positions, dtype=float),
+        r_h,
+        cell=cell,
+        pbc=material_aware_pbc("slab"),
     )
     centered = make_h2().get_positions()
     half_extent = float(np.max(centered[:, 0] - centered[:, 0].mean()))
@@ -988,7 +995,11 @@ def test_screen_joint_tuplet_multi_redistributes_unspent_budget_on_empty_pool(
     monkeypatch.setattr(
         joint_tuplet_mod,
         "_materialize_pose_pool",
-        lambda *, molecule_name, **_k: list(poses_a) if molecule_name == "A" else [],
+        lambda *, molecule_name, site_context, **_k: (
+            list(poses_a) if molecule_name == "A" else [],
+            site_context,
+            None,
+        ),
     )
 
     captured_slots: list[dict[str, int] | None] = []
@@ -1263,12 +1274,16 @@ def test_joint_tuplet_missing_ref_and_untried_fallback(monkeypatch):
         mol, pool_size = kwargs["molecule_name"], kwargs["pool_size"]
         pool_requests.append((mol, pool_size))
         if mol == "A":
-            return []
-        return _make_pose_list(
-            slab.atoms,
-            [1.0 + 4.0 * i for i in range(max(2, pool_size))],
-            molecule=mol,
-            mol_fn=make_water,
+            return [], kwargs.get("site_context"), None
+        return (
+            _make_pose_list(
+                slab.atoms,
+                [1.0 + 4.0 * i for i in range(max(2, pool_size))],
+                molecule=mol,
+                mol_fn=make_water,
+            ),
+            kwargs.get("site_context"),
+            None,
         )
 
     monkeypatch.setattr(joint_tuplet_mod, "_materialize_pose_pool", _selective_pool)
@@ -1317,8 +1332,12 @@ def test_sub_viable_multi_mol_pools_preserve_slots_and_record_placement_failure(
     monkeypatch.setattr(
         joint_tuplet_mod,
         "_materialize_pose_pool",
-        lambda *_a, **kw: _make_pose_list(
-            slab.atoms, [2.0], molecule=kw["molecule_name"], mol_fn=make_water
+        lambda *_a, **kw: (
+            _make_pose_list(
+                slab.atoms, [2.0], molecule=kw["molecule_name"], mol_fn=make_water
+            ),
+            kw.get("site_context"),
+            None,
         ),
     )
 
@@ -1389,11 +1408,15 @@ def test_multi_mol_joint_tuplet_records_per_molecule_failure_when_other_species_
     monkeypatch.setattr(
         joint_tuplet_mod,
         "_materialize_pose_pool",
-        lambda *_a, **kw: _make_pose_list(
-            slab.atoms,
-            [1.0 + 4.0 * i for i in range(max(4, kw["pool_size"]))],
-            molecule=kw["molecule_name"],
-            mol_fn=make_water,
+        lambda *_a, **kw: (
+            _make_pose_list(
+                slab.atoms,
+                [1.0 + 4.0 * i for i in range(max(4, kw["pool_size"]))],
+                molecule=kw["molecule_name"],
+                mol_fn=make_water,
+            ),
+            kw.get("site_context"),
+            None,
         ),
     )
 
@@ -1443,11 +1466,15 @@ def test_funded_nonempty_pool_packing_failure_and_tight_working_pools_no_starvat
     monkeypatch.setattr(
         joint_tuplet_mod,
         "_materialize_pose_pool",
-        lambda *_a, **kw: _make_pose_list(
-            slab.atoms,
-            [2.0, 2.0] if kw["molecule_name"] == "B" else [2.0, 7.0, 12.0, 17.0],
-            molecule=kw["molecule_name"],
-            mol_fn=make_water,
+        lambda *_a, **kw: (
+            _make_pose_list(
+                slab.atoms,
+                [2.0, 2.0] if kw["molecule_name"] == "B" else [2.0, 7.0, 12.0, 17.0],
+                molecule=kw["molecule_name"],
+                mol_fn=make_water,
+            ),
+            kw.get("site_context"),
+            None,
         ),
     )
     monkeypatch.setattr(
@@ -1477,11 +1504,15 @@ def test_funded_nonempty_pool_packing_failure_and_tight_working_pools_no_starvat
     monkeypatch.setattr(
         joint_tuplet_mod,
         "_materialize_pose_pool",
-        lambda *_a, **kw: _make_pose_list(
-            slab.atoms,
-            [2.0, 10.0] if kw["molecule_name"] == "A" else [6.0, 14.0],
-            molecule=kw["molecule_name"],
-            mol_fn=make_h2,
+        lambda *_a, **kw: (
+            _make_pose_list(
+                slab.atoms,
+                [2.0, 10.0] if kw["molecule_name"] == "A" else [6.0, 14.0],
+                molecule=kw["molecule_name"],
+                mol_fn=make_h2,
+            ),
+            kw.get("site_context"),
+            None,
         ),
     )
     out_tight = _call_multi(
@@ -1589,48 +1620,51 @@ def test_multi_species_distinct_site_contexts_isolated_and_merged(
         *,
         molecule_name: str,
         site_context: SiteContext,
-        resolved_site_context_out=None,
         **_kwargs,
     ):
         seen_input_ctx[molecule_name] = site_context
         if molecule_name == "A":
-            if resolved_site_context_out is not None:
-                resolved_site_context_out.append(base_ctx)
             # A sits on wall0 (index 0 in base_ctx) and wall1 (index 1).
-            return _make_pose_list(
-                slab.atoms, [2.0, 8.0], molecule="A", site_indices=[0, 1]
+            return (
+                _make_pose_list(
+                    slab.atoms, [2.0, 8.0], molecule="A", site_indices=[0, 1]
+                ),
+                base_ctx,
+                None,
             )
-        if resolved_site_context_out is not None:
-            resolved_site_context_out.append(ctx_b)
         # B sits on void0 (index 0 in ctx_b) and wall0 (index 1 in ctx_b).
-        return [
-            make_screening_result(
-                molecule="B",
-                placement_id=10,
-                energy_adsorption=-1.0,
-                atoms=place_molecule_on_slab(
-                    slab.atoms, make_h2(), x_shift=5.0, y_shift=2.0
+        return (
+            [
+                make_screening_result(
+                    molecule="B",
+                    placement_id=10,
+                    energy_adsorption=-1.0,
+                    atoms=place_molecule_on_slab(
+                        slab.atoms, make_h2(), x_shift=5.0, y_shift=2.0
+                    ),
+                    slab_size=len(slab.atoms),
+                    distance=2.5,
+                    placement_descriptor=make_placement_descriptor(
+                        placement_id=10, site_index=0, site_type="pore"
+                    ),
                 ),
-                slab_size=len(slab.atoms),
-                distance=2.5,
-                placement_descriptor=make_placement_descriptor(
-                    placement_id=10, site_index=0, site_type="pore"
+                make_screening_result(
+                    molecule="B",
+                    placement_id=11,
+                    energy_adsorption=-1.0,
+                    atoms=place_molecule_on_slab(
+                        slab.atoms, make_h2(), x_shift=2.0, y_shift=2.0
+                    ),
+                    slab_size=len(slab.atoms),
+                    distance=2.5,
+                    placement_descriptor=make_placement_descriptor(
+                        placement_id=11, site_index=1, site_type="atop"
+                    ),
                 ),
-            ),
-            make_screening_result(
-                molecule="B",
-                placement_id=11,
-                energy_adsorption=-1.0,
-                atoms=place_molecule_on_slab(
-                    slab.atoms, make_h2(), x_shift=2.0, y_shift=2.0
-                ),
-                slab_size=len(slab.atoms),
-                distance=2.5,
-                placement_descriptor=make_placement_descriptor(
-                    placement_id=11, site_index=1, site_type="atop"
-                ),
-            ),
-        ]
+            ],
+            ctx_b,
+            None,
+        )
 
     monkeypatch.setattr(joint_tuplet_mod, "_materialize_pose_pool", _fake_pool)
     monkeypatch.setattr(
@@ -1736,10 +1770,12 @@ def test_joint_failure_classification_mixed_topology_penalty_key_and_subviable_g
     ctx_sites = SiteContext(sites=[], use_sites=False, source="test")
 
     def _subviable_pool(*_a, **kw):
-        if kw.get("generation_failure_out") is not None:
-            kw["generation_failure_out"].append((5, {"too_close": 4}))
-        return _make_pose_list(
-            sub.atoms, [2.0], molecule=kw["molecule_name"], mol_fn=make_water
+        return (
+            _make_pose_list(
+                sub.atoms, [2.0], molecule=kw["molecule_name"], mol_fn=make_water
+            ),
+            kw.get("site_context"),
+            (5, {"too_close": 4}),
         )
 
     monkeypatch.setattr(joint_tuplet_mod, "_materialize_pose_pool", _subviable_pool)
@@ -1781,13 +1817,17 @@ def test_screen_joint_tuplet_multi_assigns_unique_placement_ids_on_cross_composi
     monkeypatch.setattr(
         joint_tuplet_mod,
         "_materialize_pose_pool",
-        lambda *_a, **kw: _make_pose_list(
-            slab.atoms,
-            [1.0 + i * 3.5 for i in range(5)]
-            if kw["molecule_name"] == "A"
-            else [2.75 + i * 3.5 for i in range(5)],
-            molecule=kw["molecule_name"],
-            mol_fn=make_h2,
+        lambda *_a, **kw: (
+            _make_pose_list(
+                slab.atoms,
+                [1.0 + i * 3.5 for i in range(5)]
+                if kw["molecule_name"] == "A"
+                else [2.75 + i * 3.5 for i in range(5)],
+                molecule=kw["molecule_name"],
+                mol_fn=make_h2,
+            ),
+            kw.get("site_context"),
+            None,
         ),
     )
     monkeypatch.setattr(
@@ -1841,13 +1881,17 @@ def test_screen_joint_tuplet_multi_rotates_count_phase_across_compositions_when_
     monkeypatch.setattr(
         joint_tuplet_mod,
         "_materialize_pose_pool",
-        lambda *_a, **kw: _make_pose_list(
-            slab.atoms,
-            [1.0 + i * 3.5 for i in range(6)]
-            if kw["molecule_name"] == "A"
-            else [2.75 + i * 3.5 for i in range(6)],
-            molecule=kw["molecule_name"],
-            mol_fn=make_h2,
+        lambda *_a, **kw: (
+            _make_pose_list(
+                slab.atoms,
+                [1.0 + i * 3.5 for i in range(6)]
+                if kw["molecule_name"] == "A"
+                else [2.75 + i * 3.5 for i in range(6)],
+                molecule=kw["molecule_name"],
+                mol_fn=make_h2,
+            ),
+            kw.get("site_context"),
+            None,
         ),
     )
     monkeypatch.setattr(
@@ -1935,13 +1979,11 @@ def test_materialize_pose_pool_unmocked_populates_stubs_and_outputs():
     sub = make_substrate(slab_atoms)
     cfg = AdsorptionConfig(seed=0, num_placements=2)
     ctx = site_context_for_sampling(slab_atoms, cfg, material_type="slab")
-    resolved_ctx: list = []
-    gen_fail: list = []
-    stubs = joint_tuplet_mod._materialize_pose_pool(
+    stubs, resolved_ctx, gen_fail = joint_tuplet_mod._materialize_pose_pool(
         smiles="O",
         molecule_name="water",
         slab=sub,
-        base_slab=slab_atoms,
+        slab_for_sites=slab_atoms,
         conformers=[make_water()],
         conformer_energies=[0.0],
         config=cfg,
@@ -1949,13 +1991,11 @@ def test_materialize_pose_pool_unmocked_populates_stubs_and_outputs():
         E_slab=-10.0,
         E_mol=-1.0,
         pool_size=2,
-        resolved_site_context_out=resolved_ctx,
-        generation_failure_out=gen_fail,
     )
     assert len(stubs) >= 1
     assert all(r.molecule == "water" and r.slab_size == len(slab_atoms) for r in stubs)
-    assert len(resolved_ctx) == 1
-    assert len(gen_fail) == 1 and gen_fail[0][0] >= len(stubs)
+    assert resolved_ctx is not None
+    assert gen_fail is not None and gen_fail[0] >= len(stubs)
 
 
 def test_assemble_bo_joint_groups_threads_next_phase_into_fallback_slice(monkeypatch):
@@ -2053,7 +2093,7 @@ def test_joint_tuplet_winning_label_empty_compositions_and_exact_ids(monkeypatch
     monkeypatch.setattr(
         joint_tuplet_mod,
         "_materialize_pose_pool",
-        lambda **_k: [poses_a[0], poses_a[1]],
+        lambda **kw: ([poses_a[0], poses_a[1]], kw.get("site_context"), None),
     )
     monkeypatch.setattr(
         joint_tuplet_mod,

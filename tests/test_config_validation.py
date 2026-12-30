@@ -17,13 +17,10 @@ from metalsurfer.config import (
 )
 from metalsurfer.ml.bayesian import (
     build_transfer_surrogate,
-    ei_scores,
     lcb_scores,
-    pi_scores,
     score_and_select,
 )
 from metalsurfer.ml.schema import ComputationContext
-from metalsurfer.placement import _constants as placement_constants
 from metalsurfer.placement import geometry as placement_geometry
 from metalsurfer.surface_prep import Substrate
 from metalsurfer.symmetry import SymmetryAnalyzer
@@ -225,14 +222,6 @@ def test_numeric_defaults_single_source_of_truth():
     analyzer = SymmetryAnalyzer(make_slab())
     assert analyzer.symmetry_tolerance == numeric_defaults.DEFAULT_SYMMETRY_TOLERANCE
 
-    assert (
-        placement_constants._MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM
-        == numeric_defaults.MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM
-    )
-    assert (
-        placement_constants._MIN_CONTACT_RATIO_DEFAULT
-        == numeric_defaults.MIN_CONTACT_RATIO_DEFAULT
-    )
     _cipd_params = inspect.signature(
         placement_geometry.check_initial_placement_distance
     ).parameters
@@ -245,10 +234,11 @@ def test_numeric_defaults_single_source_of_truth():
         == numeric_defaults.MIN_CONTACT_RATIO_DEFAULT
     )
 
-    _ei_params = inspect.signature(ei_scores).parameters
-    _pi_params = inspect.signature(pi_scores).parameters
-    assert _ei_params["xi"].default == numeric_defaults.ACQUISITION_XI_DEFAULT
-    assert _pi_params["xi"].default == numeric_defaults.ACQUISITION_XI_DEFAULT
+    assert BOConfig().acquisition_xi == numeric_defaults.ACQUISITION_XI_DEFAULT
+    assert (
+        inspect.signature(score_and_select).parameters["xi"].default
+        == numeric_defaults.ACQUISITION_XI_DEFAULT
+    )
     assert (
         BOTransferConfig().exploration_fraction
         == numeric_defaults.DEFAULT_TRANSFER_EXPLORATION_FRACTION
@@ -1075,17 +1065,15 @@ def test_bo_penalty_reason_tokens_default_transfer_and_unhashable_campaign_doc()
     ):
         assert expected_reason in BO_FAILURE_PENALTY_REASONS
 
-    # Explicit default BOTransferConfig() and transfer=None work on gaussian_process
-    # (and reusing one default instance does not mutate it).
-    import inspect
-
+    # Explicit BOTransferConfig() (enabled=True) fails on gaussian_process;
+    # omitted transfer or transfer=None auto-disables transfer for gaussian_process.
     assert "enabled" in inspect.signature(BOTransferConfig).parameters
     shared_default = BOTransferConfig()
     assert BOConfig(
         surrogate="gradient_boost", transfer=shared_default
     ).transfer.enabled
-    gp_default = BOConfig(surrogate="gaussian_process", transfer=shared_default)
-    assert gp_default.transfer.enabled is False
+    with pytest.raises(ValueError, match="bo.transfer.enabled requires"):
+        BOConfig(surrogate="gaussian_process", transfer=shared_default)
     gp_none = BOConfig(surrogate="gaussian_process", transfer=cast(Any, None))
     assert gp_none.transfer.enabled is False
     gb_none = BOConfig(surrogate="gradient_boost", transfer=cast(Any, None))

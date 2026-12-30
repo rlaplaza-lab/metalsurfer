@@ -209,11 +209,19 @@ def test_parse_campaign_accepts_all_valid_kinds(kind):
     assert doc.campaign == kind
 
 
-@pytest.mark.parametrize("bad", [None, "", "   "])
-def test_parse_campaign_rejects_missing_or_empty_surface_type(bad):
-    # Missing key and explicit null both reach the same isinstance guard.
+@pytest.mark.parametrize("bad", ["", "   "])
+def test_parse_campaign_rejects_empty_surface_type(bad):
     with pytest.raises(ValueError, match="surface_type must be a non-empty"):
         parse_campaign_dict({**_VALID_BASE, "surface_type": bad})
+
+
+def test_parse_campaign_defaults_missing_or_null_surface_type():
+    without_key = {k: v for k, v in _VALID_BASE.items() if k != "surface_type"}
+    assert parse_campaign_dict(without_key).surface_type == "default"
+    assert (
+        parse_campaign_dict({**_VALID_BASE, "surface_type": None}).surface_type
+        == "default"
+    )
 
 
 @pytest.mark.parametrize(
@@ -381,15 +389,11 @@ def test_substrate_keys_match_prepare_substrate_signature():
         ({"supercell": [2, 0, 1]}, "supercell"),
         ({"supercell": [2, 2, 2]}, r"substrate\.supercell\[2\] must be 1"),
         ({"alloy_fraction": -0.1}, "alloy_fraction"),
-        ({"alloy_fraction": None}, "must be a number"),
         ({"alloy_fraction": 0.25}, r"substrate\.alloy_guest is required"),
         ({"adatom_coverage": -0.1}, "adatom_coverage"),
         ({"adatom_coverage": 1.5}, "adatom_coverage"),
-        ({"adatom_coverage": None}, "must be a number"),
         ({"adatom_coverage": 0.1}, r"substrate\.adatom_symbol is required"),
-        ({"relax_top_layer": None}, "must be a bool"),
         ({"relax_top_layer": "false"}, r"substrate\.relax_top_layer"),
-        ({"enforce_top_layer_fraction": None}, "must be a bool"),
         ({"slab_relaxation_mode": "ionic"}, "slab_relaxation_mode"),
         ({"adatom_relaxation_optimizer": "adam"}, "adatom_relaxation_optimizer"),
         ({"slab_relaxation_fmax": -0.1}, "slab_relaxation_fmax"),
@@ -446,6 +450,29 @@ def test_parse_campaign_accepts_valid_substrate_options():
     assert alloy_doc.substrate["enforce_top_layer_fraction"] is True
     assert alloy_doc.substrate["freeze_symbols"] == []
     assert alloy_doc.substrate["relax_top_layer"] is True
+
+    # Explicit YAML nulls on defaulted substrate options fall back cleanly.
+    null_defaults_doc = parse_campaign_dict(
+        {
+            **_VALID_BASE,
+            "substrate": {
+                **_VALID_BASE["substrate"],
+                "termination_index": None,
+                "alloy_fraction": None,
+                "adatom_coverage": None,
+                "relax_top_layer": None,
+                "enforce_top_layer_fraction": None,
+            },
+        }
+    )
+    for k in (
+        "termination_index",
+        "alloy_fraction",
+        "adatom_coverage",
+        "relax_top_layer",
+        "enforce_top_layer_fraction",
+    ):
+        assert k not in null_defaults_doc.substrate
 
 
 def test_run_campaign_forwards_optional_runner_kwargs(monkeypatch):

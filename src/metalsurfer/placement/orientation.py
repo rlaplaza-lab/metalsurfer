@@ -31,18 +31,22 @@ def _is_flat_aromatic(
 ) -> bool:
     """Check whether the adsorbate is a non-linear aromatic with EN/marked binders.
 
-    With SMILES, requires RDKit aromatic rings plus binders (electronegative
-    elements, formal charges, or exclusive ``[atom:map]`` tags) so substituted
-    aromatics (phenol, hydroxybenzyl, tagged ethylbenzene) still mix parallel
-    π-stacking with binder-down poses. Without SMILES, any flat molecule with
-    binder candidates qualifies.
+    With SMILES, requires RDKit aromatic rings plus binders resolved against
+    conformer *symbols* (electronegative elements, formal charges, or exclusive
+    ``[atom:map]`` tags) so substituted aromatics (phenol, hydroxybenzyl,
+    tagged ethylbenzene) still mix parallel π-stacking with binder-down poses.
+    Without SMILES, any flat molecule with binder candidates qualifies.
     """
     if smiles is not None:
-        return shape not in ("atomic", "linear") and _is_flat_aromatic_with_en(smiles)
+        if shape in ("atomic", "linear"):
+            return False
+        meta = _parse_smiles_metadata(smiles)
+        if meta is None or meta[1] <= 0:
+            return False
+        return bool(_adsorbate_binder_indices(symbols, smiles))
     if shape != "flat":
         return False
-    binders = geom._binding_atom_candidates(symbols)
-    return bool(binders)
+    return bool(geom._binding_atom_candidates(symbols))
 
 
 @lru_cache(maxsize=512)
@@ -125,18 +129,6 @@ def _adsorbate_binder_indices(
     """
     marked, exclusive = _marked_binders(smiles, symbols)
     return geom._binding_atom_candidates(symbols, marked, exclusive=exclusive)
-
-
-def _is_flat_aromatic_with_en(smiles: str) -> bool:
-    """Check whether the molecule has aromatic rings and electronegative (binding) atoms.
-
-    Uses the heavy-atom SMILES graph only (no explicit H addition); aromaticity
-    and binder identity are defined on heavy atoms.
-    """
-    meta = _parse_smiles_metadata(smiles)
-    if meta is None or meta[1] <= 0:
-        return False
-    return bool(_adsorbate_binder_indices(list(meta[0]), smiles))
 
 
 def _estimate_parallel_fraction(

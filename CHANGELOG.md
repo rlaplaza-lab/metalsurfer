@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   energies and forces without a redundant model pass.
 - **Per-system convergence tracking**: batched TorchSim relaxations evaluate
   per-system ionic and optional cell-force convergence against `fmax`, log
-  unconverged structures, and propagate `converged` into `ScreeningResult`,
-  CSV exports, and `PlacementRecord`.
+  unconverged structures, and propagate `converged` into `ScreeningResult` and
+  CSV exports.
 - **Charge & spin propagation**: `charge` and `spin` in `Atoms.info` are
   forwarded into `TorchSimCalculator` and `batch_static` (enforcing neutral
   periodic slabs while tracking charged/open-shell adsorbates and 0D
@@ -83,11 +83,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     packing with `S² × S²` orientation diversity, persisting phase and motif
     state across joint-BO batches; `saturation_omega_shift` is applied linearly
     in energy space.
-- **Package surface & metadata**: exported `Substrate` at top level with
-  `TYPE_CHECKING` re-exports for lazy public symbols; added PEP 639 license,
-  `readme`, `[project.urls]`, and dynamic `metalsurfer._version.__version__`
-  metadata in `pyproject.toml`; centralized numeric constants in
-  `_numeric_defaults` and `placement._constants`; froze `SiteContext` and
+- **Package surface & metadata**: defaulted `surface_type` to `"default"`
+  (replacing `"manual"` / `results_manual` with `results_default`) across all
+  campaign, workflow, I/O, surface-prep, and YAML APIs; exported `Substrate` at
+  top level with `TYPE_CHECKING` re-exports for lazy public symbols; added PEP
+  639 license, `readme`, `[project.urls]`, and dynamic
+  `metalsurfer._version.__version__` metadata in `pyproject.toml`; centralized
+  numeric constants in `_numeric_defaults` and `placement._constants`; froze
+  `SiteContext` and
   wrapped module default mappings / shell-graph caches in read-only views;
   serialized multi-molecule saturation ``per_molecule_budgets`` and
   ``molecule_counts`` CSV fields as deterministic sorted-key JSON (see
@@ -125,10 +128,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and probe-clearance / SO(3)-equivariant normals in `site_topology.py` and
     `site_rolling_probe.py`.
   - Deferred `insufficient_contact_atoms` to analytic downward-nudge recovery
-    when `placement_distance_recovery=True`, validated SMILES binder indices
-    against conformer atom counts/symbols in `_marked_binders`, validated
-    cell/numbers/positions on `_PoseBatchCache` hits, and applied
-    `_dedupe_same_height_specs` to BO candidate pools.
+    when `placement_distance_recovery=True` (including when starting at
+    `com_lo`), restored pre-nudge origins when upward clash recovery overshoots
+    into `too_far` so rigid clash descent still runs, raised porous contact
+    shells above covalent contact floors before clipping to wall bounds,
+    recorded zero-width `degenerate_families` in `pose/build.py`, preserved
+    orientation diversity in `_working_set_pair_round_robin`, validated SMILES
+    binder indices against conformer atom counts/symbols in `_marked_binders`,
+    validated cell/numbers/positions once per spec on `_PoseBatchCache` hits,
+    and fixed alkaline-earth `[Ra]` neutral spin multiplicity (`1`) and
+    inverted-slab `identify_relaxable_surface_indices` peeling.
   - Stabilized dissociative `spec.site_index` against occupancy shifts via
     unfiltered bare-substrate pair indexing with wall-aware lateral occupancy,
     propagated actual `bridge`/`hollow` `site_type`, and widened the 2D-slab
@@ -140,14 +149,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     in `_check_device` and canonicalized bare `"cuda"` to
     `"cuda:<current_device>"` via `_device_key` across calculator reuse and
     scaler caches, fixed `TorchSimCalculator.check_state` for falsy-zero
-    `charge`/`spin` and PBC parity, hardened progressive OOM backoff (avoiding
-    redundant floor retries and validating `autobatcher_max_atoms_to_try`), and
-    hardened `torchsim_output_capture()` against `wandb`/stdio wrappers.
-  - Filtered zero-weight rows consistently across surrogates/OOF, validated
-    `precomputed_oof_residuals` (finite, `>= 2` entries, weight-aware RMS) and
-    forwarded it through `EnsembleRegressor`, eliminated transfer OOF anchor
-    leakage and 1-ULP boundary disagreement, and fixed acquisition deep-tail
-    overflow and `NaN`/`±inf` ordering.
+    `charge`/`spin` and PBC parity, aligned `TorchSimCalculator.implemented_properties`
+    with `compute_stress` and defensively copied precomputed arrays, matched
+    `D3DispersionModel` and `D3Parameters` float32 coercion for half-precision
+    or `None` backbone dtypes, moved initial autobatcher construction inside
+    progressive OOM backoff, preserved `stress`/`cell_forces` on zero-step
+    batched relaxations, and hardened `torchsim_output_capture()` against
+    `wandb`/stdio wrappers.
+  - Filtered zero-weight rows consistently across surrogates/OOF, raised on
+    negative or zero-sum sample weights, validated `precomputed_oof_residuals`
+    (finite, `>= 2` entries, weight-aware RMS) without leaking ensemble-level
+    residuals into individual `EnsembleRegressor` members, fit
+    `_PoseMetricScaler` on the full candidate pool in `score_and_select`,
+    eliminated transfer OOF anchor leakage and 1-ULP boundary disagreement, and
+    fixed acquisition deep-tail overflow and `NaN`/`±inf` ordering.
   - Fixed `_grow_packed_group` dropping `next_phase` write-back during
     `n >= 3` round-robin packing, recorded fallback species slots in
     `screen_joint_tuplet_multi`, propagated per-run/molecule autotuned
@@ -192,8 +207,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   historical `site_coords` `_geom_pbc` underscore aliases, de-exported
   `get_hollow_sites_for_adatoms`, `_PoseMetricScaler` unnamed 8-D `ndarray`
   pose heuristic, `_LEAN_DEFAULT_HASH_TO_MATERIAL` fallback, duplicate
-  `initial_surface_ref_z_abs` / `placement_index` CSV aliases, and overlapping
-  `run_metadata.json` `campaign_kind`/`mode` keys).
+  `initial_surface_ref_z_abs` / `placement_index` CSV aliases, overlapping
+  `run_metadata.json` `campaign_kind`/`mode` keys, unused `PlacementRecord` /
+  `extract_features` / `placement_pose_from_features` / `ml.bayesian.types` /
+  `ModelType` / `ei_scores` / `pi_scores` / `select_candidates` stack,
+  `adsorbates_mutually_disconnected` / `min_interadsorbate_covalent_ratio` /
+  `surface_symbols` filtering, `substitute_alloy(..., relax=...)` and redundant
+  `surface_prep` re-exports (`coerce_substrate`, `accept_substrate_for_api`,
+  `apply_material_pbc`, `compute_minimum_supercell`,
+  `auto_resize_substrate_for_molecule`, `format_atom_index_ranges`,
+  `max_frozen_substrate_displacement`), `Site.xy` /
+  `Site.symmetry_equivalent_sites` / `with_symmetry`, `SiteContext.raw_unclustered`,
+  `_span_ranked_clearances`, `_dedupe_same_height_specs`, `reset_warned_once` /
+  `log_prefix_context`, `screening_run_result`, and duplicate private constant
+  re-exports in `placement._constants`).
 
 ## [0.11.0] - 2026-12-01
 

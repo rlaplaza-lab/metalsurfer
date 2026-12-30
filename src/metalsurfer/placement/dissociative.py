@@ -8,6 +8,7 @@ import numpy as np
 from ase import Atoms
 
 from .._geom_pbc import minimum_image_cartesian_delta, slab_normal
+from .._numeric_defaults import XYZ_HASH_DECIMALS
 from .._utils import cell_has_volume
 from ..config import AdsorptionConfig
 from ..models import PlacementDescriptor, PlacementSpec
@@ -37,17 +38,18 @@ from ._constants import (
     _SURFACE_COVALENT_RADIUS_FALLBACK,
     _VECTOR_NORM_EPS,
     _WALL_VDW_Z_FRACTION,
-    _XYZ_HASH_DECIMALS,
 )
 from ._material import MATERIAL_PBC, material_aware_pbc
 from .cutoffs import tabulated_radii
 from .occupancy import (
     _lateral_distances,
     _normalize_existing_positions,
+    bound_existing_adsorbate_cloud,
     filter_sites_by_occupancy,
 )
 from .pose.checks import (
     _ensure_slab_distance_scratch,
+    _saturation_exclude_count,
     _scratch_all_fixed_syms_and_cov,
     _scratch_all_fixed_vdw,
     _validate_posed_adsorbate,
@@ -68,7 +70,6 @@ from .site_coords import (
     top_layer_mask_by_normal,
 )
 from .site_enumeration import (
-    _cluster_equivalent_sites,
     _get_clustered_sites,
     enumeration_options_from_config,
 )
@@ -94,6 +95,7 @@ class _DissociativeSitePair:
 
 
 _DISSOCIATIVE_PAIR_CACHE_MAX_ENTRIES = 16
+_DISSOC_INFEASIBLE = object()
 _DISSOCIATIVE_PAIR_CACHE: BoundedFifoCache[list[_DissociativeSitePair]] = (
     BoundedFifoCache(_DISSOCIATIVE_PAIR_CACHE_MAX_ENTRIES)
 )
@@ -152,7 +154,7 @@ def _sites_signature_hash(sites: Sequence[Site]) -> str:
             hasher.update(
                 _pack_f64_bytes(
                     np.asarray(vec, dtype=float).reshape(3),
-                    decimals=_XYZ_HASH_DECIMALS,
+                    decimals=XYZ_HASH_DECIMALS,
                 )
             )
         hasher.update(str(site.site_type).encode("utf-8") + b"\x00")
@@ -211,34 +213,18 @@ def _resolve_dissociative_site_entries(
     config: AdsorptionConfig,
     *,
     material_type: str,
-    raw_sites: list[Site] | None = None,
     site_context: SiteContext | None = None,
-    cell_arr: np.ndarray,
 ) -> list[Site]:
     """Resolve wall hollow/bridge sites from the clustered (non-symmetry) catalog.
 
     Prefers ``site_context.clustered_sites`` so pairs see the full translational
-    lattice. Explicit *raw_sites* (or ``raw_unclustered`` when
-    ``clustered_sites`` is missing) are clustered with
-    ``site_equivalence_tolerance`` before the wall hollow/bridge filter.
+    lattice.
     """
     n_sub = len(sites_slab)
-    if raw_sites is not None:
-        site_entries = _cluster_equivalent_sites(
-            list(raw_sites),
-            cell_arr,
-            tolerance=config.site_equivalence_tolerance,
-        )
-    elif site_context is not None:
+    if site_context is not None:
         # Stay within the provided catalog; do not re-enumerate/widen.
         if site_context.clustered_sites is not None:
             site_entries = list(site_context.clustered_sites)
-        elif site_context.raw_unclustered is not None:
-            site_entries = _cluster_equivalent_sites(
-                list(site_context.raw_unclustered),
-                cell_arr,
-                tolerance=config.site_equivalence_tolerance,
-            )
         else:
             site_entries = list(site_context.sites or [])
     else:
@@ -254,37 +240,45 @@ def _get_dissociative_site_pairs(
     slab: Atoms,
     config: AdsorptionConfig,
     slab_for_sites: Atoms | None = None,
-    existing_adsorbate_positions: np.ndarray | None = None,
     *,
     material_type: str,
-    raw_sites: list[Site] | None = None,
     site_context: SiteContext | None = None,
     adsorbate_symbols: Sequence[str] | None = None,
 ) -> list[_DissociativeSitePair]:
     """Return outward-oriented site pairs for dissociative diatomic placement.
 
     Catalogs are cached in a process-local store keyed by substrate geometry,
-    dissociative-relevant config, the hollow-site XYZ set actually used (so
-    ``site_context`` / ``raw_sites`` cannot poison the clean-slab entry), an
-    occupancy-position hash when coverage is active, and optional
-    *adsorbate_symbols* (used to floor fragment separation above the adsorbate's
-    own covalent fusion cutoff).
+    dissociative-relevant config, the hollow-site XYZ set actually used, and
+    optional *adsorbate_symbols* (used to floor fragment separation above the
+    adsorbate's own covalent fusion cutoff).
     """
     if material_type not in MATERIAL_PBC:
         return []
 
     sites_slab = slab_for_sites if slab_for_sites is not None else slab
     cell_arr = np.asarray(slab.get_cell(), dtype=float)
+    # Calculator copies store [T, T, T]; slab geometry stays open along z.
+    pbc = material_aware_pbc(material_type)
+
+    existing_pos: np.ndarray | None = None
+    if slab_for_sites is not None and len(slab) > len(slab_for_sites):
+        existing_pos, _ = bound_existing_adsorbate_cloud(
+            slab_for_sites,
+            slab,
+            cell=cell_arr,
+            pbc=pbc,
+            connectivity_multiplier=float(config.connectivity_multiplier),
+        )
+        if existing_pos is not None and len(existing_pos) == 0:
+            existing_pos = None
 
     pre_resolved: list[Site] | None = None
-    if raw_sites is not None or site_context is not None:
+    if site_context is not None:
         pre_resolved = _resolve_dissociative_site_entries(
             sites_slab,
             config,
             material_type=material_type,
-            raw_sites=raw_sites,
             site_context=site_context,
-            cell_arr=cell_arr,
         )
         if len(pre_resolved) < 2:
             return []
@@ -292,16 +286,13 @@ def _get_dissociative_site_pairs(
     else:
         sites_tag = "default"
 
-    if (
-        existing_adsorbate_positions is not None
-        and len(existing_adsorbate_positions) > 0
-    ):
-        occ_arr = np.asarray(existing_adsorbate_positions, dtype=float).reshape(-1, 3)
-        occ_tag = hashlib.sha256(
-            _pack_f64_bytes(occ_arr, decimals=_XYZ_HASH_DECIMALS)
-        ).hexdigest()[:32]
-    else:
-        occ_tag = "none"
+    occ_tag = (
+        hashlib.blake2b(
+            _pack_f64_bytes(existing_pos, decimals=XYZ_HASH_DECIMALS), digest_size=16
+        ).hexdigest()
+        if existing_pos is not None
+        else "none"
+    )
     ads_tag = (
         f"ads={','.join(str(s) for s in adsorbate_symbols)}|"
         f"cm={round(float(config.connectivity_multiplier), _GRID_AXIS_KEY_DECIMALS)}"
@@ -311,25 +302,67 @@ def _get_dissociative_site_pairs(
     base = _dissociative_pair_cache_key(
         sites_slab, config, material_type=material_type, cell=cell_arr
     )
-    cache_key = hashlib.sha256(
-        f"{base}|sites={sites_tag}|occ={occ_tag}|{ads_tag}".encode()
+    cache_key = hashlib.blake2b(
+        f"{base}|sites={sites_tag}|occ={occ_tag}|{ads_tag}".encode(), digest_size=16
     ).hexdigest()
 
     cached = _DISSOCIATIVE_PAIR_CACHE.get(cache_key)
     if cached is not None:
         return list(cached)
 
-    pairs = _compute_dissociative_site_pairs(
-        slab,
-        config,
-        slab_for_sites=slab_for_sites,
-        material_type=material_type,
-        existing_adsorbate_positions=existing_adsorbate_positions,
-        raw_sites=raw_sites,
-        site_context=site_context,
-        pre_resolved_sites=pre_resolved,
-        adsorbate_symbols=adsorbate_symbols,
+    site_entries = (
+        list(pre_resolved)
+        if pre_resolved is not None
+        else _resolve_dissociative_site_entries(
+            sites_slab,
+            config,
+            material_type=material_type,
+        )
     )
+    if existing_pos is not None and site_entries:
+        site_entries = filter_sites_by_occupancy(
+            site_entries,
+            existing_pos,
+            min_separation=float(config.min_adsorbate_separation),
+            cell=cell_arr,
+            pbc=pbc,
+        )
+    if len(site_entries) < 2:
+        pairs: list[_DissociativeSitePair] = []
+    else:
+        mean_top_radius = _mean_support_radius(
+            sites_slab,
+            site_entries,
+            cell_arr,
+            material_type,
+            float(config.top_layer_tolerance),
+        )
+        min_fragment_sep, max_adjacent_sep = _dissociative_separation_window(
+            site_entries, mean_top_radius, cell_arr, pbc, config, adsorbate_symbols
+        )
+        site_3d = np.array(
+            [np.asarray(s.xyz, dtype=float) for s in site_entries], dtype=float
+        )
+        pair_distances = geom._pbc_pair_dists_for_points(
+            site_3d, max_adjacent_sep, cell_arr, pbc
+        )
+        # Sorting by origin-index key keeps spec.site_index deterministic.
+        sorted_pairs = sorted(pair_distances.items())
+        pairs = (
+            _build_filtered_site_pairs(
+                site_entries,
+                site_3d,
+                sorted_pairs,
+                min_fragment_sep,
+                max_adjacent_sep,
+                cell_arr,
+                pbc,
+                material_type,
+                sites_slab.get_positions(),
+            )
+            if sorted_pairs
+            else []
+        )
     return list(_DISSOCIATIVE_PAIR_CACHE.store(cache_key, list(pairs)))
 
 
@@ -500,92 +533,6 @@ def _build_filtered_site_pairs(
     return pairs
 
 
-def _compute_dissociative_site_pairs(
-    slab: Atoms,
-    config: AdsorptionConfig,
-    slab_for_sites: Atoms | None = None,
-    existing_adsorbate_positions: np.ndarray | None = None,
-    *,
-    material_type: str,
-    raw_sites: list[Site] | None = None,
-    site_context: SiteContext | None = None,
-    pre_resolved_sites: list[Site] | None = None,
-    adsorbate_symbols: Sequence[str] | None = None,
-) -> list[_DissociativeSitePair]:
-    """Return outward-oriented site pairs for dissociative diatomic placement."""
-    if material_type not in MATERIAL_PBC:
-        return []
-
-    sites_slab = slab_for_sites if slab_for_sites is not None else slab
-    cell_arr = np.asarray(slab.get_cell(), dtype=float)
-    # Calculator copies store [T, T, T]; slab geometry stays open along z.
-    pbc = material_aware_pbc(material_type)
-
-    site_entries = (
-        list(pre_resolved_sites)
-        if pre_resolved_sites is not None
-        else _resolve_dissociative_site_entries(
-            sites_slab,
-            config,
-            material_type=material_type,
-            raw_sites=raw_sites,
-            site_context=site_context,
-            cell_arr=cell_arr,
-        )
-    )
-    if len(site_entries) < 2:
-        return []
-
-    mean_top_radius = _mean_support_radius(
-        sites_slab,
-        site_entries,
-        cell_arr,
-        material_type,
-        float(config.top_layer_tolerance),
-    )
-    min_fragment_sep, max_adjacent_sep = _dissociative_separation_window(
-        site_entries, mean_top_radius, cell_arr, pbc, config, adsorbate_symbols
-    )
-
-    if (
-        existing_adsorbate_positions is not None
-        and len(existing_adsorbate_positions) > 0
-    ):
-        # Dissociative fragments are atomic-scale; vertex occupancy is enough.
-        available = filter_sites_by_occupancy(
-            site_entries,
-            existing_adsorbate_positions,
-            cell=cell_arr,
-            pbc=pbc,
-            min_separation=float(config.min_adsorbate_separation),
-        )
-        if len(available) < 2:
-            return []
-        site_entries = list(available)
-
-    site_3d = np.array(
-        [np.asarray(s.xyz, dtype=float) for s in site_entries], dtype=float
-    )
-    pair_distances = geom._pbc_pair_dists_for_points(
-        site_3d, max_adjacent_sep, cell_arr, pbc
-    )
-    # Sorting by origin-index key keeps spec.site_index deterministic.
-    sorted_pairs = sorted(pair_distances.items())
-    if not sorted_pairs:
-        return []
-    return _build_filtered_site_pairs(
-        site_entries,
-        site_3d,
-        sorted_pairs,
-        min_fragment_sep,
-        max_adjacent_sep,
-        cell_arr,
-        pbc,
-        material_type,
-        sites_slab.get_positions(),
-    )
-
-
 def _available_dissociative_pair_indices(
     pairs: Sequence[_DissociativeSitePair],
     existing_adsorbate_positions: np.ndarray | None,
@@ -650,60 +597,32 @@ def _place_dissociative_two_sites_with_reason(
     slab: Atoms,
     slab_for_sites: Atoms | None,
     slab_scratch: geom._SlabDistanceScratch | None = None,
-    shared_normal: np.ndarray | None = None,
-    plane_heights: tuple[float, float] | None = None,
+    shared_normal: np.ndarray,
+    plane_heights: tuple[float, float],
+    mol_cov_r: np.ndarray | None = None,
+    mol_vdw_r: np.ndarray | None = None,
+    scratch_verified: bool = False,
 ) -> tuple[tuple[Atoms, PlacementDescriptor] | None, str | None]:
     """Place a diatomic at two sites with a shared height offset and failure reason."""
-    if len(sites) != 2 or len(adsorbate) != 2:
-        return None, "invalid_dissociative_input"
     site1, site2 = sites[0], sites[1]
-    sites_slab = slab_for_sites if slab_for_sites is not None else slab
     cell_arr = np.asarray(slab.get_cell(), dtype=float)
     pbc = material_aware_pbc(material_type)
-    ref_pos = sites_slab.get_positions()
-    if shared_normal is not None:
-        n_hat = geom.unit_normal(shared_normal)
-    else:
-        slab_fallback = _dissociative_slab_normal(ref_pos, cell_arr, material_type)
-        n1, n2 = (
-            _site_outward_normal(
-                np.asarray(site.xyz, dtype=float),
-                site,
-                material_type=material_type,
-                reference_positions=ref_pos,
-                slab_normal=slab_fallback,
-                cell=cell_arr,
-                pbc=pbc,
-            )
-            for site in (site1, site2)
-        )
-        n_hat = _shared_pair_normal(n1, n2)
+    n_hat = geom.unit_normal(shared_normal)
 
     z_offset = float(height_override)
     base1 = np.asarray(site1.xyz, dtype=float)
     base2 = np.asarray(site2.xyz, dtype=float)
     site_reference_frame = "local_site"
-
-    if plane_heights is not None:
-        h1, h2 = float(plane_heights[0]), float(plane_heights[1])
-    else:
-        h1, h2 = (
-            _height_above_supports(
-                site,
-                ref_pos,
-                n_hat,
-                fallback=float(np.dot(base, n_hat)),
-                cell=cell_arr,
-                pbc=pbc,
-            )
-            for site, base in ((site1, base1), (site2, base2))
-        )
+    h1, h2 = float(plane_heights[0]), float(plane_heights[1])
     pos1 = base1 + (h1 + z_offset - float(np.dot(base1, n_hat))) * n_hat
     pos2 = base2 + (h2 + z_offset - float(np.dot(base2, n_hat))) * n_hat
     h_surface = 0.5 * (h1 + h2)
 
-    symbols = adsorbate.get_chemical_symbols()
-    frag_radii = tabulated_radii(symbols, kind="covalent")
+    frag_radii = (
+        mol_cov_r
+        if mol_cov_r is not None
+        else tabulated_radii(adsorbate.get_chemical_symbols(), kind="covalent")
+    )
     frag_delta = pos2 - pos1
     if any(pbc):
         frag_delta = minimum_image_cartesian_delta(frag_delta, cell_arr, pbc)
@@ -724,6 +643,9 @@ def _place_dissociative_two_sites_with_reason(
         slab_for_sites=slab_for_sites,
         material_type=material_type,
         slab_scratch=slab_scratch,
+        mol_cov_r=frag_radii,
+        mol_vdw_r=mol_vdw_r,
+        _scratch_verified=scratch_verified,
     )
     if fail_reason is not None:
         return None, fail_reason
@@ -802,7 +724,6 @@ def _generate_dissociative_placement_from_spec(
             config,
             slab_for_sites=slab_for_sites,
             material_type=material_type,
-            existing_adsorbate_positions=None,
             site_context=site_context,
             adsorbate_symbols=syms,
         )
@@ -839,8 +760,8 @@ def _generate_dissociative_placement_from_spec(
         )
     )
     n_hat = _shared_pair_normal(site_a.normal, site_b.normal)
-    clear_pos = np.asarray(slab.get_positions(), dtype=float)
-    n_sub = len(sites_slab) if len(slab) > len(sites_slab) else None
+    n_sub = _saturation_exclude_count(slab, slab_for_sites)
+    scratch_verified = False
     if slab_scratch is not None:
         _, slab_scratch = _ensure_slab_distance_scratch(
             slab,
@@ -849,65 +770,116 @@ def _generate_dissociative_placement_from_spec(
             slab_scratch,
             include_vdw=bool(config.reject_vdw_overlaps),
         )
-        clear_syms, slab_cov_r = _scratch_all_fixed_syms_and_cov(slab_scratch, slab)
+        scratch_verified = True
+        clear_syms, slab_cov_r = _scratch_all_fixed_syms_and_cov(slab_scratch)
         slab_vdw_r = _scratch_all_fixed_vdw(slab_scratch)
+        clear_pos = (
+            np.vstack([slab_scratch.slab_pos, slab_scratch.pre_ads_pos])
+            if slab_scratch.pre_ads_pos is not None
+            else slab_scratch.slab_pos
+        )
     else:
+        clear_pos = np.asarray(slab.get_positions(), dtype=float)
         clear_syms = list(slab.get_chemical_symbols())
         slab_cov_r = None
         slab_vdw_r = None
-    mol_cov_r = tabulated_radii([syms[0]], kind="covalent")
-    mol_vdw_r = tabulated_radii([syms[0]], kind="vdw")
-    # Shared gap is the more demanding fragment, bounded by both upper ceilings.
-    contact_gaps: list[float] = []
-    standoff_gaps: list[float] = []
-    upper_gaps: list[float] = []
-    site_plane_heights: list[float] = []
-    for site in (site_a, site_b):
-        interval = _feasible_height_interval(
-            np.zeros((1, 3), dtype=float),
-            [syms[0]],
-            site=site,
-            place_normal=n_hat,
-            slab_positions=clear_pos,
-            slab_symbols=clear_syms,
-            cell=cell_arr,
-            pbc=pbc,
-            config=config,
-            n_substrate=n_sub,
-            mol_cov_r=mol_cov_r,
-            mol_vdw_r=mol_vdw_r,
-            slab_cov_r=slab_cov_r,
-            slab_vdw_r=slab_vdw_r,
+
+    mol_cov_pair = tabulated_radii(syms, kind="covalent")
+    mol_vdw_pair = tabulated_radii(syms, kind="vdw")
+    mol_cov_r = mol_cov_pair[:1]
+    mol_vdw_r = mol_vdw_pair[:1]
+
+    # Cache per-(conformer, pair, slab) dissociative height bounds across
+    # sibling z_fraction specs (0.5, 0.7, 0.9) on pose_cache.
+    dissoc_cache_key: tuple | None = None
+    cached_bounds: tuple[float, float, float, float, float] | None = None
+    if pose_cache is not None:
+        dissoc_cache_key = (
+            "dissoc",
+            int(spec.conformer_index),
+            int(spec.site_index),
+            len(clear_pos),
+            bool(config.reject_vdw_overlaps),
+            float(config.min_initial_distance),
+            float(config.min_contact_ratio),
         )
-        if interval is None:
+        with pose_cache.lock:
+            cached_raw = pose_cache.dissociative_bounds.get(dissoc_cache_key)
+        if cached_raw is _DISSOC_INFEASIBLE:
             return None, "infeasible_pose"
-        plane_h = _height_above_supports(
-            site,
-            clear_pos,
-            n_hat,
-            fallback=float(np.dot(np.asarray(site.xyz, dtype=float), n_hat)),
-            cell=cell_arr,
-            pbc=pbc,
+        if cached_raw is not None:
+            cached_bounds = cached_raw
+
+    if cached_bounds is not None:
+        contact_gap, com_hi, max_allowed_gap, h1, h2 = cached_bounds
+    else:
+        # Shared gap is the more demanding fragment, bounded by both upper ceilings.
+        contact_gaps: list[float] = []
+        standoff_gaps: list[float] = []
+        upper_gaps: list[float] = []
+        site_plane_heights: list[float] = []
+        for site in (site_a, site_b):
+            interval = _feasible_height_interval(
+                np.zeros((1, 3), dtype=float),
+                [syms[0]],
+                site=site,
+                place_normal=n_hat,
+                slab_positions=clear_pos,
+                slab_symbols=clear_syms,
+                cell=cell_arr,
+                pbc=pbc,
+                config=config,
+                n_substrate=n_sub,
+                mol_cov_r=mol_cov_r,
+                mol_vdw_r=mol_vdw_r,
+                slab_cov_r=slab_cov_r,
+                slab_vdw_r=slab_vdw_r,
+            )
+            if interval is None:
+                if pose_cache is not None and dissoc_cache_key is not None:
+                    with pose_cache.lock:
+                        pose_cache.dissociative_bounds.store(
+                            dissoc_cache_key, _DISSOC_INFEASIBLE
+                        )
+                return None, "infeasible_pose"
+            plane_h = _height_above_supports(
+                site,
+                clear_pos,
+                n_hat,
+                fallback=float(np.dot(np.asarray(site.xyz, dtype=float), n_hat)),
+                cell=cell_arr,
+                pbc=pbc,
+            )
+            site_plane_heights.append(float(plane_h))
+            contact_gaps.append(float(interval.com_nominal) - float(plane_h))
+            upper_gaps.append(float(interval.com_hi) - float(plane_h))
+            standoff = _com_height_from_z_fraction(
+                _WALL_VDW_Z_FRACTION,
+                interval.com_lo,
+                interval.com_nominal,
+                interval.com_hi,
+            )
+            standoff_gaps.append(float(standoff) - float(plane_h))
+        contact_gap = max(contact_gaps)
+        max_allowed_gap = min(upper_gaps)
+        if contact_gap > max_allowed_gap + _CONTACT_CLEARANCE_PAD_ANGSTROM:
+            if pose_cache is not None and dissoc_cache_key is not None:
+                with pose_cache.lock:
+                    pose_cache.dissociative_bounds.store(
+                        dissoc_cache_key, _DISSOC_INFEASIBLE
+                    )
+            return None, "infeasible_pose"
+        shared_standoff = max(contact_gap, min(*standoff_gaps, max_allowed_gap))
+        com_hi = max(
+            contact_gap,
+            min(_com_hi_for_vdw_landing(contact_gap, shared_standoff), max_allowed_gap),
         )
-        site_plane_heights.append(float(plane_h))
-        contact_gaps.append(float(interval.com_nominal) - float(plane_h))
-        upper_gaps.append(float(interval.com_hi) - float(plane_h))
-        standoff = _com_height_from_z_fraction(
-            _WALL_VDW_Z_FRACTION,
-            interval.com_lo,
-            interval.com_nominal,
-            interval.com_hi,
-        )
-        standoff_gaps.append(float(standoff) - float(plane_h))
-    contact_gap = max(contact_gaps)
-    max_allowed_gap = min(upper_gaps)
-    if contact_gap > max_allowed_gap + _CONTACT_CLEARANCE_PAD_ANGSTROM:
-        return None, "infeasible_pose"
-    shared_standoff = max(contact_gap, min(*standoff_gaps, max_allowed_gap))
-    com_hi = max(
-        contact_gap,
-        min(_com_hi_for_vdw_landing(contact_gap, shared_standoff), max_allowed_gap),
-    )
+        h1, h2 = site_plane_heights[0], site_plane_heights[1]
+        if pose_cache is not None and dissoc_cache_key is not None:
+            with pose_cache.lock:
+                pose_cache.dissociative_bounds.store(
+                    dissoc_cache_key, (contact_gap, com_hi, max_allowed_gap, h1, h2)
+                )
     if pose_cache is not None and com_hi <= contact_gap + _DISTANCE_ZERO_EPS:
         with pose_cache.lock:
             pose_cache.degenerate_families.add(_height_interval_family_key(spec))
@@ -931,5 +903,8 @@ def _generate_dissociative_placement_from_spec(
         slab_for_sites=slab_for_sites,
         slab_scratch=slab_scratch,
         shared_normal=n_hat,
-        plane_heights=(site_plane_heights[0], site_plane_heights[1]),
+        plane_heights=(h1, h2),
+        mol_cov_r=mol_cov_pair,
+        mol_vdw_r=mol_vdw_pair,
+        scratch_verified=scratch_verified,
     )

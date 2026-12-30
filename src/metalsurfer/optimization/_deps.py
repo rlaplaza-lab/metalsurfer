@@ -48,7 +48,6 @@ ts_constraints: Any = None
 InFlightAutoBatcher: Any = None
 BinningAutoBatcher: Any = None
 determine_max_batch_size: Any = None
-calculate_memory_scalers: Any = None
 
 try:  # pragma: no cover - requires the optional MLIP stack
     import torch_sim as _ts_mod
@@ -60,9 +59,6 @@ try:  # pragma: no cover - requires the optional MLIP stack
         InFlightAutoBatcher as _InFlightAutoBatcher,
     )
     from torch_sim.autobatching import (
-        calculate_memory_scalers as _calculate_memory_scalers,
-    )
-    from torch_sim.autobatching import (
         determine_max_batch_size as _determine_max_batch_size,
     )
 
@@ -71,7 +67,6 @@ try:  # pragma: no cover - requires the optional MLIP stack
     InFlightAutoBatcher = _InFlightAutoBatcher
     BinningAutoBatcher = _BinningAutoBatcher
     determine_max_batch_size = _determine_max_batch_size
-    calculate_memory_scalers = _calculate_memory_scalers
 except ImportError:
     logger.debug("torch-sim optional import unavailable", exc_info=True)
 
@@ -90,15 +85,6 @@ def require_fairchem_model(feature: str) -> Any:  # pragma: no cover
     return FairChemModel
 
 
-def import_d3_parameters_cls() -> Any:  # pragma: no cover
-    """Import and return ``D3Parameters`` from nvalchemiops or torch-sim."""
-    try:
-        from nvalchemiops.torch.interactions.dispersion import D3Parameters
-    except ImportError:
-        from torch_sim.models.dispersion import D3Parameters
-    return D3Parameters
-
-
 def import_fairchem_d3_loader() -> Any:  # pragma: no cover
     """Return FairChem's ``_load_dftd3_parameters`` helper when available, else ``None``."""
     try:
@@ -108,9 +94,13 @@ def import_fairchem_d3_loader() -> Any:  # pragma: no cover
     return _load_dftd3_parameters
 
 
-def import_d3_sum_models() -> tuple[Any, Any]:  # pragma: no cover
-    """Import and return ``(D3DispersionModel, SumModel)`` from torch-sim."""
+def import_d3_sum_models() -> tuple[Any, Any, Any]:  # pragma: no cover
+    """Import and return ``(D3Parameters, D3DispersionModel, SumModel)``."""
+    try:
+        from nvalchemiops.torch.interactions.dispersion import D3Parameters
+    except ImportError:
+        from torch_sim.models.dispersion import D3Parameters
     from torch_sim.models.dispersion import D3DispersionModel
     from torch_sim.models.interface import SumModel
 
-    return D3DispersionModel, SumModel
+    return D3Parameters, D3DispersionModel, SumModel

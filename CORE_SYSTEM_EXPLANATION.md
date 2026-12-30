@@ -86,7 +86,7 @@ Step by step, for a single molecule:
    the free molecule (`E_molecule`) are calculated so that every later
    `E_ads` can be formed by subtraction. The same reference step also caches
    each molecule's pre-optimized conformer pack on
-   `ReferenceEnergies.conformer_packs` (via `get_conformer_pack`) so placement
+   `ReferenceEnergies.conformer_packs` so placement
    reuses those geometries instead of regenerating them.
 3. **Generate conformers.** The molecule is sampled into several 3D shapes (a
    *conformer* is one folded shape of the same molecule). They are cheap,
@@ -168,7 +168,7 @@ A mismatch raises; metalsurfer does not rewrite PBC or detect a vacuum gap to
 reinterpret the system. Site enumeration, placement, filters, and clustering
 all read `atoms.get_pbc()` after that check. At the UMA calculator boundary,
 copies may be promoted to `[True, True, True]`; stored substrates restore the
-declared mask via `apply_material_pbc`.
+declared mask via `material_aware_pbc`.
 
 A *site* is always a point in space plus a local *outward normal* (the direction
 away from the material) and a *site type*. The site types are:

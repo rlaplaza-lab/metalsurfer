@@ -6,13 +6,13 @@ from io import StringIO
 
 import pytest
 
+from metalsurfer import _logging as _ms_logging
 from metalsurfer._logging import (
     _LOG_CTX,
     _LogStreamToLogger,
     configure_logging,
     ensure_log_record_defaults,
     log_context,
-    reset_warned_once,
     torchsim_output_capture,
     warn_once,
 )
@@ -164,7 +164,7 @@ def test_torchsim_output_capture_wandb_wrapper_and_fallback_no_recursion(monkeyp
 
 
 def test_warn_once_respects_logger_level():
-    reset_warned_once()
+    _ms_logging._warned_once.clear()
     log = logging.getLogger("test.warn_once.level")
     prev = log.level
     try:
@@ -178,7 +178,7 @@ def test_warn_once_respects_logger_level():
             assert [r.getMessage() for r in sink] == ["emitted once WARNING enabled"]
     finally:
         log.setLevel(prev)
-        reset_warned_once()
+        _ms_logging._warned_once.clear()
 
 
 def test_configure_logging_preserves_file_handlers(tmp_path, monkeypatch):
@@ -208,12 +208,10 @@ def test_configure_logging_preserves_file_handlers(tmp_path, monkeypatch):
             file_handler.close()
 
 
-def test_log_prefix_context_sets_phase(caplog):
-    from metalsurfer._logging import log_prefix_context
-
+def test_log_context_sets_phase(caplog):
     caplog.set_level(logging.INFO)
     logger = logging.getLogger("metalsurfer.test_log_prefix_ctx")
-    with log_prefix_context("Saturation for water | step 2 | "):
+    with log_context(phase="Saturation for water"):
         logger.info("slab saturated at step %d", 2)
     prefixes = [getattr(r, "ctx_prefix", "") for r in caplog.records]
     assert any("phase=Saturation for water" in p for p in prefixes)

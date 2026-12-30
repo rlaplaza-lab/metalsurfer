@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import math
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -59,6 +59,7 @@ from .bayesian import (
     run_bo_acquisition_loop,
 )
 from .composite import (
+    TopologyCheck,
     _build_neighbor_table_from_fragments,
     _catalog_site_geometry,
     _ContactMotif,
@@ -104,13 +105,10 @@ __all__ = [
     "JointTupletScreenOutcome",
     "commit_best_joint_config",
     "enumerate_tuplet_compositions",
-    "joint_config_ranking_energy",
     "joint_winning_molecule_label",
     "process_joint_tuplet_bayesian",
     "screen_joint_tuplet_multi",
 ]
-
-TopologyCheck = Callable[[Atoms, list[str], list[tuple[int, int]]], tuple[bool, str]]
 
 
 @dataclass
@@ -320,7 +318,7 @@ def _materialize_pose_pool(
     smiles: str,
     molecule_name: str,
     slab: Substrate,
-    base_slab: Atoms,
+    slab_for_sites: Atoms,
     conformers: list[Atoms],
     conformer_energies: list[float] | None,
     config: AdsorptionConfig,
@@ -328,22 +326,10 @@ def _materialize_pose_pool(
     E_slab: float,
     E_mol: float,
     pool_size: int,
-    site_base: Atoms | None = None,
-    slab_for_sites: Atoms | None = None,
-    resolved_site_context_out: list[SiteContext] | None = None,
-    generation_failure_out: list[tuple[int, dict[str, int]]] | None = None,
-) -> list[ScreeningResult]:
-    site_ref = site_base if site_base is not None else base_slab
-    ref_slab = (
-        slab_for_sites
-        if slab_for_sites is not None
-        else _build_surface_reference_slab(
-            slab.atoms, site_ref, material_type=slab.material_type
-        )
-    )
+) -> tuple[list[ScreeningResult], SiteContext, tuple[int, dict[str, int]]]:
     fill = fill_materialized_placements(
         conformers=conformers,
-        slab_for_sites=ref_slab,
+        slab_for_sites=slab_for_sites,
         config=replace(config, num_placements=pool_size),
         smiles=smiles,
         site_context=site_context,
@@ -356,17 +342,8 @@ def _materialize_pose_pool(
         fill.failures,
         label=f"{molecule_name} joint placement generation",
     )
-    if resolved_site_context_out is not None and fill.site_context is not None:
-        resolved_site_context_out.append(fill.site_context)
-    if generation_failure_out is not None:
-        generation_failure_out.append(
-            (
-                fill.n_specs_attempted,
-                _failure_reason_counts(fill.failures, stage="generation"),
-            )
-        )
     slab_size = len(slab.atoms)
-    return [
+    poses = [
         _unrelaxed_pose_stub(
             combined=combined,
             placement_id=pid,
@@ -380,6 +357,12 @@ def _materialize_pose_pool(
             fill.combined, fill.placement_ids, fill.descriptors, strict=True
         )
     ]
+    resolved_ctx = fill.site_context if fill.site_context is not None else site_context
+    gen_failure = (
+        fill.n_specs_attempted,
+        _failure_reason_counts(fill.failures, stage="generation"),
+    )
+    return poses, resolved_ctx, gen_failure
 
 
 def _composite_failure_stage(reason: str) -> str:
@@ -438,7 +421,7 @@ def _relax_groups(
     log_prefix: str,
     slots_by_molecule: dict[str, int] | None = None,
     site_base: Atoms | None = None,
-    surface_type: str = "manual",
+    surface_type: str = "default",
     molecule_name: str | None = None,
     per_molecule_failures: Mapping[str, FailureSummary] | None = None,
     debug_sites_step: int | None = None,
@@ -654,7 +637,7 @@ def screen_joint_tuplet_multi(
     topology_check: TopologyCheck | None = None,
     log_prefix: str = "",
     site_base: Atoms | None = None,
-    surface_type: str = "manual",
+    surface_type: str = "default",
     debug_sites_step: int | None = None,
 ) -> JointTupletScreenOutcome:
     """Joint screening over every species composition of size *n*.
@@ -716,16 +699,14 @@ def screen_joint_tuplet_multi(
 
     def _build_pool(
         mol: str, pool_size: int, e_mol: float
-    ) -> tuple[list[ScreeningResult], SiteContext, tuple[int, dict[str, int]] | None]:
+    ) -> tuple[list[ScreeningResult], SiteContext, tuple[int, dict[str, int]]]:
         built_pool_sizes[mol] = max(built_pool_sizes.get(mol, 0), int(pool_size))
         confs, conf_energies = conformer_cache[mol]
-        resolved_ctx_out: list[SiteContext] = []
-        gen_failure_out: list[tuple[int, dict[str, int]]] = []
-        built = _materialize_pose_pool(
+        return _materialize_pose_pool(
             smiles=active_smiles[mol],
             molecule_name=mol,
             slab=current_slab,
-            base_slab=base_slab,
+            slab_for_sites=slab_for_sites,
             conformers=confs,
             conformer_energies=conf_energies,
             config=config,
@@ -733,22 +714,13 @@ def screen_joint_tuplet_multi(
             E_slab=E_slab,
             E_mol=e_mol,
             pool_size=pool_size,
-            site_base=site_ref,
-            slab_for_sites=slab_for_sites,
-            resolved_site_context_out=resolved_ctx_out,
-            generation_failure_out=gen_failure_out,
-        )
-        return (
-            built,
-            resolved_ctx_out[-1] if resolved_ctx_out else base_ctx,
-            gen_failure_out[-1] if gen_failure_out else None,
         )
 
     def _commit_pool(
         mol: str,
         built: list[ScreeningResult],
         resolved_ctx: SiteContext,
-        gen_failure: tuple[int, dict[str, int]] | None,
+        gen_failure: tuple[int, dict[str, int]],
     ) -> None:
         pools[mol] = built
         ctx_by_mol[mol] = resolved_ctx
@@ -821,9 +793,6 @@ def screen_joint_tuplet_multi(
         old_slots = dict(slots_by_mol)
         viable_order = [i for i in funding_order if _is_viable(compositions[i])]
         if not viable_order:
-            merged_gen: Counter[str] = Counter()
-            for _n_att, counts in pool_gen_failures.values():
-                merged_gen.update(counts)
             for mol, slots in old_slots.items():
                 if slots > 0 and mol not in per_molecule_failures:
                     n_att, gen_counts = pool_gen_failures.get(mol, (slots, {}))
@@ -835,10 +804,8 @@ def screen_joint_tuplet_multi(
             return JointTupletScreenOutcome(
                 valid_configs=[],
                 flat_results=[],
-                failure_summary=PlacementFailure(
-                    n_placements_attempted=n_configs,
-                    n_initial_placements=0,
-                    generation_failures=dict(merged_gen),
+                failure_summary=_aggregate_empty_pool_failure(
+                    None, pool_gen_failures, n_configs
                 ),
                 slots_by_molecule=old_slots,
                 per_molecule_failures=per_molecule_failures,
@@ -925,8 +892,6 @@ def screen_joint_tuplet_multi(
             config=config,
             material_type=current_slab.material_type,
             n_substrate=len(site_ref),
-            site_positions=positions,
-            site_types=types,
             neighbor_table=neighbor_table,
             site_context=resolved_ctx,
             frag_cache=shared_frag_cache,
@@ -1009,10 +974,7 @@ def _assemble_bo_joint_groups_from_specs(
     n_per_config: int,
     n_substrate: int,
     blocked: set[int] | None = None,
-    catalog: dict[int, np.ndarray] | None = None,
-    catalog_types: dict[int, str] | None = None,
     catalog_table: SiteNeighborTable | None = None,
-    catalog_resolved: bool = False,
     stubs: dict[int, ScreeningResult | None] | None = None,
     packing_state: _JointBOPackingState | None = None,
 ) -> tuple[list[list[ScreeningResult]], list[set[int]]]:
@@ -1024,18 +986,6 @@ def _assemble_bo_joint_groups_from_specs(
     p_state = packing_state if packing_state is not None else _JointBOPackingState()
     count_phase = int(p_state.count_phase)
     n_pool = len(valid_spec_indices)
-    if (
-        not catalog_resolved
-        and catalog is None
-        and catalog_table is None
-        and site_context is not None
-    ):
-        catalog, catalog_types, catalog_table = _resolve_catalog_neighbor_table(
-            site_context,
-            [all_specs[valid_spec_indices[p]].site_index for p in range(n_pool)],
-            slab.atoms,
-            slab.material_type,
-        )
     stub_cache: dict[int, ScreeningResult | None] = stubs if stubs is not None else {}
     frag_cache = p_state.frag_cache
 
@@ -1051,7 +1001,7 @@ def _assemble_bo_joint_groups_from_specs(
         )
 
     def _site_at(pos: int) -> int | None:
-        if catalog is not None:
+        if catalog_table is not None:
             return all_specs[valid_spec_indices[pos]].site_index
         peeked = _peek_ads(pos)
         return int(peeked[1].site_index) if peeked is not None else None
@@ -1076,7 +1026,7 @@ def _assemble_bo_joint_groups_from_specs(
         return stub_cache[pos]
 
     resolved_table = catalog_table
-    if catalog is None:
+    if resolved_table is None:
         if not p_state.fallback_resolved:
             p_state.fallback_table = _build_neighbor_table_from_fragments(
                 (
@@ -1086,7 +1036,6 @@ def _assemble_bo_joint_groups_from_specs(
                 ),
                 slab.atoms,
                 slab.material_type,
-                site_types=catalog_types,
             )
             p_state.fallback_resolved = True
         resolved_table = p_state.fallback_table
@@ -1182,7 +1131,6 @@ def _build_joint_topology_check(
             ok, reason = check_decomposition(
                 opt_atoms[start:end],
                 reference_smiles=smiles_by_molecule.get(name),
-                surface_symbols=None,
                 connectivity_multiplier=float(config.connectivity_multiplier),
                 adsorbate_prefix_atoms=0,
                 material_type=material_type,
@@ -1213,7 +1161,7 @@ def process_joint_tuplet_bayesian(
     ts_model=None,
     *,
     config: AdsorptionConfig,
-    surface_type: str = "manual",
+    surface_type: str = "default",
     reference_smiles: str | None = None,
     base_slab_for_frozen: Atoms | None = None,
     base_slab_for_sites: Atoms | None = None,
@@ -1322,7 +1270,7 @@ def process_joint_tuplet_bayesian(
         )
 
         # Hoist catalog neighbor table and materialized stubs across BO batches.
-        catalog, catalog_types, catalog_table = _resolve_catalog_neighbor_table(
+        _, _, catalog_table = _resolve_catalog_neighbor_table(
             ctx.site_context,
             [
                 pool.all_specs[pool.valid_spec_indices[pos]].site_index
@@ -1354,10 +1302,7 @@ def process_joint_tuplet_bayesian(
                 n_per_config=n,
                 n_substrate=len(site_ref),
                 blocked=acq_state.evaluated,
-                catalog=catalog,
-                catalog_types=catalog_types,
                 catalog_table=catalog_table,
-                catalog_resolved=True,
                 stubs=stubs_cache,
                 packing_state=packing_state,
             )

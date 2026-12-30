@@ -164,22 +164,15 @@ Orchestration
 Layout, PBC, constraints, validation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- :func:`~metalsurfer.surface_prep.apply_material_pbc`
 - :func:`~metalsurfer.surface_prep.ensure_slab_z_alignment`
 - :func:`~metalsurfer.surface_prep.apply_surface_constraints`
 - :func:`~metalsurfer.surface_prep.validate_substrate`
-- :func:`~metalsurfer.surface_prep.accept_substrate_for_api`
-- :func:`~metalsurfer.surface_prep.coerce_substrate`
 
 ``finalize_substrate`` runs full ``validate_substrate`` and marks the
 :class:`~metalsurfer.surface_prep.Substrate` as ``finalized``.
 ``material_type`` is optional when the input is already a ``Substrate``
-(it is read from the object) and required for bare ASE ``Atoms``. Campaign
-bootstrap then uses ``accept_substrate_for_api``, which only re-checks API
-invariants for finalized substrates (no second full vacuum/cell pass).
+(it is read from the object) and required for bare ASE ``Atoms``.
 Conformer sizing stays in screening prep after resize.
-``coerce_substrate(..., copy=False)`` returns an existing substrate
-unchanged; pass ``copy=True`` when isolation is required.
 
 Construction and modification
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -189,12 +182,6 @@ Construction and modification
 - :func:`~metalsurfer.surface_prep.create_slab_from_atoms`
 - :func:`~metalsurfer.surface_prep.substitute_alloy`
 - :func:`~metalsurfer.surface_prep.deposit_adatoms`
-
-In-plane sizing
-~~~~~~~~~~~~~~~
-
-- :func:`~metalsurfer.surface_prep.auto_resize_substrate_for_molecule`
-- :func:`~metalsurfer.surface_prep.compute_minimum_supercell`
 
 Relaxation
 ----------
@@ -294,8 +281,6 @@ Orchestration reference
 
 .. autofunction:: metalsurfer.surface_prep.relax_substrate
 
-.. autofunction:: metalsurfer.surface_prep.apply_material_pbc
-
 .. autofunction:: metalsurfer.surface_prep.resize_substrate_for_molecule
 
 Prep writes reference structures under ``results_dir`` (for example
@@ -319,8 +304,6 @@ Building-block reference
 
 .. autofunction:: metalsurfer.surface_prep.validate_substrate_conformer_sizing
 
-.. autofunction:: metalsurfer.surface_prep.accept_substrate_for_api
-
 .. autofunction:: metalsurfer.surface_prep.create_slab_from_bulk
 
 .. autofunction:: metalsurfer.surface_prep.create_slab_from_atoms
@@ -328,12 +311,6 @@ Building-block reference
 .. autofunction:: metalsurfer.surface_prep.substitute_alloy
 
 .. autofunction:: metalsurfer.surface_prep.deposit_adatoms
-
-.. autofunction:: metalsurfer.surface_prep.coerce_substrate
-
-.. autofunction:: metalsurfer.surface_prep.compute_minimum_supercell
-
-.. autofunction:: metalsurfer.surface_prep.auto_resize_substrate_for_molecule
 
 Freeze helpers
 --------------
@@ -348,13 +325,9 @@ attached during prep; campaign APIs read ``frozen_indices_from_constraints``.
 
 .. autofunction:: metalsurfer.surface_prep.frozen_indices_from_constraints
 
-.. autofunction:: metalsurfer.surface_prep.max_frozen_substrate_displacement
-
 .. autofunction:: metalsurfer.surface_prep.check_frozen_substrate_displacement
 
 .. autofunction:: metalsurfer.surface_prep.log_substrate_freeze_policy
-
-.. autofunction:: metalsurfer.surface_prep.format_atom_index_ranges
 
 .. autoclass:: metalsurfer.surface_prep.Substrate
    :members:

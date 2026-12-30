@@ -35,13 +35,14 @@ from metalsurfer.config import (
     BOTransferConfig,
     resolved_bo_eval_budget,
 )
-from metalsurfer.filters import adsorbates_mutually_disconnected
+from metalsurfer.filters import _min_covalent_ratio_from_arrays, _pbc_for_cell
 from metalsurfer.models import (
     BindingCampaignResult,
     ReferenceEnergies,
     SaturationCampaignResult,
 )
 from metalsurfer.placement import check_initial_placement_distance
+from metalsurfer.placement.cutoffs import tabulated_radii
 from metalsurfer.placement.site_context import (
     SiteContext,
     resolve_site_context_for_sampling,
@@ -261,10 +262,6 @@ class _StubHarness:
             lambda smiles, *_a, **_k: _conformers_for_smiles(smiles),
         )
         monkeypatch.setattr(
-            "metalsurfer.workflow.saturation.create_conformers_from_smiles",
-            lambda smiles, *_a, **_k: _conformers_for_smiles(smiles),
-        )
-        monkeypatch.setattr(
             "metalsurfer.placement.site_context.resolve_site_context_for_sampling",
             resolve_sites_ci_fast,
         )
@@ -358,13 +355,16 @@ def _assert_survivor_physics(
     )
     if n_substrate < len(slab_part):
         pre = slab_part[n_substrate:]
-        assert adsorbates_mutually_disconnected(
-            ads,
-            pre,
-            1.3,
-            material_type=material_type,
-            cell=np.asarray(slab_part.get_cell(), dtype=float),
-        ), "survivor overlaps a co-adsorbate under connectivity"
+        cell = np.asarray(slab_part.get_cell(), dtype=float)
+        ratio = _min_covalent_ratio_from_arrays(
+            ads.get_positions(),
+            tabulated_radii(ads.get_chemical_symbols(), kind="covalent"),
+            pre.get_positions(),
+            tabulated_radii(pre.get_chemical_symbols(), kind="covalent"),
+            cell=cell,
+            pbc=_pbc_for_cell(material_type, cell),
+        )
+        assert ratio > 1.3, "survivor overlaps a co-adsorbate under connectivity"
     # result.distance and the gate share MIC semantics on identical inputs:
     # without co-adsorbates the two computations must agree to float noise;
     # saturation slabs exclude co-adsorbates differently per side, so allow a

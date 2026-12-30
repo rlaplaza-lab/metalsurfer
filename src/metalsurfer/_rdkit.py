@@ -21,7 +21,7 @@ try:
     from rdkit.Chem import AllChem as _rdkit_allchem
 
     AllChem = _rdkit_allchem
-except (ImportError, AttributeError):
+except ImportError:
     logger.debug("RDKit AllChem optional import unavailable", exc_info=True)
 
 
@@ -29,12 +29,6 @@ def require_rdkit_chem(feature: str):
     if Chem is None:
         raise DependencyMissingError("rdkit", feature, _RDKIT_INSTALL_HINT)
     return Chem
-
-
-def require_rdkit_allchem(feature: str):
-    if AllChem is None:
-        raise DependencyMissingError("rdkit", feature, _RDKIT_INSTALL_HINT)
-    return AllChem
 
 
 def parse_smiles_preserving_mapped_hs(smiles: str, *, feature: str) -> Any:

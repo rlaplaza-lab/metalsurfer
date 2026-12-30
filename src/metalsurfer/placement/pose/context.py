@@ -4,7 +4,7 @@ import dataclasses
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -63,8 +63,6 @@ class _PlacementContext:
     use_sites: bool
     rotated_pos: np.ndarray
     normal: np.ndarray
-    z_base_lo: float = 0.0
-    z_base_hi: float = 0.0
     shape: str = "round"
     com_lo: float | None = None
     com_nominal: float | None = None
@@ -124,24 +122,6 @@ def pose_cache_positions(
     return np.asarray(slab.get_positions(), dtype=float)
 
 
-def pose_cache_mol_radii(
-    pose_cache: "_PoseBatchCache | None",
-    conformer_index: int,
-    n_atoms: int,
-    *,
-    kind: Literal["covalent", "vdw"] = "covalent",
-) -> np.ndarray | None:
-    """Return cached per-atom radii for *conformer_index* when lengths match."""
-    if pose_cache is None or n_atoms <= 0:
-        return None
-    store = pose_cache.mol_cov_r if kind == "covalent" else pose_cache.mol_vdw_r
-    with pose_cache.lock:
-        cached = store.get(int(conformer_index))
-    if cached is not None and len(cached) == n_atoms:
-        return cached
-    return None
-
-
 def resolve_pose_cache_mol_radii(
     symbols: Sequence[str],
     pose_cache: "_PoseBatchCache | None",
@@ -153,11 +133,15 @@ def resolve_pose_cache_mol_radii(
 ) -> np.ndarray:
     """Return cached or tabulated *kind* radii for *symbols*, optionally caching."""
     ci = int(conformer_index)
-    cached = (
-        precomputed
-        if precomputed is not None
-        else pose_cache_mol_radii(pose_cache, ci, len(symbols), kind=kind)
-    )
+    cached = precomputed
+    if cached is None and pose_cache is not None and symbols:
+        store_dict = (
+            pose_cache.mol_cov_r if kind == "covalent" else pose_cache.mol_vdw_r
+        )
+        with pose_cache.lock:
+            hit = store_dict.get(ci)
+        if hit is not None and len(hit) == len(symbols):
+            cached = hit
     radii = radii_or_cached(symbols, cached, kind=kind)
     if store and pose_cache is not None and cached is None and radii.size > 0:
         store_dict = (
@@ -218,6 +202,9 @@ class _PoseBatchCache:
     )
     height_intervals: BoundedFifoCache["_HeightInterval | None"] = dataclasses.field(
         default_factory=lambda: BoundedFifoCache(max_entries=4096)
+    )
+    dissociative_bounds: BoundedFifoCache[Any] = dataclasses.field(
+        default_factory=lambda: BoundedFifoCache(max_entries=128)
     )
     degenerate_families: set[tuple] = dataclasses.field(default_factory=set)
     lock: threading.Lock = dataclasses.field(

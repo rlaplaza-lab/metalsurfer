@@ -13,7 +13,6 @@ from metalsurfer.config import AdsorptionConfig, BOConfig
 from metalsurfer.io_results import (
     save_molecule_results,
     save_summary_results,
-    screening_run_result,
 )
 from metalsurfer.models import (
     BindingCampaignResult,
@@ -432,7 +431,7 @@ class TestProcessMolecule:
         config = AdsorptionConfig(num_placements=2, num_conformers=1, seed=42)
         big_mol = Atoms("C2", positions=[[0, 0, 0], [5, 0, 0]])
         with pytest.raises(
-            GeometryValidationError, match="auto_resize_substrate_for_molecule"
+            GeometryValidationError, match="resize_substrate_for_molecule"
         ):
             prepare_substrate_for_screening(
                 slab,
@@ -477,36 +476,6 @@ class TestProcessMolecule:
             )
             == 1
         )
-
-    def test_bo_deduplicated_results_are_filtered_out(self):
-        config = AdsorptionConfig(
-            bo=BOConfig(initial_random=1, batch_size=1, total_batches=1),
-            num_placements=2,
-            num_conformers=1,
-            seed=7,
-        )
-        specs = [make_placement_spec(0, site_index=-1, site_type=None)]
-        unique = make_screening_result(distance=2.0)
-        duplicate = make_screening_result(
-            placement_id=1,
-            energy_adsorption=-1.01,
-            distance=2.0,
-        )
-
-        def _mock_filter(results, **kwargs):
-            kwargs["duplicate_results_out"].append(results[1])
-            return [results[0]]
-
-        outcome = _run_stubbed_bo(
-            specs=specs,
-            config=config,
-            eval_return=([unique, duplicate], []),
-            filter_fn=_mock_filter,
-        )
-
-        assert outcome.results is not None
-        assert len(outcome.results) == 1
-        assert outcome.results[0].placement_id == 0
 
 
 # ---------------------------------------------------------------------------
@@ -899,8 +868,16 @@ class TestSaveMoleculeResults:
         save_molecule_results("water", water_results, surface_type=st, config=config)
         save_molecule_results("other", other_results, surface_type=st, config=config)
         combined = [
-            screening_run_result("water", water_results),
-            screening_run_result("other", other_results),
+            ScreeningRunResult(
+                molecule="water",
+                results=water_results,
+                summary=build_molecule_summary("water", water_results),
+            ),
+            ScreeningRunResult(
+                molecule="other",
+                results=other_results,
+                summary=build_molecule_summary("other", other_results),
+            ),
         ]
         save_summary_results(
             combined, surface_type=st, config=config, material_type="slab"
@@ -1584,18 +1561,17 @@ def test_optimize_isolated_conformers_ase_error_and_fallback_paths():
             raise PropertyNotImplementedError("no forces")
 
     res_noforce = _optimize_isolated_conformers_ase(
-        [bad_pos, good], [0.0, 0.0], _NoForcesCalc(energy=-1.5), fmax=0.05, steps=2
+        [bad_pos, good], _NoForcesCalc(energy=-1.5), fmax=0.05, steps=2
     )
     assert res_noforce[0] is None
     assert res_noforce[1] is not None and res_noforce[1][1] == pytest.approx(-1.5)
 
     assert _optimize_isolated_conformers_ase(
-        [good], [0.0], StubCalculator(energy=float("nan")), fmax=0.05, steps=1
+        [good], StubCalculator(energy=float("nan")), fmax=0.05, steps=1
     ) == [None]
 
     assert _optimize_isolated_conformers_ase(
         [good],
-        [0.0],
         StubCalculator(fail_exc=RuntimeError("isolated boom")),
         fmax=0.05,
         steps=1,

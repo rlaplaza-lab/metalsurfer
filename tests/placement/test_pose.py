@@ -8,15 +8,12 @@ from metalsurfer._geom_pbc import (
     cart_to_frac,
     slab_normal,
     slab_outward_normal,
-    slab_plane_projectors,
 )
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.ml.features import (
     FEATURE_NAMES,
-    extract_features,
-    placement_pose_from_features,
+    extract_descriptor_features,
 )
-from metalsurfer.ml.schema import PlacementRecord
 from metalsurfer.placement import (
     enumerate_placement_specs,
     generate_placement_from_spec,
@@ -463,13 +460,7 @@ def test_molecular_ml_features_encode_absolute_pose():
             continue
         _, descriptor = generated
         assert descriptor.fragment_positions is None
-        record = PlacementRecord.from_descriptor(
-            descriptor,
-            molecule="water",
-            smiles="O",
-            material_type="slab",
-        )
-        feats = extract_features(record)
+        feats = extract_descriptor_features(descriptor)
         assert list(feats.keys()) == FEATURE_NAMES
         assert "x" in feats and "y" in feats
         assert "fragment_positions" not in feats
@@ -488,25 +479,19 @@ def test_molecular_ml_features_encode_absolute_pose():
     assert translation_collisions == 0
 
 
-def test_feature_row_replays_molecular_placement():
-    """extract_features → placement_pose_from_features → generate_placement_from_pose."""
+def test_descriptor_replays_molecular_placement():
+    """Descriptor -> generate_placement_from_pose round-trips geometry."""
     slab = make_slab()
     water = make_water()
     config = AdsorptionConfig(num_placements=8, seed=0)
     _spec, generated = _first_successful_placement([water], slab, config, smiles="O")
     assert generated is not None
     adsorbate, descriptor = generated
-    record = PlacementRecord.from_descriptor(
-        descriptor, molecule="water", smiles="O", material_type="slab"
-    )
-    feats = extract_features(record)
+    feats = extract_descriptor_features(descriptor)
     assert list(feats.keys()) == FEATURE_NAMES
     assert len(FEATURE_NAMES) == 8
-    pose = placement_pose_from_features(
-        feats, placement_index=descriptor.placement_index
-    )
     replay = generate_placement_from_pose(
-        pose, [water], slab, config, material_type="slab"
+        descriptor, [water], slab, config, material_type="slab"
     )
     assert replay is not None
     replayed, _ = replay
@@ -625,25 +610,20 @@ def test_resolve_surface_ref_no_site_nanoparticle_uses_radial_com(caplog):
     slab = Atoms("Cu4", positions=positions)
 
     with caplog.at_level(logging.DEBUG, logger="metalsurfer.placement.pose"):
-        ref, is_local = _resolve_surface_ref(None, slab, "nanoparticle")
+        ref = _resolve_surface_ref(None, slab, "nanoparticle")
 
     com = positions.mean(axis=0)
     expected = float(np.max(np.linalg.norm(positions - com, axis=1)))
     assert ref == pytest.approx(expected)
     # Local-radius mode must differ clearly from the plain max-z fallback.
     assert abs(ref - float(np.max(positions[:, 2]))) > 0.5
-    assert is_local is False
     assert "without a site" in caplog.text
 
 
 def test_apply_lateral_offset_near_x_normal_stays_finite():
     """A normal nearly aligned with +x still produces a finite in-plane offset."""
-    from metalsurfer.placement._constants import _FRAME_REF_ALIGNMENT_DOT_THRESHOLD
-
     n_hat = np.array([0.92, 0.0, np.sqrt(1.0 - 0.92**2)], dtype=float)
-    assert (
-        abs(float(np.dot(n_hat, [1.0, 0.0, 0.0]))) < _FRAME_REF_ALIGNMENT_DOT_THRESHOLD
-    )
+    assert abs(float(np.dot(n_hat, [1.0, 0.0, 0.0]))) < 0.95
 
     pose = _identity_round_pose(x_abs=0.0, y_abs=0.0, z_abs=0.0, site_type=None)
     ctx = _make_ctx(pose, mat_type="nanoparticle", normal=n_hat)
@@ -654,6 +634,7 @@ def test_apply_lateral_offset_near_x_normal_stays_finite():
         dy=0.25,
         ctx=ctx,
         slab=slab,
+        normal=n_hat,
     )
     assert np.isfinite(shifted).all()
     assert float(np.linalg.norm(shifted)) > 0.1
@@ -672,13 +653,15 @@ def test_lateral_offset_on_triclinic_slab_preserves_slab_normal_height():
     )
     ctx = _make_ctx(pose, normal=n_hat)
     slab = Atoms("Cu", positions=[[0.0, 0.0, 0.0]], cell=cell, pbc=[True, True, False])
-    wrapped = _apply_lateral_offset(center, dx=0.0, dy=0.0, ctx=ctx, slab=slab)
+    wrapped = _apply_lateral_offset(
+        center, dx=0.0, dy=0.0, ctx=ctx, slab=slab, normal=n_hat
+    )
     delta_frac = cart_to_frac(center - wrapped, cell)
     assert np.allclose(delta_frac, np.rint(delta_frac), atol=1e-8)
     assert float(delta_frac[2]) == pytest.approx(0.0, abs=1e-8)
     assert float(np.dot(wrapped, n_hat)) == pytest.approx(float(np.dot(center, n_hat)))
 
-    pinv_ab_T, _ = slab_plane_projectors(cell)
+    pinv_ab_T = np.linalg.pinv(cell[:2])
     frac2 = np.mod(center @ pinv_ab_T, 1.0)
     pinv_point = frac2 @ cell[:2]
     pinv_point = pinv_point + float(np.dot(center - pinv_point, n_hat)) * n_hat
@@ -909,8 +892,6 @@ def test_analytic_height_recovery_z_fraction_replays_nudged_com(monkeypatch):
         ),
         surface_ref=4.0,
         normal=n_hat,
-        z_base_lo=0.5,
-        z_base_hi=2.0,
         com_lo=com_lo,
         com_nominal=com_nominal,
         com_hi=com_hi,
@@ -936,6 +917,7 @@ def test_analytic_height_recovery_z_fraction_replays_nudged_com(monkeypatch):
         slab,
         _Cfg(),  # type: ignore[arg-type]
         "too_close",
+        n_hat=np.array([0.0, 0.0, 1.0]),
         slab_for_sites=slab,
         slab_scratch=None,
     )
@@ -992,7 +974,6 @@ def test_contact_height_uses_support_atoms_not_lifted_site_vertex(source):
     """Catalog xyz is the support-plane anchor; contact ignores bogus lift."""
     from metalsurfer.placement.pose.height import (
         _allowed_clearances,
-        _framework_plane_height,
         _height_above_supports,
         _resolve_surface_ref,
     )
@@ -1069,14 +1050,11 @@ def test_contact_height_uses_support_atoms_not_lifted_site_vertex(source):
         slab_indices=site.slab_indices,
         env_fingerprint=site.env_fingerprint,
     )
-    fw = _framework_plane_height(lifted, pos, n_hat)
-    ref, local = _resolve_surface_ref(
+    ref = _resolve_surface_ref(
         lifted,
         slab,
         "slab",
     )
-    assert local
-    assert fw == pytest.approx(support_h, abs=1e-9)
     assert ref == pytest.approx(support_h, abs=1e-9)
     assert _height_above_supports(
         lifted,
@@ -1086,12 +1064,13 @@ def test_contact_height_uses_support_atoms_not_lifted_site_vertex(source):
     ) == pytest.approx(support_h, abs=1e-9)
 
 
-def test_framework_plane_height_uses_mic_supports_on_porous_wall():
+def test_resolve_surface_ref_uses_mic_supports_on_porous_wall():
     """Primary-cell support height must not pick the far periodic image."""
-    from metalsurfer.placement.pose.height import _framework_plane_height
+    from metalsurfer.placement.pose.height import _resolve_surface_ref
 
     cell = np.diag([10.0, 10.0, 10.0])
     positions = np.array([[0.5, 5.0, 5.0], [9.5, 5.0, 5.0]], dtype=float)
+    slab = Atoms("C2", positions=positions, cell=cell, pbc=[True, True, True])
     n_hat = np.array([1.0, 0.0, 0.0], dtype=float)
     site = _make_site(
         [0.05, 5.0, 5.0],
@@ -1102,9 +1081,7 @@ def test_framework_plane_height_uses_mic_supports_on_porous_wall():
         material_type="porous",
         env_fingerprint=(("C", "C"), (0, 0), 0),
     )
-    mic_h = _framework_plane_height(
-        site, positions, n_hat, cell=cell, pbc=[True, True, True]
-    )
+    mic_h = _resolve_surface_ref(site, slab, "porous")
     assert float(np.max(positions @ n_hat)) == pytest.approx(9.5, abs=1e-9)
     assert mic_h == pytest.approx(0.5, abs=1e-9)
 
@@ -1587,7 +1564,7 @@ def _porous_wall_interval(
 
 def test_wall_height_stops_before_opposite_pore_wall_and_porous_occupancy_keeps_guests():
     """Wall heights stop in the open pore interval instead of jumping through Wall B."""
-    from metalsurfer.placement.occupancy import bound_adsorbate_cloud
+    from metalsurfer.placement.occupancy import bound_existing_adsorbate_cloud
 
     # Two parallel walls at z=0 and z=8 in a 3D periodic cell.
     slab_pos = np.array([[5.0, 5.0, 0.0], [5.0, 5.0, 8.0]], dtype=float)
@@ -1605,19 +1582,17 @@ def test_wall_height_stops_before_opposite_pore_wall_and_porous_occupancy_keeps_
     framework = Atoms(
         "Cu2", positions=slab_pos, cell=np.diag([10.0, 10.0, 16.0]), pbc=True
     )
-    guest_pos = np.array([[5.0, 5.0, 4.0]], dtype=float)
-    guest_r = np.array([0.66], dtype=float)
-    kept_pos, kept_r = bound_adsorbate_cloud(
-        guest_pos,
-        guest_r,
+    full = framework + Atoms("O", positions=[[5.0, 5.0, 4.0]])
+    kept_pos, kept_r = bound_existing_adsorbate_cloud(
         framework,
+        full,
         cell=np.asarray(framework.cell),
         pbc=[True, True, True],
         connectivity_multiplier=1.25,
         material_type="porous",
     )
-    assert len(kept_pos) == 1
-    assert len(kept_r) == 1
+    assert kept_pos is not None and len(kept_pos) == 1
+    assert kept_r is not None and len(kept_r) == 1
 
 
 def test_recovery_thresholds_rejects_missing_vdw_and_singleton_occupancy_counts():
@@ -2057,7 +2032,14 @@ def test_analytic_height_recovery_oblique_chord_and_porous_overhead():
         ("too_far", AdsorptionConfig(max_initial_distance=2.5)),
     ):
         out = _analytic_height_recovery(
-            ctx, ads, slab, cfg, mode, slab_for_sites=slab, slab_scratch=None
+            ctx,
+            ads,
+            slab,
+            cfg,
+            mode,
+            n_hat=n_hat,
+            slab_for_sites=slab,
+            slab_scratch=None,
         )
         assert out is not None
         center, _zf = out
@@ -2093,6 +2075,7 @@ def test_analytic_height_recovery_oblique_chord_and_porous_overhead():
         porous,
         AdsorptionConfig(),
         "too_close",
+        n_hat=n_hat,
         slab_for_sites=porous,
         slab_scratch=None,
     )
@@ -2216,9 +2199,9 @@ def test_pose_from_spec_cache_isolates_site_tangent_basis():
     assert float(ctx_x.pose.z_abs) != pytest.approx(float(ctx_y.pose.z_abs), abs=1e-2)
 
 
-def test_ensure_slab_scratch_rebuilds_on_len_change_and_recover_z_offset_radial():
-    """Stale slab_scratch rebuilds when slab length changes; _recover_z_offset uses radial_origin."""
-    from metalsurfer.placement.pose.recovery import _recover_z_offset
+def test_ensure_slab_scratch_rebuilds_on_len_change_and_com_z_offset_radial():
+    """Stale slab_scratch rebuilds when slab length changes; com_z_offset uses radial_origin."""
+    from metalsurfer.placement.pose.context import com_z_offset
 
     slab_a = make_slab(nx=2, ny=2, n_layers=1)
     slab_b = make_slab(nx=3, ny=2, n_layers=1)
@@ -2235,12 +2218,15 @@ def test_ensure_slab_scratch_rebuilds_on_len_change_and_recover_z_offset_radial(
         mat_type="nanoparticle",
         surface_ref=2.5,
         source="no_sites",
-        z_base_lo=0.5,
-        z_base_hi=3.5,
         radial_origin=origin,
     )
     # ||(1, 5, 7) - (1, 2, 3)|| = hypot(3, 4) = 5.0 -> 5.0 - 2.5 = 2.5.
-    assert _recover_z_offset(ctx, 7.0) == pytest.approx(2.5, abs=1e-12)
+    assert com_z_offset(
+        np.array([1.0, 5.0, 7.0]),
+        normal=ctx.normal,
+        surface_ref=ctx.surface_ref,
+        radial_origin=ctx.radial_origin,
+    ) == pytest.approx(2.5, abs=1e-12)
 
 
 def test_wall_cleared_bounds_no_opposite_wall_piercing_and_corrugated_wall_allowed():
@@ -2376,6 +2362,8 @@ def test_tilted_2d_slab_wall_bounds_caps_max_shift():
         n_sub_val=len(pos),
         margin=5.0,
         is_3d_pbc=False,
+        is_tilted_2d_pbc=True,
+        tilted_reach=10.0,
         cov_m=None,
         cov_s=None,
         vdw_m=None,
@@ -2417,13 +2405,18 @@ def test_zero_volume_cell_normal_consistent_with_and_without_pose_cache():
     object.__setattr__(zero_n_site, "normal", np.zeros(3, dtype=float))
     mat_c, ref_c, norm_c = _resolve_placement_frame(
         site=zero_n_site,
+        slab=np_atoms,
         reference=np_atoms,
+        has_ligand_suffix=False,
         material_type="nanoparticle",
         pose_cache=cache,
+        slab_matched=True,
     )
     mat_u, ref_u, norm_u = _resolve_placement_frame(
         site=zero_n_site,
+        slab=np_atoms,
         reference=np_atoms,
+        has_ligand_suffix=False,
         material_type="nanoparticle",
         pose_cache=None,
     )
@@ -2432,8 +2425,8 @@ def test_zero_volume_cell_normal_consistent_with_and_without_pose_cache():
     np.testing.assert_allclose(norm_c, [0.0, 0.0, 1.0])
     np.testing.assert_allclose(norm_u, [0.0, 0.0, 1.0])
 
-    ref_direct, is_local = _resolve_surface_ref(zero_n_site, np_atoms, "nanoparticle")
-    assert is_local and ref_direct == pytest.approx(0.5)
+    ref_direct = _resolve_surface_ref(zero_n_site, np_atoms, "nanoparticle")
+    assert ref_direct == pytest.approx(0.5)
 
 
 def test_overhead_height_recovery_skips_upward_nudge_at_com_lo_and_nudges_down_on_slab_np():
@@ -2476,6 +2469,7 @@ def test_overhead_height_recovery_skips_upward_nudge_at_com_lo_and_nudges_down_o
             porous,
             AdsorptionConfig(),
             "too_close",
+            n_hat=n_hat,
             slab_for_sites=porous,
             slab_scratch=None,
         )
@@ -2525,6 +2519,7 @@ def test_overhead_height_recovery_skips_upward_nudge_at_com_lo_and_nudges_down_o
             sub,
             AdsorptionConfig(),
             "too_close",
+            n_hat=n_hat,
             slab_for_sites=sub,
             slab_scratch=None,
         )
@@ -2547,6 +2542,7 @@ def test_overhead_height_recovery_skips_upward_nudge_at_com_lo_and_nudges_down_o
                 sub,
                 AdsorptionConfig(),
                 "too_close",
+                n_hat=n_hat,
                 slab_for_sites=sub,
                 slab_scratch=None,
             )
@@ -2675,8 +2671,9 @@ def test_scratch_detects_same_size_swap_and_void_vdw_gap():
         site=_make_site([0.0, 0.0, 0.0], site_type="atop", source="test"),
         surface_ref=0.0,
         normal=np.array([0.0, 0.0, 1.0]),
-        z_base_lo=1.0,
-        z_base_hi=6.0,
+        com_lo=1.5,
+        com_nominal=3.0,
+        com_hi=6.5,
     )
     cfg_far = AdsorptionConfig(max_initial_distance=3.0)
     res_far = _analytic_height_recovery(
@@ -2685,6 +2682,7 @@ def test_scratch_detects_same_size_swap_and_void_vdw_gap():
         slab_1,
         cfg_far,
         "too_far",
+        n_hat=np.array([0.0, 0.0, 1.0]),
         slab_for_sites=slab_1,
         slab_scratch=None,
         penetration=(6.0, 0.0),
@@ -2697,6 +2695,7 @@ def test_scratch_detects_same_size_swap_and_void_vdw_gap():
         slab_1,
         cfg_far,
         "too_far",
+        n_hat=np.array([0.0, 0.0, 1.0]),
         slab_for_sites=slab_1,
         slab_scratch=None,
         penetration=(6.0, 0.0),
@@ -2725,7 +2724,7 @@ def test_pose_cache_invalidates_on_in_place_slab_mutation():
     cache = build_pose_batch_cache(slab, water_conformers())
     assert pose_cache_matches_slab(cache, slab) is True
     orig_pos, orig_syms, orig_tag = _pose_cache_support_arrays(
-        cache, slab, slab, has_ligand_suffix=False
+        cache, slab, slab, has_ligand_suffix=False, slab_matched=True
     )
     assert orig_pos is cache.positions
     assert orig_syms == list(slab.get_chemical_symbols())
@@ -2736,7 +2735,7 @@ def test_pose_cache_invalidates_on_in_place_slab_mutation():
     fresh_pos = pose_cache_positions(cache, slab)
     np.testing.assert_allclose(fresh_pos, slab.get_positions())
     new_pos, _new_syms, new_tag = _pose_cache_support_arrays(
-        cache, slab, slab, has_ligand_suffix=False
+        cache, slab, slab, has_ligand_suffix=False, slab_matched=False
     )
     np.testing.assert_allclose(new_pos, slab.get_positions())
     assert new_tag != orig_tag
@@ -2812,6 +2811,7 @@ def test_insufficient_contact_atoms_defers_to_recovery_when_enabled():
         slab_atoms,
         cfg_with_rec,
         "insufficient_contact_atoms",
+        n_hat=np.array([0.0, 0.0, 1.0]),
         slab_for_sites=slab_atoms,
         slab_scratch=None,
     )
@@ -2826,6 +2826,7 @@ def test_insufficient_contact_atoms_defers_to_recovery_when_enabled():
             slab_atoms,
             cfg_with_rec,
             "insufficient_contact_atoms",
+            n_hat=np.array([0.0, 0.0, 1.0]),
             slab_for_sites=slab_atoms,
             slab_scratch=None,
         )
@@ -2961,6 +2962,7 @@ def test_wall_insufficient_contact_zero_xy_and_oblique_analytic_nudge():
             slab_atoms,
             cfg_zero_xy,
             "insufficient_contact_atoms",
+            n_hat=np.array([0.0, 0.0, 1.0]),
             slab_for_sites=slab_atoms,
             slab_scratch=None,
         )
@@ -3009,6 +3011,7 @@ def test_wall_insufficient_contact_zero_xy_and_oblique_analytic_nudge():
         oblique_slab,
         cfg_oblique,
         "insufficient_contact_atoms",
+        n_hat=np.array([0.0, 0.0, 1.0]),
         slab_for_sites=oblique_slab,
         slab_scratch=None,
     )
@@ -3032,10 +3035,10 @@ def test_pose_cache_matches_copied_full_slab_and_unified_digest_and_bounded_fifo
     assert pose_cache_matches_slab(cache, full_copy, full=True) is True
 
     _, _, hit_tag = _pose_cache_support_arrays(
-        cache, full_copy, bare, has_ligand_suffix=True
+        cache, full_copy, bare, has_ligand_suffix=True, slab_matched=True
     )
     _, _, miss_tag = _pose_cache_support_arrays(
-        None, full_copy, bare, has_ligand_suffix=True
+        None, full_copy, bare, has_ligand_suffix=True, slab_matched=False
     )
     assert hit_tag == miss_tag
 

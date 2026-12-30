@@ -11,20 +11,19 @@ from sklearn.linear_model import LinearRegression
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from metalsurfer._numeric_defaults import ACQUISITION_SIGMA_FLOOR
-from metalsurfer.config import AdsorptionConfig, BOConfig, BOTransferConfig
+from metalsurfer._numeric_defaults import (
+    ACQUISITION_SIGMA_FLOOR,
+    ACQUISITION_XI_DEFAULT,
+)
+from metalsurfer.config import AdsorptionConfig, BOConfig, BOSurrogate, BOTransferConfig
 from metalsurfer.ml.bayesian import (
     EnsembleRegressor,
-    SurrogateType,
     build_cumulative_refit_surrogate,
     build_spec_features_geometry_aware,
     build_transfer_surrogate,
-    ei_scores,
     lcb_scores,
-    pi_scores,
     predict_with_uncertainty,
     score_and_select,
-    select_candidates,
     select_candidates_batch_diverse,
     select_initial_bo_indices,
     splice_exploration_picks,
@@ -32,15 +31,15 @@ from metalsurfer.ml.bayesian import (
 )
 from metalsurfer.ml.bayesian import surrogate as sur_mod
 from metalsurfer.ml.bayesian import transfer as transfer_mod
-from metalsurfer.ml.bayesian.surrogate import matern_length_scale_for_n_features
+from metalsurfer.ml.bayesian.acquisition import _improvement_scores
 from metalsurfer.ml.bayesian.transfer import (
     _align_to_columns,
     _capped_prior_weights,
-    prior_proximity_weights,
-    prior_recency_weights,
-    prior_similarity_to_current,
+    _prior_proximity_weights,
+    _prior_recency_weights,
+    _prior_similarity_to_current,
 )
-from metalsurfer.ml.features import FEATURE_NAMES, extract_features
+from metalsurfer.ml.features import FEATURE_NAMES
 from metalsurfer.models import (
     BOStepMemory,
     PlacementDescriptor,
@@ -57,7 +56,7 @@ from metalsurfer.workflow.bayesian import (
     _TransferRoundState,
     run_bo_acquisition_loop,
 )
-from tests.factories import make_random_placement_records
+from tests.factories import make_random_xy
 
 from ._logging_helpers import capturing_log_records
 from .conftest import (
@@ -71,11 +70,8 @@ from .mlip_marks import gpu_mlip_test, load_uma
 
 
 def _make_synthetic_training_data(n: int = 40):
-    records = make_random_placement_records(n, variant="bayesian")
-    rows = [extract_features(r) for r in records]
-    X = pd.DataFrame(rows)
-    y = pd.Series([r.energy_adsorption for r in records])
-    return X, y
+    X, y = make_random_xy(n)
+    return X, pd.Series(y)
 
 
 def _feature_row(
@@ -213,7 +209,7 @@ class TestSurrogate:
 
     @pytest.mark.parametrize("surrogate", ["random_forest", "extra_trees", "ensemble"])
     def test_train_surrogate_n_jobs_reaches_forests(
-        self, surrogate: SurrogateType
+        self, surrogate: BOSurrogate
     ) -> None:
         """The n_jobs knob must reach the forest estimators (and ensemble members)."""
         X, y = _make_synthetic_training_data(20)
@@ -244,9 +240,6 @@ class TestSurrogate:
 
     def test_gaussian_process_matern_length_scale(self):
         X, y = _make_synthetic_training_data(25)
-        n_features = X.shape[1]
-        init_scale = matern_length_scale_for_n_features(n_features)
-        assert init_scale == pytest.approx(np.sqrt(n_features))
         model = train_surrogate(X, y, surrogate="gaussian_process", random_state=7)
         reg = model.named_steps["regressor"]
         kernel = reg.kernel_
@@ -423,28 +416,6 @@ class TestAcquisition:
         )
         assert int(np.argmin(lcb_scores(mu, sigma, kappa=2.0))) == 0
 
-    @pytest.mark.parametrize(
-        ("scores", "batch_size", "evaluated", "expected"),
-        [
-            ([5.0, 1.0, 3.0, 0.5, 2.0], 2, {1, 3}, [4, 2]),
-            (list(range(10)), 3, None, [0, 1, 2]),
-            ([1.0, 2.0], 5, {0}, [1]),
-        ],
-        ids=["excludes_evaluated", "respects_batch_size", "fewer_when_exhausted"],
-    )
-    def test_select_candidates_contract(self, scores, batch_size, evaluated, expected):
-        kwargs = {"evaluated_indices": evaluated} if evaluated is not None else {}
-        selected = select_candidates(
-            np.asarray(scores, dtype=float), batch_size=batch_size, **kwargs
-        )
-        assert selected == expected
-
-    def test_no_duplicate_selections(self):
-        scores = np.random.RandomState(42).randn(50)
-        assert select_candidates(scores, batch_size=10, evaluated_indices=set()) == (
-            list(np.argsort(scores)[:10])
-        )
-
 
 class TestInitialSampling:
     @pytest.mark.parametrize(
@@ -618,7 +589,7 @@ class TestScoreAndSelect:
         xs = [0.0, 0.01, 0.02, 0.03, 0.04, 10.0, 20.0, 30.0, 40.0]
         X = _feature_frame([_feature_row(x=v) for v in xs])
         scores = np.array([-5.0, -4.99, -4.98, -4.97, -4.96, -4.9, -4.8, -4.7, -4.6])
-        topk = select_candidates(scores, batch_size=5)
+        topk = list(np.argsort(scores)[:5])
         diverse = select_candidates_batch_diverse(
             scores, X, batch_size=5, higher_is_better=False
         )
@@ -650,8 +621,8 @@ class TestScoreAndSelect:
             model, X, batch_size=3, acquisition=acquisition, f_best=f_best
         )
         mu, sigma = predict_with_uncertainty(model, X)
-        acq_scores = (ei_scores if acquisition == "ei" else pi_scores)(
-            mu, sigma, f_best=f_best
+        acq_scores, _ = _improvement_scores(
+            acquisition, mu, sigma, f_best, ACQUISITION_XI_DEFAULT
         )
         assert len(selected) == 3 and len(set(selected)) == 3
         assert all(0 <= idx < len(X) for idx in selected)
@@ -739,7 +710,7 @@ class TestTransferSmoke:
             )
 
     def test_prior_recency_similarity_and_proximity_weights(self):
-        weights = prior_recency_weights([0, 1, 2], lengthscale=1.0)
+        weights = _prior_recency_weights([0, 1, 2], lengthscale=1.0)
         assert weights[0] > weights[1] > weights[2]
 
         X, _ = _make_synthetic_training_data(5)
@@ -748,8 +719,8 @@ class TestTransferSmoke:
         far = X.iloc[[4]].copy()
         far.iloc[0, X.columns.get_loc("x")] = float(X.iloc[0]["x"]) + 5.0
         assert (
-            prior_similarity_to_current(near, X.iloc[[0, 1]], lengthscale=0.5)[0]
-            > prior_similarity_to_current(far, X.iloc[[0, 1]], lengthscale=0.5)[0]
+            _prior_similarity_to_current(near, X.iloc[[0, 1]], lengthscale=0.5)[0]
+            > _prior_similarity_to_current(far, X.iloc[[0, 1]], lengthscale=0.5)[0]
         )
 
         current = _feature_frame(
@@ -759,19 +730,19 @@ class TestTransferSmoke:
                 _feature_row(x=3.0, y=2.0, z=2.4),
             ]
         )
-        exact_w = prior_proximity_weights(
+        exact_w = _prior_proximity_weights(
             _feature_frame([_feature_row(x=0.0, y=0.0, z=2.0)]),
             current,
             lengthscale=1.0,
             floor=0.0,
         )
-        near_w = prior_proximity_weights(
+        near_w = _prior_proximity_weights(
             _feature_frame([_feature_row(x=0.05, y=0.0, z=2.0)]),
             current,
             lengthscale=1.0,
             floor=0.0,
         )
-        far_w = prior_proximity_weights(
+        far_w = _prior_proximity_weights(
             _feature_frame([_feature_row(x=12.0, y=12.0, z=5.0)]),
             current,
             lengthscale=1.0,
@@ -795,10 +766,10 @@ class TestTransferSmoke:
         translated = _feature_frame(
             [_feature_row(x=8.0, y=6.0, z=2.0, conformer_index=0.0)]
         )
-        sim_conf = prior_similarity_to_current(
+        sim_conf = _prior_similarity_to_current(
             same_pose_diff_conf, current, lengthscale=1.0
         )
-        sim_trans = prior_similarity_to_current(translated, current, lengthscale=1.0)
+        sim_trans = _prior_similarity_to_current(translated, current, lengthscale=1.0)
         assert sim_conf[0] == pytest.approx(1.0)
         assert sim_conf[0] > sim_trans[0]
 
@@ -1053,7 +1024,9 @@ def test_expected_improvement_is_not_identically_zero(surrogate):
 
     model = train_surrogate(X, y, surrogate=surrogate)
     mu, sigma = predict_with_uncertainty(model, X_pool)
-    ei = ei_scores(mu, sigma, float(np.min(y)))
+    ei, _ = _improvement_scores(
+        "ei", mu, sigma, float(np.min(y)), ACQUISITION_XI_DEFAULT
+    )
 
     assert np.all(sigma > 0.0)
     assert float(np.max(ei)) > 0.0
@@ -1111,18 +1084,15 @@ def test_transfer_gate_rejects_a_misleading_prior():
 
 def test_transfer_trust_gate_oof_failure_rejects_transfer(monkeypatch):
     """OOF gate failures must reject transfer, not fall back to in-sample MAE."""
-    from metalsurfer.ml.bayesian import surrogate as surrogate_mod
+    from metalsurfer.ml.bayesian import transfer as transfer_mod
 
     X_current, y_current = _bo_training_data(12, seed=11, noise=0.0)
     X_prior, y_prior = _bo_training_data(20, seed=12, noise=0.0)
 
-    class _BoomSplit:
-        def split(self, *_a, **_k):
-            raise RuntimeError("fold boom")
+    def _boom_splits(*_a, **_k):
+        raise RuntimeError("fold boom")
 
-    monkeypatch.setattr(
-        surrogate_mod, "_residual_oof_kfold", lambda *_a, **_k: _BoomSplit()
-    )
+    monkeypatch.setattr(transfer_mod, "_oof_splits", _boom_splits)
     result = build_transfer_surrogate(
         X_current,
         y_current,
@@ -1509,9 +1479,8 @@ def test_acquisition_sigma_scale_nan_guard_empty_pool_and_stratified_spread() ->
             sigma_scale=bad_scale,
         )
 
-    # NaN scores sort behind finite scores in both select_candidates and batch-diverse.
+    # NaN scores sort behind finite scores in batch-diverse selection.
     scores = np.array([float("nan"), 0.5, 0.9, float("nan"), 0.2])
-    assert select_candidates(scores, batch_size=3, higher_is_better=True) == [2, 1, 4]
     diverse = select_candidates_batch_diverse(
         scores, X.iloc[:5], batch_size=3, higher_is_better=True
     )
@@ -1594,16 +1563,20 @@ def test_rejected_transfer_reuses_oof_residuals_and_ignores_penalty_mae(
 def test_ei_pi_propagate_invalid_sigma_and_score_and_select_0d_scaled():
     mu = np.array([-1.0, -2.0, -3.0, -4.0])
     bad_sigma = np.array([0.5, float("nan"), -0.1, float("inf")])
-    ei = ei_scores(mu, bad_sigma, f_best=-2.0)
-    pi = pi_scores(mu, bad_sigma, f_best=-2.0)
+    ei, _ = _improvement_scores("ei", mu, bad_sigma, -2.0, ACQUISITION_XI_DEFAULT)
+    pi, _ = _improvement_scores("pi", mu, bad_sigma, -2.0, ACQUISITION_XI_DEFAULT)
     assert np.isfinite(ei[0]) and np.all(np.isnan(ei[1:]))
     assert np.isfinite(pi[0]) and np.all(np.isnan(pi[1:]))
 
     # All-non-positive-sigma branch still propagates NaN for invalid sigma/mu.
     zero_and_nan = np.array([0.0, float("nan"), -0.5, 0.0])
     mu_with_nan = np.array([-1.0, -2.0, -3.0, float("nan")])
-    ei_z = ei_scores(mu_with_nan, zero_and_nan, f_best=-2.0)
-    pi_z = pi_scores(mu_with_nan, zero_and_nan, f_best=-2.0)
+    ei_z, _ = _improvement_scores(
+        "ei", mu_with_nan, zero_and_nan, -2.0, ACQUISITION_XI_DEFAULT
+    )
+    pi_z, _ = _improvement_scores(
+        "pi", mu_with_nan, zero_and_nan, -2.0, ACQUISITION_XI_DEFAULT
+    )
     assert ei_z[0] == pytest.approx(1.0) and np.all(np.isnan(ei_z[1:]))
     assert pi_z[0] == pytest.approx(1.0) and np.all(np.isnan(pi_z[1:]))
 
@@ -1863,26 +1836,28 @@ def test_acquisition_hardening_lcb_ei_overflow_diverse_and_spread_xyz():
     assert lcb[0] == pytest.approx(0.0)
     assert np.all(np.isnan(lcb[1:]))
 
-    # ei_scores handles |z| > 1e154 without overflow warnings and never lets
-    # zero-sigma non-improving rows outrank finite-sigma rows.
+    # _improvement_scores("ei", ...) handles |z| > 1e154 without overflow warnings
+    # and never lets zero-sigma non-improving rows outrank finite-sigma rows.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", RuntimeWarning)
-        ei_extreme = ei_scores(
+        ei_extreme, _ = _improvement_scores(
+            "ei",
             np.array([1e160, 10.0, 5.0]),
             np.array([1.0, 0.0, 0.1]),
-            f_best=0.0,
-            xi=0.0,
+            0.0,
+            0.0,
         )
     assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert np.all(np.isfinite(ei_extreme))
     assert ei_extreme[2] > ei_extreme[0] > ei_extreme[1]
 
     # All-log_ndtr==-inf finite-sigma rows still beat zero-sigma non-improving rows.
-    ei_all_inf = ei_scores(
+    ei_all_inf, _ = _improvement_scores(
+        "ei",
         np.array([1e200, 5.0]),
         np.array([1.0, 0.0]),
-        f_best=0.0,
-        xi=0.0,
+        0.0,
+        0.0,
     )
     assert ei_all_inf[0] > ei_all_inf[1]
 
@@ -1927,15 +1902,20 @@ def test_transfer_validation_min_distances_column_alignment_and_patience():
     from metalsurfer.ml.bayesian.transfer import _min_feature_distances
 
     with pytest.raises(ValueError, match="finite non-negative"):
-        prior_recency_weights([-1, 0], lengthscale=1.0)
+        _prior_recency_weights([-1, 0], lengthscale=1.0)
     with pytest.raises(ValueError, match="finite non-negative"):
-        prior_recency_weights(np.array([0.0, float("nan")]), lengthscale=1.0)
+        _prior_recency_weights(np.array([0.0, float("nan")]), lengthscale=1.0)
 
     X_a = _feature_frame([_feature_row(x=0.0, z=2.0)])
     for bad_floor in (-0.1, 1.5, float("nan"), True):
-        with pytest.raises(ValueError, match="floor"):
-            prior_proximity_weights(
-                X_a, X_a, lengthscale=1.0, floor=cast(Any, bad_floor)
+        with pytest.raises(ValueError, match="proximity_floor"):
+            build_cumulative_refit_surrogate(
+                X_a,
+                np.array([-1.0]),
+                X_a,
+                np.array([-1.0]),
+                surrogate="ridge",
+                proximity_floor=cast(Any, bad_floor),
             )
 
     # _min_feature_distances filters non-finite reference rows instead of poisoning all distances.
@@ -2181,12 +2161,21 @@ def test_transfer_empty_current_and_acquisition_nan_hardening():
     )
     assert seed_chosen == [0] and filled == [0, 2]
 
-    # NaN always ranks strictly after -inf / +inf.
-    assert select_candidates(
-        np.array([float("nan"), -float("inf"), -1.0]), 3, higher_is_better=True
+    # NaN always ranks strictly after -inf / +inf in batch-diverse selection.
+    feats_3 = _feature_frame(
+        [_feature_row(x=0.0), _feature_row(x=1.0), _feature_row(x=2.0)]
+    )
+    assert select_candidates_batch_diverse(
+        np.array([float("nan"), -float("inf"), -1.0]),
+        feats_3,
+        batch_size=3,
+        higher_is_better=True,
     ) == [2, 1, 0]
-    assert select_candidates(
-        np.array([float("nan"), float("inf"), 1.0]), 3, higher_is_better=False
+    assert select_candidates_batch_diverse(
+        np.array([float("nan"), float("inf"), 1.0]),
+        feats_3,
+        batch_size=3,
+        higher_is_better=False,
     ) == [2, 1, 0]
 
     # Non-finite residual anchor rows (e.g. HGB native NaN input) must be
@@ -2431,7 +2420,7 @@ def test_transfer_lengthscale_rejects_bool():
         "ensemble",
     ],
 )
-def test_predict_with_uncertainty_empty_rows_all_surrogates(surrogate: SurrogateType):
+def test_predict_with_uncertainty_empty_rows_all_surrogates(surrogate: BOSurrogate):
     """0-row inputs return empty (0,) float arrays across all 6 surrogates and EnsembleRegressor.predict."""
     X, y = _bo_training_data(20, seed=5)
     kwargs: dict[str, Any] = {"random_state": 0}
@@ -2455,7 +2444,7 @@ def test_ei_huge_finite_z_no_warning_and_score_and_select_empty_pool_guards():
     sigma = np.array([1.0, 1.0], dtype=float)
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        scores = ei_scores(mu, sigma, f_best=0.0, xi=0.0)
+        scores, _ = _improvement_scores("ei", mu, sigma, 0.0, 0.0)
     assert np.all(np.isfinite(scores))
     assert not np.any(np.isnan(scores))
     assert scores[1] > scores[0]
@@ -2538,7 +2527,7 @@ def test_zero_weight_rows_dropped_across_surrogates_and_transfer():
         model = train_surrogate(
             X,
             y_mod,
-            surrogate=cast(SurrogateType, surr),
+            surrogate=cast(BOSurrogate, surr),
             n_estimators=10,
             random_state=0,
             sample_weight=weights,
@@ -2772,8 +2761,8 @@ def test_acquisition_mixed_log_tail_direct_caller_and_param_validation():
     )
     mu = np.array([0.0, 0.01, 50.0, 200.0])
     sigma = np.array([0.5, 0.5, 0.01, 0.01])
-    for score_fn in (ei_scores, pi_scores):
-        scores = score_fn(mu, sigma, f_best=0.0, xi=0.0)
+    for kind in ("ei", "pi"):
+        scores, _ = _improvement_scores(kind, mu, sigma, 0.0, 0.0)
         assert scores[0] > scores[1] > 0.0 > scores[2] > scores[3]
         # Direct call WITHOUT mixed_log_tail=True must still pick both positive candidates.
         picks = select_candidates_batch_diverse(
@@ -2785,9 +2774,9 @@ def test_acquisition_mixed_log_tail_direct_caller_and_param_validation():
     with pytest.raises(ValueError, match="kappa"):
         lcb_scores(np.array([0.0]), np.array([1.0]), kappa=-0.1)
     with pytest.raises(ValueError, match="xi"):
-        ei_scores(np.array([0.0]), np.array([1.0]), f_best=0.0, xi=-0.01)
+        _improvement_scores("ei", np.array([0.0]), np.array([1.0]), 0.0, -0.01)
     with pytest.raises(ValueError, match="xi"):
-        pi_scores(np.array([0.0]), np.array([1.0]), f_best=0.0, xi=-0.01)
+        _improvement_scores("pi", np.array([0.0]), np.array([1.0]), 0.0, -0.01)
 
     X, y = _bo_training_data(8, seed=54)
     model = train_surrogate(X, y, surrogate="ridge", random_state=0)
@@ -2819,7 +2808,7 @@ def test_ensemble_oof_residual_uncertainty_exact_parity_with_standalone(
     solo = train_surrogate(
         X_train,
         y_train,
-        surrogate=cast(SurrogateType, member),
+        surrogate=cast(BOSurrogate, member),
         n_estimators=15,
         random_state=42,
     )
@@ -2851,10 +2840,14 @@ def test_gaussian_process_rejects_all_non_none_sample_weight():
             EnsembleRegressor(
                 member_surrogates=("gaussian_process",), random_state=0
             ).fit(X, y, sample_weight=bad_w)
-        ens = EnsembleRegressor(
-            member_surrogates=("ridge", "gaussian_process"), random_state=0
-        ).fit(X, y, sample_weight=bad_w)
-        assert ens.active_member_surrogates_ == ("ridge",)
+        with pytest.raises(ValueError, match="sample_weight"):
+            EnsembleRegressor(
+                member_surrogates=("ridge", "gaussian_process"), random_state=0
+            ).fit(X, y, sample_weight=bad_w)
+    ens = EnsembleRegressor(
+        member_surrogates=("ridge", "gaussian_process"), random_state=0
+    ).fit(X, y, sample_weight=np.ones(len(X)))
+    assert ens.active_member_surrogates_ == ("ridge",)
 
 
 def test_transfer_oof_groups_never_split_identical_trial_ids(
@@ -2862,30 +2855,28 @@ def test_transfer_oof_groups_never_split_identical_trial_ids(
 ):
     """Rows sharing a group/trial_id must never split across transfer OOF train/val folds."""
     from metalsurfer._numeric_defaults import RESIDUAL_OOF_MAX_FOLDS
-    from metalsurfer.ml.bayesian import surrogate as surrogate_mod
+    from metalsurfer.ml.bayesian import transfer as transfer_mod
 
     X_cur, y_cur = _bo_training_data(12, seed=71, noise=0.0)
     X_prev, y_prev = _bo_training_data(16, seed=72, noise=0.0)
     groups = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3], dtype=int)
 
     seen_folds: list[tuple[set[int], set[int]]] = []
-    real_kfold = surrogate_mod._residual_oof_kfold
+    real_splits = transfer_mod._oof_splits
 
-    def _recording_kfold(n: int, random_state: int | None, **kwargs: Any) -> Any:
-        cv = real_kfold(n, random_state, **kwargs)
+    def _recording_splits(
+        n: int, random_state: int | None, split_groups: Any = None, **kwargs: Any
+    ) -> Any:
+        splits = real_splits(n, random_state, split_groups, **kwargs)
+        if splits is not None and split_groups is not None:
+            grp_arr = np.asarray(split_groups)
+            for tr, te in splits:
+                seen_folds.append(
+                    (set(grp_arr[tr].tolist()), set(grp_arr[te].tolist()))
+                )
+        return splits
 
-        class _Wrapper:
-            def split(self, X: Any, y: Any = None, groups: Any = None) -> Any:
-                for tr, te in cv.split(X, y, groups):
-                    if groups is not None:
-                        tr_g = set(np.asarray(groups)[tr].tolist())
-                        te_g = set(np.asarray(groups)[te].tolist())
-                        seen_folds.append((tr_g, te_g))
-                    yield tr, te
-
-        return _Wrapper()
-
-    monkeypatch.setattr(surrogate_mod, "_residual_oof_kfold", _recording_kfold)
+    monkeypatch.setattr(transfer_mod, "_oof_splits", _recording_splits)
 
     for builder in (build_transfer_surrogate, build_cumulative_refit_surrogate):
         seen_folds.clear()
@@ -2936,8 +2927,8 @@ def test_transfer_valid_pose_rows_mask_huge_quaternion_no_warning():
     import warnings
 
     from metalsurfer.ml.bayesian.transfer import (
+        _prior_similarity_to_current,
         _valid_pose_rows_mask,
-        prior_similarity_to_current,
     )
 
     df_prior = _feature_frame(
@@ -2950,7 +2941,7 @@ def test_transfer_valid_pose_rows_mask_huge_quaternion_no_warning():
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
         mask = _valid_pose_rows_mask(df_prior)
-        sim = prior_similarity_to_current(df_prior, df_cur, lengthscale=1.0)
+        sim = _prior_similarity_to_current(df_prior, df_cur, lengthscale=1.0)
     assert mask.tolist() == [True, False]
     assert np.isfinite(sim[0]) and sim[0] > 0.0
     assert sim[1] == 0.0
@@ -3046,8 +3037,10 @@ def test_surrogate_parallel_predict_deterministic_and_guards():
         )
         if spec == "ridge"
     )
-    assert ridge_member.named_steps["regressor"].bo_residual_std_ == pytest.approx(
-        0.25, abs=1e-9
+    # EnsembleRegressor must not forward ensemble-level OOF residuals into
+    # deterministic members (each member estimates its own residual std).
+    assert ridge_member.named_steps["regressor"].bo_residual_std_ != pytest.approx(
+        0.25, abs=1e-6
     )
 
 
@@ -3325,7 +3318,7 @@ def test_surrogate_oof_and_transfer_alignment_regressions(
         ok_model = train_surrogate(
             X,
             y,
-            surrogate=cast(SurrogateType, surr_kind),
+            surrogate=cast(BOSurrogate, surr_kind),
             n_estimators=5,
             random_state=0,
         )

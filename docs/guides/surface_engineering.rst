@@ -314,11 +314,6 @@ For ``material_type="nanoparticle"``, periodic images do not interact
 (``pbc=False``); use a vacuum box large enough for the cluster plus the
 adsorbate extent instead of in-plane supercell repeats.
 
-Lower-level helper :func:`~metalsurfer.surface_prep.auto_resize_substrate_for_molecule`
-returns ``(slab, was_resized)`` without re-applying PBC and constraints;
-prefer :func:`~metalsurfer.surface_prep.resize_substrate_for_molecule` unless you
-are chaining custom prep steps yourself.
-
 
 Slab freeze during adsorption and saturation
 --------------------------------------------

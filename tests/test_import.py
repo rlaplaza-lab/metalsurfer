@@ -142,33 +142,14 @@ def test_lazy_getattr_loads_module():
         assert "metalsurfer.surface_prep" in sys.modules
 
 
-def test_removed_surface_prep_aliases_are_not_exported():
-    import metalsurfer
-    import metalsurfer.surface_prep as surface_prep
-
-    removed = (
-        "prepare_slab",
-        "resize_slab_for_molecule",
-        "auto_resize_slab_for_molecule",
-        "SlabContainer",
-        "coerce_slab_container",
-    )
-    for name in removed:
-        assert name not in surface_prep.__all__
-        with pytest.raises(AttributeError, match=name):
-            _ = getattr(surface_prep, name)
-        with pytest.raises(AttributeError, match=name):
-            _ = getattr(metalsurfer, name)
-
-
 def test_surface_prep_all_is_static_and_complete():
-    """surface_prep.__all__ must be a static literal and cover every lazy export."""
+    """surface_prep.__all__ must be a static list and every exported name must exist."""
     import metalsurfer.surface_prep as surface_prep
 
-    # The static __all__ must list exactly the names the module lazily exposes.
-    expected = {name for names in surface_prep._LAZY_MODULES.values() for name in names}
-    assert set(surface_prep.__all__) == expected
     assert isinstance(surface_prep.__all__, list)
+    assert len(surface_prep.__all__) > 0
+    for name in surface_prep.__all__:
+        assert hasattr(surface_prep, name), f"{name!r} missing from surface_prep"
 
 
 def test_root_dir_lists_lazy_all_before_access():
@@ -207,35 +188,13 @@ def test_placement_all_lists_public_reexports_only():
 
 
 def test_not_exported_at_top_level():
-    """These names are not top-level metalsurfer attrs (some live under surface_prep).
-
-    create_slab_from_bulk / deposit_adatoms remain available via
-    metalsurfer.surface_prep; this only guards against accidental top-level exports.
-    """
+    """Only root campaign/model/prep facade symbols are exported at top level."""
     import metalsurfer
 
     assert metalsurfer.Substrate is metalsurfer.surface_prep.Substrate
-
-    removed = (
-        "precompute_results",
-        "results_dir",
-        "setup_directories",
-        "process_molecule",
-        "create_slab_from_bulk",
-        "deposit_adatoms",
-        "clear_unique_sites_cache",
-        "clear_site_context_cache",
-    )
-    for name in removed:
+    for name in ("process_molecule", "create_slab_from_bulk", "deposit_adatoms"):
         with pytest.raises(AttributeError, match=f"has no attribute {name!r}"):
             _ = getattr(metalsurfer, name)
-
-
-def test_removed_internal_modules_are_gone():
-    """Deleted helper modules must not remain importable."""
-    import importlib.util
-
-    assert importlib.util.find_spec("metalsurfer._timing") is None
 
 
 def test_lazy_getattr_raises_for_unknown():

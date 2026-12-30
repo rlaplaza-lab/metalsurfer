@@ -6,7 +6,7 @@ from ase.build import fcc111
 from scipy.spatial import KDTree
 
 import metalsurfer.placement.site_voronoi as site_voronoi_module
-from metalsurfer._geom_pbc import project_to_slab_plane
+from metalsurfer._geom_pbc import resolve_reduced_periodic_basis
 from metalsurfer.placement.geometry import framework_radii_from_symbols
 from metalsurfer.placement.site_enumeration import get_unified_sites
 from metalsurfer.placement.site_voronoi import generate_voronoi_void_sites
@@ -111,7 +111,6 @@ def test_expand_top_layer_ab_images_matches_projection():
     top_3d = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]], dtype=float)
 
     import metalsurfer.placement.site_topology as site_topology_module
-    from metalsurfer._geom_pbc import _cached_reduced_periodic_basis
 
     pbc = np.array([True, True, False])
     exp_xy, _, _ = site_topology_module._expand_top_layer_ab_images(
@@ -120,14 +119,15 @@ def test_expand_top_layer_ab_images_matches_projection():
         pbc=pbc,
         top_positions_3d=top_3d,
     )
-    reduced = _cached_reduced_periodic_basis(cell, pbc)
+    reduced = resolve_reduced_periodic_basis(cell, pbc)
     assert reduced is not None
     vec_a, vec_b = reduced[0][0], reduced[0][1]
+    ortho_basis = site_topology_module._slab_ortho_basis(cell)
     ref_xy = []
     for ia in (-1, 0, 1):
         for ib in (-1, 0, 1):
             offset = ia * vec_a + ib * vec_b
-            off_2d = project_to_slab_plane(offset.reshape(1, 3), cell)[0]
+            off_2d = offset @ ortho_basis.T
             for li in range(len(top_xy)):
                 ref_xy.append(top_xy[li] + off_2d)
     assert np.allclose(exp_xy, np.asarray(ref_xy), atol=1e-12, rtol=0)

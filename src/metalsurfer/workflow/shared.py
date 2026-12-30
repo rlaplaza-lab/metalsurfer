@@ -15,11 +15,8 @@ import pandas as pd
 from ase import Atoms
 from ase.neighborlist import primitive_neighbor_list
 
-from .._logging import log_context, log_prefix_context
-from .._messages import (
-    could_not_generate_conformers,
-    warn_skip_desorption_check,
-)
+from .._logging import log_context
+from .._messages import warn_skip_desorption_check
 from .._numeric_defaults import (
     DEFAULT_CAPACITY_PROBE_SPECS,
     K_B_EV_PER_K,
@@ -85,8 +82,11 @@ from ..result_paths import (
     results_dir_for,
     validate_safe_path_label,
 )
-from ..surface_prep import Substrate, accept_substrate_for_api, apply_material_pbc
-from ..surface_prep._surfaces import validate_substrate_conformer_sizing
+from ..surface_prep import Substrate
+from ..surface_prep._surfaces import (
+    accept_substrate_for_api,
+    validate_substrate_conformer_sizing,
+)
 from ..surface_prep.freeze import (
     check_frozen_substrate_displacement,
     frozen_indices_from_constraints,
@@ -384,17 +384,6 @@ def _failure_reason_counts(
     return dict(Counter(e.reason for e in events if stage is None or e.stage == stage))
 
 
-def _prepare_atoms_for_calculator(
-    atoms: Atoms,
-    *,
-    label: str,
-) -> None:
-    """Normalize PBC for UMA and enforce minimum perpendicular c-vector height."""
-    prepare_atoms_for_calculator(
-        atoms, context=label, error_cls=OptimizationError, copy=False
-    )
-
-
 def _compute_slab_energy(
     slab_atoms: Atoms,
     calculator,
@@ -412,7 +401,9 @@ def _compute_slab_energy(
         )
         slab_copy.info.pop("charge", None)
         slab_copy.info.pop("spin", None)
-    _prepare_atoms_for_calculator(slab_copy, label=label)
+    prepare_atoms_for_calculator(
+        slab_copy, context=label, error_cls=OptimizationError, copy=False
+    )
     prev_calc = slab_atoms.calc
     if (
         not had_stale_charge_spin
@@ -484,7 +475,7 @@ def _copy_with_material_pbc(atoms: Atoms, material_type: str) -> Atoms:
     """Copy *atoms* and apply the material PBC expected for stored results."""
     result_atoms = atoms.copy()
     result_atoms.calc = atoms.calc
-    apply_material_pbc(result_atoms, material_type)
+    result_atoms.set_pbc(material_aware_pbc(material_type))
     return result_atoms
 
 
@@ -814,7 +805,7 @@ def _optimize_and_evaluate_placements(
 ) -> tuple[list[ScreeningResult], list[PlacementFailureEvent], int]:
     """Optimize placements and return ``(results, failure_events, n_opt_failed)``."""
     e_slab, e_mol = energies
-    with log_prefix_context(log_prefix):
+    with log_context(phase=log_prefix.strip() or None):
         optimized = optimize_adsorbate_slab_batched(
             all_combined,
             slab,
@@ -948,7 +939,6 @@ def _finalize_and_format_screen_results(
     surface_prefix_atoms: int | None = None,
     expected_adsorbate_units: int | None = None,
     permanent_slab_len: int | None = None,
-    already_desorption_checked: bool = False,
     already_topology_checked: bool = False,
 ) -> tuple[list[ScreeningResult], float, FilterFailure | None, str]:
     """Filter/deduplicate results and format the uniqueness summary line."""
@@ -979,7 +969,7 @@ def _finalize_and_format_screen_results(
         material_type=material_type,
         duplicate_results_out=duplicates,
         surface_prefix_atoms=surface_prefix_atoms,
-        already_desorption_checked=already_desorption_checked,
+        already_desorption_checked=True,
         already_topology_checked=already_topology_checked,
     )
     t_filtering = time.perf_counter() - t0
@@ -1242,22 +1232,12 @@ def resolve_workload_from_geometry(
     slab_for_sites: Atoms,
     smiles: str,
     material_type: str,
-    site_context: SiteContext | None,
+    site_context: SiteContext,
     freeze_ref: Atoms | None,
     bo_enabled: bool,
-    symmetry_broken: bool = False,
     conformer_energies: list[float] | None = None,
 ) -> AdsorptionConfig:
-    """Resolve workload from substrate geometry, resolving site context if unset."""
-    if site_context is None:
-        site_context = site_context_for_sampling(
-            slab_for_sites,
-            config,
-            site_context,
-            material_type=material_type,
-            symmetry_broken=symmetry_broken,
-            full_slab=slab_atoms,
-        )
+    """Resolve workload from substrate geometry using a pre-resolved site context."""
     resolved_freeze_ref = freeze_ref if freeze_ref is not None else slab_atoms
     frozen_indices = frozen_indices_from_constraints(resolved_freeze_ref)
     representative_atoms = build_representative_relaxation_atoms(
@@ -1406,7 +1386,7 @@ class ScreeningPrepareRequest:
     conformer_energies: list[float] | None = None
     skip_workload_autotune: bool = False
     site_context: SiteContext | None = None
-    surface_type: str = "manual"
+    surface_type: str = "default"
     debug_sites_step: int | None = None
     reference_smiles: str | None = None
 
@@ -1430,7 +1410,7 @@ def _conformer_failure_or_raise(
     config: AdsorptionConfig,
 ) -> ConformerFailure:
     """Return a soft conformer failure, or raise when ``fail_on_conformer_failure`` is set."""
-    reason = could_not_generate_conformers(molecule_name)
+    reason = f"Could not generate conformers for {molecule_name}"
     if config.fail_on_conformer_failure:
         raise OptimizationError(reason)
     logger.warning("%s", reason)
@@ -1445,13 +1425,11 @@ def _resolve_or_create_conformers(
     calculator: Any,
     config: AdsorptionConfig,
     ts_model: Any,
-    create_fn: Callable[..., tuple[list[Atoms], list[float]] | None] | None = None,
 ) -> tuple[list[Atoms], list[float]] | None:
     """Return cached or freshly generated conformer pack, or ``None`` if empty."""
-    pack = reference_energies.get_conformer_pack(molecule_name)
+    pack = reference_energies.conformer_packs.get(molecule_name)
     if pack is None:
-        creator = create_conformers_from_smiles if create_fn is None else create_fn
-        pack = creator(
+        pack = create_conformers_from_smiles(
             smiles,
             calculator=calculator,
             config=config,

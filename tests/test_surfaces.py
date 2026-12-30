@@ -31,9 +31,6 @@ from metalsurfer.placement.site_enumeration import (
 from metalsurfer.surface_prep import (
     Substrate,
     apply_surface_constraints,
-    auto_resize_substrate_for_molecule,
-    coerce_substrate,
-    compute_minimum_supercell,
     create_slab_from_atoms,
     create_slab_from_bulk,
     deposit_adatoms,
@@ -46,8 +43,11 @@ from metalsurfer.surface_prep import (
 )
 from metalsurfer.surface_prep._surfaces import (
     DEFAULT_SLAB_TOP_VACUUM_ANG,
+    _auto_resize_substrate_for_molecule,
+    _minimum_repeats,
     _molecule_diameter,
     _relax_slab_structure,
+    accept_substrate_for_api,
 )
 
 from .conftest import StubCalculator, make_nanoparticle, make_slab, make_water
@@ -263,15 +263,6 @@ class TestSlabZAlignment:
         assert z_min == pytest.approx(0.0)
         assert c_len >= max(18.0, z_max + DEFAULT_SLAB_TOP_VACUUM_ANG)
 
-    def test_coerce_substrate_is_pure_wrap(self):
-        centered = fcc111("Al", size=(2, 2, 2), vacuum=7.0)
-        z_min_before = float(np.min(centered.get_positions()[:, 2]))
-        container = coerce_substrate(centered, material_type="slab")
-        assert float(np.min(container.atoms.get_positions()[:, 2])) == pytest.approx(
-            z_min_before
-        )
-        assert container.atoms is not centered
-
     @pytest.mark.parametrize("align", [True, False])
     def test_create_slab_from_atoms_align_flag(self, align):
         centered = fcc111("Al", size=(2, 2, 2), vacuum=7.0)
@@ -390,6 +381,8 @@ class TestSubstituteAlloy(_ModifierTestBase):
         results_dir=None,
         **kwargs,
     ):
+        if "calculator" not in kwargs and "relaxation_mode" not in kwargs:
+            kwargs["relaxation_mode"] = "none"
         return substitute_alloy(
             substrate,
             "Ru",
@@ -422,6 +415,7 @@ class TestSubstituteAlloy(_ModifierTestBase):
                 host,
                 guest,
                 guest_fraction=fraction,
+                relaxation_mode="none",
                 results_dir=tmpdir,
                 config=AdsorptionConfig(),
             )
@@ -464,47 +458,8 @@ class TestSubstituteAlloy(_ModifierTestBase):
                 "Ru",
                 "Cu",
                 guest_fraction=0.5,
-                relax=True,
+                relaxation_mode="ionic_only",
                 calculator=StubCalculator(energy=0.0),
-                results_dir=tmpdir,
-                config=AdsorptionConfig(),
-            )
-
-    def test_wraps_non_optimization_runtime_error(self, monkeypatch, tmp_path):
-        slab = self._make_substrate()
-        calc = StubCalculator(fail_exc=RuntimeError("energy readout failed"))
-
-        def _ok_relax(atoms, calculator, *_args, **_kwargs):
-            atoms.calc = calculator
-            return atoms
-
-        monkeypatch.setattr(
-            "metalsurfer.surface_prep._surfaces._relax_slab_structure",
-            _ok_relax,
-        )
-        monkeypatch.setattr(
-            "metalsurfer.surface_prep._surfaces._consider_variant",
-            lambda variant, calculator, best_energy, best_atoms, context, **_kwargs: (
-                -1.0,
-                variant.copy(),
-                None,
-            ),
-        )
-        with (
-            _scratch(tmp_path) as tmpdir,
-            pytest.raises(
-                OptimizationError,
-                match="Alloy slab relaxation failed: energy readout failed",
-            ),
-        ):
-            substitute_alloy(
-                slab,
-                "Ru",
-                "Cu",
-                guest_fraction=0.5,
-                relax=True,
-                calculator=calc,
-                n_variants=1,
                 results_dir=tmpdir,
                 config=AdsorptionConfig(),
             )
@@ -533,7 +488,7 @@ class TestSubstituteAlloy(_ModifierTestBase):
                 "Ru",
                 "Cu",
                 guest_fraction=0.5,
-                relax=False,
+                relaxation_mode="none",
                 calculator=calc,
                 n_variants=2,
                 results_dir=tmpdir,
@@ -561,7 +516,7 @@ class TestSubstituteAlloy(_ModifierTestBase):
                 "Ru",
                 "Cu",
                 guest_fraction=0.5,
-                relax=False,
+                relaxation_mode="none",
                 calculator=calc,
                 n_variants=2,
                 results_dir=tmpdir,
@@ -719,7 +674,7 @@ class TestDepositAdatoms(_ModifierTestBase):
         with (
             _scratch(tmp_path) as tmpdir,
             pytest.raises(
-                GeometryValidationError, match="Cannot identify top surface layer"
+                GeometryValidationError, match="No candidate hollow sites found"
             ),
         ):
             deposit_adatoms(
@@ -825,7 +780,7 @@ class TestDepositAdatoms(_ModifierTestBase):
             return atoms
 
         monkeypatch.setattr(
-            "metalsurfer.surface_prep._surfaces._relax_slab_structure", _fake_relax
+            "metalsurfer.surface_prep._surfaces._relax_slab_ase_single", _fake_relax
         )
         with _scratch(tmp_path) as tmpdir:
             deposit_adatoms(
@@ -866,6 +821,7 @@ class TestCombinedModifiers:
                 "Cu",
                 guest_fraction=0.25,
                 seed=42,
+                relaxation_mode="none",
                 results_dir=tmpdir,
                 config=AdsorptionConfig(),
             )
@@ -914,38 +870,43 @@ class TestMoleculeDiameter:
         assert _molecule_diameter(conformers) == pytest.approx(expected, abs=1e-6)
 
 
-class TestComputeMinimumSupercell:
+class TestMinimumRepeats:
     @pytest.mark.parametrize(
         ("cell", "diameter", "expected"),
         [
-            ([[20.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 30.0]], 3.0, (1, 1)),
-            ([[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 20.0]], 3.0, (3, 3)),
-            ([[15.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 20.0]], 3.0, (1, 3)),
-            ([[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 20.0]], 0.0, (1, 1)),
+            ([[20.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 30.0]], 3.0, (1, 1, 1)),
+            ([[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 20.0]], 3.0, (3, 3, 1)),
+            ([[15.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 20.0]], 3.0, (1, 3, 1)),
+            ([[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 20.0]], 0.0, (1, 1, 1)),
         ],
     )
     def test_orthogonal_cells(self, cell, diameter, expected):
         assert (
-            compute_minimum_supercell(
-                np.array(cell), molecule_diameter=diameter, min_separation=8.0
+            _minimum_repeats(
+                np.array(cell),
+                molecule_diameter=diameter,
+                min_separation=8.0,
+                material_type="slab",
             )
             == expected
         )
 
     def test_skewed_cell_expansion(self):
         cell = np.array([[4.0, 0.0, 0.0], [2.0, 3.46, 0.0], [0.0, 0.0, 20.0]])
-        nx, ny = compute_minimum_supercell(
-            cell, molecule_diameter=2.0, min_separation=8.0
+        nx, ny, nz = _minimum_repeats(
+            cell, molecule_diameter=2.0, min_separation=8.0, material_type="slab"
         )
         spacings = reciprocal_plane_spacings(cell[:2])
-        assert nx >= 1 and ny >= 1
+        assert nx >= 1 and ny >= 1 and nz == 1
         assert nx * spacings[0] >= 10.0
         assert ny * spacings[1] >= 10.0
 
     def test_degenerate_cell_raises(self):
         cell = np.array([[0.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 20.0]])
         with pytest.raises(GeometryValidationError, match="degenerate"):
-            compute_minimum_supercell(cell, molecule_diameter=3.0, min_separation=8.0)
+            _minimum_repeats(
+                cell, molecule_diameter=3.0, min_separation=8.0, material_type="slab"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1017,7 +978,7 @@ class TestValidateSubstrate:
         )
         mol = Atoms("C2", positions=[[0, 0, 0], [5, 0, 0]])
         with pytest.raises(
-            GeometryValidationError, match="auto_resize_substrate_for_molecule"
+            GeometryValidationError, match="resize_substrate_for_molecule"
         ):
             validate_substrate(
                 atoms,
@@ -1053,7 +1014,7 @@ class TestAutoResizeSlabForMolecule:
 
     def test_no_resize_when_already_sufficient(self):
         slab = Substrate(make_slab(), material_type="slab")
-        result, was_resized = auto_resize_substrate_for_molecule(
+        result, was_resized = _auto_resize_substrate_for_molecule(
             slab, [make_water()], min_separation=8.0
         )
         assert not was_resized and len(result.atoms) == len(slab.atoms)
@@ -1061,7 +1022,7 @@ class TestAutoResizeSlabForMolecule:
     def test_resize_expands_without_mutating_and_preserves_pbc(self):
         slab, mols = self._small_ru_slab_and_mol(pbc=[True, True, True])
         original_len = len(slab.atoms)
-        result, was_resized = auto_resize_substrate_for_molecule(
+        result, was_resized = _auto_resize_substrate_for_molecule(
             slab, mols, min_separation=8.0
         )
         assert was_resized and len(slab.atoms) == original_len
@@ -1206,7 +1167,7 @@ def test_mixed_pbc_alloy_and_adatom_scoring_preserves_material_pbc(tmp_path):
         guest_fraction=0.25,
         calculator=calc,
         n_variants=2,
-        relax=True,
+        relaxation_mode="ionic_only",
         config=AdsorptionConfig(slab_relaxation_steps=1),
         results_dir=str(tmp_path),
     )
@@ -1238,7 +1199,7 @@ def test_material_aware_sizing_nanoparticle_not_repeated_and_porous_3d():
 
     np_sub = Substrate(make_nanoparticle(), material_type="nanoparticle")
     big_mol = Atoms("C2", positions=[[0.0, 0.0, 0.0], [18.0, 0.0, 0.0]])
-    resized_np, was_resized_np = auto_resize_substrate_for_molecule(
+    resized_np, was_resized_np = _auto_resize_substrate_for_molecule(
         np_sub, [big_mol], min_separation=8.0
     )
     assert was_resized_np is False
@@ -1261,7 +1222,7 @@ def test_material_aware_sizing_nanoparticle_not_repeated_and_porous_3d():
             conformers=[mol],
             config=AdsorptionConfig(min_pbc_image_separation=8.0),
         )
-    resized_porous, was_resized_porous = auto_resize_substrate_for_molecule(
+    resized_porous, was_resized_porous = _auto_resize_substrate_for_molecule(
         porous_sub, [mol], min_separation=8.0
     )
     assert was_resized_porous is True
@@ -1328,8 +1289,6 @@ def test_tilted_c_vacuum_and_alignment():
 
 
 def test_accept_substrate_for_api_rejects_bare_atoms_and_accepts_substrate() -> None:
-    from metalsurfer.surface_prep import accept_substrate_for_api
-
     cfg = AdsorptionConfig()
     with pytest.raises(TypeError, match="Substrate"):
         accept_substrate_for_api(make_slab(), config=cfg)
@@ -1544,7 +1503,7 @@ def test_deposit_adatoms_ase_fallback_skips_failing_variant_and_raises_if_all_fa
         return atoms
 
     monkeypatch.setattr(
-        "metalsurfer.surface_prep._surfaces._relax_slab_structure", _flaky_relax
+        "metalsurfer.surface_prep._surfaces._relax_slab_ase_single", _flaky_relax
     )
     with (
         _scratch(tmp_path) as tmpdir,
@@ -1567,7 +1526,7 @@ def test_deposit_adatoms_ase_fallback_skips_failing_variant_and_raises_if_all_fa
     )
 
     monkeypatch.setattr(
-        "metalsurfer.surface_prep._surfaces._relax_slab_structure",
+        "metalsurfer.surface_prep._surfaces._relax_slab_ase_single",
         lambda *_a, **_k: (_ for _ in ()).throw(OptimizationError("boom")),
     )
     with (
@@ -1603,7 +1562,7 @@ def test_alloy_and_adatoms_skip_duplicate_subsets_when_exhausted(monkeypatch, tm
                 energy_fn=lambda a: (scored_alloy.append(len(a)), -1.0)[1]
             ),
             n_variants=5,
-            relax=False,
+            relaxation_mode="none",
             results_dir=tmpdir,
             config=AdsorptionConfig(),
         )
@@ -1612,7 +1571,7 @@ def test_alloy_and_adatoms_skip_duplicate_subsets_when_exhausted(monkeypatch, tm
     # coverage_fraction=1.0 with tiny separation has only 1 unique subset; n_variants=5 relaxes once.
     relax_calls: list[int] = []
     monkeypatch.setattr(
-        "metalsurfer.surface_prep._surfaces._relax_slab_structure",
+        "metalsurfer.surface_prep._surfaces._relax_slab_ase_single",
         lambda atoms, *_a, **_k: (relax_calls.append(len(atoms)), atoms)[1],
     )
     with _scratch(tmp_path) as tmpdir:
@@ -1769,7 +1728,7 @@ def test_variant_batch_relaxation_and_torchsim_gate(monkeypatch):
         )
 
     def _run_batch(variants, *, context="deposit_adatoms"):
-        relaxed, _ = surf_mod._relax_variant_batch(
+        relaxed, _, _ = surf_mod._relax_variant_batch(
             variants,
             calculator=StubCalculator(),
             mode="ionic_only",
@@ -1792,12 +1751,12 @@ def test_variant_batch_relaxation_and_torchsim_gate(monkeypatch):
             raise OptimizationError("variant 0 diverged")
         return variant
 
-    monkeypatch.setattr(surf_mod, "_relax_slab_structure", _flaky_relax)
+    monkeypatch.setattr(surf_mod, "_relax_slab_ase_single", _flaky_relax)
     assert len(_run_batch([v1, v2])) == 1
 
     monkeypatch.setattr(
         surf_mod,
-        "_relax_slab_structure",
+        "_relax_slab_ase_single",
         lambda *_a, **_k: (_ for _ in ()).throw(OptimizationError("boom")),
     )
     with pytest.raises(OptimizationError, match="failed for all 2 variants"):
@@ -1929,36 +1888,11 @@ def test_substitute_alloy_validation_pbc_propagation_and_nonfinite_post_energy(
             guest_fraction=0.25,
             calculator=StubCalculator(energy=-1.0),
             n_variants=1,
-            relax=True,
             relaxation_mode="full",
             config=AdsorptionConfig(),
             results_dir=str(tmp_path),
         )
     assert not isinstance(exc_info.value, OptimizationError)
-
-    calls = {"n": 0}
-
-    def _nan_after_rank(_atoms):
-        calls["n"] += 1
-        return -1.0 if calls["n"] == 1 else float("nan")
-
-    monkeypatch.setattr(
-        "metalsurfer.surface_prep._surfaces._relax_slab_structure",
-        lambda atoms, *_a, **_k: atoms,
-    )
-    with pytest.raises(OptimizationError, match="non-finite post-relax energy"):
-        substitute_alloy(
-            slab,
-            "Ru",
-            "Cu",
-            guest_fraction=0.25,
-            calculator=StubCalculator(energy_fn=_nan_after_rank),
-            n_variants=1,
-            relax=True,
-            relaxation_mode="ionic_only",
-            config=AdsorptionConfig(),
-            results_dir=str(tmp_path),
-        )
 
 
 def test_surface_prep_negative_c_all_frozen_tilted_2d_and_nonfinite_np(caplog):
@@ -2118,7 +2052,7 @@ def test_porous_small_cubic_cell_passes_validation_and_finalize_while_short_slab
         "OH2",
         positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
     )
-    resized, _ = auto_resize_substrate_for_molecule(
+    resized, _ = _auto_resize_substrate_for_molecule(
         porous, [water], cfg.min_pbc_image_separation, material_type="porous"
     )
     finalized = finalize_substrate(resized, cfg, material_type="porous")
@@ -2432,6 +2366,7 @@ def test_substitute_alloy_top_layer_fraction_and_create_slab_from_bulk_relax(
         host_symbol="Cu",
         guest_symbol="Au",
         guest_fraction=0.5,
+        relaxation_mode="none",
         config=cfg,
         enforce_top_layer_fraction=True,
         seed=0,

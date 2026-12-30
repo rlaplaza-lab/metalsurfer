@@ -7,16 +7,6 @@ from ase.data import covalent_radii as ase_covalent_radii
 
 from .. import _numeric_defaults
 
-# Re-export shared defaults under placement-private names (used by geometry/sites).
-_CONTACT_MAX_CLOSEST_APPROACH_ANGSTROM = (
-    _numeric_defaults.CONTACT_MAX_CLOSEST_APPROACH_ANGSTROM
-)
-_MIN_CONTACT_RATIO_DEFAULT = _numeric_defaults.MIN_CONTACT_RATIO_DEFAULT
-_MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM = (
-    _numeric_defaults.MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM
-)
-_SURFACE_NORMAL_FALLBACK_NORM_EPS = _numeric_defaults.SURFACE_NORMAL_FALLBACK_NORM_EPS
-
 RECOVERABLE_DISTANCE_REASONS = frozenset(
     {
         "adsorbate_overlap",
@@ -92,13 +82,6 @@ _NP_HULL_SURFACE_EPS: float = 1e-6
 _NP_PLANAR_4RING_TOL_SCALE: float = 0.15
 
 # ---------------------------------------------------------------------------
-# Site clustering and symmetry
-# ---------------------------------------------------------------------------
-_BOUNDING_BOX_CELL_PAD_ANGSTROM: float = (
-    _numeric_defaults.BOUNDING_BOX_CELL_PAD_ANGSTROM
-)
-
-# ---------------------------------------------------------------------------
 # Geometry numerics and shape/orientation heuristics
 # ---------------------------------------------------------------------------
 _QUATERNION_NORM_EPS: float = 1e-12
@@ -114,12 +97,8 @@ _NEWTON_ARMIJO_EPS: float = 1e-15
 _BRIDGE_REPULSION_BALANCE_FRAC: float = 0.05
 _LINEAR_SYMMETRY_TOL_ANGSTROM: float = 0.05
 _SITE_COORD_SHELL_BASE_K: int = 12
-_FRAME_REF_ALIGNMENT_DOT_THRESHOLD: float = (
-    _numeric_defaults.FRAME_REF_ALIGNMENT_DOT_THRESHOLD
-)
 _ROTATION_ALIGN_DOT_PARALLEL: float = 1.0 - 1e-12
 _ROTATION_ALIGN_DOT_ANTIPARALLEL: float = -(1.0 - 1e-12)
-_ROTATION_ALIGN_AXIS_SWITCH_DOT: float = _numeric_defaults.AXIS_ALIGNMENT_SWITCH_DOT
 _INERTIA_EPS: float = 1e-8
 _LINEAR_SHAPE_RATIO_MAX: float = 0.02
 _FLAT_PLANARITY_MAX_EXCESS: float = 0.08
@@ -130,10 +109,6 @@ _PRINCIPAL_AXIS_ROTATION_STEPS: int = 36
 _PRINCIPAL_AXIS_ROTATION_STEP_DEG: float = 360.0 / _PRINCIPAL_AXIS_ROTATION_STEPS
 _PRINCIPAL_AXIS_SCORE_TIE_TOL: float = 1e-9
 
-# Contact counting: d <= scale * (r_i + r_j).
-_CONTACT_QUALITY_COVALENT_SUM_SCALE: float = (
-    _numeric_defaults.CONTACT_COVALENT_SCALE_DEFAULT
-)
 # Max variance of contact distances when requiring multi-atom contact (Å²).
 _CONTACT_ATOM_VARIANCE_MAX: float = 0.5
 
@@ -167,7 +142,6 @@ _OCCUPANCY_NEIGHBOR_GRAPH_DISTANCE: int = 2
 # Peak sigma scale and outer edge of the lateral contact shell
 # (multiples of connectivity_multiplier).
 _OCCUPANCY_SIGMA_SHELL_SCALE: float = 2.0
-_GRID_BUILD_CAP: int = 10**9
 # Hard upper bound on materialized Python PlacementSpec objects per policy draw.
 _MAX_MATERIALIZED_SPECS_CAP: int = 250_000
 # Working-set multiplier for early-cap policy paths (dissociative / heavy filters).
@@ -206,12 +180,6 @@ _MOTIF_NOVELTY_WEIGHT: float = 0.5
 # hollow (~0.58 nn) and leaves a monatomic step edge (~1 nn).
 _EXPOSED_SHADOW_NN_SCALE: float = 0.75
 
-# Soft priors when stratifying the placement grid down to n_desired: prefer
-# milder tilts and mid-window heights (still seeded / deterministic).
-_POLICY_PRIOR_TILT_WEIGHT_PER_DEG: float = 0.02
-_POLICY_PRIOR_Z_FRACTION_TARGET: float = 0.5
-_POLICY_PRIOR_Z_FRACTION_WEIGHT: float = 2.0
-
 # Working-set size for pore-only site lists before stratified sampling.
 _PORE_SITE_CAP_NUM_PLACEMENTS_DEFAULT: int = 20
 _PORE_SITE_CAP_MULTIPLIER: int = 20
@@ -219,14 +187,6 @@ _PORE_SITE_CAP_FLOOR: int = 80
 
 # Discrete XY jitter attempts when clash descent is disabled.
 _DISTANCE_RECOVERY_XY_ATTEMPTS: int = 4
-# Deterministic mixers for XY recovery RNG (seed ^ placement ^ site).
-_XY_RECOVERY_SEED_MIXER: int = 1_000_003
-_XY_RECOVERY_PLACEMENT_MIXER: int = 97
-_XY_RECOVERY_SITE_MIXER: int = 1_009
-
-# Round Cartesian positions to this many decimals before hashing (Å).
-# Matches the precision used for dissociative / occupancy position digests.
-_XYZ_HASH_DECIMALS: int = _numeric_defaults.XYZ_HASH_DECIMALS
 
 # Packmol-style rigid-body clash descent (recovery + n-tuplet).
 _CLASH_DESCENT_MAXITER: int = 40
@@ -283,7 +243,3 @@ _ROOF_CONE_SLOPE: float = 2.0
 # Crowded site overlap threshold and merged-site tolerance for workflows.
 _CROWDED_SITE_OVERLAP_THRESHOLD: int = 3
 _MERGED_SITE_DIST_TOL_ANG: float = 1e-3
-# SplitMix64 bit-mixing constants for deterministic XY recovery RNG seeding.
-_SPLITMIX64_MASK: int = 0xFFFFFFFFFFFFFFFF
-_SPLITMIX64_MUL1: int = 0xBF58476D1CE4E5B9
-_SPLITMIX64_MUL2: int = 0x94D049BB133111EB

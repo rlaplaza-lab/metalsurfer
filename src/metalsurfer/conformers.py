@@ -9,6 +9,7 @@ import numpy as np
 from ase import Atoms
 from ase.data import atomic_numbers
 
+from . import _rdkit
 from ._logging import warn_once
 from ._numeric_defaults import (
     ENERGY_DEDUP_THRESHOLD_DEFAULT_EV,
@@ -17,15 +18,18 @@ from ._numeric_defaults import (
 )
 from ._rdkit import (
     parse_smiles_preserving_mapped_hs,
-    require_rdkit_allchem,
     require_rdkit_chem,
 )
 from ._utils import deduplicate_sorted_by_energy_window
 from .config import AdsorptionConfig
+from .exceptions import DependencyMissingError
 from .placement._parallel import resolve_materialize_workers
 
 logger = logging.getLogger(__name__)
 
+# Combinatorial caps on graph-automorphism enumeration (GetSubstructMatches /
+# GetBestRMS) to keep symmetry-aware conformer dedup bounded on large symmetric
+# oligomers (e.g. long alkyl chains or polyaromatics).
 _MAX_SYMMETRY_DEDUP_ATOMS = 80
 _MAX_SYMMETRY_AUTOMORPHISMS = 2048
 
@@ -123,6 +127,8 @@ _NEUTRAL_ATOM_SPIN_MULTIPLICITY: dict[int, int] = {
     84: 3,
     85: 2,
     86: 1,  # Tl..Rn
+    87: 2,
+    88: 1,  # Fr, Ra (7s1, 7s2)
 }
 
 _TRIPLET_HOMONUCLEAR_DIATOMICS: frozenset[int] = frozenset(
@@ -353,7 +359,11 @@ def create_conformers_from_smiles(
         Optional TorchSim model for batched scoring.
     """
     Chem = require_rdkit_chem("create_conformers_from_smiles")
-    AllChem = require_rdkit_allchem("create_conformers_from_smiles")
+    AllChem = _rdkit.AllChem
+    if AllChem is None:
+        raise DependencyMissingError(
+            "rdkit", "create_conformers_from_smiles", _rdkit._RDKIT_INSTALL_HINT
+        )
 
     mol = parse_smiles_preserving_mapped_hs(
         smiles, feature="create_conformers_from_smiles"
@@ -389,7 +399,7 @@ def create_conformers_from_smiles(
         atoms.info["spin"] = spin
         return atoms
 
-    if isinstance(mol, Chem.Mol) and mol.GetNumAtoms() == 1:
+    if mol.GetNumAtoms() == 1:
         # Lone atoms have a single trivial conformer and no GNN edges;
         # reference.py uses UMA atom_refs for E_mol.
         logger.info("Created 1 conformer for %s", smiles)
@@ -436,8 +446,8 @@ def create_conformers_from_smiles(
         ff_results = [(-1, float("nan"))] * len(conf_ids)
     if len(ff_results) != len(conf_ids):
         logger.warning(
-            "%s conformer optimization returned %d result(s) for %d conformer(s) "
-            "of %s; ignoring force-field energies",
+            "%s conformer optimization returned %d result(s) for %d conformer(s) of %s; "
+            "ignoring force-field energies",
             ff_name,
             len(ff_results),
             len(conf_ids),

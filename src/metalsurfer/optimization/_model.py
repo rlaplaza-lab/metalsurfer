@@ -173,47 +173,27 @@ def _atoms_to_sim_state(
     ``Atoms.info``; FairChem reads ``charge``/``spin`` unconditionally. Missing
     values therefore default to ``0`` per system so mixed and bare batches work.
     """
-    ts = _deps.ts
-    atoms_to_state_fn = getattr(getattr(ts, "io", None), "atoms_to_state", None)
-    if not callable(atoms_to_state_fn):
-        return atoms_or_list
     atoms_list = (
         [atoms_or_list] if isinstance(atoms_or_list, Atoms) else list(atoms_or_list)
     )
     validated_extras = {
         key: _extract_system_extra_values(atoms_list, key) for key in _SYSTEM_EXTRA_KEYS
     }
-    extras_map = {
-        key: key
-        for key in _SYSTEM_EXTRA_KEYS
-        if atoms_list
-        and all(
-            (val := at.info.get(key)) is not None
-            and not isinstance(val, (bool, np.bool_))
-            and (
-                isinstance(val, (int, float, np.integer, np.floating))
-                or (isinstance(val, np.ndarray) and val.dtype.kind in ("i", "u", "f"))
-            )
-            for at in atoms_list
-        )
-    }
-    state = atoms_to_state_fn(
+    state = _deps.ts.io.atoms_to_state(
         atoms_or_list,
         device=device,
         dtype=dtype,
-        system_extras_map=extras_map,
     )
     sys_extras = getattr(state, "_system_extras", None)
     torch = _deps.torch
     if isinstance(sys_extras, dict) and torch is not None:
         positions = state.positions
         for key in _SYSTEM_EXTRA_KEYS:
-            if key not in sys_extras:
-                sys_extras[key] = torch.tensor(
-                    validated_extras[key],
-                    dtype=positions.dtype,
-                    device=positions.device,
-                )
+            sys_extras[key] = torch.tensor(
+                validated_extras[key],
+                dtype=positions.dtype,
+                device=positions.device,
+            )
     return state
 
 
@@ -280,14 +260,9 @@ def _cuda_device_context(dev: Any, device_str: str) -> Iterator[None]:
     if torch is not None and has_explicit_index:
         device_cm_fn = getattr(getattr(torch, "cuda", None), "device", None)
         if callable(device_cm_fn):
-            try:
-                cm = device_cm_fn(dev)
-            except (TypeError, ValueError, RuntimeError):
-                cm = None
-            if cm is not None and hasattr(cm, "__enter__") and hasattr(cm, "__exit__"):
-                with cm:
-                    yield
-                return
+            with device_cm_fn(dev):
+                yield
+            return
     yield
 
 
@@ -296,21 +271,17 @@ def _move_fairchem_predictor_to_device(model: Any, dev: Any) -> None:
     predictor = getattr(model, "predictor", None)
     if predictor is None or dev is None:
         return
+    target = getattr(predictor, "device", None)
+    dev_str = str(dev)
+    target_str = str(target) if target is not None else ""
+    resolved_dev = (
+        target
+        if dev_str.lower() == "cuda"
+        and target is not None
+        and target_str.lower().startswith("cuda:")
+        else dev
+    )
     try:
-        target = getattr(predictor, "device", None)
-        dev_str = str(dev)
-        target_str = str(target) if target is not None else ""
-        if target is not None:
-            both_cuda = _device_is_cuda(target) and _device_is_cuda(dev)
-            if target_str != dev_str and not both_cuda:
-                return
-        resolved_dev = (
-            target
-            if dev_str.lower() == "cuda"
-            and target is not None
-            and target_str.lower().startswith("cuda:")
-            else dev
-        )
         with contextlib.suppress(AttributeError, TypeError):
             predictor.device = resolved_dev
         move_fn = getattr(predictor, "move_to_device", None)
@@ -318,7 +289,7 @@ def _move_fairchem_predictor_to_device(model: Any, dev: Any) -> None:
             move_fn()
         elif hasattr(getattr(predictor, "model", None), "to"):
             predictor.model.to(resolved_dev)
-    except (AttributeError, TypeError, RuntimeError) as exc:
+    except (AttributeError, TypeError) as exc:
         logger.debug("FairChem predictor pre-move skipped: %s", exc)
 
 
@@ -462,18 +433,13 @@ _D3_OFFLINE_HINT = (
 
 
 def _load_d3_params(
+    d3_parameters_cls: Any,
     *,
     device: Any,
     dtype: Any,
-    param_file: str | os.PathLike[str] | None = None,
 ) -> Any:
     """Load Grimme DFT-D3 reference tables as ``D3Parameters`` on *(device, dtype)*."""
-    resolved_file: str | os.PathLike[str] | None = (
-        param_file
-        if param_file is not None
-        else (os.environ.get("METALSURFER_D3_PARAM_FILE", "").strip() or None)
-    )
-    D3Parameters = _deps.import_d3_parameters_cls()
+    resolved_file = os.environ.get("METALSURFER_D3_PARAM_FILE", "").strip() or None
     _load_dftd3_parameters = _deps.import_fairchem_d3_loader()
 
     torch = _deps.torch
@@ -503,20 +469,8 @@ def _load_d3_params(
         raise OptimizationError(
             f"Invalid DFT-D3 parameter table; expected keys {sorted(_D3_PARAM_KEYS)}"
         )
-
-    f32, f64 = getattr(torch, "float32", None), getattr(torch, "float64", None)
-    target_dtype = (
-        f32
-        if (
-            f32 is not None
-            and f64 is not None
-            and type(f32).__name__ == "dtype"
-            and dtype not in (f32, f64)
-        )
-        else dtype
-    )
-    return D3Parameters(**{k: raw_params[k] for k in _D3_PARAM_KEYS}).to(
-        device=device, dtype=target_dtype
+    return d3_parameters_cls(**{k: raw_params[k] for k in _D3_PARAM_KEYS}).to(
+        device=device, dtype=dtype
     )
 
 
@@ -526,11 +480,25 @@ def _attach_d3(
     *,
     compute_stress: bool = False,
 ) -> Any:
-    """Add DFT-D3(BJ) with the same dtype and device as ``model``."""
+    """Add DFT-D3(BJ) on ``model.device`` with float32/float64 dtype."""
     try:
-        D3DispersionModel, SumModel = _deps.import_d3_sum_models()
-
-        d3_params = _load_d3_params(device=model.device, dtype=model.dtype)
+        D3Parameters, D3DispersionModel, SumModel = _deps.import_d3_sum_models()
+        torch = _deps.torch
+        f32, f64 = getattr(torch, "float32", None), getattr(torch, "float64", None)
+        d3_dtype = (
+            f32
+            if f32 is not None
+            and (
+                model.dtype is None
+                or (
+                    f64 is not None
+                    and isinstance(model.dtype, type(f32))
+                    and model.dtype not in (f32, f64)
+                )
+            )
+            else model.dtype
+        )
+        d3_params = _load_d3_params(D3Parameters, device=model.device, dtype=d3_dtype)
         d3 = D3DispersionModel(
             a1=preset.a1,
             a2=preset.a2,
@@ -538,7 +506,7 @@ def _attach_d3(
             s6=preset.s6,
             d3_params=d3_params,
             device=model.device,
-            dtype=model.dtype,
+            dtype=d3_dtype,
             compute_forces=True,
             compute_stress=bool(compute_stress),
         )
@@ -586,7 +554,7 @@ class TorchSimCalculator(Calculator):
         device: str | None = None,
         task_name: str | None = None,
         dispersion: str = DEFAULT_DISPERSION,
-        compute_stress: bool = False,
+        compute_stress: bool | None = None,
     ) -> None:
         """Wrap a TorchSim model instance for ASE compatibility.
 
@@ -603,7 +571,8 @@ class TorchSimCalculator(Calculator):
         dispersion
             ``"none"`` or ``"d3"``.
         compute_stress
-            Whether *ts_model* was initialized with stress tensor evaluation.
+            Whether *ts_model* evaluates stress; defaults to
+            ``bool(getattr(ts_model, "compute_stress", False))``.
         """
         super().__init__()
         self._model = ts_model
@@ -611,7 +580,16 @@ class TorchSimCalculator(Calculator):
         self._device = device
         self._task_name = task_name
         self._dispersion = dispersion
-        self._compute_stress = bool(compute_stress)
+        self._compute_stress = (
+            bool(getattr(ts_model, "compute_stress", False))
+            if compute_stress is None
+            else bool(compute_stress)
+        )
+        self.implemented_properties = (
+            ["energy", "free_energy", "forces", "stress"]
+            if self._compute_stress
+            else ["energy", "free_energy", "forces"]
+        )
 
     @classmethod
     def from_precomputed(
@@ -626,7 +604,7 @@ class TorchSimCalculator(Calculator):
         device: str | None = None,
         task_name: str | None = None,
         dispersion: str = DEFAULT_DISPERSION,
-        compute_stress: bool = False,
+        compute_stress: bool | None = None,
     ) -> "TorchSimCalculator":
         """Construct a calculator pre-populated with known results for *atoms*.
 
@@ -653,21 +631,26 @@ class TorchSimCalculator(Calculator):
         compute_stress
             Whether *ts_model* was initialized with stress tensor evaluation.
         """
+        resolved_stress = (
+            stress is not None or bool(getattr(ts_model, "compute_stress", False))
+            if compute_stress is None
+            else bool(compute_stress)
+        )
         calc = cls(
             ts_model,
             model_name=model_name,
             device=device,
             task_name=task_name,
             dispersion=dispersion,
-            compute_stress=compute_stress,
+            compute_stress=resolved_stress,
         )
         calc.atoms = atoms.copy()
         e_val = float(energy)
         calc.results = {"energy": e_val, "free_energy": e_val}
         if forces is not None:
-            calc.results["forces"] = np.asarray(forces, dtype=float)
+            calc.results["forces"] = np.array(forces, dtype=float, copy=True)
         if stress is not None:
-            calc.results["stress"] = np.asarray(stress, dtype=float)
+            calc.results["stress"] = np.array(stress, dtype=float, copy=True)
         return calc
 
     def matches_setup(

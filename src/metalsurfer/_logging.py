@@ -19,17 +19,6 @@ _DEFAULT_CR_RATE_LIMIT_S: float = 1.0
 
 
 @contextmanager
-def log_prefix_context(prefix: str):
-    """Map a legacy string prefix onto ``log_context(phase=...)`` when non-empty."""
-    phase = prefix.strip().rstrip(" |:")
-    if not phase:
-        yield
-        return
-    with log_context(phase=phase):
-        yield
-
-
-@contextmanager
 def log_context(**kwargs: Any):
     """Push key-value pairs into logging context for this scope.
 
@@ -122,12 +111,6 @@ def ensure_log_record_defaults() -> None:
 
     record_factory._metalsurfer_ctx_prefix_factory = True  # type: ignore[attr-defined]
     logging.setLogRecordFactory(record_factory)
-
-
-def reset_warned_once() -> None:
-    """Clear process-wide ``warn_once`` keys (for tests)."""
-    with _warned_once_lock:
-        _warned_once.clear()
 
 
 _EMITTING_STATE = threading.local()

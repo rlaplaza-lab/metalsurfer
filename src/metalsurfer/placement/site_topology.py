@@ -18,12 +18,13 @@ from .._geom_pbc import (
     _slab_ortho_basis,
     principal_axes,
     project_out_normal,
-    project_to_slab_plane,
     resolve_reduced_periodic_basis,
     slab_normal,
+    slab_vacuum_face_sign,
 )
 from .._numeric_defaults import (
     CONTACT_COVALENT_SCALE_DEFAULT,
+    SURFACE_NORMAL_FALLBACK_NORM_EPS,
 )
 from ._constants import (
     _DISTANCE_ZERO_EPS,
@@ -34,9 +35,9 @@ from ._constants import (
     _NP_HULL_SURFACE_EPS,
     _NP_NN_BOND_MAX_SCALE,
     _NP_PLANAR_4RING_TOL_SCALE,
+    _PERIODIC_IMAGE_MARGIN_PAD_ANG,
     _SITE_DEDUP_TOLERANCE_ANG,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
-    _SURFACE_NORMAL_FALLBACK_NORM_EPS,
 )
 from .geometry import (
     _normalize_rows,
@@ -45,16 +46,26 @@ from .geometry import (
     unit_normal,
 )
 from .site_coords import (
+    SidePolicy,
     _as_pts64,
     _deduplicate_points,
+    _require_side_policy,
+    anchor_wall_vertex,
     batch_clearances,
     deduplicate_points_hemisphere_aware,
+    exposed_lower_band_indices,
+    framework_median_nn,
+    periodic_accessibility_tree,
     project_anchor_to_support_plane,
     ray_exposure_mask,
+    top_layer_mask_by_normal,
     wrap_anchors_with_supports,
     wrap_if_periodic,
 )
 from .site_types import SiteCandidateBatch, empty_candidate_batch
+
+_TOPOLOGY_TREE_MARGIN_PAD_ANG: float = 1.0
+_SURFACE_NORMAL_FALLBACK_NORM_EPS = SURFACE_NORMAL_FALLBACK_NORM_EPS
 
 logger = logging.getLogger(__name__)
 
@@ -689,7 +700,7 @@ def _generate_slab_topology_sites(
         [top_positions[i : i + 1] for i in range(len(top_atom_indices))],
     )
 
-    top_positions_2d = project_to_slab_plane(top_positions, cell)
+    top_positions_2d = top_positions @ _slab_ortho_basis(cell).T
     exp2d, expanded_origin_local_index, exp3d = _expand_top_layer_ab_images(
         top_positions_2d,
         cell=cell,
@@ -742,6 +753,7 @@ def _generate_slab_topology_sites(
     atoms = [candidate_atoms[i] for i in kept_idx]
     supports = [candidate_supports[i] for i in kept_idx]
     probe_pts = np.empty_like(verts)
+    cand_normals = np.empty_like(verts)
     for k in range(len(verts)):
         site_r = float(np.max(radii[list(atoms[k])])) if atoms[k] else max_r
         lift_dir = n_hat
@@ -750,10 +762,11 @@ def _generate_slab_topology_sites(
             b_norm = float(np.linalg.norm(bond))
             if b_norm > _SURFACE_NORMAL_FALLBACK_NORM_EPS:
                 b_hat = bond / b_norm
-                n_perp = n_hat - float(np.dot(n_hat, b_hat)) * b_hat
+                n_perp = project_out_normal(n_hat, b_hat)
                 perp_norm = float(np.linalg.norm(n_perp))
                 if perp_norm > _SURFACE_NORMAL_FALLBACK_NORM_EPS:
                     lift_dir = n_perp / perp_norm
+        cand_normals[k] = lift_dir
         probe_pts[k] = verts[k] + (site_r + float(probe_radius)) * lift_dir
     probe_pts = wrap_if_periodic(probe_pts, cell, pbc)
     clears = batch_clearances(probe_pts, accessibility_tree, radii, len(positions))
@@ -766,7 +779,7 @@ def _generate_slab_topology_sites(
     atoms = [atoms[i] for i in acc_idx]
     supports = [supports[i] for i in acc_idx]
     clears = clears[keep_acc]
-    normals = np.tile(n_hat.reshape(1, 3), (len(verts), 1))
+    normals = cand_normals[keep_acc]
     return SiteCandidateBatch(
         vertices=verts,
         source_hints=sources,
@@ -793,6 +806,7 @@ def _collect_np_hollow_motifs(
     com: np.ndarray,
     planar_tol: float,
     metal_nn: float,
+    surf_tree: KDTree | None = None,
 ) -> list[tuple[np.ndarray, tuple[int, ...], np.ndarray]]:
     """Collect 3-, 4-, and 6-fold nanoparticle hollow ``(centroid, global_ids, normal)``."""
     motifs: list[tuple[np.ndarray, tuple[int, ...], np.ndarray]] = []
@@ -851,6 +865,7 @@ def _collect_np_hollow_motifs(
         surf_pos,
         planar_tol=planar_tol,
         min_center_dist=_SLAB_HEX_OCCUPIED_CENTER_NN_SCALE * float(metal_nn),
+        occ_tree=surf_tree,
     ):
         pts = surf_pos[list(ring)]
         centroid = np.mean(pts, axis=0)
@@ -953,8 +968,10 @@ def _generate_nanoparticle_topology_sites(
 
     adj: dict[int, set[int]] = defaultdict(set)
     edges: list[tuple[int, int]] = []
+    surf_tree: KDTree | None = None
     if len(surf_pos) >= 2:
-        raw_pairs = sorted(KDTree(surf_pos).query_pairs(r=max_pair_bond))
+        surf_tree = KDTree(surf_pos)
+        raw_pairs = sorted(surf_tree.query_pairs(r=max_pair_bond))
         if raw_pairs:
             pair_arr = np.asarray(raw_pairs, dtype=int)
             pair_d = np.linalg.norm(
@@ -1026,9 +1043,19 @@ def _generate_nanoparticle_topology_sites(
         )
 
     for centroid, global_ids, n_hat in _collect_np_hollow_motifs(
-        edges, adj, surf_pos, atom_out, local_to_global, com, planar_tol, metal_nn
+        edges,
+        adj,
+        surf_pos,
+        atom_out,
+        local_to_global,
+        com,
+        planar_tol,
+        metal_nn,
+        surf_tree=surf_tree,
     ):
-        _add(centroid, "topology_hollow", global_ids, normal=n_hat)
+        supp_pts = positions[list(global_ids)]
+        anchored = anchor_wall_vertex(centroid, n_hat, supp_pts)
+        _add(anchored, "topology_hollow", global_ids, normal=n_hat)
 
     if not pending_pts:
         return empty
@@ -1055,12 +1082,140 @@ def _generate_nanoparticle_topology_sites(
         normals=cand_normals,
     )
     kept = np.nonzero(keep)[0]
+    kept_atoms = [acc_atoms[i] for i in kept]
     return SiteCandidateBatch(
         vertices=cand_arr[keep],
         source_hints=[acc_sources[i] for i in kept],
-        atom_indices=[acc_atoms[i] for i in kept],
+        atom_indices=kept_atoms,
         normals=cand_normals[keep],
         clearances=clears[keep],
         accessibility_tree=accessibility_tree,
         accessibility_tree_margin=accessibility_tree_margin,
+        support_positions=[positions[list(a)] for a in kept_atoms],
+    )
+
+
+def _topology_tree_margin(radii: np.ndarray, probe_radius: float) -> float:
+    """Return accessibility tree margin covering framework radii plus probe."""
+    max_r = float(np.max(radii)) if len(radii) else _SURFACE_COVALENT_RADIUS_FALLBACK
+    return 2.0 * max_r + 2.0 * float(probe_radius) + _TOPOLOGY_TREE_MARGIN_PAD_ANG
+
+
+def generate_topology_sites(
+    positions: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    *,
+    symbols: list[str],
+    material_type: str,
+    probe_radius: float,
+    top_layer_tolerance: float,
+    side_policy: SidePolicy = "positive",
+    framework_radii: np.ndarray | None = None,
+) -> SiteCandidateBatch:
+    """Enumerate slab or nanoparticle topology candidates."""
+    radii = (
+        framework_radii
+        if framework_radii is not None
+        else framework_radii_from_symbols(symbols)
+    )
+    tree_margin = _topology_tree_margin(radii, probe_radius)
+    if material_type == "nanoparticle":
+        local_tree = KDTree(positions)
+        hull = _try_convex_hull(positions)
+        surface_idx: np.ndarray | None = None
+        if hull is not None:
+            surface_idx = np.nonzero(_convex_hull_surface_mask(positions, hull=hull))[0]
+            ref_positions = (
+                positions[surface_idx] if len(surface_idx) >= 2 else positions
+            )
+        else:
+            ref_positions = positions
+        metal_nn = framework_median_nn(ref_positions, cell, pbc)
+        return _generate_nanoparticle_topology_sites(
+            positions,
+            local_tree,
+            float(probe_radius),
+            metal_nn=metal_nn,
+            cell=cell,
+            pbc=pbc,
+            symbols=symbols,
+            hull=hull,
+            hull_surface_indices=surface_idx,
+            framework_radii=radii,
+            accessibility_tree_margin=tree_margin,
+        )
+
+    policy = _require_side_policy(side_policy)
+    accessibility_tree = periodic_accessibility_tree(positions, cell, pbc, tree_margin)
+    effective_margin = tree_margin + _PERIODIC_IMAGE_MARGIN_PAD_ANG
+    vac_sign = float(slab_vacuum_face_sign(positions, cell))
+    face_signs: tuple[float, ...] = {
+        "positive": (vac_sign,),
+        "negative": (-vac_sign,),
+        "all": (vac_sign, -vac_sign),
+    }[policy]
+    all_nn = framework_median_nn(positions, cell, pbc)
+    face_batches: list[SiteCandidateBatch] = []
+    for sign in face_signs:
+        top_mask = top_layer_mask_by_normal(
+            positions,
+            cell,
+            float(top_layer_tolerance),
+            face_sign_override=sign,
+        )
+        top_idx = np.nonzero(top_mask)[0]
+        if len(top_idx) == 0:
+            continue
+        metal_nn = (
+            min(framework_median_nn(positions[top_idx], cell, pbc), all_nn)
+            if len(top_idx) >= 2
+            else all_nn
+        )
+        extra_idx = exposed_lower_band_indices(
+            positions,
+            top_idx,
+            cell,
+            pbc,
+            float(metal_nn),
+            face_sign_override=sign,
+        )
+        mesh_idx = (
+            np.concatenate([top_idx, extra_idx]) if len(extra_idx) > 0 else top_idx
+        )
+        batch = _generate_slab_topology_sites(
+            positions,
+            cell,
+            pbc,
+            mesh_idx,
+            accessibility_tree,
+            symbols=symbols,
+            probe_radius=float(probe_radius),
+            face_sign=sign,
+            framework_radii=radii,
+            accessibility_tree_margin=effective_margin,
+        )
+        if len(batch.vertices) > 0:
+            face_batches.append(batch)
+    if not face_batches:
+        return empty_candidate_batch(
+            accessibility_tree=accessibility_tree,
+            accessibility_tree_margin=effective_margin,
+        )
+    if len(face_batches) == 1:
+        return face_batches[0]
+    return SiteCandidateBatch(
+        vertices=np.vstack([b.vertices for b in face_batches]),
+        source_hints=[h for b in face_batches for h in b.source_hints],
+        atom_indices=[a for b in face_batches for a in b.atom_indices],
+        normals=np.vstack([b.normals for b in face_batches]),
+        clearances=np.concatenate([b.clearances for b in face_batches]),
+        accessibility_tree=accessibility_tree,
+        accessibility_tree_margin=effective_margin,
+        support_positions=[
+            s
+            for b in face_batches
+            if b.support_positions is not None
+            for s in b.support_positions
+        ],
     )

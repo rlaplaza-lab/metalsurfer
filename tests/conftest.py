@@ -15,8 +15,8 @@ from ase import Atoms
 from ase.data import atomic_numbers, covalent_radii
 from ase.io import read
 
+from metalsurfer import _logging as _ms_logging
 from metalsurfer._geom_pbc import minimum_image_cartesian_delta
-from metalsurfer._logging import reset_warned_once
 from metalsurfer.models import PlacementDescriptor, PlacementSpec, ScreeningResult
 from metalsurfer.placement.dissociative import _DISSOCIATIVE_PAIR_CACHE
 from metalsurfer.placement.geometry import _SHELL_GRAPH_CACHE
@@ -138,7 +138,8 @@ def clear_placement_caches() -> None:
     _LIGAND_CONTEXT_CACHE.clear()
     _DISSOCIATIVE_PAIR_CACHE.clear()
     _SHELL_GRAPH_CACHE.clear()
-    reset_warned_once()
+    with _ms_logging._warned_once_lock:
+        _ms_logging._warned_once.clear()
     opt_mod = sys.modules.get("metalsurfer.optimization._optimize")
     if opt_mod is not None:
         with opt_mod._CACHE_LOCK:

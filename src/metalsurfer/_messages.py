@@ -4,18 +4,9 @@ import logging
 
 from ._logging import warn_once
 
-SKIP_TOPOLOGY_CHECK_WARNING = (
-    "skip_topology_check=True: decomposition checks disabled; "
-    "results may include decomposed/rearranged structures"
-)
-
 
 def missing_required_column(key: str) -> str:
     return f"missing required column {key!r}"
-
-
-def could_not_generate_conformers(molecule_name: str) -> str:
-    return f"could not generate conformers for {molecule_name}"
 
 
 def warn_skip_desorption_check(logger: logging.Logger) -> None:

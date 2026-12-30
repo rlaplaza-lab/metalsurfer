@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import math
 import warnings
+from dataclasses import replace
 from itertools import product
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
@@ -37,7 +38,7 @@ from ._numeric_defaults import (
     PERIODIC_OFFSET_DEDUP_DECIMALS,
     SURFACE_NORMAL_FALLBACK_NORM_EPS,
 )
-from ._utils import cell_has_volume, union_find_cluster
+from ._utils import cell_has_volume, check_positive, union_find_cluster
 
 if TYPE_CHECKING:
     from .placement.site_types import Site
@@ -112,15 +113,7 @@ class SymmetryAnalyzer:
         """
         if len(atoms) == 0:
             raise ValueError("SymmetryAnalyzer requires a non-empty Atoms object")
-        if isinstance(symmetry_tolerance, bool):
-            raise ValueError(
-                f"symmetry_tolerance must be finite and positive, got {symmetry_tolerance!r}"
-            )
-        tol = float(symmetry_tolerance)
-        if not math.isfinite(tol) or tol <= 0.0:
-            raise ValueError(
-                f"symmetry_tolerance must be finite and positive, got {symmetry_tolerance!r}"
-            )
+        tol = check_positive("symmetry_tolerance", symmetry_tolerance)
         self.atoms = atoms
         self.symmetry_tolerance = tol
         if self.symmetry_tolerance < _SYMPREC_FLOOR:
@@ -259,8 +252,13 @@ class SymmetryAnalyzer:
         )
         pair_i = np.concatenate([oi, fb_i])
         pair_j = np.concatenate([oj, fb_j])
+        seen_pairs: set[tuple[int, int]] = set()
         frames: list[np.ndarray] = []
         for i, j in zip(pair_i.tolist(), pair_j.tolist(), strict=True):
+            canon = (i, j) if i < j else (j, i)
+            if canon in seen_pairs:
+                continue
+            seen_pairs.add(canon)
             u1, raw_u2 = mat[i], mat[j]
             v2 = raw_u2 - float(np.dot(raw_u2, u1)) * u1
             n2 = float(np.linalg.norm(v2))
@@ -408,6 +406,12 @@ class SymmetryAnalyzer:
                     return False
         return True
 
+    @staticmethod
+    def _build_folded_tree(cart_pts: np.ndarray, offsets: np.ndarray | None) -> KDTree:
+        if offsets is None:
+            return KDTree(cart_pts)
+        return KDTree((cart_pts[None, :, :] + offsets[:, None, :]).reshape(-1, 3))
+
     def _frac_ops_from_dataset(self) -> list[tuple[np.ndarray, np.ndarray]]:
         if self._operations_frac is not None:
             return self._operations_frac
@@ -436,13 +440,11 @@ class SymmetryAnalyzer:
                 if len(g_frac) > _SYMMETRY_KDTREE_MIN_SITES and can_use_tree:
                     cart_full = frac_to_cart(g_frac, self._lattice)
                     if basis is not None and corr_cart is not None:
-                        cart_ref = fold_to_reduced_basis(cart_full, basis)
-                        pts = (cart_ref[None, :, :] + corr_cart[:, None, :]).reshape(
-                            -1, 3
+                        tree = self._build_folded_tree(
+                            fold_to_reduced_basis(cart_full, basis), corr_cart
                         )
                     else:
-                        pts = cart_full
-                    tree = KDTree(pts)
+                        tree = self._build_folded_tree(cart_full, None)
                 species_groups.append((g_frac, tree))
 
         for i in range(len(rots)):
@@ -503,12 +505,6 @@ class SymmetryAnalyzer:
         if not bool(np.any(pbc)):
             return np.asarray(frac, dtype=float)
         return wrap_fractional(frac, pbc)
-
-    def _apply_frac_symop(
-        self, frac_row: np.ndarray, R: np.ndarray, t: np.ndarray
-    ) -> np.ndarray:
-        """Apply r' = r @ R.T + t for row vectors (matches spglib Python examples)."""
-        return frac_row @ R.T + t
 
     def _mic_cart_sep(self, fa: np.ndarray, fb: np.ndarray) -> np.ndarray:
         """Cartesian MIC of *fa* minus *fb* under :meth:`_symmetry_pbc`."""
@@ -574,7 +570,8 @@ class SymmetryAnalyzer:
     def _orbit_connectivity(
         self,
         frac_pts: np.ndarray,
-        frac_ops: list[tuple[np.ndarray, np.ndarray]],
+        r_all: np.ndarray,
+        t_all: np.ndarray,
         source: int,
         targets: list[int],
         planar: bool,
@@ -582,7 +579,8 @@ class SymmetryAnalyzer:
         normals: np.ndarray | None = None,
     ) -> np.ndarray:
         """Return whether each target is an image of *source* under some symmetry op."""
-        if not targets or not frac_ops:
+        n_ops = int(len(r_all))
+        if not targets or n_ops == 0:
             return np.zeros(len(targets), dtype=bool)
         frac_source = np.asarray(frac_pts[source], dtype=float)
         target_idx = np.asarray(targets, dtype=int)
@@ -596,10 +594,7 @@ class SymmetryAnalyzer:
         tgt_normals = (
             normals[target_idx] if check_normals and normals is not None else None
         )
-        r_all = np.asarray([op[0] for op in frac_ops], dtype=float)
-        t_all = np.asarray([op[1] for op in frac_ops], dtype=float)
         moved_all = (r_all @ frac_source) + t_all
-        n_ops = len(frac_ops)
         bytes_per_op = max(len(targets) * 3 * np.dtype(np.float64).itemsize, 1)
         op_chunk = max(1, min(n_ops, _SYMMETRY_PAIR_CHUNK_BYTES // bytes_per_op))
         for m0 in range(0, n_ops, op_chunk):
@@ -616,7 +611,7 @@ class SymmetryAnalyzer:
                     for loc_m in np.unique(op_hits):
                         cols = rem_hits[op_hits == loc_m]
                         rot_n = self._apply_cart_rot_to_normals(
-                            src_normal, frac_ops[m0 + int(loc_m)][0]
+                            src_normal, r_all[m0 + int(loc_m)]
                         )
                         compat = self._normals_compatible(
                             np.broadcast_to(rot_n, (len(cols), 3)), rem_norms[cols]
@@ -631,7 +626,8 @@ class SymmetryAnalyzer:
     def _partition_component_into_orbits(
         self,
         frac_pts: np.ndarray,
-        frac_ops: list[tuple[np.ndarray, np.ndarray]],
+        r_all: np.ndarray,
+        t_all: np.ndarray,
         comp: list[int],
         planar: bool,
         *,
@@ -654,7 +650,7 @@ class SymmetryAnalyzer:
                 orbits.append([rep])
                 break
             connected = self._orbit_connectivity(
-                frac_pts, frac_ops, rep, others, planar, normals=normals
+                frac_pts, r_all, t_all, rep, others, planar, normals=normals
             )
             orbit = [rep]
             next_remaining: list[int] = []
@@ -672,30 +668,18 @@ class SymmetryAnalyzer:
         sites: list[Site],
         orbits: list[list[int]],
     ) -> list[Site]:
-        # Imported lazily: `placement` imports `symmetry` at module scope, so a
-        # top-level import here would create a circular import.
-        from .placement.site_types import with_symmetry
-
-        out: list[Site] = []
-        for idxs in orbits:
-            rep = min(idxs)
-            equiv_xyz = tuple(tuple(float(v) for v in sites[k].xyz) for k in idxs)
-            out.append(
-                with_symmetry(
-                    sites[rep],
-                    symmetry_multiplicity=len(idxs),
-                    symmetry_equivalent_sites=equiv_xyz,
-                )
-            )
-        return out
+        return [
+            replace(sites[min(idxs)], symmetry_multiplicity=len(idxs))
+            for idxs in orbits
+        ]
 
     @staticmethod
     def _non_identity_ops(
         frac_ops: list[tuple[np.ndarray, np.ndarray]],
-    ) -> list[tuple[np.ndarray, np.ndarray]]:
-        """Filter out identity ops (modulo integer lattice shifts) in one vectorized pass."""
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Filter out identity ops (modulo integer lattice shifts) and return stacked ``(r_all, t_all)``."""
         if not frac_ops:
-            return []
+            return np.empty((0, 3, 3), dtype=float), np.empty((0, 3), dtype=float)
         r_all = np.asarray([op[0] for op in frac_ops], dtype=float)
         t_all = np.asarray([op[1] for op in frac_ops], dtype=float)
         r_id = np.all(
@@ -703,7 +687,7 @@ class SymmetryAnalyzer:
         )
         t_id = np.all(np.abs(t_all - np.rint(t_all)) <= _SYMOP_IDENTITY_ATOL, axis=1)
         keep = ~(r_id & t_id)
-        return [op for op, is_non_id in zip(frac_ops, keep, strict=True) if is_non_id]
+        return r_all[keep], t_all[keep]
 
     @staticmethod
     def _site_orbit_block_key(site: Site) -> tuple[str, int, tuple[str, ...]]:
@@ -732,7 +716,8 @@ class SymmetryAnalyzer:
         self,
         frac_pts: np.ndarray,
         site_normals: np.ndarray,
-        non_id_ops: list[tuple[np.ndarray, np.ndarray]],
+        r_all: np.ndarray,
+        t_all: np.ndarray,
         block_indices: list[int],
         planar: bool,
     ) -> list[tuple[int, int]]:
@@ -749,7 +734,7 @@ class SymmetryAnalyzer:
             else None
         )
         pairs_out: list[tuple[int, int]] = []
-        for R, t in non_id_ops:
+        for R, t in zip(r_all, t_all, strict=True):
             pairs = (
                 self._symop_match_pairs_kdtree(
                     sub_frac, R, t, planar, kdtree_ctx=kdtree_ctx, normals=sub_normals
@@ -769,10 +754,10 @@ class SymmetryAnalyzer:
     ) -> list[Site]:
         """Group equivalent adsorption sites using spglib operations and union-find.
 
-        Returned sites carry multiplicity and equivalent-site coordinates.
-        Grouping is blocked by ``(site_type, hollow_order, support_species)``;
-        ``site_source`` (topology / Voronoi / rolling_probe) does not affect
-        orbits. The identity operation never merges distinct sites.
+        Returned sites carry symmetry multiplicity. Grouping is blocked by
+        ``(site_type, hollow_order, support_species)``; ``site_source``
+        (topology / Voronoi / rolling_probe) does not affect orbits. The
+        identity operation never merges distinct sites.
 
         Parameters
         ----------
@@ -796,6 +781,9 @@ class SymmetryAnalyzer:
             )
             if not np.all(np.isfinite(cart_arr)):
                 raise ValueError("Site coordinates must be finite")
+            n = len(sorted_sites)
+            if n < 2:
+                return self._build_orbit_output(sorted_sites, [[i] for i in range(n)])
             if planar is None:
                 if self._mode == "cluster":
                     planar = False
@@ -803,16 +791,14 @@ class SymmetryAnalyzer:
                     heights = cart_arr @ self._slab_normal()
                     planar = bool(float(np.ptp(heights)) < self.symmetry_tolerance)
             frac_ops = self._frac_ops_from_dataset()
-            non_id_ops = self._non_identity_ops(frac_ops)
-            n = len(sorted_sites)
-            if not non_id_ops or n < 2:
-                if n >= 2 and not non_id_ops:
-                    logger.debug(
-                        "analyze_site_symmetry: no non-identity symmetry operations "
-                        "(%d total); returning %d singleton orbits",
-                        len(frac_ops),
-                        n,
-                    )
+            r_all, t_all = self._non_identity_ops(frac_ops)
+            if len(r_all) == 0:
+                logger.debug(
+                    "analyze_site_symmetry: no non-identity symmetry operations "
+                    "(%d total); returning %d singleton orbits",
+                    len(frac_ops),
+                    n,
+                )
                 return self._build_orbit_output(sorted_sites, [[i] for i in range(n)])
 
             frac_pts = self._wrap_frac(self._cart_to_frac(cart_arr))
@@ -826,7 +812,12 @@ class SymmetryAnalyzer:
             for block_indices in blocks.values():
                 merge_pairs.extend(
                     self._collect_block_merge_pairs(
-                        frac_pts, site_normals, non_id_ops, block_indices, bool(planar)
+                        frac_pts,
+                        site_normals,
+                        r_all,
+                        t_all,
+                        block_indices,
+                        bool(planar),
                     )
                 )
 
@@ -837,7 +828,8 @@ class SymmetryAnalyzer:
                 orbits.extend(
                     self._partition_component_into_orbits(
                         frac_pts,
-                        non_id_ops,
+                        r_all,
+                        t_all,
                         comp,
                         bool(planar),
                         normals=orbit_normals,
@@ -860,7 +852,9 @@ class SymmetryAnalyzer:
                 if n_hat is not None
                 else cart_ref_full
             )
-            return _SymopKdtreeContext(n, cart_ref_full, False, KDTree(cart_ref))
+            return _SymopKdtreeContext(
+                n, cart_ref_full, False, self._build_folded_tree(cart_ref, None)
+            )
 
         b_red, _, corr_cart, _ = basis_entry
         cart_ref = fold_to_reduced_basis(cart_ref_full, basis_entry)
@@ -897,7 +891,7 @@ class SymmetryAnalyzer:
             n,
             cart_ref_full,
             True,
-            KDTree((cart_ref[None, :, :] + offsets[:, None, :]).reshape(-1, 3)),
+            self._build_folded_tree(cart_ref, offsets),
             basis_entry,
         )
 
@@ -908,21 +902,15 @@ class SymmetryAnalyzer:
         t: np.ndarray,
         planar: bool,
         *,
-        kdtree_ctx: _SymopKdtreeContext | None = None,
+        kdtree_ctx: _SymopKdtreeContext,
         normals: np.ndarray | None = None,
     ) -> list[tuple[int, int]]:
         """KDTree matching of transformed sites onto the catalog."""
-        if kdtree_ctx is None:
-            kdtree_ctx = self._symop_kdtree_context(frac_pts, planar)
-            if kdtree_ctx is None:
-                return self._symop_match_pairs_dense(
-                    frac_pts, R, t, planar, normals=normals
-                )
         n = kdtree_ctx.n
         tol = float(self.symmetry_tolerance)
         cart_ref_full = kdtree_ctx.cart_ref_full
         tree = kdtree_ctx.tree
-        transformed = self._apply_frac_symop(frac_pts, R, t)
+        transformed = frac_pts @ R.T + t
         cart_query_full = frac_to_cart(transformed, self._lattice)
         cart_query = (
             fold_to_reduced_basis(cart_query_full, kdtree_ctx.reduced_basis)
@@ -968,7 +956,7 @@ class SymmetryAnalyzer:
             return []
         per_col = n * 3 * np.dtype(np.float64).itemsize
         chunk = max(1, min(n, _SYMMETRY_PAIR_CHUNK_BYTES // max(per_col, 1)))
-        transformed = self._apply_frac_symop(frac_pts, R, t)
+        transformed = frac_pts @ R.T + t
         rot_n = None if normals is None else self._apply_cart_rot_to_normals(normals, R)
         pairs: list[tuple[int, int]] = []
         for i0 in range(0, n, chunk):

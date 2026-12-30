@@ -36,6 +36,7 @@ from scipy.spatial import KDTree
 from .._geom_pbc import principal_axes, slab_normal
 from .._numeric_defaults import (
     AXIS_ALIGNMENT_SWITCH_DOT,
+    DEFAULT_N_JOBS,
     DEFAULT_SITE_CONTACT_TOLERANCE,
     DEFAULT_SITE_EQUIVALENCE_TOLERANCE,
     DEFAULT_SITE_PROBE_RADIUS,
@@ -58,10 +59,9 @@ from ._constants import (
     _ROLLING_PROBE_CLASH_TOL,
     _SITE_COORD_SHELL_BASE_K,
     _SITE_DEDUP_TOLERANCE_ANG,
-    _SURFACE_COVALENT_RADIUS_FALLBACK,
     _VECTOR_NORM_EPS,
 )
-from ._parallel import DEFAULT_N_JOBS, parallel_map
+from ._parallel import parallel_map
 from .geometry import _normalize_rows, framework_radii_from_symbols, unit_normal
 from .site_coords import (
     SidePolicy,
@@ -194,14 +194,13 @@ def build_wall_framework_setup(
     work_cell = eff_cell if cell_changed else cell_arr
     pos = wrap_if_periodic(pos, work_cell, pbc_arr)
     if framework_radii is None:
-        if symbols is not None:
-            if len(symbols) != n_atoms:
-                raise ValueError(f"symbols length {len(symbols)} != n_atoms {n_atoms}")
-            radii = framework_radii_from_symbols(symbols)
-        else:
-            radii = np.full(
-                n_atoms, float(_SURFACE_COVALENT_RADIUS_FALLBACK), dtype=float
+        if symbols is None:
+            raise ValueError(
+                "build_wall_framework_setup requires framework_radii or symbols"
             )
+        if len(symbols) != n_atoms:
+            raise ValueError(f"symbols length {len(symbols)} != n_atoms {n_atoms}")
+        radii = framework_radii_from_symbols(symbols)
     else:
         radii = np.asarray(framework_radii, dtype=float).reshape(-1)
         if len(radii) != n_atoms:
@@ -382,40 +381,6 @@ def _resolve_collinear_normals(
     return [u]
 
 
-def _side_policy_mask(
-    normals: np.ndarray,
-    *,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    side_policy: SidePolicy,
-    positions: np.ndarray | None = None,
-) -> np.ndarray:
-    """Apply face policy from validated atoms PBC (2D slab only; 0D/3D unfiltered)."""
-    _require_side_policy(side_policy)
-    n = len(normals)
-    if n == 0:
-        return np.ones(0, dtype=bool)
-    normal_arr = np.asarray(normals, dtype=float).reshape(n, 3)
-    unit_normals = _normalize_rows(normal_arr)
-    valid_normals = np.linalg.norm(unit_normals, axis=1) > _VECTOR_NORM_EPS
-    keep = valid_normals.copy()
-    pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
-    n_periodic = _periodic_axis_count(pbc_arr)
-
-    if n_periodic == 2 and cell_has_volume(cell):
-        if positions is None:
-            raise ValueError("slab side_policy requires framework positions")
-        return _slab_side_policy_mask(
-            unit_normals,
-            valid_normals,
-            positions=positions,
-            cell=cell,
-            pbc=pbc_arr,
-            side_policy=side_policy,
-        )
-    return keep
-
-
 def wall_exposure_mask(
     probe_positions: np.ndarray,
     normals: np.ndarray,
@@ -431,16 +396,26 @@ def wall_exposure_mask(
     positions: np.ndarray | None = None,
 ) -> np.ndarray:
     """Ray-exposure check along *normals* plus PBC-aware face policy."""
+    _require_side_policy(side_policy)
     n = len(probe_positions)
     if n == 0:
         return np.ones(0, dtype=bool)
-    keep = _side_policy_mask(
-        normals,
-        cell=cell,
-        pbc=pbc,
-        side_policy=side_policy,
-        positions=positions,
-    )
+    unit_normals = _normalize_rows(np.asarray(normals, dtype=float).reshape(n, 3))
+    valid_normals = np.linalg.norm(unit_normals, axis=1) > _VECTOR_NORM_EPS
+    pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
+    if _periodic_axis_count(pbc_arr) == 2 and cell_has_volume(cell):
+        if positions is None:
+            raise ValueError("slab side_policy requires framework positions")
+        keep = _slab_side_policy_mask(
+            unit_normals,
+            valid_normals,
+            positions=positions,
+            cell=cell,
+            pbc=pbc_arr,
+            side_policy=side_policy,
+        )
+    else:
+        keep = valid_normals
     surviving = np.flatnonzero(keep)
     if len(surviving) == 0:
         return keep

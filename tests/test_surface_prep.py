@@ -209,7 +209,7 @@ def test_prepare_substrate_forwards_relaxation_options(
                 "alloy_fraction": 0.25,
                 "slab_relaxation_mode": "none",
             },
-            {"relax": False, "relaxation_mode": "none"},
+            {"relaxation_mode": "none"},
         ),
     ],
     ids=["enforce_top_layer_fraction", "infer_single_host", "forward_none_relax"],
@@ -262,8 +262,8 @@ def test_prepare_substrate_slab_input_skips_bulk_load(monkeypatch):
 def test_finalize_substrate_applies_pbc_and_constraints():
     from ase.constraints import FixAtoms
 
+    from metalsurfer.placement._material import material_aware_pbc
     from metalsurfer.surface_prep import (
-        apply_material_pbc,
         finalize_substrate,
         frozen_indices_from_constraints,
         identify_relaxable_surface_indices,
@@ -295,7 +295,7 @@ def test_finalize_substrate_applies_pbc_and_constraints():
     assert frozen.isdisjoint(top), "top-layer atoms must remain free to relax"
     assert frozen | top == set(range(len(finalized.atoms)))
 
-    apply_material_pbc(base, "porous")
+    base.set_pbc(material_aware_pbc("porous"))
     assert list(base.get_pbc()) == [True, True, True]
 
 
@@ -766,37 +766,22 @@ def test_prepare_substrate_bulk_id_applies_default_freeze_while_slab_preserves_c
     assert frozen_indices_from_constraints(from_slab.atoms) == [0, 1, 2]
 
 
-def test_anchor_atoms_bottom_rejects_empty_atoms():
+def test_resize_substrate_for_molecule_calculator_reattach():
     from ase import Atoms
     from ase.calculators.singlepoint import SinglePointCalculator
 
-    from metalsurfer.exceptions import GeometryValidationError
     from metalsurfer.surface_prep.prep import (
-        _anchor_atoms_bottom,
         finalize_substrate,
         resize_substrate_for_molecule,
     )
 
-    with pytest.raises(GeometryValidationError, match="Substrate has no atoms"):
-        _anchor_atoms_bottom(Atoms())
-
     slab = make_slab(symbol="Cu", nx=2, ny=2, n_layers=2)
-    slab.translate((0.0, 0.0, 2.5))
-    anchored_atoms = _anchor_atoms_bottom(slab)
-    assert float(anchored_atoms.get_positions()[:, 2].min()) == pytest.approx(0.0)
-
-    # Already anchored at z=0 preserves attached calculator.
-    sp_calc = SinglePointCalculator(anchored_atoms, energy=-1.0)
-    anchored_atoms.calc = sp_calc
-    kept = _anchor_atoms_bottom(anchored_atoms)
-    assert kept.calc is sp_calc
-
     # resize_substrate_for_molecule reattaches calculator when unresized, clears when resized.
     cfg_small_sep = AdsorptionConfig(
         slab_relaxation_mode="none", min_pbc_image_separation=1.0
     )
     anchored = finalize_substrate(
-        anchored_atoms, cfg_small_sep, material_type="slab", align=False
+        slab, cfg_small_sep, material_type="slab", align=False
     )
     anchored.atoms.calc = SinglePointCalculator(anchored.atoms, energy=-1.0)
     mol = Atoms("H", positions=[[0.0, 0.0, 0.0]])
@@ -871,7 +856,7 @@ def test_step_by_step_apis_normalize_pbc_and_guard_cell_relax(monkeypatch, tmp_p
         "Cu",
         guest_fraction=0.25,
         calculator=StubCalculator(energy=-1.0),
-        relax=False,
+        relaxation_mode="none",
         material_type="slab",
         config=cfg,
         results_dir=str(tmp_path / "alloy"),
@@ -1112,17 +1097,6 @@ def test_pbc_unwrap_frozen_mic_warn_fixatoms_and_minimum_repeats_degeneracy(capl
         caplog.clear()
         log_substrate_freeze_policy(bad_freeze)
     assert "range [-1, 99]" in caplog.text
-
-    # 6. _anchor_atoms_bottom preserves attached calculator even when translating z.
-    from metalsurfer.surface_prep.prep import _anchor_atoms_bottom
-    from tests.conftest import StubCalculator
-
-    shifted_np = Atoms("Pt2", positions=[[0.0, 0.0, 5.0], [2.5, 0.0, 5.0]])
-    stub_calc = StubCalculator(energy=-1.0)
-    shifted_np.calc = stub_calc
-    anchored = _anchor_atoms_bottom(shifted_np)
-    assert anchored.calc is stub_calc
-    assert float(anchored.get_positions()[:, 2].min()) == pytest.approx(0.0)
 
 
 def test_prepare_substrate_validates_inputs_before_loading_mlip(monkeypatch, tmp_path):

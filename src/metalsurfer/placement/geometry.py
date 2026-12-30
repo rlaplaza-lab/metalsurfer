@@ -12,50 +12,52 @@ from .._geom_pbc import (
     apply_reduced_basis_mic,
     inertia_principal_axes,
     mic_pairwise_deltas_and_distances,
+    project_out_normal,
     resolve_reduced_periodic_basis,
-    wrap_cartesian,
+)
+from .._numeric_defaults import (
+    AXIS_ALIGNMENT_SWITCH_DOT,
+    CONTACT_COVALENT_SCALE_DEFAULT,
+    CONTACT_MAX_CLOSEST_APPROACH_ANGSTROM,
+    FRAME_REF_ALIGNMENT_DOT_THRESHOLD,
+    MIN_CONTACT_RATIO_DEFAULT,
+    MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
 )
 from .._utils import cell_has_volume
 from ._cache_key import BoundedFifoCache, _pack_f64_bytes
 from ._constants import (
     _BINDER_VECTOR_MIN_NORM,
     _CONTACT_ATOM_VARIANCE_MAX,
-    _CONTACT_MAX_CLOSEST_APPROACH_ANGSTROM,
-    _CONTACT_QUALITY_COVALENT_SUM_SCALE,
     _DISTANCE_ZERO_EPS,
     _ELECTRONEGATIVE_BINDERS,
     _FLAT_PLANARITY_MAX_EXCESS,
     _FLAT_SHAPE_I1_I3_MAX,
     _FLAT_SHAPE_I2_I3_MIN,
     _FRAME_PROJECTION_TIE_EPS,
-    _FRAME_REF_ALIGNMENT_DOT_THRESHOLD,
     _GEOM_TOL_FINE,
     _GEOM_TOL_TINY,
     _INERTIA_EPS,
     _LINEAR_SHAPE_RATIO_MAX,
     _LINEAR_SYMMETRY_TOL_ANGSTROM,
     _MIC_NN_DIRECT_MAX_POINTS,
-    _MIN_CONTACT_RATIO_DEFAULT,
-    _MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
     _OCCUPANCY_NEIGHBOR_GRAPH_DISTANCE,
     _PRINCIPAL_AXIS_ROTATION_STEP_DEG,
     _PRINCIPAL_AXIS_ROTATION_STEPS,
     _PRINCIPAL_AXIS_SCORE_TIE_TOL,
     _QUATERNION_NORM_EPS,
-    _ROTATION_ALIGN_AXIS_SWITCH_DOT,
     _ROTATION_ALIGN_DOT_ANTIPARALLEL,
     _ROTATION_ALIGN_DOT_PARALLEL,
     _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
     _SITE_NEIGHBOR_REL_TOL,
-    _SURFACE_COVALENT_RADIUS_FALLBACK,
     _VECTOR_NORM_EPS,
 )
-from ._material import material_aware_pbc
+from ._material import MATERIAL_PBC, material_aware_pbc
 from .cutoffs import (
     pair_thresholds,
     radii_or_cached,
     radius_for_symbol,
     substrate_floor_thresholds,
+    tabulated_radii,
     within_cutoff,
 )
 
@@ -364,18 +366,14 @@ def compute_surface_site_frame(
     x_axis = np.zeros(3, dtype=float)
     if tangent_basis is not None:
         tb = np.asarray(tangent_basis, dtype=float).reshape(2, 3)
-        x_axis = unit_normal(
-            tb[0] - float(np.dot(tb[0], z_axis)) * z_axis, fallback=None
-        )
+        x_axis = unit_normal(project_out_normal(tb[0], z_axis), fallback=None)
         if float(np.linalg.norm(x_axis)) <= _VECTOR_NORM_EPS:
-            x_axis = unit_normal(
-                tb[1] - float(np.dot(tb[1], z_axis)) * z_axis, fallback=None
-            )
+            x_axis = unit_normal(project_out_normal(tb[1], z_axis), fallback=None)
     if float(np.linalg.norm(x_axis)) <= _VECTOR_NORM_EPS:
         ref = np.array([1.0, 0.0, 0.0], dtype=float)
-        if abs(float(np.dot(ref, z_axis))) > _FRAME_REF_ALIGNMENT_DOT_THRESHOLD:
+        if abs(float(np.dot(ref, z_axis))) > FRAME_REF_ALIGNMENT_DOT_THRESHOLD:
             ref = np.array([0.0, 1.0, 0.0], dtype=float)
-        x_axis = unit_normal(ref - float(np.dot(ref, z_axis)) * z_axis, fallback=None)
+        x_axis = unit_normal(project_out_normal(ref, z_axis), fallback=None)
     y_axis = unit_normal(np.cross(z_axis, x_axis), fallback=None)
     return np.column_stack((x_axis, y_axis, z_axis))
 
@@ -394,14 +392,8 @@ def _get_covalent_radius(symbol: str) -> float | None:
 
 
 def framework_radii_from_symbols(symbols: Sequence[str]) -> np.ndarray:
-    """Per-atom covalent radii with the shared surface fallback for missing tables."""
-    radii = []
-    for sym in symbols:
-        r = _get_covalent_radius(str(sym))
-        radii.append(
-            float(r) if r is not None else float(_SURFACE_COVALENT_RADIUS_FALLBACK)
-        )
-    return np.asarray(radii, dtype=float)
+    """Per-atom covalent radii from the shared strict cutoff table."""
+    return tabulated_radii(symbols, kind="covalent")
 
 
 def _shell_tolerances(distances: np.ndarray) -> np.ndarray:
@@ -421,13 +413,12 @@ def _pbc_pair_dists_for_points(
     """Undirected periodic minimum-image pair distances within *max_r*."""
     from .site_coords import (
         _pbc_pair_min_distances,
-        _periodic_image_offsets,
+        _prepare_periodic_dedup_pts,
     )
 
-    pbc_arr = np.asarray(pbc_list, dtype=bool)
-    has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
-    work = wrap_cartesian(coords, cell_arr, pbc_arr) if has_pbc else coords
-    offsets = _periodic_image_offsets(cell_arr, pbc_arr, max_r) if has_pbc else None
+    work, offsets = _prepare_periodic_dedup_pts(
+        coords, max_r, cell_arr, np.asarray(pbc_list, dtype=bool)
+    )
     return _pbc_pair_min_distances(
         work, max_r + _DISTANCE_ZERO_EPS, image_offsets=offsets
     )
@@ -639,26 +630,17 @@ def build_site_neighbor_table(
         cell_arr = np.asarray(cell, dtype=float)
         pbc_list = [bool(f) for f in pbc]
         if len(all_ids) > _MIC_NN_DIRECT_MAX_POINTS:
-            from scipy.spatial import KDTree
-
             from .site_coords import (
-                _build_periodic_images,
-                _periodic_image_offsets,
+                periodic_accessibility_tree,
+                wrap_if_periodic,
             )
 
             pbc_arr = np.asarray(pbc_list, dtype=bool)
-            has_pbc = bool(np.any(pbc_arr)) and cell_has_volume(cell_arr)
-            work = wrap_cartesian(all_xyz, cell_arr, pbc_arr) if has_pbc else all_xyz
             n_pts = len(all_ids)
-            ext = (
-                _build_periodic_images(
-                    work,
-                    _periodic_image_offsets(cell_arr, pbc_arr, float(np.max(windows))),
-                )
-                if has_pbc
-                else work
+            work = wrap_if_periodic(all_xyz, cell_arr, pbc_arr)
+            tree = periodic_accessibility_tree(
+                all_xyz, cell_arr, pbc_arr, float(np.max(windows))
             )
-            tree = KDTree(ext)
             hits_list = tree.query_ball_point(work, r=windows + _DISTANCE_ZERO_EPS)
             cross_adj: dict[int, set[int]] = {}
             for i, nbrs in enumerate(hits_list):
@@ -790,7 +772,7 @@ def _rotation_to_align_vector_to_target(
         # Anti-parallel: 180° rotation around any perpendicular axis.
         ref = (
             np.array([1.0, 0.0, 0.0])
-            if abs(u[0]) < _ROTATION_ALIGN_AXIS_SWITCH_DOT
+            if abs(u[0]) < AXIS_ALIGNMENT_SWITCH_DOT
             else np.array([0.0, 1.0, 0.0])
         )
         axis = np.cross(u, ref)
@@ -1177,7 +1159,7 @@ def _validated_slab_scratch(
         return (
             slab_scratch
             if len(slab_scratch.slab_pos) == expected_n
-            and slab_scratch.pbc == material_aware_pbc(material_type)
+            and tuple(slab_scratch.pbc) == MATERIAL_PBC[material_type]
             else None
         )
     return (
@@ -1190,7 +1172,7 @@ def _validated_slab_scratch(
 def calculate_contact_quality(
     molecule_atoms: Atoms,
     slab: Atoms,
-    contact_covalent_scale: float = _CONTACT_QUALITY_COVALENT_SUM_SCALE,
+    contact_covalent_scale: float = CONTACT_COVALENT_SCALE_DEFAULT,
     exclude_slab_atoms: int | None = None,
     *,
     material_type: str,
@@ -1399,8 +1381,8 @@ def covalent_floor_contact_metrics(
 def check_initial_placement_distance(
     molecule_atoms: Atoms,
     slab: Atoms,
-    min_distance: float = _MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
-    min_contact_ratio: float = _MIN_CONTACT_RATIO_DEFAULT,
+    min_distance: float = MIN_INITIAL_DISTANCE_DEFAULT_ANGSTROM,
+    min_contact_ratio: float = MIN_CONTACT_RATIO_DEFAULT,
     max_initial_distance: float | None = None,
     reject_vdw_overlaps: bool = False,
     vdw_overlap_scale: float = 1.0,
@@ -1518,9 +1500,9 @@ def check_initial_contact_quality(
     *,
     strict_initial_placement: bool = False,
     require_multiple_contact: bool = False,
-    max_closest_approach: float = _CONTACT_MAX_CLOSEST_APPROACH_ANGSTROM,
+    max_closest_approach: float = CONTACT_MAX_CLOSEST_APPROACH_ANGSTROM,
     min_contact_atoms: int = 1,
-    contact_covalent_scale: float = _CONTACT_QUALITY_COVALENT_SUM_SCALE,
+    contact_covalent_scale: float = CONTACT_COVALENT_SCALE_DEFAULT,
     exclude_slab_atoms: int | None = None,
     material_type: str,
     pairwise_distances: np.ndarray | None = None,

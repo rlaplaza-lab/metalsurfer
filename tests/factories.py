@@ -1,12 +1,11 @@
-"""Shared test data factories (random PlacementRecords for ML / Bayesian tests)."""
+"""Shared test data factories for ML / Bayesian and saturation tests."""
 
 from __future__ import annotations
 
-from typing import Literal
-
 import numpy as np
+import pandas as pd
 
-from metalsurfer.ml.schema import ComputationContext, PlacementRecord
+from metalsurfer.ml.features import FEATURE_NAMES
 from metalsurfer.models import (
     BOTransferInfo,
     MultiMolSaturationRunResult,
@@ -16,127 +15,66 @@ from metalsurfer.models import (
     ScreeningResult,
 )
 
-from .conftest import make_placement_descriptor, make_screening_result, make_slab
+from .conftest import make_screening_result, make_slab
 
 # Top-layer z for default ``make_slab()`` (n_layers=3, spacing=2.7 → max z = 5.4).
 DEFAULT_TEST_SLAB_SURFACE_Z = 5.4
 
-Variant = Literal["bayesian", "ml"]
 
-
-def make_placement_record(
-    i: int = 0,
-    molecule: str = "ethanol",
-    smiles: str = "CCO",
-    energy: float = -0.85,
-) -> PlacementRecord:
-    """Build a single deterministic PlacementRecord for ML schema/replay tests."""
-    return PlacementRecord(
-        molecule=molecule,
-        smiles=smiles,
-        surface_id="Cu_fcc111",
-        placement_id=i,
-        descriptor=make_placement_descriptor(
-            placement_id=i,
-            conformer_index=i % 3,
-            site_index=i % 5,
-            tilt_deg=15.0,
-            azimuth_deg=45.0,
-            x=float(1.0 + i * 0.1),
-            y=float(2.0 - i * 0.1),
-            surface_ref_z_abs=10.0,
-            z_abs=12.5,
-        ),
-        energy_adsorption=energy,
-        energy_adslab=-150.0 + energy,
-        energy_slab=-145.0,
-        energy_adsorbate=-5.0,
-        distance=2.3,
-        context=ComputationContext(material_type="slab"),
-    )
-
-
-def make_random_placement_records(
-    n: int,
-    *,
-    seed: int = 42,
-    variant: Variant = "ml",
-    with_binding_energies: bool | None = None,
-) -> list[PlacementRecord]:
-    """Build *n* randomized records with fixed RNG *seed* for stable tests.
-
-    ``variant="bayesian"`` matches the former ``test_bayesian`` synthetic set
-    (single pseudo-molecule, narrower site/azimuth choices, no slab energies).
-    ``variant="ml"`` matches the former ``test_ml`` synthetic set (rotating
-    molecules, optional binding-energy fields).
-    """
-    if with_binding_energies is None:
-        with_binding_energies = variant == "ml"
-
+def make_random_dataset_df(n: int, *, seed: int = 42) -> pd.DataFrame:
+    """Build a synthetic campaign-style DataFrame with *n* valid placement rows."""
     rng = np.random.RandomState(seed)
-    records: list[PlacementRecord] = []
-
     mols = ["ethanol", "methanol", "water", "CO"]
-    smiles_map = {
-        "ethanol": "CCO",
-        "methanol": "CO",
-        "water": "O",
-        "CO": "[C-]#[O+]",
-    }
-
+    smiles_map = {"ethanol": "CCO", "methanol": "CO", "water": "O", "CO": "[C-]#[O+]"}
+    rows = []
     for i in range(n):
-        if variant == "bayesian":
-            molecule, smiles, surface_id = "test", "C", "test"
-            site_choices = ["atop", "bridge", "hollow"]
-            az_choices = [0, 45, 90, 135, 180]
-        else:
-            mol = mols[i % len(mols)]
-            molecule, smiles, surface_id = mol, smiles_map[mol], "Cu_fcc111"
-            site_choices = ["atop", "bridge", "hollow", "envelope"]
-            az_choices = [0, 45, 90, 135, 180, 225, 270, 315]
-
+        mol = mols[i % len(mols)]
         z_off = float(rng.uniform(2, 3))
         tilt = float(rng.choice([0, 15, 30, 45, 60, 90]))
         e_ads = -0.5 * z_off + 0.01 * tilt + float(rng.normal(0, 0.1))
-        x_ = float(rng.uniform(-4, 4))
-        y_ = float(rng.uniform(-4, 4))
         surf_z = DEFAULT_TEST_SLAB_SURFACE_Z
-
-        descriptor = make_placement_descriptor(
-            placement_id=i,
-            conformer_index=i % 3,
-            orientation_type=str(
-                rng.choice(["parallel", "EN-down", "vertical", "round"])
-            ),
-            site_index=i % 5,
-            site_type=str(rng.choice(site_choices)),
-            tilt_deg=tilt,
-            azimuth_deg=float(rng.choice(az_choices)),
-            x=x_,
-            y=y_,
-            z_offset=z_off,
-            surface_ref_z_abs=surf_z,
-            z_abs=surf_z + z_off,
-            shape=str(rng.choice(["linear", "flat", "round"])),
+        rows.append(
+            {
+                "molecule": mol,
+                "smiles": smiles_map[mol],
+                "surface_id": "Cu_fcc111",
+                "placement_id": i,
+                "conformer_index": i % 3,
+                "x_abs": float(rng.uniform(-4, 4)),
+                "y_abs": float(rng.uniform(-4, 4)),
+                "surface_ref_z_abs": surf_z,
+                "z_abs": surf_z + z_off,
+                "quat_w": 1.0,
+                "quat_x": 0.0,
+                "quat_y": 0.0,
+                "quat_z": 0.0,
+                "energy_adsorption": e_ads,
+                "energy_adslab": float(-150 + e_ads),
+                "energy_slab": -145.0,
+                "energy_adsorbate": -5.0,
+                "distance": 2.3,
+            }
         )
-        kwargs: dict = {
-            "molecule": molecule,
-            "smiles": smiles,
-            "surface_id": surface_id,
-            "placement_id": i,
-            "descriptor": descriptor,
-            "energy_adsorption": e_ads,
-            "context": ComputationContext(material_type="slab"),
-        }
-        if with_binding_energies:
-            kwargs["energy_adslab"] = float(-150 + e_ads)
-            kwargs["energy_slab"] = -145.0
-            kwargs["energy_adsorbate"] = -5.0
-            kwargs["distance"] = 2.3
+    return pd.DataFrame(rows)
 
-        records.append(PlacementRecord(**kwargs))
 
-    return records
+def make_random_xy(n: int, *, seed: int = 42) -> tuple[pd.DataFrame, np.ndarray]:
+    """Build synthetic ``(X, y)`` matching ``FEATURE_NAMES`` for surrogate/BO tests."""
+    df = make_random_dataset_df(n, seed=seed)
+    X = pd.DataFrame(
+        {
+            "x": df["x_abs"],
+            "y": df["y_abs"],
+            "z": df["z_abs"],
+            "conformer_index": df["conformer_index"].astype(float),
+            "quat_w": df["quat_w"],
+            "quat_x": df["quat_x"],
+            "quat_y": df["quat_y"],
+            "quat_z": df["quat_z"],
+        },
+        columns=FEATURE_NAMES,
+    )
+    return X, df["energy_adsorption"].to_numpy(dtype=float)
 
 
 # ---------------------------------------------------------------------------

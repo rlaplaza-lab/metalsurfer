@@ -8,9 +8,8 @@ from ase import Atoms
 from scipy.spatial import KDTree
 
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.filters import adsorbates_mutually_disconnected
-from metalsurfer.ml.features import FEATURE_NAMES, extract_features
-from metalsurfer.ml.schema import PlacementRecord
+from metalsurfer.filters import _min_covalent_ratio_from_arrays, _pbc_for_cell
+from metalsurfer.ml.features import FEATURE_NAMES, extract_descriptor_features
 from metalsurfer.placement import (
     check_initial_placement_distance,
     enumerate_placement_specs,
@@ -21,8 +20,9 @@ from metalsurfer.placement._constants import (
     _DISSOCIATIVE_MAX_ADJACENT_SEP_CAP_ANGSTROM,
     _DISSOCIATIVE_MIN_FRAGMENT_SEP_FLOOR_ANGSTROM,
 )
+from metalsurfer.placement.cutoffs import tabulated_radii
 from metalsurfer.placement.dissociative import (
-    _compute_dissociative_site_pairs,
+    _available_dissociative_pair_indices,
     _dissociative_pair_cache_key,
     _DissociativeSitePair,
     _generate_dissociative_placement_from_spec,
@@ -118,10 +118,12 @@ def test_porous_dissociative_places_fragment2_on_mic_image():
         )
         for xyz in ([0.5, 5.0, 5.0], [8.5, 5.0, 5.0])
     ]
-    pairs = _compute_dissociative_site_pairs(
+    pairs = _get_dissociative_site_pairs(
         framework,
         config,
-        pre_resolved_sites=sites,
+        site_context=SiteContext(
+            sites=sites, use_sites=True, source="test", clustered_sites=sites
+        ),
         material_type="porous",
     )
     assert pairs
@@ -157,8 +159,13 @@ def test_dissociative_pairs_ignore_calculator_ttt_on_slabs():
         )
         for xyz in ([2.0, 2.0, 8.0], [4.0, 2.0, 8.0], [2.0, 2.0, 0.4])
     ]
-    pairs = _compute_dissociative_site_pairs(
-        slab, config, pre_resolved_sites=stacked, material_type="slab"
+    pairs = _get_dissociative_site_pairs(
+        slab,
+        config,
+        site_context=SiteContext(
+            sites=stacked, use_sites=True, source="test", clustered_sites=stacked
+        ),
+        material_type="slab",
     )
     in_plane = [
         float(np.hypot(*(np.asarray(p.xyz1)[:2] - np.asarray(p.xyz2)[:2])))
@@ -170,14 +177,25 @@ def test_dissociative_pairs_ignore_calculator_ttt_on_slabs():
 
     # Adsorbate near the cell floor is the vacuum image of a high atom.
     # z-periodic MIC pulls it onto the site; slab PBC leaves it behind the plane.
-    kept = _compute_dissociative_site_pairs(
+    top_pairs = _get_dissociative_site_pairs(
         slab,
         config,
-        existing_adsorbate_positions=np.array([[2.0, 2.0, 0.4]]),
-        pre_resolved_sites=stacked[:2],
+        site_context=SiteContext(
+            sites=stacked[:2],
+            use_sites=True,
+            source="test",
+            clustered_sites=stacked[:2],
+        ),
         material_type="slab",
     )
-    assert kept
+    kept_idx = _available_dissociative_pair_indices(
+        top_pairs,
+        np.array([[2.0, 2.0, 0.4]]),
+        cell=np.asarray(slab.get_cell(), dtype=float),
+        pbc=[True, True, False],
+        min_separation=float(config.min_adsorbate_separation),
+    )
+    assert kept_idx
 
 
 def test_periodic_site_pair_candidates_match_find_mic_on_wrap_cell():
@@ -270,16 +288,12 @@ def test_dissociative_placement_supported_for_nanoparticle():
         nanoparticle, config, material_type="nanoparticle"
     )
     assert pairs, "Au₁₃ fixture must expose dissociative site pairs"
-    # Pair catalog must come from wall hollow/bridge sites only (not atop/void),
-    # including when passed an explicit mixed raw catalog.
+    # Pair catalog must come from wall hollow/bridge sites only (not atop/void).
     all_sites = get_unified_sites(nanoparticle, material_type="nanoparticle")
     assert {"atop", "hollow"} <= {s.site_type for s in all_sites}
-    cell = np.asarray(nanoparticle.get_cell(), dtype=float)
     filtered = _resolve_dissociative_site_entries(
         nanoparticle,
         config,
-        raw_sites=all_sites,
-        cell_arr=cell,
         material_type="nanoparticle",
     )
     assert filtered
@@ -287,12 +301,7 @@ def test_dissociative_placement_supported_for_nanoparticle():
         s.site_type in ("hollow", "bridge") and s.kind == "wall" for s in filtered
     )
     hollow_xyz = {tuple(np.round(s.xyz, 6)) for s in filtered}
-    for catalog in (
-        pairs,
-        _get_dissociative_site_pairs(
-            nanoparticle, config, raw_sites=all_sites, material_type="nanoparticle"
-        ),
-    ):
+    for catalog in (pairs,):
         assert catalog
         for pair in catalog:
             assert tuple(np.round(pair.xyz1, 6)) in hollow_xyz
@@ -482,7 +491,6 @@ def test_dissociative_site_context_does_not_reenumerate(monkeypatch):
     """A provided site_context must not silently widen via get_unified_sites."""
     slab = make_slab()
     config = AdsorptionConfig(enable_dissociative_placement=True)
-    cell = np.asarray(slab.get_cell(), dtype=float)
     ctx = SiteContext(sites=[], use_sites=True, source="test")
 
     def _boom(*_a, **_k):
@@ -493,7 +501,7 @@ def test_dissociative_site_context_does_not_reenumerate(monkeypatch):
     )
     assert (
         _resolve_dissociative_site_entries(
-            slab, config, site_context=ctx, cell_arr=cell, material_type="slab"
+            slab, config, site_context=ctx, material_type="slab"
         )
         == []
     )
@@ -503,10 +511,10 @@ def test_dissociative_site_context_does_not_reenumerate(monkeypatch):
 
     auto_ctx = site_context_for_sampling(slab, config, material_type="slab")
     with_ctx = _resolve_dissociative_site_entries(
-        slab, config, site_context=auto_ctx, cell_arr=cell, material_type="slab"
+        slab, config, site_context=auto_ctx, material_type="slab"
     )
     without_ctx = _resolve_dissociative_site_entries(
-        slab, config, site_context=None, cell_arr=cell, material_type="slab"
+        slab, config, site_context=None, material_type="slab"
     )
     assert len(with_ctx) == len(without_ctx)
     assert {s.site_type for s in with_ctx} == {s.site_type for s in without_ctx}
@@ -655,14 +663,7 @@ def test_dissociative_com_features_and_record_replay():
             continue
         placed, descriptor = result
         assert descriptor.fragment_positions is not None
-        record = PlacementRecord.from_descriptor(
-            descriptor,
-            molecule="H2",
-            smiles="[H][H]",
-            material_type="slab",
-        )
-        assert record.descriptor.fragment_positions == descriptor.fragment_positions
-        feats = extract_features(record)
+        feats = extract_descriptor_features(descriptor)
         assert list(feats.keys()) == FEATURE_NAMES
         assert "x" in feats and "y" in feats
         assert "fragment_positions" not in feats
@@ -672,18 +673,9 @@ def test_dissociative_com_features_and_record_replay():
         by_pair.setdefault(int(spec.site_index), []).append(
             (float(spec.z_fraction), row)
         )
-
-        flat = record.to_flat_dict(include_provenance=True)
-        assert flat.get("initial_fragment_positions") is not None
-        restored = PlacementRecord.from_flat_dict(flat)
-        assert (
-            restored.descriptor.fragment_positions
-            == record.descriptor.fragment_positions
-        )
-        replay_desc = restored.to_placement_descriptor()
-        assert replay_desc.fragment_positions == descriptor.fragment_positions
+        assert descriptor.fragment_positions is not None
         assert np.allclose(
-            np.asarray(replay_desc.fragment_positions, dtype=float),
+            np.asarray(descriptor.fragment_positions, dtype=float),
             placed.get_positions(),
             atol=1e-8,
         )
@@ -704,10 +696,7 @@ def test_dissociative_com_features_and_record_replay():
         )
         assert res_z is not None, reason_z
         _, desc_z = res_z
-        rec_z = PlacementRecord.from_descriptor(
-            desc_z, molecule="H2", smiles="[H][H]", material_type="slab"
-        )
-        feats_z = extract_features(rec_z)
+        feats_z = extract_descriptor_features(desc_z)
         z_feats.append(tuple(round(feats_z[name], 10) for name in FEATURE_NAMES))
     assert z_feats[0] != z_feats[1]
 
@@ -745,7 +734,6 @@ def test_dissociative_pair_cache_ignores_site_context_calls():
         sites=[lonely],
         use_sites=True,
         source="test",
-        raw_unclustered=[lonely],
         clustered_sites=[lonely],
     )
     empty = _get_dissociative_site_pairs(
@@ -771,15 +759,12 @@ def test_dissociative_pair_cache_hits_with_site_context_and_occupancy(monkeypatc
         sites=core.sites,
         use_sites=True,
         source=core.source,
-        raw_unclustered=core.raw_unclustered,
         clustered_sites=core.clustered_sites,
     )
-    occ = np.array([[0.5, 0.5, 8.0]], dtype=float)
 
     first = _get_dissociative_site_pairs(
         slab,
         config,
-        existing_adsorbate_positions=occ,
         site_context=ctx,
         material_type="slab",
     )
@@ -787,30 +772,29 @@ def test_dissociative_pair_cache_hits_with_site_context_and_occupancy(monkeypatc
     assert n_cached >= 1
 
     calls = {"n": 0}
-    orig = dissoc_mod._compute_dissociative_site_pairs
+    orig = dissoc_mod._build_filtered_site_pairs
 
     def _counting(*args, **kwargs):
         calls["n"] += 1
         return orig(*args, **kwargs)
 
-    monkeypatch.setattr(dissoc_mod, "_compute_dissociative_site_pairs", _counting)
+    monkeypatch.setattr(dissoc_mod, "_build_filtered_site_pairs", _counting)
     second = _get_dissociative_site_pairs(
         slab,
         config,
-        existing_adsorbate_positions=occ,
         site_context=ctx,
         material_type="slab",
     )
     assert calls["n"] == 0
     assert len(second) == len(first)
 
-    other_occ = np.array([[5.0, 5.0, 8.0]], dtype=float)
+    # Different adsorbate symbols miss the cache and rebuild pairs.
     _get_dissociative_site_pairs(
         slab,
         config,
-        existing_adsorbate_positions=other_occ,
         site_context=ctx,
         material_type="slab",
+        adsorbate_symbols=["O", "O"],
     )
     assert calls["n"] == 1
     assert len(_DISSOCIATIVE_PAIR_CACHE) > n_cached
@@ -836,44 +820,31 @@ def test_dissociative_uses_clustered_not_raw_near_duplicates():
         material_type=base.material_type,
         env_fingerprint=base.env_fingerprint,
     )
-    inflated_raw = list(core.raw_unclustered or []) + [twin]
-    cell = np.asarray(slab.get_cell(), dtype=float)
+    inflated_raw = list(core.clustered_sites or []) + [twin]
     n_clustered = len(
         _resolve_dissociative_site_entries(
             slab,
             config,
             site_context=core,
-            cell_arr=cell,
             material_type="slab",
         )
     )
-    # Explicit raw list clusters near-duplicates before the hollow filter.
-    n_raw = len(
+    # SiteContext with clustered_sites uses the clustered list, not inflated sites.
+    ctx_with_clustered = SiteContext(
+        sites=inflated_raw,
+        use_sites=True,
+        source=core.source,
+        clustered_sites=core.clustered_sites,
+    )
+    n_from_ctx = len(
         _resolve_dissociative_site_entries(
             slab,
             config,
-            raw_sites=inflated_raw,
-            cell_arr=cell,
+            site_context=ctx_with_clustered,
             material_type="slab",
         )
     )
-    assert n_raw == n_clustered
-    # Hand-built context with only raw_unclustered still clusters, not sampling sites.
-    n_legacy = len(
-        _resolve_dissociative_site_entries(
-            slab,
-            config,
-            site_context=SiteContext(
-                sites=core.sites,
-                use_sites=True,
-                source=core.source,
-                raw_unclustered=inflated_raw,
-            ),
-            cell_arr=cell,
-            material_type="slab",
-        )
-    )
-    assert n_legacy == n_clustered
+    assert n_from_ctx == n_clustered
 
 
 def test_dissociative_rejects_opposite_face_and_ligand_sites():
@@ -943,6 +914,8 @@ def test_dissociative_rejects_opposite_face_and_ligand_sites():
         height_override=2.0,
         slab=np_atoms,
         slab_for_sites=None,
+        shared_normal=np.array([0.0, 0.0, 1.0]),
+        plane_heights=(0.0, 0.0),
     )
     assert fail_reason is None and placed is not None
     _, desc = placed
@@ -979,11 +952,16 @@ def test_dissociative_sparse_np_cap_rejects_opposite_face_pair():
         env_fingerprint=((), (), 0),
     )
     assert (
-        _compute_dissociative_site_pairs(
+        _get_dissociative_site_pairs(
             sparse_np,
             AdsorptionConfig(enable_dissociative_placement=True),
             material_type="nanoparticle",
-            pre_resolved_sites=[h1, h2],
+            site_context=SiteContext(
+                sites=[h1, h2],
+                use_sites=True,
+                source="test",
+                clustered_sites=[h1, h2],
+            ),
         )
         == []
     )
@@ -1073,7 +1051,6 @@ def test_dissociative_covered_slab_excludes_occupied_hollows_and_stays_clash_fre
         covered,
         config,
         slab_for_sites=slab,
-        existing_adsorbate_positions=pre_pos,
         material_type="slab",
         adsorbate_symbols=["H", "H"],
     )
@@ -1113,13 +1090,15 @@ def test_dissociative_covered_slab_excludes_occupied_hollows_and_stays_clash_fre
         ads_atoms, slab, material_type="slab"
     )
     assert ok, (min_d, dist_reason)
-    assert adsorbates_mutually_disconnected(
-        ads_atoms,
-        pre_ads,
-        config.connectivity_multiplier,
-        cell=slab.get_cell(),
-        material_type="slab",
-    )
+    cell_arr = np.asarray(slab.get_cell(), dtype=float)
+    assert _min_covalent_ratio_from_arrays(
+        np.asarray(ads_atoms.positions, dtype=float),
+        tabulated_radii(ads_atoms.get_chemical_symbols(), kind="covalent"),
+        np.asarray(pre_ads.positions, dtype=float),
+        tabulated_radii(pre_ads.get_chemical_symbols(), kind="covalent"),
+        cell=cell_arr,
+        pbc=_pbc_for_cell("slab", cell_arr),
+    ) > float(config.connectivity_multiplier)
 
 
 def test_dissociative_stepped_slab_does_not_pair_across_large_step():
@@ -1137,19 +1116,29 @@ def test_dissociative_stepped_slab_does_not_pair_across_large_step():
 
     # Only the two step-separated hollows (d_xy=2.0, dz=5.0 -> 3D d=5.385 Å): no pair.
     assert (
-        _compute_dissociative_site_pairs(
+        _get_dissociative_site_pairs(
             stepped,
             config,
-            pre_resolved_sites=[h_low_a, h_high],
+            site_context=SiteContext(
+                sites=[h_low_a, h_high],
+                use_sites=True,
+                source="test",
+                clustered_sites=[h_low_a, h_high],
+            ),
             material_type="slab",
         )
         == []
     )
     # With a same-terrace partner present (d_xy=2.5 Å), only the same-terrace pair forms.
-    pairs = _compute_dissociative_site_pairs(
+    pairs = _get_dissociative_site_pairs(
         stepped,
         config,
-        pre_resolved_sites=[h_low_a, h_low_b, h_high],
+        site_context=SiteContext(
+            sites=[h_low_a, h_low_b, h_high],
+            use_sites=True,
+            source="test",
+            clustered_sites=[h_low_a, h_low_b, h_high],
+        ),
         material_type="slab",
     )
     assert len(pairs) == 1
@@ -1198,14 +1187,22 @@ def test_dissociative_pair_readonly_arrays_pbc_cache_key_and_occupancy_scale_inv
     # Occupy the middle three hollows (2.5, 5.0, 7.5): remaining (0.0, 10.0) are 10 A apart
     # and must NOT pair even though their post-occupancy separation is 10 A.
     occ = np.array([[2.5, 0.0, 0.2], [5.0, 0.0, 0.2], [7.5, 0.0, 0.2]])
-    pairs_occ = _compute_dissociative_site_pairs(
+    base_pairs = _get_dissociative_site_pairs(
         row_slab,
         cfg,
-        pre_resolved_sites=hollows,
-        existing_adsorbate_positions=occ,
+        site_context=SiteContext(
+            sites=hollows, use_sites=True, source="test", clustered_sites=hollows
+        ),
         material_type="slab",
     )
-    assert pairs_occ == []
+    avail = _available_dissociative_pair_indices(
+        base_pairs,
+        occ,
+        cell=np.asarray(row_slab.get_cell(), dtype=float),
+        pbc=[True, True, False],
+        min_separation=float(cfg.min_adsorbate_separation),
+    )
+    assert avail == []
 
 
 def test_dissociative_preserves_adsorbate_info_arrays_and_clamps_contact_pad(
@@ -1319,10 +1316,12 @@ def test_dissociative_separation_window_heavy_diatomic_does_not_collapse():
         cell=cell,
         pbc=[True, True, False],
     )
-    pairs = _compute_dissociative_site_pairs(
+    pairs = _get_dissociative_site_pairs(
         wide_slab,
         cfg,
-        pre_resolved_sites=hollows,
+        site_context=SiteContext(
+            sites=hollows, use_sites=True, source="test", clustered_sites=hollows
+        ),
         material_type="slab",
         adsorbate_symbols=["I", "I"],
     )
@@ -1351,10 +1350,12 @@ def test_dissociative_bridge_pair_preserves_bridge_site_type():
         skip_topology_check=True,
         enable_dissociative_placement=True,
     )
-    pairs = _compute_dissociative_site_pairs(
+    pairs = _get_dissociative_site_pairs(
         slab,
         cfg,
-        pre_resolved_sites=bridges,
+        site_context=SiteContext(
+            sites=bridges, use_sites=True, source="test", clustered_sites=bridges
+        ),
         material_type="slab",
         adsorbate_symbols=["H", "H"],
     )

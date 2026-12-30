@@ -7,7 +7,8 @@ from typing import Any
 import numpy as np
 
 from ._messages import missing_required_column
-from ._utils import _try_parse_finite_float
+
+_SCALAR_FLOAT_TYPES = (int, float, str, np.integer, np.floating)
 
 # Canonical pandas NA strings (case-preserved for pandas ``na_values=...``).
 PANDAS_NA_VALUES: tuple[str, ...] = (
@@ -38,10 +39,6 @@ PANDAS_NA_VALUES: tuple[str, ...] = (
 _MISSING_TOKENS: frozenset[str] = frozenset(PANDAS_NA_VALUES)
 _BOOL_TRUE_TOKENS = frozenset({"true", "1", "1.0", "yes", "y", "t"})
 _BOOL_FALSE_TOKENS = frozenset({"false", "0", "0.0", "no", "n", "f"})
-
-
-def _normalized_cell_text(value: Any) -> str:
-    return str(value).strip().lower()
 
 
 def is_missing(value: Any) -> bool:
@@ -98,21 +95,17 @@ def parse_int_strict(value: Any) -> int:
 
 
 def _parse_float_nonmissing(value: Any) -> float:
-    parsed = _try_parse_finite_float(value)
-    if parsed is not None:
-        return parsed
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"float value must not be bool, got {value!r}")
-    if isinstance(value, (float, np.floating)):
+    if not isinstance(value, _SCALAR_FLOAT_TYPES):
+        raise ValueError(f"invalid float value: {value!r}")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid float value: {value!r}") from exc
+    if not isfinite(parsed):
         raise ValueError(f"float value must be finite, got {value!r}")
-    if isinstance(value, str):
-        try:
-            float(value)
-        except (ValueError, OverflowError):
-            pass
-        else:
-            raise ValueError(f"float value must be finite, got {value!r}")
-    raise ValueError(f"invalid float value: {value!r}")
+    return parsed
 
 
 def parse_float_strict(value: Any) -> float:

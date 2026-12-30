@@ -32,8 +32,9 @@ from metalsurfer import (
     prepare_substrate,
     run_adsorption,
 )
+from metalsurfer._geom_pbc import reciprocal_plane_spacings
 from metalsurfer.conformers import create_conformers_from_smiles
-from metalsurfer.surface_prep import Substrate, compute_minimum_supercell
+from metalsurfer.surface_prep import Substrate
 
 N_PT = 256
 DIAMETER_MARGIN_ANG = 0.25
@@ -95,17 +96,11 @@ def separation_for_diameter(
     config: AdsorptionConfig, slab: Atoms, diameter: float
 ) -> float:
     """Return the largest image gap that still fits *diameter* in *slab*."""
-    separation = float(config.min_pbc_image_separation)
-    while separation > 0.0:
-        repeat = compute_minimum_supercell(
-            slab.cell.array,
-            diameter,
-            min_separation=separation,
-        )
-        if repeat == (1, 1):
-            return separation
-        separation = round(separation - 0.01, 2)
-    return 0.0
+    min_spacing = float(reciprocal_plane_spacings(slab.cell.array[:2]).min())
+    max_gap = min_spacing - diameter
+    if max_gap <= 0.0:
+        return 0.0
+    return min(float(config.min_pbc_image_separation), round(max_gap, 2))
 
 
 def fit_image_separation(

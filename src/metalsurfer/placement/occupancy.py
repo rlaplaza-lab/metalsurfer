@@ -63,39 +63,16 @@ def existing_adsorbate_positions(
     return np.asarray(full_slab.get_positions()[n_sub:], dtype=float)
 
 
-def existing_adsorbate_cloud(
+def bound_existing_adsorbate_cloud(
     slab_for_sites: Atoms,
     full_slab: Atoms | None,
-) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Existing adsorbate positions and covalent radii, or ``(None, None)``.
-
-    Parameters
-    ----------
-    slab_for_sites
-        Bare substrate used for site detection.
-    full_slab
-        Full system that may include pre-adsorbed atoms.
-    """
-    pos = existing_adsorbate_positions(slab_for_sites, full_slab)
-    if pos is None or full_slab is None:
-        return None, None
-    n_sub = len(slab_for_sites)
-    symbols = list(full_slab.get_chemical_symbols()[n_sub:])
-    radii = tabulated_radii(symbols, kind="covalent")
-    return pos, radii
-
-
-def bound_adsorbate_cloud(
-    positions: np.ndarray,
-    radii: np.ndarray,
-    slab: Atoms,
     *,
     cell: np.ndarray,
     pbc: Sequence[bool],
     connectivity_multiplier: float,
     material_type: str = "slab",
-) -> tuple[np.ndarray, np.ndarray]:
-    """Keep adsorbate atoms bound to or contacting *slab* for occupancy pruning.
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Extract and filter the pre-adsorbed occupancy cloud in one call.
 
     Retains covalently bound atoms plus surface-contacting physisorbed or
     flat-lying segments (``cov_bound | phys_contact``) while excluding upright
@@ -104,12 +81,20 @@ def bound_adsorbate_cloud(
     Waals distances from pore walls and are kept intact so occupied pores are
     never treated as empty.
     """
-    if len(positions) == 0 or len(slab) == 0 or material_type == "porous":
+    positions = existing_adsorbate_positions(slab_for_sites, full_slab)
+    if positions is None or full_slab is None:
+        return None, None
+    n_sub = len(slab_for_sites)
+    radii = tabulated_radii(
+        list(full_slab.get_chemical_symbols()[n_sub:]), kind="covalent"
+    )
+    if len(positions) == 0 or n_sub == 0 or material_type == "porous":
         return positions, radii
-    slab_pos = np.asarray(slab.get_positions(), dtype=float)
-    slab_radii = tabulated_radii(list(slab.get_chemical_symbols()), kind="covalent")
-    pbc_list = list(pbc)
-    dists = geom._mol_slab_pairwise_distances(positions, slab_pos, cell, pbc_list)
+    slab_pos = np.asarray(slab_for_sites.get_positions(), dtype=float)
+    slab_radii = tabulated_radii(
+        list(slab_for_sites.get_chemical_symbols()), kind="covalent"
+    )
+    dists = geom._mol_slab_pairwise_distances(positions, slab_pos, cell, list(pbc))
     r_sum = pair_thresholds(radii, slab_radii, 1.0)
     cov_bound = np.any(
         within_cutoff(dists, float(connectivity_multiplier) * r_sum),
@@ -127,38 +112,13 @@ def bound_adsorbate_cloud(
             _PHYSISORPTION_NEIGHBOR_COVALENT_SCALE * r_sum,
         ),
     )
-    phys_contact = np.any(within_cutoff(dists, phys_cut), axis=1)
-    keep = cov_bound | phys_contact
+    keep = cov_bound | np.any(within_cutoff(dists, phys_cut), axis=1)
     if not bool(np.any(keep)):
         return (
             np.zeros((0, positions.shape[-1]), dtype=float),
             np.zeros((0,), dtype=float),
         )
     return positions[keep], radii[keep]
-
-
-def bound_existing_adsorbate_cloud(
-    slab_for_sites: Atoms,
-    full_slab: Atoms | None,
-    *,
-    cell: np.ndarray,
-    pbc: Sequence[bool],
-    connectivity_multiplier: float,
-    material_type: str = "slab",
-) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Extract and filter the pre-adsorbed occupancy cloud in one call."""
-    pos, radii = existing_adsorbate_cloud(slab_for_sites, full_slab)
-    if pos is None or radii is None:
-        return None, None
-    return bound_adsorbate_cloud(
-        pos,
-        radii,
-        slab_for_sites,
-        cell=cell,
-        pbc=pbc,
-        connectivity_multiplier=connectivity_multiplier,
-        material_type=material_type,
-    )
 
 
 def incoming_inplane_radius(
@@ -206,10 +166,6 @@ def _normalize_existing_positions(existing: np.ndarray) -> np.ndarray:
             f"existing adsorbate positions must have shape (n, 3), got {arr.shape}"
         )
     return arr
-
-
-def _site_is_void_mask(sites: Sequence[Site]) -> np.ndarray:
-    return np.asarray([s.kind == "void" for s in sites], dtype=bool)
 
 
 def _lateral_distances(
@@ -293,7 +249,10 @@ def _sites_clearance_and_anchor_mask(
     )
     normals = np.asarray([s.normal for s in sites], dtype=float)
     lateral = _lateral_distances(
-        mic_vecs, normals, is_void=_site_is_void_mask(sites), euclid=euclid
+        mic_vecs,
+        normals,
+        is_void=np.asarray([s.kind == "void" for s in sites], dtype=bool),
+        euclid=euclid,
     )
     min_dists = np.min(lateral, axis=1)
     reusable = lateral if need_mic_vecs else np.zeros((n, 0), dtype=float)
@@ -314,31 +273,6 @@ def _footprint_clearances_from_mic(
     return np.min(arr - r_exist, axis=1) - float(incoming_radius)
 
 
-def available_site_indices(
-    sites: Sequence[Site],
-    existing_positions: np.ndarray | None,
-    *,
-    cell: np.ndarray,
-    pbc: list[bool],
-    min_separation: float,
-) -> list[int]:
-    """Original indices into *sites* that pass in-plane occupancy (or all if empty).
-
-    Empty mask means zero capacity.
-    """
-    if existing_positions is None or np.asarray(existing_positions).size == 0:
-        return list(range(len(sites)))
-
-    anchor_mask, _min_dists, _mic_vecs = _sites_clearance_and_anchor_mask(
-        sites,
-        existing_positions,
-        cell=cell,
-        pbc=pbc,
-        min_separation=min_separation,
-    )
-    return [i for i, keep in enumerate(anchor_mask) if keep]
-
-
 def filter_sites_by_occupancy(
     sites: Sequence[Site],
     existing_positions: np.ndarray | None,
@@ -348,11 +282,13 @@ def filter_sites_by_occupancy(
     min_separation: float,
 ) -> list[Site]:
     """Keep sites that pass in-plane occupancy (order preserved)."""
-    keep = available_site_indices(
+    if existing_positions is None or np.asarray(existing_positions).size == 0:
+        return list(sites)
+    anchor_mask, _, _ = _sites_clearance_and_anchor_mask(
         sites,
         existing_positions,
         cell=cell,
         pbc=pbc,
         min_separation=min_separation,
     )
-    return [sites[i] for i in keep]
+    return [sites[i] for i, keep in enumerate(anchor_mask) if keep]

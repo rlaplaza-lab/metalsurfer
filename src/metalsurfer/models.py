@@ -51,6 +51,7 @@ from .reporting import (
     format_saturation_completion as _format_saturation_completion,
 )
 from .result_paths import (
+    MAX_PATH_LABEL_BYTES,
     conformer_poscar_relpath,
     conformer_xyz_name,
     molecule_all_vasp_dir,
@@ -100,12 +101,6 @@ class ReferenceEnergies:
         float or None
         """
         return self.molecule_energies.get(molecule_name)
-
-    def get_conformer_pack(
-        self, molecule_name: str
-    ) -> tuple[list[Atoms], list[float]] | None:
-        """Return the cached pre-opt conformer pack for *molecule_name*, if any."""
-        return self.conformer_packs.get(molecule_name)
 
 
 @dataclass
@@ -334,9 +329,7 @@ class PlacementDescriptor:
     """Initial (pre-relax) placement: spec fields + resolved absolute pose.
 
     Absolute pose (``x_abs`` / ``y_abs`` / ``z_abs`` + quaternion) plus
-    ``conformer_index`` is the ML/BO feature geometry — the same ingredients
-    :func:`~metalsurfer.ml.features.placement_pose_from_features` maps back to
-    a :class:`PlacementPose` for molecular replay. Site/orientation fields are
+    ``conformer_index`` is the ML/BO feature geometry. Site/orientation fields are
     enumeration provenance for the *initial* placement; adsorbates may move
     during relaxation. Post-relax geometry lives in on-disk structures, not
     these fields.
@@ -471,12 +464,7 @@ class PlacementDescriptor:
         for f in fields(cls):
             if f.name in values:
                 continue
-            coercer = _RICH_FIELD_COERCERS.get(f.name)
-            if coercer is None:
-                raise ValueError(
-                    f"no rich-row coercer for PlacementDescriptor field {f.name!r}"
-                )
-            values[f.name] = coercer(row)
+            values[f.name] = _RICH_FIELD_COERCERS[f.name](row)
         return cls(**values)
 
 
@@ -606,20 +594,6 @@ def build_molecule_summary(
     )
 
 
-def _flatten_step_run(
-    step_name: str,
-    step_results: list[ScreeningResult],
-) -> ScreeningRunResult | None:
-    """Build one screening-like run for a saturation step, or ``None`` if empty."""
-    if not step_results:
-        return None
-    return ScreeningRunResult(
-        molecule=step_name,
-        results=step_results,
-        summary=build_molecule_summary(step_name, step_results),
-    )
-
-
 @dataclass
 class ScreeningRunResult:
     """All results for a single molecule within a screening run."""
@@ -627,6 +601,19 @@ class ScreeningRunResult:
     molecule: str
     results: list[ScreeningResult]
     summary: MoleculeSummary | None = None
+
+    @classmethod
+    def from_results(
+        cls,
+        molecule: str,
+        results: list[ScreeningResult],
+    ) -> ScreeningRunResult:
+        """Build a :class:`ScreeningRunResult` with a computed summary."""
+        return cls(
+            molecule=molecule,
+            results=results,
+            summary=build_molecule_summary(molecule, results),
+        )
 
     def to_rows(
         self,
@@ -759,11 +746,11 @@ def _saturation_step_structure_paths(
     and per-molecule ``energy_adsorption`` live in the detail-CSV rows).
     """
     return {
-        "step_structure_path": str(mol_dir / f"step_{step:03d}_best_slab.xyz"),
-        "step_structure_energy_path": str(
+        "step_structure_path": (mol_dir / f"step_{step:03d}_best_slab.xyz").as_posix(),
+        "step_structure_energy_path": (
             mol_dir / _saturation_step_eads_xyz_name(step, energy_adsorption)
-        ),
-        "step_adsorbate_path": str(mol_dir / f"step_{step:03d}_adsorbate.xyz"),
+        ).as_posix(),
+        "step_adsorbate_path": (mol_dir / f"step_{step:03d}_adsorbate.xyz").as_posix(),
     }
 
 
@@ -811,12 +798,12 @@ def _placement_rows_for_results(
     return [
         r.to_row(
             xyz_path=(
-                str(step_xyz / conformer_xyz_name(r.placement_id))
+                (step_xyz / conformer_xyz_name(r.placement_id)).as_posix()
                 if step_xyz is not None
                 else None
             ),
             poscar_path=(
-                str(step_vasp / conformer_poscar_relpath(r.placement_id))
+                (step_vasp / conformer_poscar_relpath(r.placement_id)).as_posix()
                 if step_vasp is not None
                 and cell_has_volume(r.atoms.get_cell(), positive_only=True)
                 else None
@@ -904,7 +891,7 @@ class SaturationStepResult:
         self,
         *,
         results_dir: str | Path,
-        saturation_molecule: str,
+        saturation_molecule: str | None = None,
         context_row: Mapping[str, Any] | None = None,
         include_provenance: bool = False,
     ) -> dict[str, Any]:
@@ -916,12 +903,13 @@ class SaturationStepResult:
             Base directory used to format structure path strings (no files are
             written).
         saturation_molecule
-            Molecule label for the saturation run.
+            Molecule label for the saturation run (defaults to ``self.molecule``).
         context_row
             Optional extra context fields to merge into the row.
         include_provenance
             If True, include pre-relax provenance columns.
         """
+        label = self.molecule if saturation_molecule is None else saturation_molecule
         info = _require_step_transfer(self.bo_transfer_enabled, self.transfer)
         return _saturation_detail_row(
             best=self.best_result,
@@ -930,17 +918,17 @@ class SaturationStepResult:
             bo_transfer_enabled=self.bo_transfer_enabled,
             transfer_info=info,
             results_dir=results_dir,
-            mol_dir_label=saturation_molecule,
+            mol_dir_label=label,
             context_row=context_row,
             include_provenance=include_provenance,
-            extra={"molecule": saturation_molecule},
+            extra={"molecule": label},
         )
 
     def to_rows(
         self,
         *,
         results_dir: str | Path,
-        saturation_molecule: str,
+        saturation_molecule: str | None = None,
         context_row: Mapping[str, Any] | None = None,
         write_vasp_inputs: bool = False,
         include_provenance: bool = False,
@@ -953,7 +941,7 @@ class SaturationStepResult:
             Base directory used to format structure path strings (no files are
             written).
         saturation_molecule
-            Molecule label for the saturation run.
+            Molecule label for the saturation run (defaults to ``self.molecule``).
         context_row
             Optional extra context fields to merge into each row.
         write_vasp_inputs
@@ -964,9 +952,10 @@ class SaturationStepResult:
         """
         if not self.all_results:
             return []
+        label = self.molecule if saturation_molecule is None else saturation_molecule
         step_xyz, step_vasp = _saturation_step_placement_dirs(
             results_dir,
-            saturation_molecule,
+            label,
             self.step,
             write_vasp_inputs=write_vasp_inputs,
         )
@@ -982,7 +971,7 @@ class SaturationStepResult:
             context_row=context_row,
             include_provenance=include_provenance,
             extra={
-                "molecule": saturation_molecule,
+                "molecule": label,
                 "bo_transfer_enabled": self.bo_transfer_enabled,
                 **info.to_saturation_columns(),
             },
@@ -1000,13 +989,14 @@ class SaturationRunResult:
 
     def to_flattened_runs(self) -> list[ScreeningRunResult]:
         """Flatten all saturation steps into screening-like run results."""
-        flattened_runs: list[ScreeningRunResult] = []
-        for step_result in self.steps:
-            step_name = f"{self.molecule}_step_{step_result.step:03d}"
-            run = _flatten_step_run(step_name, step_result.all_results)
-            if run is not None:
-                flattened_runs.append(run)
-        return flattened_runs
+        return [
+            ScreeningRunResult.from_results(
+                f"{self.molecule}_step_{step_result.step:03d}",
+                step_result.all_results,
+            )
+            for step_result in self.steps
+            if step_result.all_results
+        ]
 
     def format_completion(
         self,
@@ -1139,8 +1129,18 @@ def merge_bo_step_memories(
                 best = mem_best
                 best_row = dict(mem.best_X_row) if mem.best_X_row is not None else None
         if mem.molecule is not None:
+            if mol is not None and mem.molecule != mol:
+                raise ValueError(
+                    f"Cannot merge BOStepMemory with mixed molecule: "
+                    f"{mol!r} vs {mem.molecule!r} at step index {index}"
+                )
             mol = mem.molecule
         if mem.smiles is not None:
+            if smi is not None and mem.smiles != smi:
+                raise ValueError(
+                    f"Cannot merge BOStepMemory with mixed smiles: "
+                    f"{smi!r} vs {mem.smiles!r} at step index {index}"
+                )
             smi = mem.smiles
     if not rows:
         return None
@@ -1294,7 +1294,9 @@ class MultiMolSaturationStepResult:
         return rows
 
 
-_MAX_SATURATION_LABEL_BYTES: int = 180
+# Leave 20 bytes headroom below MAX_PATH_LABEL_BYTES for directory suffixes
+# such as "_saturation" (11 bytes) and "~h<16hex>" hash tags.
+_MAX_SATURATION_LABEL_BYTES: int = MAX_PATH_LABEL_BYTES - 20
 
 
 def saturation_molecule_label(molecules: Sequence[str]) -> str:
@@ -1344,14 +1346,15 @@ class MultiMolSaturationRunResult:
     def to_flattened_runs(self) -> list[ScreeningRunResult]:
         """Flatten all saturation steps into per-(step, species) screening runs."""
         label = saturation_molecule_label(self.molecules)
-        flattened_runs: list[ScreeningRunResult] = []
-        for step_result in self.steps:
-            for mol_name, group in step_result.per_molecule_results.items():
-                step_name = f"{label}_step_{step_result.step:03d}_{mol_name}"
-                run = _flatten_step_run(step_name, list(group))
-                if run is not None:
-                    flattened_runs.append(run)
-        return flattened_runs
+        return [
+            ScreeningRunResult.from_results(
+                f"{label}_step_{step_result.step:03d}_{mol_name}",
+                list(group),
+            )
+            for step_result in self.steps
+            for mol_name, group in step_result.per_molecule_results.items()
+            if group
+        ]
 
 
 def _saturation_run_breakdown_line(
@@ -1484,26 +1487,6 @@ class BindingCampaignResult:
     t_total_s: float
     failure_summary: dict[str, FailureSummary] = field(default_factory=dict)
 
-    def format_results_saved_line(
-        self,
-        *,
-        results_dir: str,
-        write_vasp_inputs: bool = False,
-    ) -> str:
-        """Return a canonical results output line.
-
-        Parameters
-        ----------
-        results_dir
-            Directory where results were saved.
-        write_vasp_inputs
-            If True, VASP inputs were generated.
-        """
-        return _format_results_saved_line(
-            results_dir=results_dir,
-            write_vasp_inputs=write_vasp_inputs,
-        )
-
     def format_summary(
         self,
         *,
@@ -1553,7 +1536,7 @@ class BindingCampaignResult:
             lines.append(self.format_failure_summary())
         lines.append("")
         lines.append(
-            self.format_results_saved_line(
+            _format_results_saved_line(
                 results_dir=results_dir,
                 write_vasp_inputs=write_vasp_inputs,
             )

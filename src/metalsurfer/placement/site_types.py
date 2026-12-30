@@ -1,11 +1,12 @@
 """Typed adsorption site records."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from ._constants import _VECTOR_NORM_EPS, _XYZ_HASH_DECIMALS
+from .._numeric_defaults import XYZ_HASH_DECIMALS
+from ._constants import _VECTOR_NORM_EPS
 
 if TYPE_CHECKING:
     from scipy.spatial import KDTree
@@ -18,7 +19,6 @@ __all__ = [
     "is_ligand_site",
     "site_kind_from_type_and_supports",
     "site_sort_key",
-    "with_symmetry",
 ]
 
 
@@ -59,7 +59,6 @@ class Site:
     nn_distance: float | None = None
     hollow_order: int | None = None
     symmetry_multiplicity: int | None = None
-    symmetry_equivalent_sites: tuple | None = None
     clearance: float | None = None
     tangent_basis: np.ndarray | None = None
     kind: Literal["wall", "void"] | None = None
@@ -90,21 +89,10 @@ class Site:
             )
         normal.flags.writeable = False
         object.__setattr__(self, "normal", normal)
-        if self.symmetry_equivalent_sites is not None:
-            object.__setattr__(
-                self,
-                "symmetry_equivalent_sites",
-                tuple(self.symmetry_equivalent_sites),
-            )
         if self.tangent_basis is not None:
             tb = np.asarray(self.tangent_basis, dtype=float).reshape(2, 3).copy()
             tb.flags.writeable = False
             object.__setattr__(self, "tangent_basis", tb)
-
-    @property
-    def xy(self) -> np.ndarray:
-        """Cartesian xy of the catalog anchor (support plane or pore centre)."""
-        return self.xyz[:2].copy()
 
     @property
     def z(self) -> float:
@@ -116,9 +104,9 @@ def _rounded_normal_key(normal: np.ndarray) -> tuple[float, float, float]:
     """Stable rounded normal tuple with ``-0.0`` canonicalized to ``+0.0``."""
     arr = np.asarray(normal, dtype=float).reshape(3)
     return (
-        round(float(arr[0]), _XYZ_HASH_DECIMALS) + 0.0,
-        round(float(arr[1]), _XYZ_HASH_DECIMALS) + 0.0,
-        round(float(arr[2]), _XYZ_HASH_DECIMALS) + 0.0,
+        round(float(arr[0]), XYZ_HASH_DECIMALS) + 0.0,
+        round(float(arr[1]), XYZ_HASH_DECIMALS) + 0.0,
+        round(float(arr[2]), XYZ_HASH_DECIMALS) + 0.0,
     )
 
 
@@ -136,30 +124,6 @@ def site_sort_key(
     )
 
 
-def with_symmetry(
-    site: Site,
-    *,
-    symmetry_multiplicity: int,
-    symmetry_equivalent_sites: tuple,
-) -> Site:
-    """Return a copy of *site* with symmetry orbit metadata.
-
-    Parameters
-    ----------
-    site
-        :class:`Site` to copy.
-    symmetry_multiplicity
-        Multiplicity of the symmetry orbit.
-    symmetry_equivalent_sites
-        Tuple of equivalent site xyz positions.
-    """
-    return replace(
-        site,
-        symmetry_multiplicity=int(symmetry_multiplicity),
-        symmetry_equivalent_sites=tuple(symmetry_equivalent_sites),
-    )
-
-
 @dataclass
 class SiteCandidateBatch:
     """Pre-anchored candidate sites from a plugin before shared record build.
@@ -168,7 +132,8 @@ class SiteCandidateBatch:
     outward ``normals``; void candidates carry empty ``atom_indices`` and
     radius-subtracted ``clearances``. Optional ``support_positions`` stores
     exact shifted support coordinates in the anchor frame so 1×1 and skewed
-    periodic cells avoid lossy MIC re-projection.
+    periodic cells avoid lossy MIC re-projection. Optional ``nn_distances``
+    carries precomputed nearest-framework distances (e.g. from Voronoi).
     """
 
     vertices: np.ndarray
@@ -179,16 +144,17 @@ class SiteCandidateBatch:
     accessibility_tree: "KDTree | None" = None
     accessibility_tree_margin: float | None = None
     support_positions: list[np.ndarray] | None = None
+    nn_distances: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         """Validate parallel array shapes and sequence lengths."""
-        self.vertices = np.array(self.vertices, dtype=float, copy=True)
+        self.vertices = np.asarray(self.vertices, dtype=float)
         if self.vertices.ndim == 1 and self.vertices.size == 0:
             self.vertices = self.vertices.reshape(0, 3)
-        self.normals = np.array(self.normals, dtype=float, copy=True)
+        self.normals = np.asarray(self.normals, dtype=float)
         if self.normals.ndim == 1 and self.normals.size == 0:
             self.normals = self.normals.reshape(0, 3)
-        self.clearances = np.array(self.clearances, dtype=float, copy=True)
+        self.clearances = np.asarray(self.clearances, dtype=float)
         if self.vertices.ndim != 2 or self.vertices.shape[1] != 3:
             raise ValueError(
                 "SiteCandidateBatch.vertices must have shape (n, 3), "
@@ -205,6 +171,13 @@ class SiteCandidateBatch:
                 f"SiteCandidateBatch.clearances must have shape ({n},), "
                 f"got {self.clearances.shape}"
             )
+        if self.nn_distances is not None:
+            self.nn_distances = np.asarray(self.nn_distances, dtype=float)
+            if self.nn_distances.shape != (n,):
+                raise ValueError(
+                    f"SiteCandidateBatch.nn_distances must have shape ({n},), "
+                    f"got {self.nn_distances.shape}"
+                )
         for field_name, seq in (
             ("source_hints", self.source_hints),
             ("atom_indices", self.atom_indices),

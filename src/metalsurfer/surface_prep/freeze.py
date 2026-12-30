@@ -16,12 +16,12 @@ from scipy.spatial import KDTree
 
 from .._geom_pbc import (
     _face_sign_for_height_bounds,
-    cluster_heights,
+    _peel_sparse_height_clusters,
     minimum_image_cartesian_delta,
     slab_normal,
     wrap_cartesian,
 )
-from .._logging import log_prefix_context
+from .._logging import log_context
 from .._numeric_defaults import (
     DEFAULT_FROZEN_SUBSTRATE_DISPLACEMENT_TOL_ANG,
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
@@ -36,17 +36,32 @@ from ..placement.site_enumeration import get_unified_sites
 
 logger = logging.getLogger(__name__)
 
-_BALL_QUERY_TIE_EPS_ANG: float = 1e-9
+_SURFACE_TIE_EPS_ANG: float = 1e-9
 
 __all__ = [
     "identify_relaxable_surface_indices",
     "compute_frozen_indices",
     "frozen_indices_from_constraints",
-    "max_frozen_substrate_displacement",
     "check_frozen_substrate_displacement",
-    "format_atom_index_ranges",
     "log_substrate_freeze_policy",
 ]
+
+
+def _clip_frozen_indices(indices: list[int], n_atoms: int, context: str) -> list[int]:
+    """Filter *indices* to ``[0, n_atoms)`` and warn once if any fall out of range."""
+    dropped = [idx for idx in indices if idx < 0 or idx >= n_atoms]
+    if dropped:
+        logger.warning(
+            "%s: omitting %d FixAtoms index(es) outside this %d-atom reference "
+            "(range [%d, %d])",
+            context,
+            len(dropped),
+            n_atoms,
+            min(dropped),
+            max(dropped),
+        )
+        return [idx for idx in indices if 0 <= idx < n_atoms]
+    return indices
 
 
 def identify_relaxable_surface_indices(
@@ -89,25 +104,42 @@ def identify_relaxable_surface_indices(
         tol = float(tolerance)
         n_hat = slab_normal(cell)
         raw_heights = positions @ n_hat
-        clusters = cluster_heights(raw_heights, gap_tol=tol)
+        clusters, sparse_lo, sparse_hi = _peel_sparse_height_clusters(
+            raw_heights, gap_tol=tol
+        )
         symbols = slab.get_chemical_symbols()
         counts = [len(c) for c in clusters]
         cluster_elems = [{symbols[int(i)] for i in c} for c in clusters]
         sparse_max = 0.5 * float(np.median(counts))
+
+        def _peel_two_sided(lo: int, hi: int) -> tuple[int, int]:
+            while hi - lo >= 3:
+                interior = set().union(*cluster_elems[lo + 1 : hi])
+                if (
+                    cluster_elems[lo].isdisjoint(interior)
+                    and cluster_elems[hi].isdisjoint(interior)
+                    and not cluster_elems[lo].isdisjoint(cluster_elems[hi])
+                ):
+                    lo += 1
+                    hi -= 1
+                else:
+                    break
+            return lo, hi
 
         def _peel(lo: int, hi: int, *, from_top: bool) -> tuple[int, int]:
             while True:
                 prev = (lo, hi)
                 while hi - lo >= 2:
                     edge = hi if from_top else lo
-                    if counts[edge] <= sparse_max or cluster_elems[edge].isdisjoint(
-                        set().union(
-                            *(
-                                cluster_elems[lo:hi]
-                                if from_top
-                                else cluster_elems[lo + 1 : hi + 1]
-                            )
+                    other_elems = set().union(
+                        *(
+                            cluster_elems[lo:hi]
+                            if from_top
+                            else cluster_elems[lo + 1 : hi + 1]
                         )
+                    )
+                    if counts[edge] <= sparse_max or cluster_elems[edge].isdisjoint(
+                        other_elems
                     ):
                         if from_top:
                             hi -= 1
@@ -115,26 +147,11 @@ def identify_relaxable_surface_indices(
                             lo += 1
                     else:
                         break
-                while hi - lo >= 3:
-                    interior = set().union(*cluster_elems[lo + 1 : hi])
-                    if (
-                        cluster_elems[lo].isdisjoint(interior)
-                        and cluster_elems[hi].isdisjoint(interior)
-                        and not cluster_elems[lo].isdisjoint(cluster_elems[hi])
-                    ):
-                        lo += 1
-                        hi -= 1
-                    else:
-                        break
+                lo, hi = _peel_two_sided(lo, hi)
                 if (lo, hi) == prev:
                     return lo, hi
 
-        lo, hi = 0, len(clusters) - 1
-        while hi > lo and counts[hi] <= sparse_max:
-            hi -= 1
-        while hi > lo and counts[lo] <= sparse_max:
-            lo += 1
-        lo, hi = _peel(lo, hi, from_top=True)
+        lo, hi = _peel(sparse_lo, sparse_hi, from_top=True)
         face_sign = _face_sign_for_height_bounds(
             float(raw_heights[clusters[lo][0]]),
             float(raw_heights[clusters[hi][-1]]),
@@ -142,20 +159,30 @@ def identify_relaxable_surface_indices(
             n_hat,
         )
         if face_sign < 0.0:
-            lo, hi = _peel(lo, hi, from_top=False)
+            lo, hi = _peel(sparse_lo, sparse_hi, from_top=False)
         heights = raw_heights * face_sign
         h_top_substrate = (
             float(heights[clusters[hi][-1]])
             if face_sign > 0.0
             else float(heights[clusters[lo][0]])
         )
-        return [int(i) for i in np.nonzero(heights >= h_top_substrate - tol - 1e-12)[0]]
+        return [
+            int(i)
+            for i in np.flatnonzero(
+                heights >= h_top_substrate - tol - _SURFACE_TIE_EPS_ANG
+            )
+        ]
 
     if material_type == "nanoparticle":
         com = np.mean(positions, axis=0)
         dists = np.linalg.norm(positions - com, axis=1)
         r_max = float(np.max(dists))
-        return [int(i) for i, d in enumerate(dists) if d >= r_max - float(tolerance)]
+        return [
+            int(i)
+            for i in np.flatnonzero(
+                dists >= r_max - float(tolerance) - _SURFACE_TIE_EPS_ANG
+            )
+        ]
 
     sites = get_unified_sites(
         slab,
@@ -215,7 +242,7 @@ def identify_relaxable_surface_indices(
     if np.any(query_mask):
         hit_lists = neighbor_tree.query_ball_point(
             site_pts[query_mask],
-            r=d_min_all[query_mask] + tol + _BALL_QUERY_TIE_EPS_ANG,
+            r=d_min_all[query_mask] + tol + _SURFACE_TIE_EPS_ANG,
         )
         for hits in hit_lists:
             for hit in hits:
@@ -353,17 +380,9 @@ def max_frozen_substrate_displacement(
             f"reference slab has {len(ref_pos)} atoms, expected at least "
             f"{slab_size} (slab_size)"
         )
-    kept = [idx for idx in frozen_indices if 0 <= idx < slab_size]
-    dropped = [idx for idx in frozen_indices if idx < 0 or idx >= slab_size]
-    if dropped:
-        logger.warning(
-            "max_frozen_substrate_displacement: omitting %d FixAtoms index(es) "
-            "outside this %d-atom reference (range [%d, %d])",
-            len(dropped),
-            slab_size,
-            min(dropped),
-            max(dropped),
-        )
+    kept = _clip_frozen_indices(
+        frozen_indices, slab_size, "max_frozen_substrate_displacement"
+    )
     if not kept:
         return 0.0
     deltas = opt_pos[kept] - ref_pos[kept]
@@ -458,21 +477,14 @@ def log_substrate_freeze_policy(
     context
         Prefix string for log messages.
     """
-    with log_prefix_context(context):
+    phase = context.strip().rstrip(" |:")
+    ctx_cm = log_context(phase=phase) if phase else log_context()
+    with ctx_cm:
         n_substrate = len(substrate)
         symbols = substrate.get_chemical_symbols()
-        frozen = frozen_indices_from_constraints(substrate)
-        overflow = [i for i in frozen if i < 0 or i >= n_substrate]
-        if overflow:
-            logger.warning(
-                "freeze policy: omitting %d FixAtoms index(es) outside this "
-                "%d-atom reference (range [%d, %d])",
-                len(overflow),
-                n_substrate,
-                min(overflow),
-                max(overflow),
-            )
-            frozen = [i for i in frozen if 0 <= i < n_substrate]
+        frozen = _clip_frozen_indices(
+            frozen_indices_from_constraints(substrate), n_substrate, "freeze policy"
+        )
         frozen_set = set(frozen)
         moving = [i for i in range(n_substrate) if i not in frozen_set]
 

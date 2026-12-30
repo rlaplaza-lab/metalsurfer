@@ -13,6 +13,7 @@ from .._geom_pbc import reciprocal_plane_spacings
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
+    SURFACE_NORMAL_FALLBACK_NORM_EPS,
 )
 from .._utils import cell_has_volume
 from ._constants import (
@@ -22,7 +23,6 @@ from ._constants import (
     _PERIODIC_IMAGE_MARGIN_PAD_ANG,
     _SITE_DEDUP_TOLERANCE_ANG,
     _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
-    _SURFACE_NORMAL_FALLBACK_NORM_EPS,
 )
 from .geometry import _normalize_rows, framework_radii_from_symbols
 from .site_coords import (
@@ -124,7 +124,7 @@ def _voronoi_cage_shell_normals(
         shell_tol=_SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
         min_radii=nn_dists,
     )
-    unit = _normalize_rows(raw, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS)
+    unit = _normalize_rows(raw, eps=SURFACE_NORMAL_FALLBACK_NORM_EPS)
     valid = np.linalg.norm(unit, axis=1) > 0.0
     normals[valid] = unit[valid]
     return normals

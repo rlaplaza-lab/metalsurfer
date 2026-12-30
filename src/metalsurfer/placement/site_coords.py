@@ -28,7 +28,10 @@ from .._geom_pbc import (
     wrap_cartesian,
     wrap_fractional,
 )
-from .._numeric_defaults import PERIODIC_OFFSET_DEDUP_DECIMALS
+from .._numeric_defaults import (
+    PERIODIC_OFFSET_DEDUP_DECIMALS,
+    SURFACE_NORMAL_FALLBACK_NORM_EPS,
+)
 from .._utils import cell_has_volume
 from .._utils import union_find_cluster as _union_find_cluster
 from ..site_plugin_ids import SIDE_POLICY_OPTIONS, SidePolicy
@@ -45,7 +48,6 @@ from ._constants import (
     _SITE_COORD_SHELL_BASE_K,
     _STEP_TERRACE_MAX_GAP_ANGSTROM,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
-    _SURFACE_NORMAL_FALLBACK_NORM_EPS,
     _VECTOR_NORM_EPS,
 )
 from ._material import MATERIAL_PBC
@@ -67,8 +69,6 @@ _K_FOR_RADII_BASE_K: int = 8
 _MIC_NN_MIN_DIST_INIT_K: int = 8
 _MIC_NN_PBC_MIN_DIST_INIT_K: int = 4
 _REDUCED_TREE_PRUNE_MIN_SHIFTS: int = 64
-_SUPPORT_PLANE_MAX_ITERS: int = 5
-_SUPPORT_PLANE_CONVERGE_EPS: float = 1e-10
 _RAY_EXPOSURE_MARGIN_MIN_ANG: float = 6.0
 _RAY_EXPOSURE_MARGIN_PAD_ANG: float = 2.0
 _RAY_EXPOSURE_K_PAD: int = 4
@@ -168,7 +168,6 @@ __all__ = [
     "dedup_normals_for_sites",
     "exposed_lower_band_indices",
     "project_anchor_to_support_plane",
-    "project_supported_anchor_with_supports",
     "ray_exposure_mask",
     "shadowed_by_higher_mask",
     "wrap_anchors_with_supports",
@@ -177,14 +176,12 @@ __all__ = [
     "deduplicate_points_hemisphere_aware",
     "_build_periodic_images",
     "_deduplicate_points",
-    "_pbc_merge_pair_set",
     "_pbc_pair_min_distances",
     "_periodic_image_offsets",
     "_reduced_basis_tree_for_cell",
     "_reduced_cell_for_pbc",
     "_wrapped_slab_fractional",
     "framework_median_nn",
-    "median_nn_or_fallback",
     "mic_nn_distances",
     "mic_support_positions",
     "periodic_accessibility_tree",
@@ -383,15 +380,14 @@ def _periodic_image_offsets(
     cell: np.ndarray,
     pbc: np.ndarray,
     margin: float | Sequence[float] | np.ndarray,
-) -> list[np.ndarray]:
-    """Return enough image offsets to cover a Cartesian margin around the cell."""
+) -> np.ndarray:
+    """Return ``(n_images, 3)`` Cartesian image offsets covering *margin*."""
     pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
     if not np.any(pbc_arr):
-        return [np.zeros(3, dtype=float)]
+        return np.zeros((1, 3), dtype=float)
     cell_arr = np.asarray(cell, dtype=float)
     shifts = periodic_image_shifts(cell_arr, pbc_arr, margin)
-    cart = shifts.astype(float) @ cell_arr
-    return [cart[i] for i in range(len(cart))]
+    return shifts.astype(float) @ cell_arr
 
 
 def k_for_radii(
@@ -603,10 +599,10 @@ def mic_nn_distances(
     else:
         resolved_margin = float(np.max(intra_arr[:, 0]))
     offsets = _periodic_image_offsets(eff_cell, pbc_arr, resolved_margin)
-    short_self_images = sum(
-        1
-        for off in offsets
-        if float(np.linalg.norm(off)) <= resolved_margin + _GEOM_TOL_TINY
+    short_self_images = int(
+        np.count_nonzero(
+            np.linalg.norm(offsets, axis=1) <= resolved_margin + _GEOM_TOL_TINY
+        )
     )
     ext = _build_periodic_images(pts, offsets)
     tree = KDTree(ext)
@@ -647,56 +643,25 @@ def mic_nn_distances(
     return out
 
 
-def median_nn_or_fallback(
-    nn_dists: np.ndarray,
-    *,
-    reference_positions: np.ndarray | None = None,
-    cell: np.ndarray | None = None,
-    pbc: np.ndarray | None = None,
-) -> float:
-    """Median nearest-neighbour distance, or top-layer / covalent fallback.
-
-    An empty *nn_dists* (planar slabs that skip Voronoi) falls back to the
-    median MIC spacing of *reference_positions*.
-    """
-    if len(nn_dists) > 0:
-        arr = np.asarray(nn_dists, dtype=float)
-        valid = arr[np.isfinite(arr) & (arr > _DISTANCE_ZERO_EPS)]
-        if len(valid) > 0:
-            return float(np.median(valid))
-    if (
-        reference_positions is not None
-        and len(reference_positions) >= 1
-        and cell is not None
-        and pbc is not None
-    ):
-        pts = np.asarray(reference_positions, dtype=float)
-        pbc_arr = np.asarray(pbc, dtype=bool)
-        cell_arr = np.asarray(cell, dtype=float)
-        if cell_has_volume(cell_arr) and np.any(pbc_arr):
-            nn = mic_nn_distances(pts, cell_arr, pbc_arr)
-        else:
-            nn = mic_nn_distances(pts)
-        finite = nn[np.isfinite(nn) & (nn > _DISTANCE_ZERO_EPS)]
-        if len(finite) > 0:
-            return float(np.median(finite))
-    return 2.0 * _SURFACE_COVALENT_RADIUS_FALLBACK
-
-
 def framework_median_nn(
     positions: np.ndarray,
     cell: np.ndarray,
     pbc: np.ndarray,
 ) -> float:
     """Return the MIC median nearest-neighbour spacing of *positions*."""
-    return float(
-        median_nn_or_fallback(
-            np.empty(0, dtype=float),
-            reference_positions=positions,
-            cell=cell,
-            pbc=pbc,
+    pts = np.asarray(positions, dtype=float)
+    if len(pts) >= 1:
+        pbc_arr = np.asarray(pbc, dtype=bool)
+        cell_arr = np.asarray(cell, dtype=float)
+        nn = (
+            mic_nn_distances(pts, cell_arr, pbc_arr)
+            if cell_has_volume(cell_arr) and np.any(pbc_arr)
+            else mic_nn_distances(pts)
         )
-    )
+        finite = nn[np.isfinite(nn) & (nn > _DISTANCE_ZERO_EPS)]
+        if len(finite) > 0:
+            return float(np.median(finite))
+    return 2.0 * _SURFACE_COVALENT_RADIUS_FALLBACK
 
 
 def _first_shell_outward_deltas(
@@ -928,30 +893,47 @@ def periodic_accessibility_tree(
 # ---------------------------------------------------------------------------
 
 
-def _half_space_offsets(image_offsets: list[np.ndarray]) -> list[np.ndarray]:
-    """Drop redundant ``-off`` when ``+off`` is also present (undirected pairs)."""
+def _half_space_offsets(image_offsets: Sequence[np.ndarray] | np.ndarray) -> np.ndarray:
+    """Drop redundant ``-off`` when ``+off`` is also present, placing ``(0, 0, 0)`` first."""
+    arr = np.asarray(image_offsets, dtype=float).reshape(-1, 3)
+    m = len(arr)
+    if m <= 1:
+        return arr
+    # Symmetric shift grids from ``periodic_image_shifts`` have row r == -row(m-1-r)
+    # with the zero shift at mid = m // 2; verify before taking the O(1) slice.
+    mid = m // 2
+    if (
+        m % 2 == 1
+        and float(np.max(np.abs(arr[mid]))) <= _GEOM_TOL_TINY
+        and np.allclose(arr[:mid], -arr[m - 1 : mid : -1], atol=_GEOM_TOL_TINY)
+    ):
+        return np.vstack([arr[mid : mid + 1], arr[:mid]])
     out: list[np.ndarray] = []
     seen: set[tuple[float, float, float]] = set()
-    for off in image_offsets:
-        v = np.asarray(off, dtype=float).reshape(3)
+    zero_idx: int | None = None
+    for off in arr:
         key = (
-            round(float(v[0]), PERIODIC_OFFSET_DEDUP_DECIMALS),
-            round(float(v[1]), PERIODIC_OFFSET_DEDUP_DECIMALS),
-            round(float(v[2]), PERIODIC_OFFSET_DEDUP_DECIMALS),
+            round(float(off[0]), PERIODIC_OFFSET_DEDUP_DECIMALS) + 0.0,
+            round(float(off[1]), PERIODIC_OFFSET_DEDUP_DECIMALS) + 0.0,
+            round(float(off[2]), PERIODIC_OFFSET_DEDUP_DECIMALS) + 0.0,
         )
         neg = (-key[0] + 0.0, -key[1] + 0.0, -key[2] + 0.0)
         if neg in seen:
             continue
         seen.add(key)
-        out.append(v)
-    return out
+        if key == (0.0, 0.0, 0.0):
+            zero_idx = len(out)
+        out.append(off)
+    if zero_idx is not None and zero_idx != 0:
+        out[0], out[zero_idx] = out[zero_idx], out[0]
+    return np.asarray(out, dtype=float).reshape(-1, 3)
 
 
 def _pbc_origin_pair_arrays(
     coords: np.ndarray,
     radius: float,
     *,
-    image_offsets: list[np.ndarray] | None = None,
+    image_offsets: Sequence[np.ndarray] | np.ndarray | None = None,
     return_dists: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """Return ``(lo, hi, dists_or_none)`` origin-index pairs within *radius*."""
@@ -961,7 +943,7 @@ def _pbc_origin_pair_arrays(
         empty = np.empty(0, dtype=int)
         return empty, empty, (np.empty(0, dtype=float) if return_dists else None)
     r = float(radius)
-    if not image_offsets or len(image_offsets) <= 1:
+    if image_offsets is None or len(image_offsets) <= 1:
         raw_pairs = KDTree(pts).query_pairs(r=r, output_type="ndarray")
         if len(raw_pairs) == 0:
             empty = np.empty(0, dtype=int)
@@ -969,9 +951,22 @@ def _pbc_origin_pair_arrays(
         a, b = raw_pairs[:, 0], raw_pairs[:, 1]
         dists = np.linalg.norm(pts[a] - pts[b], axis=1) if return_dists else None
         return a, b, dists
-    all_pts = _build_periodic_images(pts, _half_space_offsets(image_offsets))
+    half_offsets = _half_space_offsets(image_offsets)
+    has_zero_first = (
+        len(half_offsets) > 0
+        and float(np.max(np.abs(half_offsets[0]))) <= _GEOM_TOL_TINY
+    )
+    all_pts = _build_periodic_images(pts, half_offsets)
     hits = KDTree(pts).query_ball_tree(KDTree(all_pts), r=r)
-    pairs_ij = [(i, k) for i, nbrs in enumerate(hits) for k in nbrs if (k % n) != i]
+    if has_zero_first:
+        pairs_ij = [
+            (i, k)
+            for i, nbrs in enumerate(hits)
+            for k in nbrs
+            if (k >= n and (k % n) != i) or (k < n and k > i)
+        ]
+    else:
+        pairs_ij = [(i, k) for i, nbrs in enumerate(hits) for k in nbrs if (k % n) != i]
     if not pairs_ij:
         empty = np.empty(0, dtype=int)
         return empty, empty, (np.empty(0, dtype=float) if return_dists else None)
@@ -986,7 +981,7 @@ def _pbc_pair_min_distances(
     coords: np.ndarray,
     radius: float,
     *,
-    image_offsets: list[np.ndarray] | None = None,
+    image_offsets: Sequence[np.ndarray] | np.ndarray | None = None,
 ) -> dict[tuple[int, int], float]:
     """Undirected origin pairs within *radius*, with their minimum image distance."""
     lo, hi, dists = _pbc_origin_pair_arrays(coords, radius, image_offsets=image_offsets)
@@ -1000,25 +995,12 @@ def _pbc_pair_min_distances(
     return out
 
 
-def _pbc_merge_pair_set(
-    coords: np.ndarray,
-    radius: float,
-    *,
-    image_offsets: list[np.ndarray] | None = None,
-) -> set[tuple[int, int]]:
-    """Origin-index pairs within *radius*, PBC-aware when *image_offsets* given."""
-    lo, hi, _ = _pbc_origin_pair_arrays(
-        coords, radius, image_offsets=image_offsets, return_dists=False
-    )
-    return set(zip(lo.tolist(), hi.tolist(), strict=True))
-
-
 def _prepare_periodic_dedup_pts(
     pts: np.ndarray,
     tol: float,
     cell: np.ndarray | None,
     pbc: np.ndarray | None,
-) -> tuple[np.ndarray, list[np.ndarray] | None]:
+) -> tuple[np.ndarray, np.ndarray | None]:
     """Wrap *pts* into the Gauss-reduced cell and return covering image offsets if periodic."""
     if cell is not None and pbc is not None:
         cell_arr = np.asarray(cell, dtype=float)
@@ -1054,8 +1036,12 @@ def _deduplicate_points(
         return np.ones(0, dtype=bool)
     tol = float(tolerance)
     pts, offsets = _prepare_periodic_dedup_pts(pts, tol, cell, pbc)
-    merge_set = _pbc_merge_pair_set(pts, tol, image_offsets=offsets)
-    components = _union_find_cluster(n, list(merge_set))
+    lo, hi, _ = _pbc_origin_pair_arrays(
+        pts, tol, image_offsets=offsets, return_dists=False
+    )
+    components = _union_find_cluster(
+        n, list(zip(lo.tolist(), hi.tolist(), strict=True))
+    )
     keep = np.zeros(n, dtype=bool)
     for comp in components:
         keep[min(comp)] = True
@@ -1168,7 +1154,7 @@ def project_anchor_to_support_plane(
         return vert
     n_hat = np.asarray(normal, dtype=float).reshape(3)
     nrm = float(np.linalg.norm(n_hat))
-    if nrm <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+    if nrm <= SURFACE_NORMAL_FALLBACK_NORM_EPS:
         return vert
     n_unit = np.asarray(n_hat / nrm, dtype=float)
     support_h = float(np.max(supp @ n_unit))
@@ -1221,38 +1207,6 @@ def wrap_anchors_with_supports(
     return wrapped, shifted, deltas
 
 
-def project_supported_anchor_with_supports(
-    xyz: np.ndarray,
-    normal: np.ndarray,
-    positions: np.ndarray,
-    support: np.ndarray | list[int] | tuple[int, ...],
-    *,
-    cell: np.ndarray | None = None,
-    pbc: Sequence[bool] | np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Project *xyz* onto its MIC support plane and return ``(anchor, supp)``."""
-    vert = np.asarray(xyz, dtype=float).reshape(3).copy()
-    pos = np.asarray(positions, dtype=float)
-    supp = np.empty((0, 3), dtype=float)
-    delta = 0.0
-    for _ in range(_SUPPORT_PLANE_MAX_ITERS):
-        supp = mic_support_positions(vert, pos, support, cell=cell, pbc=pbc)
-        if len(supp) == 0:
-            return vert, supp
-        updated = project_anchor_to_support_plane(vert, normal, supp)
-        delta = float(np.linalg.norm(updated - vert))
-        if delta <= _SUPPORT_PLANE_CONVERGE_EPS:
-            return updated, supp
-        vert = updated
-    logger.warning(
-        "project_supported_anchor_with_supports did not converge within %d "
-        "iterations (final residual=%.3e Å)",
-        _SUPPORT_PLANE_MAX_ITERS,
-        delta,
-    )
-    return vert, supp
-
-
 def _periodic_delta(
     delta: np.ndarray,
     cell: np.ndarray | None,
@@ -1273,7 +1227,7 @@ def _periodic_delta(
 def clearance_monotonic_mask(
     clear: np.ndarray,
     *,
-    tolerance: float = _SURFACE_NORMAL_FALLBACK_NORM_EPS,
+    tolerance: float = SURFACE_NORMAL_FALLBACK_NORM_EPS,
 ) -> np.ndarray:
     """Row-wise exposure policy: clearance never decreases along the ray.
 
@@ -1310,7 +1264,7 @@ def ray_exposure_mask(
     pbc: np.ndarray | None = None,
     step: float = _EXPOSURE_STEP_SKIN_FRACTION,
     n_steps: int = _EXPOSURE_STEPS_OPEN,
-    tolerance: float = _SURFACE_NORMAL_FALLBACK_NORM_EPS,
+    tolerance: float = SURFACE_NORMAL_FALLBACK_NORM_EPS,
     tree: KDTree | None = None,
     tree_margin: float | None = None,
 ) -> np.ndarray:
@@ -1451,7 +1405,7 @@ def shadowed_by_higher_mask(
         return np.zeros(len(cand), dtype=bool)
     direction = np.asarray(normal, dtype=float).reshape(3)
     nrm = float(np.linalg.norm(direction))
-    if nrm <= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+    if nrm <= SURFACE_NORMAL_FALLBACK_NORM_EPS:
         return np.zeros(len(cand), dtype=bool)
     n_hat = direction / nrm
     pos = np.asarray(positions, dtype=float)
@@ -1468,7 +1422,7 @@ def shadowed_by_higher_mask(
         lateral = delta - along[:, :, None] * n_hat.reshape(1, 1, 3)
         lat = np.linalg.norm(lateral, axis=-1)
         # Candidate minus higher: a higher atom has a negative normal component.
-        above = along < -_SURFACE_NORMAL_FALLBACK_NORM_EPS
+        above = along < -SURFACE_NORMAL_FALLBACK_NORM_EPS
         out[start:stop] = np.any((lat <= radius) & above, axis=1)
     return out
 

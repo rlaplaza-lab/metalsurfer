@@ -13,9 +13,7 @@ policy is prep-only — not via ``AdsorptionConfig`` or these ``run_*`` kwargs.
 Omitting FixAtoms is allowed (campaigns warn; the substrate stays fully mobile).
 Use :func:`~metalsurfer.surface_prep.prepare_substrate` or
 :func:`~metalsurfer.surface_prep.finalize_substrate` as described in
-:doc:`../guides/surface_engineering`. For advanced embedders that only need
-validation, see :func:`~metalsurfer.surface_prep.accept_substrate_for_api` on
-the surface-prep API page.
+:doc:`../guides/surface_engineering`.
 
 The Python ``run_*`` functions accept ``write_settings=True`` (default) to write
 ``run_metadata.json``; set ``write_settings=False`` to suppress it. When both
@@ -82,8 +80,8 @@ Bayesian Screening
 Sequential Saturation
 ---------------------
 
-``config`` is required. ``surface_type`` defaults to ``"manual"`` (results
-land under ``results_manual/``). Pass ``surface_type`` explicitly in production
+``config`` is required. ``surface_type`` defaults to ``"default"`` (results
+land under ``results_default/``). Pass ``surface_type`` explicitly in production
 scripts.
 
 .. autofunction:: metalsurfer.run_saturation
@@ -92,7 +90,7 @@ Bayesian Saturation
 -------------------
 
 ``config`` is required, as for :func:`~metalsurfer.run_saturation`.
-``surface_type`` defaults to ``"manual"``.
+``surface_type`` defaults to ``"default"``.
 
 .. autofunction:: metalsurfer.run_saturation_bo
 

@@ -14,7 +14,6 @@ from .io_results import (
     save_molecule_results,
     save_saturation_results,
     save_summary_results,
-    screening_run_result,
     setup_directories,
     write_run_settings,
 )
@@ -24,6 +23,7 @@ from .models import (
     MultiMolSaturationRunResult,
     SaturationCampaignResult,
     SaturationRunResult,
+    ScreeningRunResult,
 )
 from .placement._material import validate_material_type
 from .reporting import FailureSummary
@@ -122,17 +122,6 @@ def _write_campaign_run_settings(
     )
 
 
-def _needs_output_directories(
-    config: AdsorptionConfig, *, save_results: bool, write_settings: bool
-) -> bool:
-    return bool(
-        save_results
-        or write_settings
-        or config.debug_write_sites
-        or config.debug_write_initial_placements
-    )
-
-
 def _ensure_campaign_directories(
     *,
     surface_type: str,
@@ -141,8 +130,11 @@ def _ensure_campaign_directories(
     write_settings: bool = True,
 ) -> None:
     """Create campaign output directories when artifacts or debug files are enabled."""
-    if _needs_output_directories(
-        config, save_results=save_results, write_settings=write_settings
+    if (
+        save_results
+        or write_settings
+        or config.debug_write_sites
+        or config.debug_write_initial_placements
     ):
         setup_directories(
             [surface_type],
@@ -264,26 +256,30 @@ def _run_binding_campaign(
     process_kwargs: dict[str, Any] | None = None,
 ) -> BindingCampaignResult:
     substrate = accept_substrate_for_api(substrate, config=config)
-    molecule_pairs, load_status, molecules_source = _normalize_molecules_input(
-        molecules,
-        skip_existing=skip_existing,
-        surface_type=surface_type,
-        config=config,
-        material_type=substrate.material_type,
-    )
-    if empty_worklist_early_exit(
-        molecule_pairs,
-        load_status,
-        surface_type=surface_type,
-        listed_csv_name=ADSORPTION_ENERGIES_DETAILED_CSV,
-    ):
-        _populate_empty_run_metadata(run_metadata_out, is_saturation=False)
-        return cast(
-            BindingCampaignResult,
-            _empty_campaign_result(
-                is_saturation=False, mode=mode, surface_type=surface_type
-            ),
+    if _CAMPAIGN_PREFLIGHT_DONE.get() and isinstance(molecules, list):
+        molecule_pairs = molecules
+        molecules_source = "<inline-molecules>"
+    else:
+        molecule_pairs, load_status, molecules_source = _normalize_molecules_input(
+            molecules,
+            skip_existing=skip_existing,
+            surface_type=surface_type,
+            config=config,
+            material_type=substrate.material_type,
         )
+        if empty_worklist_early_exit(
+            molecule_pairs,
+            load_status,
+            surface_type=surface_type,
+            listed_csv_name=ADSORPTION_ENERGIES_DETAILED_CSV,
+        ):
+            _populate_empty_run_metadata(run_metadata_out, is_saturation=False)
+            return cast(
+                BindingCampaignResult,
+                _empty_campaign_result(
+                    is_saturation=False, mode=mode, surface_type=surface_type
+                ),
+            )
 
     if process_kwargs is None:
         process_kwargs = {}
@@ -326,7 +322,7 @@ def _run_binding_campaign(
                 system_name=system_name,
                 config=config,
             )
-        run_results.append(screening_run_result(molecule_name, results))
+        run_results.append(ScreeningRunResult.from_results(molecule_name, results))
 
     if save_results and run_results:
         save_summary_results(
@@ -376,7 +372,7 @@ def run_adsorption(
     substrate: Substrate,
     molecules: list[tuple[str, str]] | str,
     config: AdsorptionConfig,
-    surface_type: str,
+    surface_type: str = "default",
     system_name: str | None = None,
     save_results: bool = True,
     write_settings: bool = True,
@@ -434,7 +430,7 @@ def run_adsorption_bo(
     substrate: Substrate,
     molecules: list[tuple[str, str]] | str,
     config: AdsorptionConfig,
-    surface_type: str,
+    surface_type: str = "default",
     system_name: str | None = None,
     save_results: bool = True,
     write_settings: bool = True,
@@ -625,7 +621,7 @@ def run_saturation(
     substrate: Substrate,
     molecules: list[tuple[str, str]] | str,
     config: AdsorptionConfig,
-    surface_type: str = "manual",
+    surface_type: str = "default",
     system_name: str | None = None,
     save_results: bool = True,
     write_settings: bool = True,
@@ -692,7 +688,7 @@ def run_saturation_bo(
     substrate: Substrate,
     molecules: list[tuple[str, str]] | str,
     config: AdsorptionConfig,
-    surface_type: str = "manual",
+    surface_type: str = "default",
     system_name: str | None = None,
     save_results: bool = True,
     write_settings: bool = True,

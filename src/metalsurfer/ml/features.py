@@ -1,22 +1,14 @@
-"""Numeric features from :class:`PlacementRecord` for sklearn / Bayesian screening.
+"""Numeric pose features for sklearn / Bayesian screening.
 
-The feature vector is the initial-pose replay recipe: adsorbate COM
+The feature vector is the initial-pose recipe: adsorbate COM
 (``x``/``y``/``z`` from ``x_abs``/``y_abs``/``z_abs``), unit quaternion, and
-conformer index. Those eight numbers fully describe a molecular initial pose
-for regression / BO, independent of how the site was enumerated, and are
-enough to rebuild a :class:`~metalsurfer.models.PlacementPose` via
-:func:`placement_pose_from_features` then
-:func:`~metalsurfer.placement.pose.generate_placement_from_pose`.
-
-Site/orientation provenance (``site_index``, tilts, ``z_fraction``, …) and
-variable-length ``fragment_positions`` are not features.
+conformer index. Site/orientation provenance (``site_index``, tilts,
+``z_fraction``, …) and variable-length ``fragment_positions`` are not features.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
-from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -27,21 +19,10 @@ from .._csv_coerce import (
 from .._csv_coerce import (
     parse_bool_strict as _parse_bool_strict,
 )
-from .._csv_coerce import (
-    parse_int_strict as _parse_int_strict,
-)
 from .._utils import require_finite_float as _as_finite_float
-from ..models import (
-    MolecularOrientationType,
-    PlacementDescriptor,
-    PlacementPose,
-    _coerce_orientation_type,
-)
+from ..models import PlacementDescriptor
 from ..placement.geometry import normalize_quaternions
 from .schema import (
-    _SPEC_PLACEHOLDER_TAG,
-    PlacementRecord,
-    _is_spec_placeholder,
     _require_conformer_index,
     require_unit_quaternion,
     validate_schema_version,
@@ -67,8 +48,6 @@ FEATURE_ABS_COLUMNS: dict[str, str] = {
     "z": "z_abs",
 }
 _QUAT_FEATURE_NAMES = ("quat_w", "quat_x", "quat_y", "quat_z")
-# PlacementPose requires z_fraction; Cartesian replay uses z_abs instead.
-_REPLAY_Z_FRACTION = 0.5
 
 
 def extract_descriptor_features(descriptor: PlacementDescriptor) -> dict[str, float]:
@@ -84,11 +63,6 @@ def extract_descriptor_features(descriptor: PlacementDescriptor) -> dict[str, fl
     dict[str, float]
         Mapping matching :data:`FEATURE_NAMES`.
     """
-    if _is_spec_placeholder(descriptor):
-        raise ValueError(
-            "Cannot extract features from an unmaterialized spec_placeholder "
-            "descriptor; materialize pose geometry first"
-        )
     features: dict[str, float] = {
         name: _as_finite_float(getattr(descriptor, abs_name), abs_name)
         for name, abs_name in FEATURE_ABS_COLUMNS.items()
@@ -105,75 +79,6 @@ def extract_descriptor_features(descriptor: PlacementDescriptor) -> dict[str, fl
     for i, name in enumerate(_QUAT_FEATURE_NAMES):
         features[name] = float(quat[i])
     return features
-
-
-def extract_features(record: PlacementRecord) -> dict[str, float]:
-    """Extract the 8-D initial-pose feature block from a PlacementRecord.
-
-    Parameters
-    ----------
-    record
-        Placement record to extract features from.
-    """
-    return extract_descriptor_features(record.descriptor)
-
-
-def placement_pose_from_features(
-    row: Mapping[str, Any],
-    *,
-    placement_index: int = 0,
-) -> PlacementPose:
-    """Rebuild a :class:`~metalsurfer.models.PlacementPose` from FEATURE_NAMES.
-
-    Only the 8-D feature block is required. Provenance fields that are not part
-    of the BO vector (site index, tilts, …) are filled with replay placeholders
-    (``site_index=-1``, default ``z_fraction``); molecular Cartesian replay uses
-    COM + quaternion + conformer. If *row* carries ``orientation_type`` or
-    ``initial_orientation_type``, it is forwarded onto the returned pose, and
-    ``"dissociative"`` rows raise :class:`ValueError` so they cannot silently
-    replay as intact bonded molecules.
-
-    Parameters
-    ----------
-    row
-        Mapping with FEATURE_NAMES keys (e.g. ``extract_features`` output).
-    placement_index
-        Placement index stored on the pose.
-    """
-    orientation_type: MolecularOrientationType | None = None
-    raw_orient = row.get("orientation_type")
-    if _is_missing(raw_orient):
-        raw_orient = row.get("initial_orientation_type")
-    if not _is_missing(raw_orient):
-        coerced_orient = _coerce_orientation_type(str(raw_orient).strip())
-        if coerced_orient == "dissociative":
-            raise ValueError(
-                "Cannot build a molecular PlacementPose from a 'dissociative' row; "
-                "replay dissociative placements via PlacementRecord.to_placement_descriptor() "
-                "and fragment_positions instead"
-            )
-        orientation_type = coerced_orient
-    quat = require_unit_quaternion(
-        row.get("quat_w"),
-        row.get("quat_x"),
-        row.get("quat_y"),
-        row.get("quat_z"),
-    )
-    return PlacementPose(
-        conformer_index=_require_conformer_index(row.get("conformer_index")),
-        site_index=-1,
-        site_type=None,
-        placement_index=_parse_int_strict(placement_index),
-        quat_w=float(quat[0]),
-        quat_x=float(quat[1]),
-        quat_y=float(quat[2]),
-        quat_z=float(quat[3]),
-        x_abs=_as_finite_float(row.get("x"), "x"),
-        y_abs=_as_finite_float(row.get("y"), "y"),
-        z_fraction=_REPLAY_Z_FRACTION,
-        z_abs=_as_finite_float(row.get("z"), "z"),
-        orientation_type=orientation_type,
-    )
 
 
 def _column_contains_bool(series: pd.Series) -> bool:
@@ -244,15 +149,6 @@ def extract_features_from_dataset(
                 "Dataset is empty after excluding penalty labels; "
                 "cannot extract training features"
             )
-
-    for source_col in ("initial_site_source", "site_source"):
-        if source_col in df.columns:
-            col_vals = df[source_col].astype(str).str.strip()
-            if bool((col_vals == _SPEC_PLACEHOLDER_TAG).any()):
-                raise ValueError(
-                    f"Dataset contains unmaterialized {_SPEC_PLACEHOLDER_TAG!r} rows "
-                    f"in column '{source_col}'; cannot extract training features"
-                )
 
     required_geometry_cols = (*FEATURE_ABS_COLUMNS.values(), "conformer_index")
     missing = [col for col in required_geometry_cols if col not in df.columns]

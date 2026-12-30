@@ -24,24 +24,19 @@ from ase.data import atomic_numbers, covalent_radii
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.exceptions import GeometryValidationError
 from metalsurfer.filters import (
-    _adjacency_mask,
-    _bond_counts_from_dist,
-    _bond_counts_from_mol,
+    _adsorbate_distance_and_threshold,
+    _bond_counts_from_bonded,
+    _bonded_matrix,
     _cached_pose_assignment_rmsd,
-    _coordination_fingerprint_from_dist,
-    _coordination_fingerprint_from_mol,
+    _coordination_fingerprint_from_bonded,
     _covalent_threshold_matrix,
     _deduplicate_by_energy_and_rmsd,
-    _formula_from_mol,
-    _is_molecule_connected_from_dist,
     _mic_pairwise_distances,
-    _mol_from_smiles,
-    _nonsurface_distance_and_threshold,
     _pbc_for_cell,
     _prepare_cached_local_pose,
-    adsorbates_mutually_disconnected,
     check_decomposition,
     check_desorption,
+    compile_reference_fingerprint,
     count_adsorbate_connected_components,
     filter_results,
 )
@@ -92,12 +87,12 @@ def _adsorbate_assignment_rmsd(
     return _cached_pose_assignment_rmsd(pose1, pose2)
 
 
-def _nonsurface_graph(atoms, surface_symbols, multiplier=1.3, *, material_type="slab"):
-    """Return (syms, dist_matrix, threshold) for non-surface atoms."""
-    syms, dist_matrix, threshold = _nonsurface_distance_and_threshold(
-        atoms, surface_symbols, multiplier, material_type=material_type
+def _adsorbate_graph(atoms, prefix_atoms, multiplier=1.3, *, material_type="slab"):
+    """Return (syms, bonded) for trailing adsorbate atoms."""
+    syms, dist_matrix, threshold = _adsorbate_distance_and_threshold(
+        atoms, prefix_atoms, multiplier, material_type=material_type
     )
-    return syms, dist_matrix, threshold
+    return syms, _bonded_matrix(dist_matrix, threshold)
 
 
 def _sr(atoms, energy_adsorption, placement_id, molecule="test"):
@@ -198,8 +193,8 @@ def _make_acetic_acid():
 
 
 def _formula_from_smiles(smiles):
-    mol = _mol_from_smiles(smiles)
-    return None if mol is None else _formula_from_mol(mol)
+    fp = compile_reference_fingerprint(smiles)
+    return None if fp is None else dict(fp.formula)
 
 
 @pytest.mark.parametrize(
@@ -236,9 +231,10 @@ def test_formula_from_smiles(smiles, expected):
     ],
 )
 def test_mol_reference_bonds_and_coordination(smiles, expected_bonds, expected_fp):
-    mol = _mol_from_smiles(smiles)
-    assert dict(_bond_counts_from_mol(mol)) == expected_bonds
-    assert _coordination_fingerprint_from_mol(mol) == expected_fp
+    fp = compile_reference_fingerprint(smiles)
+    assert fp is not None
+    assert dict(fp.bonds) == expected_bonds
+    assert fp.coord == expected_fp
 
 
 @pytest.mark.parametrize(
@@ -260,8 +256,10 @@ def test_is_molecule_connected_from_dist_cases(case, expected_connected):
         combined = slab + Atoms("O", positions=[[5.0, 5.0, slab_z + 3.0]])
         combined.set_cell(slab.get_cell())
         combined.set_pbc(slab.get_pbc())
-    syms, dist, thresh = _nonsurface_graph(combined, ["Ru"], 1.3)
-    assert _is_molecule_connected_from_dist(syms, dist, thresh) is expected_connected
+    n_comp = count_adsorbate_connected_components(
+        combined, len(slab), 1.3, material_type="slab"
+    )
+    assert (n_comp == 1) is expected_connected
 
 
 def test_connectivity_multiplier_sensitivity():
@@ -280,10 +278,18 @@ def test_connectivity_multiplier_sensitivity():
     pos[slab_size + 1] = o_pos + direction * r_OH * 1.5
     combined.set_positions(pos)
 
-    loose = _nonsurface_graph(combined, ["Ru"], 1.6)
-    tight = _nonsurface_graph(combined, ["Ru"], 1.2)
-    assert _is_molecule_connected_from_dist(*loose)
-    assert not _is_molecule_connected_from_dist(*tight)
+    assert (
+        count_adsorbate_connected_components(
+            combined, slab_size, 1.6, material_type="slab"
+        )
+        == 1
+    )
+    assert (
+        count_adsorbate_connected_components(
+            combined, slab_size, 1.2, material_type="slab"
+        )
+        > 1
+    )
 
 
 def _h_shifted_ethanol_on_slab(
@@ -301,25 +307,15 @@ def _h_shifted_ethanol_on_slab(
 
 
 @pytest.mark.parametrize(
-    ("mode", "fn", "ref_fn", "expect_equal"),
+    ("mode", "fn", "fp_attr", "expect_equal"),
     [
-        ("intact", _bond_counts_from_dist, _bond_counts_from_mol, True),
-        ("cc_break", _bond_counts_from_dist, _bond_counts_from_mol, False),
-        (
-            "intact",
-            _coordination_fingerprint_from_dist,
-            _coordination_fingerprint_from_mol,
-            True,
-        ),
-        (
-            "h_shift",
-            _coordination_fingerprint_from_dist,
-            _coordination_fingerprint_from_mol,
-            False,
-        ),
+        ("intact", _bond_counts_from_bonded, "bonds", True),
+        ("cc_break", _bond_counts_from_bonded, "bonds", False),
+        ("intact", _coordination_fingerprint_from_bonded, "coord", True),
+        ("h_shift", _coordination_fingerprint_from_bonded, "coord", False),
     ],
 )
-def test_ethanol_bonds_and_coordination_from_dist(mode, fn, ref_fn, expect_equal):
+def test_ethanol_bonds_and_coordination_from_dist(mode, fn, fp_attr, expect_equal):
     slab = _slab()
     if mode == "h_shift":
         combined = _h_shifted_ethanol_on_slab(slab)
@@ -331,9 +327,10 @@ def test_ethanol_bonds_and_coordination_from_dist(mode, fn, ref_fn, expect_equal
             for idx in (s + 1, s + 2, s + 3, s + 7, s + 8):
                 pos[idx, 0] += 5.0
             combined.set_positions(pos)
-    actual = fn(*_nonsurface_graph(combined, ["Ru"], 1.3))
-    ref = ref_fn(_mol_from_smiles("CCO"))
-    assert (actual == ref) is expect_equal
+    actual = fn(*_adsorbate_graph(combined, len(slab), 1.3))
+    fp = compile_reference_fingerprint("CCO")
+    assert fp is not None
+    assert (actual == getattr(fp, fp_attr)) is expect_equal
 
 
 # ---------------------------------------------------------------------------
@@ -342,24 +339,23 @@ def test_ethanol_bonds_and_coordination_from_dist(mode, fn, ref_fn, expect_equal
 
 
 @pytest.mark.parametrize(
-    ("mol_factory", "smiles", "surface_symbols", "multiplier", "slab_factory"),
+    ("mol_factory", "smiles", "multiplier", "slab_factory"),
     [
-        (make_water, "O", ["Ru"], 1.3, _slab),
-        (_make_ethanol, "CCO", ["Ru"], 1.3, _slab),
-        (_make_methanol, "CO", ["Ru"], 1.3, _slab),
-        (_make_acetic_acid, "CC(=O)O", ["Ru"], 1.3, _slab),
-        (make_water, "O", ["Ru", "Cu"], 1.3, _make_alloy_slab),
+        (make_water, "O", 1.3, _slab),
+        (_make_ethanol, "CCO", 1.3, _slab),
+        (_make_methanol, "CO", 1.3, _slab),
+        (_make_acetic_acid, "CC(=O)O", 1.3, _slab),
+        (make_water, "O", 1.3, _make_alloy_slab),
     ],
 )
-def test_decomposition_intact(
-    mol_factory, smiles, surface_symbols, multiplier, slab_factory
-):
-    combined = place_molecule_on_slab(slab_factory(), mol_factory())
+def test_decomposition_intact(mol_factory, smiles, multiplier, slab_factory):
+    slab = slab_factory()
+    combined = place_molecule_on_slab(slab, mol_factory())
     ok, reason = check_decomposition(
         combined,
         reference_smiles=smiles,
-        surface_symbols=surface_symbols,
         connectivity_multiplier=multiplier,
+        adsorbate_prefix_atoms=len(slab),
         material_type="slab",
     )
     assert ok, reason
@@ -372,8 +368,8 @@ def test_decomposition_no_smiles_reference():
     ok, reason = check_decomposition(
         combined,
         reference_smiles=None,
-        surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
+        adsorbate_prefix_atoms=len(slab),
         material_type="slab",
     )
     assert ok, reason
@@ -387,8 +383,8 @@ def test_decomposition_unparseable_smiles_fails_closed():
     ok, reason = check_decomposition(
         combined,
         reference_smiles="not-a-valid-smiles-string",
-        surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
+        adsorbate_prefix_atoms=len(slab),
         material_type="slab",
     )
     assert not ok
@@ -479,8 +475,8 @@ def test_decomposition_rejects_broken_or_rearranged(case, smiles, expected_subst
     ok, reason = check_decomposition(
         combined,
         reference_smiles=smiles,
-        surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
+        adsorbate_prefix_atoms=len(slab),
         material_type="slab",
     )
     assert not ok, f"{case} should fail decomposition, got: {reason}"
@@ -498,8 +494,8 @@ def test_decomposition_bond_mismatch_wrong_molecule():
     ok, reason = check_decomposition(
         combined,
         reference_smiles="CCO",
-        surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
+        adsorbate_prefix_atoms=len(slab),
         material_type="slab",
     )
     assert not ok
@@ -512,7 +508,6 @@ def test_decomposition_bond_mismatch_wrong_molecule():
     ok_nan, reason_nan = check_decomposition(
         bad_atom,
         reference_smiles="[H]",
-        surface_symbols=None,
         connectivity_multiplier=1.3,
         adsorbate_prefix_atoms=len(slab),
         material_type="slab",
@@ -537,31 +532,29 @@ def test_check_decomposition_prefix_and_filter_prefix_contract():
     ok, reason = check_decomposition(
         combined,
         reference_smiles="O",
-        surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
         adsorbate_prefix_atoms=len(slab_plus_first),
         material_type="slab",
     )
     assert ok, reason
 
-    ok_legacy, reason_legacy = check_decomposition(
+    ok_two, reason_two = check_decomposition(
         combined,
         reference_smiles="O",
-        surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
+        adsorbate_prefix_atoms=len(slab),
         material_type="slab",
     )
-    assert not ok_legacy and "not connected" in reason_legacy
+    assert not ok_two and "not connected" in reason_two
 
-    ok_bad, reason_bad = check_decomposition(
-        slab,
-        reference_smiles="O",
-        surface_symbols=["Ru"],
-        connectivity_multiplier=1.3,
-        adsorbate_prefix_atoms=999,
-        material_type="slab",
-    )
-    assert not ok_bad and "invalid adsorbate_prefix_atoms" in reason_bad
+    with pytest.raises(ValueError, match="adsorbate_prefix_atoms"):
+        check_decomposition(
+            slab,
+            reference_smiles="O",
+            connectivity_multiplier=1.3,
+            adsorbate_prefix_atoms=999,
+            material_type="slab",
+        )
 
     config = AdsorptionConfig(connectivity_multiplier=1.3)
     results = [_sr(combined, -1.0, 0)]
@@ -1318,8 +1311,8 @@ def test_connected_molecule_across_pbc():
     ok, reason = check_decomposition(
         combined,
         reference_smiles="O",
-        surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
+        adsorbate_prefix_atoms=len(slab),
         material_type="slab",
     )
     assert ok, f"Molecule crossing PBC should be seen as connected, got: {reason}"
@@ -1354,8 +1347,8 @@ def test_decomposition_uses_material_pbc_not_calculator_pbc():
     ok_slab, reason_slab = check_decomposition(
         combined_z,
         reference_smiles=None,
-        surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
+        adsorbate_prefix_atoms=len(slab),
         material_type="slab",
     )
     assert not ok_slab
@@ -1364,8 +1357,8 @@ def test_decomposition_uses_material_pbc_not_calculator_pbc():
     ok_porous, reason_porous = check_decomposition(
         combined_z,
         reference_smiles=None,
-        surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
+        adsorbate_prefix_atoms=len(slab),
         material_type="porous",
     )
     assert ok_porous, reason_porous
@@ -1384,8 +1377,8 @@ def test_decomposition_uses_material_pbc_not_calculator_pbc():
     ok_slab_x, _ = check_decomposition(
         combined_x,
         reference_smiles=None,
-        surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
+        adsorbate_prefix_atoms=len(slab),
         material_type="slab",
     )
     assert ok_slab_x
@@ -1393,8 +1386,8 @@ def test_decomposition_uses_material_pbc_not_calculator_pbc():
     ok_np_x, reason_np_x = check_decomposition(
         combined_x,
         reference_smiles=None,
-        surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
+        adsorbate_prefix_atoms=len(slab),
         material_type="nanoparticle",
     )
     assert not ok_np_x
@@ -1475,12 +1468,6 @@ def test_count_adsorbate_connected_components_and_bounds():
         )
         == 2
     )
-    assert adsorbates_mutually_disconnected(
-        slab_plus_two[base_len : base_len + 3],
-        slab_plus_two[base_len + 3 :],
-        1.3,
-        material_type="slab",
-    )
 
     for invalid in (-1, len(slab_plus_one) + 1):
         with pytest.raises(ValueError, match="base_slab_len"):
@@ -1526,8 +1513,8 @@ def test_desorption_rejects_zero_surface_prefix_and_empty_smiles_treated_as_unse
         ok, reason = check_decomposition(
             combined,
             reference_smiles=empty_smiles,
-            surface_symbols=["Ru"],
             connectivity_multiplier=1.3,
+            adsorbate_prefix_atoms=len(slab),
             material_type="slab",
         )
         assert ok, reason
@@ -1549,12 +1536,12 @@ def test_check_decomposition_empty_adsorbate_without_smiles_returns_false():
     ok, reason = check_decomposition(
         slab,
         reference_smiles=None,
-        surface_symbols=["Ru"],
         connectivity_multiplier=1.3,
+        adsorbate_prefix_atoms=len(slab),
         material_type="slab",
     )
     assert not ok
-    assert reason == "no adsorbate atoms found"
+    assert reason == "no adsorbate atoms after prefix"
 
 
 def test_threshold_matrix_and_adjacency_mask_invariants():
@@ -1565,9 +1552,9 @@ def test_threshold_matrix_and_adjacency_mask_invariants():
     assert np.all(mat > 0)
 
     dist = np.array([[0.0, 1.0, 5.0], [1.0, 0.0, 1.0], [5.0, 1.0, 0.0]])
-    mask = _adjacency_mask(dist, np.full((3, 3), 2.0))
-    assert mask[0, 1] and mask[1, 2]
-    assert not mask[0, 2] and not mask[1, 0]
+    bonded = _bonded_matrix(dist, np.full((3, 3), 2.0))
+    assert bonded[0, 1] and bonded[1, 2] and bonded[1, 0]
+    assert not bonded[0, 2] and not bonded[0, 0]
 
 
 def test_nan_adsorbate_positions_rejected_by_desorption_and_rmsd_dedup():
@@ -1753,21 +1740,19 @@ def test_filters_accept_numpy_integral_and_reject_bool_prefix_args():
     ok_decomp, reason_decomp = check_decomposition(
         combined,
         reference_smiles="O",
-        surface_symbols=None,
         connectivity_multiplier=1.3,
         adsorbate_prefix_atoms=slab_n,  # type: ignore[arg-type]
         material_type="slab",
     )
     assert ok_decomp, reason_decomp
-    ok_bool, _ = check_decomposition(
-        combined,
-        reference_smiles="O",
-        surface_symbols=None,
-        connectivity_multiplier=1.3,
-        adsorbate_prefix_atoms=True,
-        material_type="slab",
-    )
-    assert not ok_bool
+    with pytest.raises(ValueError, match="adsorbate_prefix_atoms"):
+        check_decomposition(
+            combined,
+            reference_smiles="O",
+            connectivity_multiplier=1.3,
+            adsorbate_prefix_atoms=True,
+            material_type="slab",
+        )
 
     ok_desorp, reason_desorp = check_desorption(
         combined,

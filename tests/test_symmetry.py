@@ -87,22 +87,6 @@ def _symop_roundtrip_preserves_structure(
         assert len(used) == n
 
 
-def _raw_indices_matching_orbit(
-    equiv_xyz: list,
-    raw_sites: list,
-    tol: float = 1e-4,
-) -> list[int]:
-    """Indices of raw sites whose xyz lies on an equivalent position in this orbit."""
-    idxs: list[int] = []
-    for k, s in enumerate(raw_sites):
-        sxyz = np.asarray(s.xyz, dtype=float)
-        for xyz in equiv_xyz:
-            if np.linalg.norm(sxyz - np.asarray(xyz, dtype=float)) < tol:
-                idxs.append(k)
-                break
-    return sorted(set(idxs))
-
-
 def _assert_orbit_pairwise_symops(
     analyzer: SymmetryAnalyzer,
     raw_sites: list,
@@ -110,20 +94,35 @@ def _assert_orbit_pairwise_symops(
 ) -> None:
     """Each orbit from ``analyze_site_symmetry`` is pairwise connected by one symop."""
     frac_ops = analyzer._frac_ops_from_dataset()
+    r_all = np.asarray([rot for rot, _ in frac_ops], dtype=float)
+    t_all = np.asarray([trans for _, trans in frac_ops], dtype=float)
     cart_pts = [np.asarray(s.xyz, dtype=float).reshape(3) for s in raw_sites]
     frac_pts = analyzer._cart_to_frac(np.asarray(cart_pts, dtype=float))
     grouped = analyzer.analyze_site_symmetry(raw_sites, planar=planar)
     assert sum(int(g.symmetry_multiplicity or 0) for g in grouped) == len(raw_sites)
+    # Match each representative to its raw index and check orbit membership.
+    rep_indices: list[int] = []
     for g in grouped:
-        idxs = _raw_indices_matching_orbit(
-            list(g.symmetry_equivalent_sites or ()), raw_sites
+        gxyz = np.asarray(g.xyz, dtype=float)
+        matches = [
+            k for k, p in enumerate(cart_pts) if float(np.linalg.norm(p - gxyz)) < 1e-4
+        ]
+        assert matches
+        rep_indices.append(matches[0])
+    # Distinct representatives must not be symop-equivalent to each other (same env).
+    for ii, ri in enumerate(rep_indices):
+        for jj, rj in enumerate(rep_indices[ii + 1 :], start=ii + 1):
+            if grouped[ii].env_fingerprint == grouped[jj].env_fingerprint:
+                assert not analyzer._orbit_connectivity(
+                    frac_pts, r_all, t_all, ri, [rj], planar
+                )[0]
+    # Every raw site is symop-equivalent to a representative with matching env.
+    for k, s in enumerate(raw_sites):
+        assert any(
+            grouped[gi].env_fingerprint == s.env_fingerprint
+            and analyzer._orbit_connectivity(frac_pts, r_all, t_all, ri, [k], planar)[0]
+            for gi, ri in enumerate(rep_indices)
         )
-        assert len(idxs) == g.symmetry_multiplicity
-        for ii, i in enumerate(idxs):
-            for j in idxs[ii + 1 :]:
-                assert analyzer._orbit_connectivity(frac_pts, frac_ops, i, [j], planar)[
-                    0
-                ]
 
 
 def _spglib_cell_tuple(
@@ -278,7 +277,9 @@ def test_cube_nanoparticle_symmetry_reduces_redundant_sites_deterministically(
     assert len(sites1) < len(raw), "symmetry should collapse redundant envelope sites"
     assert any(int(s.symmetry_multiplicity or 0) > 1 for s in sites1)
     for s1, s2 in zip(sites1, sites2, strict=True):
-        np.testing.assert_allclose(np.asarray(s1.xy), np.asarray(s2.xy), atol=1e-8)
+        np.testing.assert_allclose(
+            np.asarray(s1.xyz[:2]), np.asarray(s2.xyz[:2]), atol=1e-8
+        )
         assert int(s1.symmetry_multiplicity or 0) == int(s2.symmetry_multiplicity or 0)
 
 
@@ -478,7 +479,11 @@ def test_kdtree_matcher_agrees_with_dense_on_cell_images():
     for partner in partners:
         frac = np.vstack([origin, partner, fillers])
         dense = an._symop_match_pairs_dense(frac, rotation, translation, False)
-        kdtree = an._symop_match_pairs_kdtree(frac, rotation, translation, False)
+        kdtree_ctx = an._symop_kdtree_context(frac, False)
+        assert kdtree_ctx is not None
+        kdtree = an._symop_match_pairs_kdtree(
+            frac, rotation, translation, False, kdtree_ctx=kdtree_ctx
+        )
         assert {(0, 1), (1, 0)} <= set(dense)
         assert set(kdtree) == set(dense)
 
@@ -676,8 +681,7 @@ def test_skewed_cell_orbit_matches_cartesian_mic_not_fractional_fold():
     )
     assert len(orbits) == 1
     assert orbits[0].symmetry_multiplicity == 2
-    equiv = orbits[0].symmetry_equivalent_sites
-    assert equiv is not None and all(len(xyz) == 3 for xyz in equiv)
+    assert len(orbits[0].xyz) == 3
 
 
 def test_empty_atoms_raises_value_error(monkeypatch):
@@ -710,7 +714,13 @@ def test_kdtree_and_dense_matchers_agree_under_planar_tilted_c_and_unwrapped_fra
     rotation = np.eye(3)
     translation = np.zeros(3)
     dense = sorted(an._symop_match_pairs_dense(frac, rotation, translation, True))
-    kdtree = sorted(an._symop_match_pairs_kdtree(frac, rotation, translation, True))
+    kdtree_ctx = an._symop_kdtree_context(frac, True)
+    assert kdtree_ctx is not None
+    kdtree = sorted(
+        an._symop_match_pairs_kdtree(
+            frac, rotation, translation, True, kdtree_ctx=kdtree_ctx
+        )
+    )
     assert dense == kdtree
     assert (0, 1) in kdtree and (1, 0) in kdtree
 
@@ -798,7 +808,13 @@ def test_kdtree_matcher_matches_dense_on_heavily_sheared_cell():
     p1_cart = p0_cart + np.array([0.05, 0.0, 0.0]) + np.array([-3.0, 1.0, 0.0]) @ cell
     frac = np.vstack([p0_cart @ inv_cell, p1_cart @ inv_cell, fillers])
     dense = sorted(an._symop_match_pairs_dense(frac, np.eye(3), np.zeros(3), False))
-    kdtree = sorted(an._symop_match_pairs_kdtree(frac, np.eye(3), np.zeros(3), False))
+    kdtree_ctx = an._symop_kdtree_context(frac, False)
+    assert kdtree_ctx is not None
+    kdtree = sorted(
+        an._symop_match_pairs_kdtree(
+            frac, np.eye(3), np.zeros(3), False, kdtree_ctx=kdtree_ctx
+        )
+    )
     assert dense == kdtree
     assert (0, 1) in kdtree and (1, 0) in kdtree
 

@@ -7,17 +7,16 @@ from scipy.spatial import KDTree
 from metalsurfer.placement.site_classify import build_site_records
 from metalsurfer.placement.site_coords import (
     _deduplicate_points,
-    _pbc_merge_pair_set,
     _pbc_pair_min_distances,
     _periodic_image_offsets,
     clearance_monotonic_mask,
     deduplicate_points_hemisphere_aware,
+    framework_median_nn,
     mic_nn_distances,
     mic_support_positions,
     periodic_accessibility_tree,
     periodic_accessibility_tree_with_shifts,
     project_anchor_to_support_plane,
-    project_supported_anchor_with_supports,
     ray_exposure_mask,
     shadowed_by_higher_mask,
     top_layer_mask_by_normal,
@@ -86,9 +85,8 @@ def test_project_supported_anchor_is_mic_stable():
     normal /= np.linalg.norm(normal)
     support = (0, 1, 2)
     xyz = np.array([3.0, 4.0, 4.0], dtype=float)
-    stable, supp = project_supported_anchor_with_supports(
-        xyz, normal, positions, support, cell=cell, pbc=pbc
-    )
+    supp = mic_support_positions(xyz, positions, support, cell=cell, pbc=pbc)
+    stable = project_anchor_to_support_plane(xyz, normal, supp)
     assert float(np.dot(stable, normal)) == pytest.approx(
         float(np.max(supp @ normal)), abs=1e-9
     )
@@ -198,8 +196,7 @@ def test_pbc_pair_helpers_and_tree_shifts_match_periodic_geometry():
     pts = np.array([[0.1, 0.1, 0.1], [4.9, 0.1, 0.1], [2.5, 2.5, 2.5]], dtype=float)
     offsets = _periodic_image_offsets(cell, pbc, 0.5)
     pair_d = _pbc_pair_min_distances(pts, 0.5, image_offsets=offsets)
-    pair_s = _pbc_merge_pair_set(pts, 0.5, image_offsets=offsets)
-    assert pair_s == {(0, 1)}
+    assert set(pair_d) == {(0, 1)}
     assert pair_d[(0, 1)] == pytest.approx(0.2, abs=1e-9)
 
     tree, shifts = periodic_accessibility_tree_with_shifts(pts, cell, pbc, 1.0)
@@ -266,10 +263,8 @@ def test_periodic_dedup_wraps_multi_cell_unwrapped_duplicates():
     )
 
 
-def test_mic_nn_1atom_skewed_cell_and_median_nn_zero_guard():
-    """Skewed 1-atom periodic cells find exact shortest lattice vector; 0/NaN ignored."""
-    from metalsurfer.placement.site_coords import median_nn_or_fallback
-
+def test_mic_nn_1atom_skewed_cell_and_framework_median_nn_fallback():
+    """Skewed 1-atom periodic cells find exact shortest lattice vector; empty falls back."""
     skewed_cell = np.array(
         [[10.0, 0.0, 0.0], [100.0, 1.0, 0.0], [0.0, 0.0, 10.0]], dtype=float
     )
@@ -280,10 +275,14 @@ def test_mic_nn_1atom_skewed_cell_and_median_nn_zero_guard():
     )
     assert nn.shape == (1,) and float(nn[0]) == pytest.approx(1.0, abs=1e-12)
 
-    assert median_nn_or_fallback(
-        np.array([0.0, float("nan"), 2.5], dtype=float)
-    ) == pytest.approx(2.5)
-    assert median_nn_or_fallback(np.array([0.0, 0.0], dtype=float)) > 0.0
+    assert (
+        framework_median_nn(
+            np.empty((0, 3), dtype=float),
+            np.diag([10.0, 10.0, 10.0]),
+            np.array([False, False, False], dtype=bool),
+        )
+        > 0.0
+    )
 
     # 0-D ndarray margin must not crash periodic_image_shifts.
     from metalsurfer.placement.site_coords import periodic_image_shifts
@@ -356,24 +355,25 @@ def test_near_equal_vacuum_keeps_positive_ab_face():
 
 
 def test_top_layer_mask_follows_vacuum_richer_face():
-    from metalsurfer._geom_pbc import height_along_slab_normal
+    from metalsurfer._geom_pbc import slab_normal
 
     slab = _inverted_pt_slab()
     pos = np.asarray(slab.get_positions(), dtype=float)
     cell = np.asarray(slab.get_cell(), dtype=float)
     mask = top_layer_mask_by_normal(pos, cell, 0.5)
-    heights = height_along_slab_normal(pos, cell)
+    heights = pos @ slab_normal(cell)
     assert float(np.max(heights[mask])) <= float(np.min(heights[~mask])) + 1e-9
 
 
 def test_all_site_plugins_explore_vacuum_richer_face_on_inverted_slab():
-    from metalsurfer._geom_pbc import height_along_slab_normal, slab_outward_normal
+    from metalsurfer._geom_pbc import slab_normal, slab_outward_normal
     from metalsurfer.placement.site_enumeration import get_unified_sites
 
     slab = _inverted_pt_slab()
     pos = np.asarray(slab.get_positions(), dtype=float)
     cell = np.asarray(slab.get_cell(), dtype=float)
-    heights = height_along_slab_normal(pos, cell)
+    n_hat = slab_normal(cell)
+    heights = pos @ n_hat
     h_mid = 0.5 * (float(np.min(heights)) + float(np.max(heights)))
     outward = slab_outward_normal(pos, cell)
     for plugin in ("auto", "rolling_probe", "topology"):
@@ -381,9 +381,7 @@ def test_all_site_plugins_explore_vacuum_richer_face_on_inverted_slab():
             slab, site_generator=plugin, n_jobs=1, material_type="slab"
         )
         assert sites
-        site_h = height_along_slab_normal(
-            np.asarray([s.xyz for s in sites], dtype=float), cell
-        )
+        site_h = np.asarray([s.xyz for s in sites], dtype=float) @ n_hat
         assert float(np.mean(site_h <= h_mid)) == 1.0
         dots = np.asarray(
             [float(np.dot(np.asarray(s.normal, dtype=float), outward)) for s in sites]
@@ -567,7 +565,6 @@ def test_periodic_image_shifts_warns_on_clamp_and_all_exports(caplog):
 
     for name in (
         "project_anchor_to_support_plane",
-        "project_supported_anchor_with_supports",
         "clearance_monotonic_mask",
         "ray_exposure_mask",
         "shadowed_by_higher_mask",
@@ -717,20 +714,14 @@ def test_slab_2d_pbc_and_side_policy_validation():
         )
 
 
-def test_project_supported_anchor_warns_when_non_converged(monkeypatch, caplog):
-    """Exhausting _SUPPORT_PLANE_MAX_ITERS emits a warning with final residual."""
-    import logging
-
+def test_project_anchor_to_support_plane_projects_flat_supports():
+    """project_anchor_to_support_plane drops a lifted vertex onto the support plane."""
     import metalsurfer.placement.site_coords as site_coords_mod
 
-    monkeypatch.setattr(site_coords_mod, "_SUPPORT_PLANE_MAX_ITERS", 1)
     positions = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 2.0, 0.0]])
     xyz = np.array([1.0, 0.5, 3.0], dtype=float)
     normal = np.array([0.0, 0.0, 1.0], dtype=float)
-    with caplog.at_level(logging.WARNING, logger="metalsurfer.placement.site_coords"):
-        anchor, supp = site_coords_mod.project_supported_anchor_with_supports(
-            xyz, normal, positions, (0, 1, 2)
-        )
+    supp = site_coords_mod.mic_support_positions(xyz, positions, (0, 1, 2))
+    anchor = site_coords_mod.project_anchor_to_support_plane(xyz, normal, supp)
     assert len(supp) == 3
     assert anchor[2] == pytest.approx(0.0, abs=1e-9)
-    assert any("did not converge" in rec.message for rec in caplog.records)

@@ -5,7 +5,6 @@ refactors cannot silently change parsing/validation semantics.
 """
 
 from decimal import Decimal
-from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -21,7 +20,6 @@ from metalsurfer._csv_coerce import (
 )
 from metalsurfer._utils import (
     cell_has_volume,
-    is_finite_number,
     require_finite_float,
     require_unique_molecule_names,
     union_find_cluster,
@@ -32,36 +30,6 @@ from metalsurfer.result_paths import validate_safe_path_label
 def test_require_unique_molecule_names_rejects_duplicates():
     with pytest.raises(ValueError, match="duplicate name 'methane'"):
         require_unique_molecule_names(["methane", "ethane", "methane"])
-
-
-def test_is_finite_number_accepts_finite_numeric():
-    assert is_finite_number(3) is True
-    assert is_finite_number(3.0) is True
-    assert is_finite_number("3.0") is True
-    assert is_finite_number("-1.25e3") is True
-    assert is_finite_number(np.float64(2.5)) is True
-    assert is_finite_number(np.int64(7)) is True
-
-
-def test_is_finite_number_rejects_non_numeric_and_non_finite():
-    assert is_finite_number(None) is False
-    assert is_finite_number([1, 2]) is False
-    assert is_finite_number({"a": 1}) is False
-    assert is_finite_number("abc") is False
-    assert is_finite_number(float("inf")) is False
-    assert is_finite_number(float("nan")) is False
-    assert is_finite_number(object()) is False
-    assert is_finite_number(np.inf) is False
-    assert is_finite_number(np.nan) is False
-
-
-def test_is_finite_number_rejects_bool_and_decimal_fraction():
-    """bool is an int subclass; Decimal/Fraction are out of CSV/JSON scope."""
-    assert is_finite_number(True) is False
-    assert is_finite_number(False) is False
-    assert is_finite_number(np.bool_(True)) is False
-    assert is_finite_number(Decimal("1.5")) is False
-    assert is_finite_number(Fraction(3, 2)) is False
 
 
 def test_is_missing():
@@ -248,9 +216,19 @@ def test_validate_safe_path_label_and_union_find():
 
 
 def test_require_finite_float_and_cell_has_volume_positive_only():
-    assert require_finite_float("2.5", "x") == pytest.approx(2.5)
-    for bad in (None, True, [1.0], {"a": 1}, float("nan"), float("inf")):
-        with pytest.raises(ValueError, match="x must be finite"):
+    assert require_finite_float(2.5, "x") == pytest.approx(2.5)
+    assert require_finite_float(3, "x") == pytest.approx(3.0)
+    for bad in (
+        None,
+        True,
+        "2.5",
+        [1.0],
+        {"a": 1},
+        Decimal("1.5"),
+        float("nan"),
+        float("inf"),
+    ):
+        with pytest.raises(ValueError):
             require_finite_float(bad, "x")
     left = np.diag([5.0, 5.0, -10.0])
     assert cell_has_volume(left) is True
@@ -364,7 +342,6 @@ def test_messages_and_parallel_fallbacks(monkeypatch):
 def test_geom_pbc_rank_drop_partial_wrap_relative_spacing_and_public_helpers():
     """Verify _geom_pbc fixes: rank-drop -> None, partial-PBC wrap, relative spacing, public helpers."""
     from metalsurfer._geom_pbc import (
-        _cached_reduced_periodic_basis,
         apply_reduced_basis_mic,
         minimum_image_cartesian_delta,
         reciprocal_plane_spacings,
@@ -380,9 +357,8 @@ def test_geom_pbc_rank_drop_partial_wrap_relative_spacing_and_public_helpers():
         [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 0.0]], dtype=float
     )
     pbc3 = np.array([True, True, True])
-    assert _cached_reduced_periodic_basis(dep_cell, pbc3) is None
-    assert _cached_reduced_periodic_basis(zero_row_cell, pbc3) is None
     assert resolve_reduced_periodic_basis(dep_cell, pbc3) is None
+    assert resolve_reduced_periodic_basis(zero_row_cell, pbc3) is None
 
     # 2. wrap_cartesian handles partial PBC with zero/degenerate non-periodic cell vectors.
     pts = np.array([[5.5, -0.5, 7.25], [1.0, 2.0, -3.0]], dtype=float)
@@ -404,18 +380,17 @@ def test_geom_pbc_rank_drop_partial_wrap_relative_spacing_and_public_helpers():
     with pytest.raises(GeometryValidationError, match="singular periodic"):
         wrap_cartesian(pts, np.zeros((3, 3)), [True, True, False])
 
-    # 3. reciprocal_plane_spacings uses relative CELL_DET_EPS * max(diag_prod, 1.0)
-    # and handles singular 3x3, non-finite 2D, and invalid shapes.
+    # 3. reciprocal_plane_spacings returns 0.0 on singular/degenerate cells and raises on bad shapes.
     nearly_collinear = np.array([[1e4, 0.0, 0.0], [1e4, 1e-6, 0.0]], dtype=float)
     sp = reciprocal_plane_spacings(nearly_collinear)
-    assert np.all(np.isinf(sp))
-    assert np.all(np.isinf(reciprocal_plane_spacings(np.zeros((3, 3)))))
-    assert np.all(
-        np.isinf(
-            reciprocal_plane_spacings(np.array([[np.nan, 0.0, 0.0], [0.0, 1.0, 0.0]]))
-        )
+    np.testing.assert_allclose(sp, 0.0)
+    np.testing.assert_allclose(reciprocal_plane_spacings(np.zeros((3, 3))), 0.0)
+    np.testing.assert_allclose(
+        reciprocal_plane_spacings(np.array([[np.nan, 0.0, 0.0], [0.0, 1.0, 0.0]])),
+        0.0,
     )
-    assert np.all(np.isinf(reciprocal_plane_spacings(np.zeros((4, 3)))))
+    with pytest.raises(ValueError, match="expected"):
+        reciprocal_plane_spacings(np.zeros((4, 3)))
 
     # _slab_ortho_basis raises GeometryValidationError for zero/collinear in-plane vectors.
     from metalsurfer._geom_pbc import _slab_ortho_basis
@@ -615,10 +590,10 @@ def test_geom_pbc_degenerate_cells_raise_geometry_validation_error():
 
 
 def test_geom_pbc_fold_cluster_oriented_and_principal_axes():
-    """Verify fold_to_reduced_basis, cluster_heights, oriented_slab_heights, and principal_axes."""
+    """Verify fold_to_reduced_basis, _peel_sparse_height_clusters, oriented_slab_heights, and principal_axes."""
     from metalsurfer._geom_pbc import (
+        _peel_sparse_height_clusters,
         _slab_dense_height_bounds,
-        cluster_heights,
         fold_to_reduced_basis,
         inertia_principal_axes,
         oriented_slab_heights,
@@ -640,10 +615,11 @@ def test_geom_pbc_fold_cluster_oriented_and_principal_axes():
     assert np.all(frac_red >= -1e-12) and np.all(frac_red < 1.0 + 1e-12)
 
     # Height clustering and dense height bounds with custom layer_tol.
-    assert cluster_heights(np.array([]), 0.5) == []
+    assert _peel_sparse_height_clusters(np.array([]), gap_tol=0.5)[0] == []
     h = np.array([4.0, 0.1, 2.0, 0.0, 4.1, 2.2])
-    clusters = cluster_heights(h, gap_tol=0.5)
+    clusters, lo, hi = _peel_sparse_height_clusters(h, gap_tol=0.5)
     assert [c.tolist() for c in clusters] == [[3, 1], [2, 5], [0, 4]]
+    assert (lo, hi) == (0, 2)
     h_lo, h_hi = _slab_dense_height_bounds(
         np.array([0.0, 0.0, 1.2, 1.2, 2.5]), layer_tol=0.5
     )

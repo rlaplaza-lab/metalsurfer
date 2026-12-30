@@ -19,9 +19,9 @@ from metalsurfer.placement.generators import (
     log_site_sample,
 )
 from metalsurfer.placement.geometry import occupied_neighbor_counts
-from metalsurfer.placement.occupancy import bound_adsorbate_cloud
+from metalsurfer.placement.occupancy import bound_existing_adsorbate_cloud
 from metalsurfer.placement.site_context import SiteContext
-from metalsurfer.placement.site_types import Site, with_symmetry
+from metalsurfer.placement.site_types import Site
 from metalsurfer.surface_prep import Substrate, deposit_adatoms
 
 from ..conftest import (
@@ -43,7 +43,6 @@ def test_enumerate_specs_empty_sites_returns_empty():
         sites=[],
         use_sites=False,
         source="no_sites",
-        raw_unclustered=[],
     )
     specs = enumerate_placement_specs(
         [make_water()],
@@ -518,7 +517,6 @@ def test_floating_chain_does_not_occupy_the_surface():
     """Atoms outside the metal-bond cutoff leave every site open."""
     slab = make_slab()
     top = float(np.max(np.asarray(slab.positions)[:, 2]))
-    radii = tabulated_radii(["O", "C", "C"], kind="covalent")
     positions = np.array(
         [
             [0.0, 0.0, top + 6.0],
@@ -526,16 +524,16 @@ def test_floating_chain_does_not_occupy_the_surface():
             [1.2, 0.0, top + 10.0],
         ]
     )
-    kept_pos, kept_radii = bound_adsorbate_cloud(
-        positions,
-        radii,
+    full = slab + Atoms("OCC", positions=positions)
+    kept_pos, kept_radii = bound_existing_adsorbate_cloud(
         slab,
+        full,
         cell=np.asarray(slab.cell),
         pbc=list(slab.pbc),
         connectivity_multiplier=1.3,
     )
-    assert len(kept_pos) == 0
-    assert len(kept_radii) == 0
+    assert kept_pos is not None and len(kept_pos) == 0
+    assert kept_radii is not None and len(kept_radii) == 0
 
 
 def test_upright_tail_does_not_thicken_the_footprint():
@@ -551,15 +549,15 @@ def test_upright_tail_does_not_thicken_the_footprint():
     )
     oxygen = anchor + np.array([0.0, 0.0, 1.05 * (oxygen_radius + metal_radius)])
     carbon = anchor + np.array([0.4, 0.0, 2.5 * (carbon_radius + metal_radius)])
-    kept_pos, _kept_radii = bound_adsorbate_cloud(
-        np.vstack([oxygen, carbon]),
-        np.array([oxygen_radius, carbon_radius]),
+    full = slab + Atoms("OC", positions=np.vstack([oxygen, carbon]))
+    kept_pos, _kept_radii = bound_existing_adsorbate_cloud(
         slab,
+        full,
         cell=np.asarray(slab.cell),
         pbc=list(slab.pbc),
         connectivity_multiplier=1.3,
     )
-    assert len(kept_pos) == 1
+    assert kept_pos is not None and len(kept_pos) == 1
     assert np.allclose(kept_pos[0], oxygen)
 
 
@@ -637,10 +635,11 @@ def _sample_grid(**overrides: object) -> _SpecGridInfo:
 
 
 def _orbit(site_type: str, multiplicity: int) -> Site:
-    return with_symmetry(
+    from dataclasses import replace
+
+    return replace(
         _make_site((0.0, 0.0, 0.0), site_type=site_type),
         symmetry_multiplicity=multiplicity,
-        symmetry_equivalent_sites=(),
     )
 
 
@@ -764,7 +763,7 @@ def test_enumerate_placement_specs_non_positive_and_void_contact_z_fraction():
 
 
 def test_resolve_materialize_workers_joblib_semantics():
-    from metalsurfer.placement.generators import resolve_materialize_workers
+    from metalsurfer.placement._parallel import resolve_materialize_workers
 
     assert resolve_materialize_workers(1, cpu_count=8) == 1
     assert resolve_materialize_workers(4, cpu_count=8) == 4
@@ -920,30 +919,6 @@ def test_rank_site_indices_coordination_clearance_and_void_before_wall():
     assert ranked == [5, 4, 3, 2, 1, 0]
 
 
-def test_span_ranked_clearances_extremes_front_negative_and_ties():
-    """_span_ranked_clearances interleaves contact extremes, handles negatives, and preserves ties."""
-    from metalsurfer.placement.generators import _span_ranked_clearances
-
-    hollows = [
-        _make_site((float(i), 0.0, 0.0), site_type="hollow", kind="wall")
-        for i in range(5)
-    ]
-    # Mixed contacts + clash: closest contact (0.2) and farthest (4.0) lead; negative follows last.
-    clearances = np.array([4.0, 2.0, 0.2, -0.3, -1.2], dtype=float)
-    spanned = _span_ranked_clearances(hollows, [0, 1, 2, 3, 4], clearances)
-    assert spanned[:2] == [2, 0]
-    assert spanned[2] == 1
-    assert spanned[3:] == [3, 4]
-
-    # All-negative clearances: mildest clash (-0.2) and deepest (-2.0) lead.
-    neg_clr = np.array([-0.2, -0.8, -2.0], dtype=float)
-    assert _span_ranked_clearances(hollows[:3], [0, 1, 2], neg_clr) == [0, 2, 1]
-
-    # Tied clearances keep input ranked order stably.
-    tied = np.array([np.inf, np.inf, np.inf], dtype=float)
-    assert _span_ranked_clearances(hollows[:3], [2, 0, 1], tied) == [2, 0, 1]
-
-
 def test_resolve_materialize_workers_rejects_numpy_bool():
     """resolve_materialize_workers rejects numpy booleans just like Python bool."""
     from metalsurfer.placement._parallel import resolve_materialize_workers
@@ -977,7 +952,6 @@ def test_spec_grid_info_excludes_active_ligand_sites_from_occupied_ids():
         sites=sites_open,
         use_sites=True,
         source="test",
-        raw_unclustered=sites_open,
         clustered_sites=sites_open,
     )
     info_open = _spec_grid_info(
@@ -1003,7 +977,6 @@ def test_spec_grid_info_excludes_active_ligand_sites_from_occupied_ids():
         sites=sites_occ,
         use_sites=True,
         source="test",
-        raw_unclustered=sites_occ,
         clustered_sites=sites_occ,
     )
     info_occ = _spec_grid_info(
@@ -1055,9 +1028,7 @@ def test_negative_site_index_fast_path_skips_sampling_site_context(monkeypatch):
     assert batch == [(None, "invalid_site_index")]
 
     # Explicit empty SiteContext preserves "no_sites_found" without triggering enumeration.
-    empty_ctx = SiteContext(
-        sites=[], use_sites=False, source="no_sites", raw_unclustered=[]
-    )
+    empty_ctx = SiteContext(sites=[], use_sites=False, source="no_sites")
     res_empty, reason_empty = gen_mod.generate_placement_from_spec_with_reason(
         neg_spec,
         conformers,

@@ -9,21 +9,6 @@ import numpy as np
 
 from ._numeric_defaults import CELL_DET_EPS
 
-_SCALAR_NUMBER_TYPES = (int, float, str, np.integer, np.floating)
-
-
-def _try_parse_finite_float(value: Any) -> float | None:
-    """Parse a non-boolean scalar int/float/str/numpy-number to finite float."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-        value, _SCALAR_NUMBER_TYPES
-    ):
-        return None
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return parsed if isfinite(parsed) else None
-
 
 def require_unique_molecule_names(names: Sequence[str]) -> None:
     """Raise ``ValueError`` if *names* contains a duplicate after stripping."""
@@ -38,35 +23,37 @@ def require_unique_molecule_names(names: Sequence[str]) -> None:
         seen[key] = index
 
 
-def is_finite_number(value: object) -> bool:
-    """Return True if *value* converts to a finite float.
-
-    Accepted types are ``int``, ``float``, ``str``, and NumPy integer /
-    floating scalars. ``bool`` and ``np.bool_`` are rejected (``bool`` is an
-    ``int`` subclass). ``Decimal`` / ``Fraction`` are out of scope for the
-    CSV/JSON callers and return False.
-
-    Parameters
-    ----------
-    value
-        Value to test for finite float conversion.
-    """
-    return _try_parse_finite_float(value) is not None
-
-
-def require_finite_float(value: Any, field_name: str) -> float:
-    """Validate that *value* is a finite non-boolean real number."""
-    parsed = _try_parse_finite_float(value)
-    if parsed is None:
-        raise ValueError(f"{field_name} must be finite, got {value!r}")
-    return parsed
-
-
 def require_real(name: str, value: Any) -> float:
     """Raise ``ValueError`` for non-numeric or bool values and return ``float``."""
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
         raise ValueError(f"{name} must be a number, got {value!r}")
     return float(value)
+
+
+def require_finite_float(value: Any, field_name: str) -> float:
+    """Validate that *value* is a finite non-boolean real number."""
+    fval = require_real(field_name, value)
+    if not isfinite(fval):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    return fval
+
+
+def is_exact_int(value: Any) -> bool:
+    """Return whether *value* is a non-boolean integer (including numpy integers)."""
+    return not isinstance(value, (bool, np.bool_)) and isinstance(value, Integral)
+
+
+def check_bool(name: str, value: Any) -> None:
+    """Validate that *value* is a boolean."""
+    if not isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a bool, got {type(value).__name__}")
+
+
+def check_positive_int(name: str, value: Any) -> int:
+    """Validate that *value* is a non-boolean positive integer and return ``int``."""
+    if not is_exact_int(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return int(value)
 
 
 def check_positive(name: str, value: Any) -> float:
@@ -87,11 +74,7 @@ def check_non_negative(name: str, value: Any) -> float:
 
 def check_non_negative_int(name: str, value: Any) -> int:
     """Validate that *value* is a non-boolean non-negative integer and return ``int``."""
-    if (
-        isinstance(value, (bool, np.bool_))
-        or not isinstance(value, Integral)
-        or value < 0
-    ):
+    if not is_exact_int(value) or value < 0:
         raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
     return int(value)
 

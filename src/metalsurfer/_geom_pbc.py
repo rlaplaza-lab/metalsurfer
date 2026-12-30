@@ -19,6 +19,7 @@ import numpy as np
 
 from ._numeric_defaults import (
     CELL_DET_EPS,
+    DEFAULT_TOP_LAYER_TOLERANCE,
     FRAC_WRAP_EPS,
     SLAB_VACUUM_FACE_MARGIN_ANG,
     SURFACE_NORMAL_FALLBACK_NORM_EPS,
@@ -43,10 +44,10 @@ _UNIT_CUBE_CORNERS: np.ndarray = np.asarray(
 )
 _UNIT_CUBE_CORNERS.flags.writeable = False
 # Bounded cache of Gauss-reduced periodic subspaces:
-# key = (periodic_rows_bytes, pbc_tuple) -> (b_red, pinv_b, corr_cart, corr_norm_sq) or None.
+# key = periodic_rows_bytes -> (b_red, pinv_b, corr_cart, corr_norm_sq) or None.
 _REDUCED_BASIS_MAX_ENTRIES: int = 64
 _REDUCED_BASIS_CACHE: dict[
-    tuple[bytes, tuple[bool, bool, bool]],
+    bytes,
     tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
 ] = {}
 _REDUCED_BASIS_LOCK = threading.Lock()
@@ -126,15 +127,22 @@ def _require_finite_cell(cell: np.ndarray, caller: str) -> np.ndarray:
     return cell_arr
 
 
-def _cached_reduced_periodic_basis(
-    cell_arr: np.ndarray,
-    pbc_arr: np.ndarray,
+def resolve_reduced_periodic_basis(
+    cell: np.ndarray,
+    pbc: Sequence[bool] | np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-    """Return cached ``(b_red, pinv_b, corr_cart, corr_norm_sq)`` via Gram inverse."""
-    pbc_key = (bool(pbc_arr[0]), bool(pbc_arr[1]), bool(pbc_arr[2]))
+    """Return cached ``(b_red, pinv_b, corr_cart, corr_norm_sq)`` for *cell* and *pbc*, or ``None``."""
+    pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
+    cell_arr = np.asarray(cell, dtype=float)
+    if (
+        not np.any(pbc_arr)
+        or cell_arr.shape != (3, 3)
+        or not np.all(np.isfinite(cell_arr))
+    ):
+        return None
     cell_c = np.ascontiguousarray(cell_arr, dtype=np.float64) + 0.0
-    periodic_rows = np.ascontiguousarray(cell_c[np.asarray(pbc_key, dtype=bool)])
-    key = (periodic_rows.tobytes(), pbc_key)
+    periodic_rows = np.ascontiguousarray(cell_c[pbc_arr])
+    key = periodic_rows.tobytes()
     with _REDUCED_BASIS_LOCK:
         if key in _REDUCED_BASIS_CACHE:
             return _REDUCED_BASIS_CACHE[key]
@@ -171,22 +179,6 @@ def _cached_reduced_periodic_basis(
     return result
 
 
-def resolve_reduced_periodic_basis(
-    cell: np.ndarray,
-    pbc: Sequence[bool] | np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-    """Return cached reduced periodic basis for *cell* and *pbc*, or ``None``."""
-    pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
-    cell_arr = np.asarray(cell, dtype=float)
-    if (
-        not np.any(pbc_arr)
-        or cell_arr.shape != (3, 3)
-        or not np.all(np.isfinite(cell_arr))
-    ):
-        return None
-    return _cached_reduced_periodic_basis(cell_arr, pbc_arr)
-
-
 def project_out_normal(vectors: np.ndarray, n_hat: np.ndarray) -> np.ndarray:
     """Remove the component of *vectors* along unit normal *n_hat*."""
     arr = np.asarray(vectors, dtype=float)
@@ -216,12 +208,11 @@ def cart_to_frac(
         inv = _require_finite_cell(inv_cell, "cart_to_frac(inv_cell)")
     else:
         cell_arr = _require_finite_cell(cell, "cart_to_frac")
-        try:
-            inv = np.linalg.inv(cell_arr)
-        except np.linalg.LinAlgError as exc:
+        if not cell_has_volume(cell_arr):
             raise GeometryValidationError(
                 f"cart_to_frac: singular cell matrix (det={float(np.linalg.det(cell_arr)):.2e})"
-            ) from exc
+            )
+        inv = np.linalg.inv(cell_arr)
     return arr @ inv
 
 
@@ -302,17 +293,15 @@ def wrap_cartesian(
             n_vec = np.cross(periodic_rows[0], periodic_rows[1])
             n_hat = n_vec / float(np.linalg.norm(n_vec))
             pts_perp = (pts @ n_hat)[..., None] * n_hat
-            wrapped = pts_perp + wrapped_p @ periodic_rows
         else:
             a_hat = periodic_rows[0] / float(np.linalg.norm(periodic_rows[0]))
-            axis_idx = int(np.argmin(np.abs(a_hat)))
             trial = np.zeros(3, dtype=float)
-            trial[axis_idx] = 1.0
-            u1_raw = trial - float(np.dot(trial, a_hat)) * a_hat
-            u1 = u1_raw / float(np.linalg.norm(u1_raw))
+            trial[int(np.argmin(np.abs(a_hat)))] = 1.0
+            u1 = trial - float(np.dot(trial, a_hat)) * a_hat
+            u1 /= float(np.linalg.norm(u1))
             u2 = np.cross(a_hat, u1)
             pts_perp = (pts @ u1)[..., None] * u1 + (pts @ u2)[..., None] * u2
-            wrapped = pts_perp + wrapped_p @ periodic_rows
+        wrapped = pts_perp + wrapped_p @ periodic_rows
         if bool(np.any(in_cell_p)):
             return np.where(in_cell_p[..., None], pts, wrapped)
         return wrapped
@@ -395,6 +384,8 @@ def mic_pairwise_deltas_and_distances(
     coords: np.ndarray,
     cell: np.ndarray,
     pbc: Sequence[bool] | np.ndarray,
+    *,
+    reduced_basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return symmetric pairwise MIC delta ``(n, n, 3)`` and distance ``(n, n)`` arrays."""
     arr = np.asarray(coords, dtype=float)
@@ -404,7 +395,12 @@ def mic_pairwise_deltas_and_distances(
     if n <= 1:
         return deltas, dists
     iu, ju = np.triu_indices(n, k=1)
-    pair_deltas = minimum_image_cartesian_delta(arr[ju] - arr[iu], cell, pbc)
+    raw = arr[ju] - arr[iu]
+    pair_deltas = (
+        apply_reduced_basis_mic(raw, reduced_basis)
+        if reduced_basis is not None
+        else minimum_image_cartesian_delta(raw, cell, pbc)
+    )
     pair_dists = np.linalg.norm(pair_deltas, axis=1)
     deltas[iu, ju] = pair_deltas
     deltas[ju, iu] = -pair_deltas
@@ -417,6 +413,8 @@ def mic_unwrapped_positions(
     pos: np.ndarray,
     cell: np.ndarray,
     pbc: Sequence[bool] | np.ndarray,
+    *,
+    reduced_basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
     """Unwrap *pos* contiguously via Prim's Minimum Spanning Tree over MIC edges."""
     coords = np.asarray(pos, dtype=float)
@@ -424,7 +422,9 @@ def mic_unwrapped_positions(
     if n <= 1 or not any(bool(x) for x in pbc):
         return coords.copy()
 
-    deltas, dists = mic_pairwise_deltas_and_distances(coords, cell, pbc)
+    deltas, dists = mic_pairwise_deltas_and_distances(
+        coords, cell, pbc, reduced_basis=reduced_basis
+    )
 
     unwrapped = np.empty_like(coords)
     unwrapped[0] = coords[0]
@@ -450,6 +450,9 @@ def mic_unwrapped_positions(
 def reciprocal_plane_spacings(cell: np.ndarray) -> np.ndarray:
     """Distance between adjacent lattice planes normal to each basis vector.
 
+    Returns ``0.0`` along degenerate/singular axes so lower-bound validation
+    checks fail safely rather than silently passing.
+
     Parameters
     ----------
     cell
@@ -458,24 +461,23 @@ def reciprocal_plane_spacings(cell: np.ndarray) -> np.ndarray:
     arr = np.asarray(cell, dtype=float)
     if arr.shape == (3, 3):
         if not cell_has_volume(arr):
-            return np.full(3, np.inf, dtype=float)
-        try:
-            norms = np.linalg.norm(np.linalg.inv(arr), axis=0)
-        except np.linalg.LinAlgError:
-            return np.full(3, np.inf, dtype=float)
-        return 1.0 / norms
+            return np.zeros(3, dtype=float)
+        norms = np.linalg.norm(np.linalg.inv(arr), axis=0)
+        return np.where(np.isfinite(norms) & (norms > 0.0), 1.0 / norms, 0.0)
     if arr.ndim == 2 and arr.shape[1] == 3 and arr.shape[0] in (1, 2):
         d = arr.shape[0]
         if not bool(np.all(np.isfinite(arr))):
-            return np.full(d, np.inf, dtype=float)
+            return np.zeros(d, dtype=float)
         inv_gram = _invert_gram(arr)
         if inv_gram is None:
-            return np.full(d, np.inf, dtype=float)
+            return np.zeros(d, dtype=float)
         diag = np.diag(inv_gram)
         if bool(np.any(~np.isfinite(diag))) or bool(np.any(diag <= 0.0)):
-            return np.full(d, np.inf, dtype=float)
+            return np.zeros(d, dtype=float)
         return 1.0 / np.sqrt(diag)
-    return np.full(3, np.inf, dtype=float)
+    raise GeometryValidationError(
+        f"reciprocal_plane_spacings: expected (3, 3) or (1..2, 3) cell, got shape {arr.shape}"
+    )
 
 
 def _slab_ortho_basis(cell: np.ndarray) -> np.ndarray:
@@ -500,29 +502,14 @@ def _slab_ortho_basis(cell: np.ndarray) -> np.ndarray:
     return np.vstack([e1, e2])
 
 
-def slab_plane_projectors(cell: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return projectors for slab-plane coordinates.
-
-    Parameters
-    ----------
-    cell
-        3x3 cell matrix.
-
-    Returns
-    -------
-    (pinv_ab_T, ortho_basis)
-        pinv_ab_T : (3, 2) array
-            Right-multiplier for least-squares coordinates in the span of a/b.
-            For Cartesian row vectors r, in-plane coordinates are r @ pinv_ab_T.
-        ortho_basis : (2, 3) array
-            Two orthonormal basis vectors spanning the same plane.
-    """
-    cell_arr = _require_finite_cell(cell, "slab_plane_projectors")
-    a = cell_arr[0]
-    b = cell_arr[1]
-    ab = np.column_stack([a, b])
-    pinv_ab_T = np.linalg.pinv(ab).T
-    return pinv_ab_T, _slab_ortho_basis(cell_arr)
+def slab_ab_pinv(cell: np.ndarray) -> np.ndarray:
+    """Return ``(3, 2)`` right-multiplier mapping Cartesian rows to in-plane ``(a, b)`` coords."""
+    cell_arr = _require_finite_cell(cell, "slab_ab_pinv")
+    ab_rows = cell_arr[:2]
+    inv_gram = _invert_gram(ab_rows)
+    if inv_gram is None:
+        raise GeometryValidationError("slab_ab_pinv: degenerate or collinear cell a/b")
+    return ab_rows.T @ inv_gram
 
 
 def slab_normal(cell: np.ndarray) -> np.ndarray:
@@ -543,51 +530,18 @@ def slab_normal(cell: np.ndarray) -> np.ndarray:
     return n / norm_n
 
 
-_SLAB_DENSE_LAYER_TOL_ANG: float = 0.5
-
-
-def cluster_heights(heights: np.ndarray, gap_tol: float) -> list[np.ndarray]:
-    """Group atom indices into ascending-height clusters split at gaps ``> gap_tol``.
-
-    Parameters
-    ----------
-    heights
-        1D array of scalar heights along an axis (e.g. slab normal).
-    gap_tol
-        Maximum consecutive height gap within a single cluster.
-
-    Returns
-    -------
-    list[np.ndarray]
-        Index arrays ordered by ascending height, each holding original atom
-        indices belonging to one cluster.
-    """
+def _peel_sparse_height_clusters(
+    heights: np.ndarray, *, gap_tol: float
+) -> tuple[list[np.ndarray], int, int]:
+    """Cluster *heights* and peel sparse outermost clusters while keeping >= half of atoms."""
     h = np.asarray(heights, dtype=float).ravel()
     if h.size == 0:
-        return []
-    order = np.argsort(h, kind="stable")
-    sorted_h = h[order]
-    splits = np.flatnonzero(np.diff(sorted_h) > float(gap_tol)) + 1
-    return [np.asarray(chunk, dtype=int) for chunk in np.split(order, splits)]
-
-
-def _slab_dense_height_bounds(
-    heights: np.ndarray, *, layer_tol: float = _SLAB_DENSE_LAYER_TOL_ANG
-) -> tuple[float, float]:
-    """Return ``(h_lo, h_hi)`` after peeling sparse outermost decoration clusters.
-
-    Clusters atoms along the slab normal (gap ``> layer_tol``) and peels
-    outermost clusters holding at most half the median cluster population
-    (e.g. isolated adatoms or sparse decorations) while keeping at least half
-    of all atoms. Large planar adsorbates or merged oxide sub-layers cannot
-    raise the threshold and disqualify bulk layers.
-    """
-    h = np.asarray(heights, dtype=float).ravel()
-    if h.size == 0:
-        return 0.0, 0.0
-    clusters = cluster_heights(h, gap_tol=layer_tol)
+        return [], 0, 0
+    order = np.argsort(h, kind="mergesort")
+    splits = np.flatnonzero(np.diff(h[order]) > gap_tol) + 1
+    clusters = [np.asarray(c, dtype=int) for c in np.split(order, splits)]
     if len(clusters) < 2:
-        return float(h[clusters[0][0]]), float(h[clusters[0][-1]])
+        return clusters, 0, 0
     counts = [len(c) for c in clusters]
     sparse_max = 0.5 * float(np.median(counts))
     lo, hi = 0, len(clusters) - 1
@@ -599,6 +553,17 @@ def _slab_dense_height_bounds(
     while hi > lo and counts[lo] <= sparse_max and kept_atoms - counts[lo] >= min_atoms:
         kept_atoms -= counts[lo]
         lo += 1
+    return clusters, lo, hi
+
+
+def _slab_dense_height_bounds(
+    heights: np.ndarray, *, layer_tol: float = DEFAULT_TOP_LAYER_TOLERANCE
+) -> tuple[float, float]:
+    """Return ``(h_lo, h_hi)`` after peeling sparse outermost decoration clusters."""
+    h = np.asarray(heights, dtype=float).ravel()
+    if h.size == 0:
+        return 0.0, 0.0
+    clusters, lo, hi = _peel_sparse_height_clusters(h, gap_tol=layer_tol)
     return float(h[clusters[lo][0]]), float(h[clusters[hi][-1]])
 
 
@@ -606,23 +571,14 @@ def _vacuum_gaps_with_normal(
     positions: np.ndarray,
     cell_arr: np.ndarray,
     n_hat: np.ndarray,
-    *,
-    robust_core: bool = False,
 ) -> tuple[float, float]:
     """Return ``(vac_minus, vac_plus)`` along *n_hat* using unit-cell corner bounds."""
     pos = np.asarray(positions, dtype=float).reshape(-1, 3)
     if pos.size == 0:
         return 0.0, 0.0
-    heights = pos @ n_hat
-    h_lo, h_hi = (
-        _slab_dense_height_bounds(heights)
-        if robust_core
-        else (float(np.min(heights)), float(np.max(heights)))
-    )
+    h_lo, h_hi = _slab_dense_height_bounds(pos @ n_hat)
     c = (_UNIT_CUBE_CORNERS @ cell_arr) @ n_hat
-    vac_plus = float(np.max(c)) - h_hi
-    vac_minus = h_lo - float(np.min(c))
-    return vac_minus, vac_plus
+    return h_lo - float(np.min(c)), float(np.max(c)) - h_hi
 
 
 def _face_sign_from_gaps(vac_minus: float, vac_plus: float) -> float:
@@ -639,9 +595,7 @@ def _face_sign_for_height_bounds(
 def _vacuum_face_sign_with_normal(
     positions: np.ndarray, cell_arr: np.ndarray, n_hat: np.ndarray
 ) -> float:
-    vac_minus, vac_plus = _vacuum_gaps_with_normal(
-        positions, cell_arr, n_hat, robust_core=True
-    )
+    vac_minus, vac_plus = _vacuum_gaps_with_normal(positions, cell_arr, n_hat)
     return _face_sign_from_gaps(vac_minus, vac_plus)
 
 
@@ -661,21 +615,6 @@ def slab_outward_normal(positions: np.ndarray, cell: np.ndarray) -> np.ndarray:
     cell_arr = np.asarray(cell, dtype=float)
     n_hat = slab_normal(cell_arr)
     return _vacuum_face_sign_with_normal(positions, cell_arr, n_hat) * n_hat
-
-
-def height_along_slab_normal(points: np.ndarray, cell: np.ndarray) -> np.ndarray:
-    """Signed coordinate of points along the slab normal.
-
-    Parameters
-    ----------
-    points
-        Cartesian coordinates.
-    cell
-        3x3 cell matrix.
-    """
-    n = slab_normal(cell)
-    arr = np.asarray(points, dtype=float)
-    return arr @ n
 
 
 def oriented_slab_heights(
@@ -719,7 +658,7 @@ def _canonicalize_right_handed_axes(eigvecs: np.ndarray) -> np.ndarray:
     for col in (0, 1):
         v = vecs[:, col]
         for comp in (2, 1, 0):
-            if abs(float(v[comp])) > 1e-12:
+            if abs(float(v[comp])) > CELL_DET_EPS:
                 if v[comp] < 0.0:
                     vecs[:, col] = -v
                 break
@@ -780,18 +719,3 @@ def inertia_principal_axes(positions: np.ndarray) -> tuple[np.ndarray, np.ndarra
     inertia_evals = np.maximum(0.0, trace - scatter_evals[::-1])
     inertia_vecs = _canonicalize_right_handed_axes(scatter_vecs[:, ::-1])
     return inertia_evals, inertia_vecs
-
-
-def project_to_slab_plane(points: np.ndarray, cell: np.ndarray) -> np.ndarray:
-    """Project Cartesian points to a 2D orthonormal basis spanning a/b.
-
-    Parameters
-    ----------
-    points
-        Cartesian coordinates.
-    cell
-        3x3 cell matrix.
-    """
-    ortho_basis = _slab_ortho_basis(cell)
-    arr = np.asarray(points, dtype=float)
-    return arr @ ortho_basis.T

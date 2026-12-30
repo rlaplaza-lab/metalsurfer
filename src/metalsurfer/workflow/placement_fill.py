@@ -24,7 +24,6 @@ from ..placement.pose import _PoseBatchCache, build_pose_batch_cache
 from ..placement.site_context import SiteContext
 from ..placement.spec_height_policy import (
     _check_collapsed_duplicate,
-    _dedupe_same_height_specs,
     _height_interval_family_key,
     _round_grid_float,
     _same_height_key,
@@ -129,21 +128,6 @@ class _RetryBans:
             _same_height_key(spec, is_void=self._void_for(spec))
             not in self.same_height_keys
         )
-
-
-def _filter_pool_by_bans(
-    specs: list[PlacementSpec], bans: _RetryBans
-) -> list[PlacementSpec]:
-    """Drop specs already banned (applied between chunks of the same pool)."""
-    if (
-        not bans.failed_keys
-        and not bans.accepted_keys
-        and not bans.crowded_conformer_sites
-        and not bans.contact_families
-        and not bans.same_height_keys
-    ):
-        return specs
-    return [s for s in specs if bans.allows(s)]
 
 
 def _resolve_spec_grid_and_capacity(
@@ -327,7 +311,14 @@ def _materialize_pool_in_chunks(
             if accepted_spec is not None:
                 bans.record_accepted(accepted_spec)
 
-        remaining = _filter_pool_by_bans(remaining, bans)
+        if (
+            bans.failed_keys
+            or bans.accepted_keys
+            or bans.crowded_conformer_sites
+            or bans.contact_families
+            or bans.same_height_keys
+        ):
+            remaining = [s for s in remaining if bans.allows(s)]
     return n_attempted
 
 
@@ -445,7 +436,6 @@ def fill_materialized_placements(
             grid_info=grid_info,
             material_type=material_type,
         )
-        specs = _dedupe_same_height_specs(specs, site_is_void=_site_is_void)
         for spec in specs:
             spec.placement_index = next_placement_index
             next_placement_index += 1

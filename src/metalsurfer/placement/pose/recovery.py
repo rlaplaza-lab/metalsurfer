@@ -25,14 +25,8 @@ from .._constants import (
     _GEOM_TOL_TINY,
     _RECOVERY_INPLANE_PENETRATION_DOT,
     _RECOVERY_NORMAL_PENETRATION_WINDOW_FACTOR,
-    _SPLITMIX64_MASK,
-    _SPLITMIX64_MUL1,
-    _SPLITMIX64_MUL2,
     _VECTOR_NORM_EPS,
     _WALL_SHELL_MIN_GAP_ANGSTROM,
-    _XY_RECOVERY_PLACEMENT_MIXER,
-    _XY_RECOVERY_SEED_MIXER,
-    _XY_RECOVERY_SITE_MIXER,
     RECOVERABLE_DISTANCE_REASONS,
 )
 from ..clash import (
@@ -59,25 +53,10 @@ from .checks import (
 from .context import (
     _PlacementContext,
     _PoseBatchCache,
-    com_z_offset,
-    default_slab_normal,
     pose_cache_cell,
-    pose_cache_mol_radii,
     resolve_pose_cache_mol_radii,
 )
 from .height import _resolved_xy_recovery_bounds, _z_fraction_from_com_height
-
-
-def _recover_z_offset(ctx: _PlacementContext, z_abs: float) -> float:
-    """Recover COM height above the surface reference from absolute placement."""
-    pose = ctx.pose
-    return com_z_offset(
-        np.array([pose.x_abs, pose.y_abs, z_abs], dtype=float),
-        normal=ctx.normal,
-        surface_ref=ctx.surface_ref,
-        radial_origin=ctx.radial_origin,
-    )
-
 
 _CLASH_DESCENT_REASONS = frozenset({"adsorbate_overlap", "vdw_overlap", "too_close"})
 _HEIGHT_RECOVERY_REASONS = frozenset(
@@ -115,19 +94,7 @@ def _ctx_z_span(ctx: _PlacementContext) -> float:
     """Feasible normal-direction height window width (Å) for *ctx*."""
     if ctx.com_lo is not None and ctx.com_hi is not None:
         return max(0.0, float(ctx.com_hi) - float(ctx.com_lo))
-    return max(0.0, float(ctx.z_base_hi - ctx.z_base_lo))
-
-
-def _placement_normal(ctx: _PlacementContext, slab: Atoms) -> np.ndarray:
-    """Return unit normal used for height/lateral recovery (site frame)."""
-    raw = np.asarray(ctx.normal, dtype=float)
-    nrm = float(np.linalg.norm(raw))
-    if nrm > _VECTOR_NORM_EPS:
-        return raw / nrm
-    return default_slab_normal(
-        np.asarray(slab.get_positions(), dtype=float),
-        np.asarray(slab.get_cell(), dtype=float),
-    )
+    return 0.0
 
 
 def _contact_penetration_detail(
@@ -239,6 +206,7 @@ def _analytic_height_recovery(
     config: AdsorptionConfig,
     height_mode: str,
     *,
+    n_hat: np.ndarray,
     slab_for_sites: Atoms | None,
     slab_scratch: geom._SlabDistanceScratch | None,
     penetration: tuple[float, float] | None = None,
@@ -249,17 +217,10 @@ def _analytic_height_recovery(
     """One signed height nudge along the placement normal; None if nothing to fix."""
     pose = ctx.pose
     origin = np.array([pose.x_abs, pose.y_abs, float(pose.z_abs)], dtype=float)
-    n_hat = _placement_normal(ctx, slab)
     com_h = float(np.dot(origin, n_hat))
     com_lo, com_nominal, com_hi = ctx.com_lo, ctx.com_nominal, ctx.com_hi
     if com_lo is None or com_nominal is None or com_hi is None:
-        # Replay / synthetic contexts without a cached interval: symmetric window
-        # around the posed COM so nudges and z_fraction remain inverses.
-        z_span = _ctx_z_span(ctx)
-        if z_span <= _DISTANCE_ZERO_EPS:
-            return None
-        half = 0.5 * z_span
-        com_lo, com_nominal, com_hi = com_h - half, com_h, com_h + half
+        return None
     com_lo_f, com_nom_f, com_hi_f = float(com_lo), float(com_nominal), float(com_hi)
     if com_hi_f + _DISTANCE_ZERO_EPS < com_lo_f:
         return None
@@ -383,14 +344,7 @@ def _xy_recovery_offsets(
     if bounds is None:
         return []
     x_lo, x_hi, y_lo, y_hi = bounds
-    raw_seed = (
-        (int(config.seed) * _XY_RECOVERY_SEED_MIXER)
-        ^ (int(placement_index) * _XY_RECOVERY_PLACEMENT_MIXER)
-        ^ (int(site_index) * _XY_RECOVERY_SITE_MIXER)
-    ) & _SPLITMIX64_MASK
-    raw_seed = ((raw_seed ^ (raw_seed >> 30)) * _SPLITMIX64_MUL1) & _SPLITMIX64_MASK
-    raw_seed = ((raw_seed ^ (raw_seed >> 27)) * _SPLITMIX64_MUL2) & _SPLITMIX64_MASK
-    rng = random.Random(raw_seed ^ (raw_seed >> 31))
+    rng = random.Random(f"{int(config.seed)}:{int(placement_index)}:{int(site_index)}")
     x_mid = 0.5 * (x_lo + x_hi)
     y_mid = 0.5 * (y_lo + y_hi)
     quadrants = (
@@ -446,13 +400,12 @@ def _apply_lateral_offset(
     dy: float,
     ctx: _PlacementContext,
     slab: Atoms,
+    normal: np.ndarray,
     pose_cache: _PoseBatchCache | None = None,
-    normal: np.ndarray | None = None,
 ) -> np.ndarray:
     """Apply a lateral recovery offset in the plane perpendicular to the site/slab normal."""
-    n_hat = normal if normal is not None else _placement_normal(ctx, slab)
     frame = geom.compute_surface_site_frame(
-        n_hat,
+        normal,
         tangent_basis=ctx.site.tangent_basis if ctx.site is not None else None,
     )
     shifted = (
@@ -460,7 +413,7 @@ def _apply_lateral_offset(
         + float(dx) * frame[:, 0]
         + float(dy) * frame[:, 1]
     )
-    return _wrap_aligned_slab_center(shifted, ctx, slab, n_hat, pose_cache)
+    return _wrap_aligned_slab_center(shifted, ctx, slab, normal, pose_cache)
 
 
 def _set_adsorbate_at_center(
@@ -496,7 +449,7 @@ def _recover_distance_failure(
     origin = np.array([pose.x_abs, pose.y_abs, float(pose.z_abs)], dtype=float)
     work_zf, work_center = float(pose.z_fraction), origin.copy()
     last_reason: str | None = fail_reason
-    n_hat = _placement_normal(ctx, slab)
+    n_hat = geom.unit_normal(ctx.normal)
     ci = int(pose.conformer_index)
     mol_syms = adsorbate.get_chemical_symbols()
     mol_cov_r = resolve_pose_cache_mol_radii(
@@ -538,15 +491,25 @@ def _recover_distance_failure(
             None,
         )
 
-    _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
     height_shift: tuple[np.ndarray, float] | None = None
-    if fail_reason in _HEIGHT_RECOVERY_REASONS:
+    if fail_reason == "insufficient_contact_atoms":
+        height_shift = _analytic_height_recovery(
+            ctx,
+            adsorbate,
+            slab,
+            config,
+            fail_reason,
+            n_hat=n_hat,
+            slab_for_sites=slab_for_sites,
+            slab_scratch=slab_scratch,
+            mol_cov_r=mol_cov_r,
+            pairwise_distances=initial_dists,
+        )
+    elif fail_reason in _HEIGHT_RECOVERY_REASONS:
         use_vdw = fail_reason == "vdw_overlap"
         pen_mol_r = (
-            (
-                mol_vdw_r
-                if mol_vdw_r is not None
-                else pose_cache_mol_radii(pose_cache, ci, len(mol_syms), kind="vdw")
+            resolve_pose_cache_mol_radii(
+                mol_syms, pose_cache, ci, "vdw", precomputed=mol_vdw_r
             )
             if use_vdw
             else mol_cov_r
@@ -592,6 +555,7 @@ def _recover_distance_failure(
                 slab,
                 config,
                 fail_reason,
+                n_hat=n_hat,
                 slab_for_sites=slab_for_sites,
                 slab_scratch=slab_scratch,
                 penetration=(actual, max_pen),
@@ -604,12 +568,21 @@ def _recover_distance_failure(
         height_shift is not None
         and float(np.linalg.norm(height_shift[0] - origin)) > _DISTANCE_ZERO_EPS
     ):
-        work_center, work_zf = height_shift
-        ctx_out, last_reason = _try(work_center, work_zf)
-        if last_reason is None:
+        ctx_out, height_reason = _try(height_shift[0], height_shift[1])
+        if height_reason is None:
             return ctx_out, None
-        if last_reason not in RECOVERABLE_DISTANCE_REASONS:
-            return _fail(last_reason)
+        if (
+            fail_reason in _CLASH_DESCENT_REASONS
+            and height_reason not in _CLASH_DESCENT_REASONS
+        ):
+            # Upward nudge overshot into too_far / contact failure; restore
+            # origin so clash descent can resolve the original clash.
+            _set_adsorbate_at_center(adsorbate, ctx.rotated_pos, origin)
+        else:
+            work_center, work_zf = height_shift
+            last_reason = height_reason
+            if last_reason not in RECOVERABLE_DISTANCE_REASONS:
+                return _fail(last_reason)
 
     if config.placement_clash_descent and last_reason in _CLASH_DESCENT_REASONS:
         assert last_reason is not None
@@ -722,24 +695,12 @@ def _try_clash_descent_recovery(
         cur_h = float(np.dot(work_arr, n_hat))
         z_lo_delta = float(ctx.com_lo) - cur_h
         dz_bound = (z_lo_delta, max(z_lo_delta, float(ctx.com_hi) - cur_h))
-    max_dz = (
-        max(abs(dz_bound[0]), abs(dz_bound[1]))
-        if isinstance(dz_bound, tuple)
-        else abs(float(dz_bound))
-    )
-    max_shift = math.hypot(
-        max(abs(float(x_range[0])), abs(float(x_range[1]))),
-        max(abs(float(y_range[0])), abs(float(y_range[1]))),
-        max_dz,
-    )
     mol_extent = (
         float(np.max(np.linalg.norm(np.asarray(ctx.rotated_pos, dtype=float), axis=1)))
         if len(ctx.rotated_pos) > 0
         else 0.0
     )
-    all_fixed_syms, raw_fixed_cov_r = _scratch_all_fixed_syms_and_cov(
-        slab_scratch, slab
-    )
+    all_fixed_syms, raw_fixed_cov_r = _scratch_all_fixed_syms_and_cov(slab_scratch)
     all_fixed_cov_r = radii_or_cached(all_fixed_syms, raw_fixed_cov_r, kind="covalent")
     all_fixed_vdw_r = (
         radii_or_cached(
@@ -753,42 +714,23 @@ def _try_clash_descent_recovery(
         if slab_scratch.pre_ads_pos is not None and slab_scratch.pre_ads_pos.size
         else slab_scratch.slab_pos
     )
-    max_thresh = max_pair_gate(
-        mol_syms,
-        all_fixed_syms,
-        min_distance=float(config.min_initial_distance),
-        min_contact_ratio=float(config.min_contact_ratio),
-        connectivity_multiplier=float(config.connectivity_multiplier),
-        n_substrate=len(slab_scratch.slab_syms),
-        include_vdw=enforce_vdw,
-        vdw_overlap_scale=float(config.vdw_overlap_scale),
-        moving_cov_radii=moving_cov_r,
-        fixed_cov_radii=all_fixed_cov_r,
-        moving_vdw_radii=moving_vdw_r,
-        fixed_vdw_radii=all_fixed_vdw_r,
-    )
-    cutoff = mol_extent + max_shift + max_thresh + _CONTACT_SHELL_MARGIN_ANGSTROM
-    fixed_pos, fixed_cov_r, n_substrate, fixed_vdw_r = cull_fixed_cloud_within_radius(
+    fixed_pos, fixed_cov_r, thresholds = prepare_culled_clash_inputs(
         work_arr,
-        all_fixed_pos,
-        all_fixed_cov_r,
+        mol_extent,
+        (x_range, y_range, dz_bound),
+        moving_cov_r=moving_cov_r,
+        fixed_pos=all_fixed_pos,
+        fixed_cov_r=all_fixed_cov_r,
         n_substrate=len(slab_scratch.slab_pos),
         cell=slab_scratch.cell,
         pbc=slab_scratch.pbc,
-        cutoff=cutoff,
-        fixed_vdw_radii=all_fixed_vdw_r,
+        config=config,
+        enforce_vdw=enforce_vdw,
+        moving_vdw_r=moving_vdw_r,
+        fixed_vdw_r=all_fixed_vdw_r,
     )
     if len(fixed_pos) == 0:
         return ctx, fail_reason
-    thresholds = _config_mixed_thresholds(
-        moving_cov_r,
-        fixed_cov_r,
-        n_substrate=n_substrate,
-        config=config,
-        enforce_vdw=enforce_vdw,
-        moving_vdw_radii=moving_vdw_r if enforce_vdw else None,
-        fixed_vdw_radii=fixed_vdw_r,
-    )
     site_frame = geom.compute_surface_site_frame(
         n_hat,
         tangent_basis=ctx.site.tangent_basis if ctx.site is not None else None,
@@ -867,6 +809,74 @@ def _try_clash_descent_recovery(
     return dataclasses.replace(
         ctx, pose=new_pose, rotated_pos=new_pos - new_center
     ), None
+
+
+def prepare_culled_clash_inputs(
+    origin: np.ndarray,
+    mol_extent: float,
+    bounds: tuple[
+        tuple[float, float], tuple[float, float], float | tuple[float, float]
+    ],
+    *,
+    moving_cov_r: np.ndarray,
+    fixed_pos: np.ndarray,
+    fixed_cov_r: np.ndarray,
+    n_substrate: int,
+    cell: np.ndarray,
+    pbc: list[bool],
+    config: AdsorptionConfig,
+    enforce_vdw: bool,
+    moving_vdw_r: np.ndarray | None = None,
+    fixed_vdw_r: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cull *fixed_pos* around *origin* and build mixed covalent/vdW clash thresholds."""
+    x_range, y_range, dz_bound = bounds
+    max_dz = (
+        max(abs(float(dz_bound[0])), abs(float(dz_bound[1])))
+        if isinstance(dz_bound, tuple)
+        else abs(float(dz_bound))
+    )
+    max_shift = math.hypot(
+        max(abs(float(x_range[0])), abs(float(x_range[1]))),
+        max(abs(float(y_range[0])), abs(float(y_range[1]))),
+        max_dz,
+    )
+    max_gate = max_pair_gate(
+        None,
+        None,
+        min_distance=float(config.min_initial_distance),
+        min_contact_ratio=float(config.min_contact_ratio),
+        connectivity_multiplier=float(config.connectivity_multiplier),
+        n_substrate=n_substrate,
+        include_vdw=enforce_vdw,
+        vdw_overlap_scale=float(config.vdw_overlap_scale),
+        moving_cov_radii=moving_cov_r,
+        fixed_cov_radii=fixed_cov_r,
+        moving_vdw_radii=moving_vdw_r,
+        fixed_vdw_radii=fixed_vdw_r,
+    )
+    cutoff = float(mol_extent) + max_shift + max_gate + _CONTACT_SHELL_MARGIN_ANGSTROM
+    culled_pos, culled_cov_r, culled_n_sub, culled_vdw = cull_fixed_cloud_within_radius(
+        origin,
+        fixed_pos,
+        fixed_cov_r,
+        n_substrate=n_substrate,
+        cell=cell,
+        pbc=pbc,
+        cutoff=cutoff,
+        fixed_vdw_radii=fixed_vdw_r if enforce_vdw else None,
+    )
+    use_vdw = enforce_vdw and len(culled_cov_r) > 0
+    thresholds = _config_mixed_thresholds(
+        moving_cov_r,
+        culled_cov_r,
+        n_substrate=culled_n_sub,
+        config=config,
+        enforce_vdw=use_vdw,
+        moving_vdw_radii=moving_vdw_r if use_vdw else None,
+        fixed_vdw_radii=culled_vdw if use_vdw else None,
+    )
+    return culled_pos, culled_cov_r, thresholds
 
 
 def cull_fixed_cloud_within_radius(

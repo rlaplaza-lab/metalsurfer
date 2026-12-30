@@ -9,8 +9,9 @@ from ase import Atoms
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.filters import (
     _OCCUPANCY_SIGMA_SHELL_SCALE,
-    adsorbates_mutually_disconnected,
-    interadsorbate_clearance,
+    _min_covalent_ratio_from_arrays,
+    _pbc_for_cell,
+    occupancy_sigma_scale,
 )
 from metalsurfer.placement import (
     check_initial_placement_distance,
@@ -23,8 +24,7 @@ from metalsurfer.placement.generators import _site_band_key, _spec_grid_info
 from metalsurfer.placement.occupancy import (
     _footprint_clearances_from_mic,
     _sites_clearance_and_anchor_mask,
-    available_site_indices,
-    existing_adsorbate_cloud,
+    bound_existing_adsorbate_cloud,
     filter_sites_by_occupancy,
     incoming_inplane_radius,
 )
@@ -201,9 +201,14 @@ def test_footprint_ranks_without_pruning():
     existing_radii = np.array([0.7], dtype=float)
     cell = np.eye(3) * 30.0
     pbc = [False, False, False]
-    assert available_site_indices(
-        [near, far], existing, cell=cell, pbc=pbc, min_separation=1.5
-    ) == [0, 1]
+    assert (
+        len(
+            filter_sites_by_occupancy(
+                [near, far], existing, cell=cell, pbc=pbc, min_separation=1.5
+            )
+        )
+        == 2
+    )
     clearances = _site_footprint_clearances(
         [near, far],
         existing,
@@ -241,10 +246,11 @@ def test_occupancy_normal_depth_window(
     existing_radii = np.ones(len(existing), dtype=float)
     cell = np.eye(3) * 30.0
     pbc = [False, False, False]
-    assert (
-        available_site_indices([site], existing, cell=cell, pbc=pbc, min_separation=1.5)
-        == expected_avail
-    )
+    assert len(
+        filter_sites_by_occupancy(
+            [site], existing, cell=cell, pbc=pbc, min_separation=1.5
+        )
+    ) == len(expected_avail)
     clearances = _site_footprint_clearances(
         [site], existing, existing_radii, cell=cell, pbc=pbc, incoming_radius=1.0
     )
@@ -295,7 +301,9 @@ def test_negative_footprint_clearance_ranks_without_dropping_site():
     assert not hasattr(info, "allows_conformer_site")
     cell = np.asarray(slab.get_cell(), dtype=float)
     pbc = [True, True, False]
-    existing_pos, existing_radii = existing_adsorbate_cloud(slab, full)
+    existing_pos, existing_radii = bound_existing_adsorbate_cloud(
+        slab, full, cell=cell, pbc=pbc, connectivity_multiplier=1.3
+    )
     clearances = _site_footprint_clearances(
         ctx.sites,
         existing_pos,
@@ -313,7 +321,7 @@ def test_negative_footprint_clearance_ranks_without_dropping_site():
     assert near_i in band
     open_clear = [value for value in band_clear if value >= 0.0]
     if open_clear:
-        assert band_clear[0] == min(open_clear)
+        assert band_clear[0] == max(open_clear)
         assert band[0] != near_i
     else:
         assert band_clear[0] == max(band_clear)
@@ -366,8 +374,6 @@ def test_overlap_recovery_rescues_lateral_clash():
         source="test",
         use_sites=False,
         rotated_pos=water.get_positions().copy(),
-        z_base_lo=1.5,
-        z_base_hi=3.0,
         normal=np.array([0.0, 0.0, 1.0]),
     )
     result, reason = _finalize_placement(
@@ -488,6 +494,11 @@ def test_place_dissociative_two_sites_matches_spec_path():
         source="dissociative_hollow_pair",
         env_fingerprint=((), (), 0),
     )
+    from metalsurfer.placement import geometry as geom
+
+    shared_n = geom.unit_normal(pair.normal1 + pair.normal2)
+    plane_h1 = float(np.dot(site_a.xyz, shared_n))
+    plane_h2 = float(np.dot(site_b.xyz, shared_n))
     via_place, place_reason = _place_dissociative_two_sites_with_reason(
         h2,
         [site_a, site_b],
@@ -497,6 +508,8 @@ def test_place_dissociative_two_sites_matches_spec_path():
         slab=slab,
         slab_for_sites=slab,
         material_type="slab",
+        shared_normal=shared_n,
+        plane_heights=(plane_h1, plane_h2),
     )
     assert place_reason is None and via_place is not None
     placed_b, _desc_b = via_place
@@ -519,13 +532,20 @@ def test_packing_yield_improves_with_occupancy_prune():
     full = slab.copy() + pre
     cell = np.asarray(slab.get_cell(), dtype=float)
     pbc = [True, True, False]
-    existing_pos, existing_radii = existing_adsorbate_cloud(slab, full)
-    bare = available_site_indices(
+    existing_pos, existing_radii = bound_existing_adsorbate_cloud(
+        slab, full, cell=cell, pbc=pbc, connectivity_multiplier=1.3
+    )
+    bare = filter_sites_by_occupancy(
         ctx.sites, None, cell=cell, pbc=pbc, min_separation=1.5
     )
-    covered = available_site_indices(
+    covered_sites = filter_sites_by_occupancy(
         ctx.sites, existing_pos, cell=cell, pbc=pbc, min_separation=1.5
     )
+    covered = [
+        i
+        for i, s in enumerate(ctx.sites)
+        if any(np.allclose(s.xyz, cs.xyz) for cs in covered_sites)
+    ]
     assert len(covered) < len(bare)
     occupied_idx = next(
         i for i, s in enumerate(ctx.sites) if np.allclose(s.xyz, site.xyz)
@@ -562,11 +582,10 @@ def test_inplane_occupancy_rejects_overhead_adsorbate(plugin):
     existing = np.asarray(site.xyz, dtype=float) + 2.0 * n_hat
     cell = np.asarray(slab.get_cell(), dtype=float)
     pbc = [True, True, False]
-    covered = available_site_indices(
+    covered_sites = filter_sites_by_occupancy(
         sites, existing.reshape(1, 3), cell=cell, pbc=pbc, min_separation=1.5
     )
-    occupied_idx = next(i for i, s in enumerate(sites) if np.allclose(s.xyz, site.xyz))
-    assert occupied_idx not in covered
+    assert not any(np.allclose(s.xyz, site.xyz) for s in covered_sites)
     # Laterally far site stays available.
     far = next(
         (
@@ -582,8 +601,7 @@ def test_inplane_occupancy_rejects_overhead_adsorbate(plugin):
         None,
     )
     assert far is not None
-    far_idx = next(i for i, s in enumerate(sites) if np.allclose(s.xyz, far.xyz))
-    assert far_idx in covered
+    assert any(np.allclose(s.xyz, far.xyz) for s in covered_sites)
 
 
 def test_filter_sites_by_occupancy_mic_wrap():
@@ -603,9 +621,8 @@ def test_filter_sites_by_occupancy_mic_wrap():
         pbc=material_aware_pbc("slab"),
         min_separation=1.0,
     )
-    assert len(kept) == 1
-    assert np.allclose(kept[0].xyz, far.xyz)
-    # None existing → unchanged.
+    assert len(kept) == 1 and np.allclose(kept[0].xyz, far.xyz)
+    # None existing -> unchanged.
     assert (
         len(
             filter_sites_by_occupancy(
@@ -641,8 +658,7 @@ def test_occupancy_filter_excludes_near_adsorbate_each_material(material_type, f
         pbc=pbc,
         min_separation=2.0,
     )
-    assert len(kept) == 1
-    assert np.allclose(kept[0].xyz, far.xyz)
+    assert len(kept) == 1 and np.allclose(kept[0].xyz, far.xyz)
     unchanged = filter_sites_by_occupancy(
         [site, far],
         np.empty((0, 3)),
@@ -772,10 +788,15 @@ def test_adsorbates_mutually_disconnected(case, expected):
         b = Atoms("H", positions=[[sep, 0.0, 0.0]])
         cell, mat = np.eye(3) * 20.0, "nanoparticle"
 
-    assert (
-        adsorbates_mutually_disconnected(a, b, 1.3, cell=cell, material_type=mat)
-        is expected
+    ratio = _min_covalent_ratio_from_arrays(
+        np.asarray(a.positions, dtype=float),
+        tabulated_radii(a.get_chemical_symbols(), kind="covalent"),
+        np.asarray(b.positions, dtype=float),
+        tabulated_radii(b.get_chemical_symbols(), kind="covalent"),
+        cell=cell,
+        pbc=_pbc_for_cell(mat, cell),
     )
+    assert (ratio > 1.3) is expected
 
 
 def _monoatomic_pair(
@@ -794,29 +815,36 @@ def _monoatomic_pair(
 def test_interadsorbate_clearance_lockstep_with_clash_cutoff(symbol, multiplier):
     """Clash bit and sigma shell share one covalent-sum ratio vs multiplier."""
     cell = np.eye(3) * 20.0
-    r = float(tabulated_radii([symbol], kind="covalent")[0])
+    pbc = _pbc_for_cell("nanoparticle", cell)
+    rad = tabulated_radii([symbol], kind="covalent")
+    r = float(rad[0])
     cutoff = float(multiplier) * (2.0 * r)
     shell = float(_OCCUPANCY_SIGMA_SHELL_SCALE)
 
+    def _clearance(a_atoms: Atoms, b_atoms: Atoms) -> tuple[float, bool, float]:
+        ratio = _min_covalent_ratio_from_arrays(
+            np.asarray(a_atoms.positions, dtype=float),
+            rad,
+            np.asarray(b_atoms.positions, dtype=float),
+            rad,
+            cell=cell,
+            pbc=pbc,
+        )
+        return ratio, ratio > multiplier, occupancy_sigma_scale(ratio, multiplier)
+
     a, b_at = _monoatomic_pair(symbol, cutoff, cell=cell)
-    ratio, disconnected, sigma = interadsorbate_clearance(
-        a, b_at, multiplier, material_type="nanoparticle", cell=cell
-    )
+    ratio, disconnected, sigma = _clearance(a, b_at)
     assert ratio == pytest.approx(multiplier)
     assert disconnected is False
     assert sigma == pytest.approx(shell)
 
     a, b_out = _monoatomic_pair(symbol, cutoff + 0.05, cell=cell)
-    ratio, disconnected, sigma = interadsorbate_clearance(
-        a, b_out, multiplier, material_type="nanoparticle", cell=cell
-    )
+    ratio, disconnected, sigma = _clearance(a, b_out)
     assert disconnected is True
     assert 1.0 < sigma < shell
 
     a, b_far = _monoatomic_pair(symbol, shell * cutoff, cell=cell)
-    ratio, disconnected, sigma = interadsorbate_clearance(
-        a, b_far, multiplier, material_type="nanoparticle", cell=cell
-    )
+    ratio, disconnected, sigma = _clearance(a, b_far)
     assert disconnected is True
     assert ratio == pytest.approx(shell * multiplier)
     assert sigma == pytest.approx(1.0)
@@ -949,8 +977,8 @@ def test_porous_wall_overhead_cone_and_void_3d_distance() -> None:
     assert float(fp[1]) > 1.0
 
 
-def test_bound_adsorbate_cloud_retains_physisorbed_slab_guest():
-    from metalsurfer.placement.occupancy import bound_adsorbate_cloud
+def test_bound_existing_adsorbate_cloud_retains_physisorbed_slab_guest():
+    from metalsurfer.placement.occupancy import bound_existing_adsorbate_cloud
 
     slab = make_slab(nx=2, ny=2)
     top_idx = int(np.argmax(slab.positions[:, 2]))
@@ -964,21 +992,22 @@ def test_bound_adsorbate_cloud_retains_physisorbed_slab_guest():
         ],
         dtype=float,
     )
-    kept_pos, kept_r = bound_adsorbate_cloud(
-        phys_pos,
-        np.array([0.76], dtype=float),
+    full = slab + Atoms("C", positions=phys_pos)
+    kept_pos, kept_r = bound_existing_adsorbate_cloud(
         slab,
+        full,
         cell=np.asarray(slab.cell),
         pbc=list(slab.pbc),
         connectivity_multiplier=1.3,
         material_type="slab",
     )
-    assert len(kept_pos) == 1 and len(kept_r) == 1
+    assert kept_pos is not None and len(kept_pos) == 1
+    assert kept_r is not None and len(kept_r) == 1
 
 
-def test_bound_adsorbate_cloud_keeps_flat_chemisorbed_aromatic_ring():
+def test_bound_existing_adsorbate_cloud_keeps_flat_chemisorbed_aromatic_ring():
     """Flat-lying aromatic carbons attached to a chemisorbed head stay in the occupancy cloud."""
-    from metalsurfer.placement.occupancy import bound_adsorbate_cloud
+    from metalsurfer.placement.occupancy import bound_existing_adsorbate_cloud
 
     slab = make_slab(nx=3, ny=3)
     top_idx = int(np.argmax(slab.positions[:, 2]))
@@ -990,15 +1019,15 @@ def test_bound_adsorbate_cloud_keeps_flat_chemisorbed_aromatic_ring():
     c_ring2 = c_ring1 + np.array([1.3, 0.0, 0.0])
     c_tail = c_ring2 + np.array([0.0, 0.0, 2.3])
     pos = np.vstack([o_head, c_ring1, c_ring2, c_tail])
-    radii = tabulated_radii(["O", "C", "C", "C"], kind="covalent")
-    kept_pos, kept_r = bound_adsorbate_cloud(
-        pos,
-        radii,
+    full = slab + Atoms("OCCC", positions=pos)
+    kept_pos, kept_r = bound_existing_adsorbate_cloud(
         slab,
+        full,
         cell=np.asarray(slab.cell),
         pbc=list(slab.pbc),
         connectivity_multiplier=1.3,
         material_type="slab",
     )
-    assert len(kept_pos) == 3 and len(kept_r) == 3
+    assert kept_pos is not None and len(kept_pos) == 3
+    assert kept_r is not None and len(kept_r) == 3
     np.testing.assert_allclose(kept_pos, np.vstack([o_head, c_ring1, c_ring2]))

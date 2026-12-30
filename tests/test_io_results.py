@@ -15,10 +15,10 @@ from ase.io import read
 
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.io_results import (
+    _merge_and_write_csv,
     _merge_preserving_existing_molecules,
     _write_clean_xyz,
     _write_run_metadata_file,
-    _write_saturation_csv_bundle,
     _write_saturation_step_xyz,
     _write_site_overlay_xyz,
     save_molecule_results,
@@ -51,13 +51,7 @@ def test_empty_saturation_summary_rows_do_not_truncate_existing_csv(tmp_path):
     )
     prior.to_csv(path, index=False)
 
-    _write_saturation_csv_bundle(
-        str(results_dir),
-        detail_rows=[],
-        placement_rows=[],
-        summary_rows=[],
-        save_all=False,
-    )
+    _merge_and_write_csv(path, [], key_col=None)
 
     surviving = pd.read_csv(path)
     assert set(surviving["molecules"]) == {"water", "ethanol"}
@@ -663,14 +657,15 @@ def test_io_results_empty_csv_and_non_dict_metadata_recover(tmp_path):
 def test_io_results_samefile_link_nondeepcopy_filter_and_batched_multis(
     tmp_path, monkeypatch
 ):
-    """_link_or_copy_replace handles samefile, _build_run_metadata skips callables before deepcopy."""
+    """_link_or_copy_replace handles samefile, write_run_settings skips callables before deepcopy."""
+    import json
     import threading
 
     from metalsurfer.io_results import (
-        _build_run_metadata,
         _link_or_copy_replace,
         _read_csv_or_none,
         save_saturation_results,
+        write_run_settings,
     )
 
     from .factories import make_multi_mol_saturation_run, make_saturation_run
@@ -689,11 +684,11 @@ def test_io_results_samefile_link_nondeepcopy_filter_and_batched_multis(
         def __deepcopy__(self, _memo):
             raise TypeError("cannot deepcopy lock")
 
-    cfg = AdsorptionConfig(placement_filter=_NoCopyFilter())
-    meta = _build_run_metadata(surface_type="slab", config=cfg)
-    assert "placement_filter" not in meta["config"]
-
     monkeypatch.chdir(tmp_path)
+    cfg = AdsorptionConfig(placement_filter=_NoCopyFilter())
+    write_run_settings("slab", cfg)
+    meta = json.loads((tmp_path / "results_slab" / "run_metadata.json").read_text())
+    assert "placement_filter" not in meta["config"]
     r1 = make_multi_mol_saturation_run(molecules=["water", "co"])
     r2 = make_multi_mol_saturation_run(molecules=["h2", "o2"])
     s1 = make_saturation_run(molecule="water")
@@ -902,11 +897,6 @@ class TestRunMetadata:
         assert meta["config"]["seed"] == 9
         assert meta["config"]["bo"]["failure_penalty_overrides"] == {"generation": 15.0}
 
-    def test_results_dir_helper(self):
-        from metalsurfer.result_paths import results_dir_for
-
-        assert results_dir_for("demo").as_posix() == "results_demo"
-
 
 def test_default_new_file_mode_uses_proc_self_status_without_mutating_umask(
     monkeypatch,
@@ -937,57 +927,6 @@ def test_default_new_file_mode_uses_proc_self_status_without_mutating_umask(
         assert io_mod._default_new_file_mode() == (0o666 & ~0o027)
     finally:
         os.umask(old_umask)
-
-
-class TestLoadMoleculesCaching:
-    def test_reads_summary_csv_once_with_skip_existing(self, workdir, monkeypatch):
-        """Ensure adsorption_energies_detailed.csv is read at most once across molecules."""
-        from metalsurfer import io_results as io_mod
-        from metalsurfer.workflow.shared import _normalize_molecules_input
-
-        csv_path = workdir / "smiles.csv"
-        csv_path.write_text("O,water\nCCO,ethanol\nCO,methanol\n")
-
-        results_dir = workdir / "results_manual"
-        results_dir.mkdir()
-        pd.DataFrame({"molecule": ["water"], "energy_adsorption": [-1.0]}).to_csv(
-            results_dir / "adsorption_energies_detailed.csv", index=False
-        )
-
-        read_calls: list[str] = []
-        real_read = io_mod._read_csv_or_none
-
-        def _counting_read(path):
-            read_calls.append(str(path))
-            return real_read(path)
-
-        monkeypatch.setattr(
-            "metalsurfer.workflow.shared._read_csv_or_none", _counting_read
-        )
-        pairs, status, _ = _normalize_molecules_input(
-            str(csv_path),
-            skip_existing=True,
-            surface_type="manual",
-        )
-        molecules = [name for _, name in pairs]
-        assert status == "ok"
-        assert "water" not in molecules
-        assert set(molecules) == {"ethanol", "methanol"}
-        assert len(pairs) == 2
-        assert len(read_calls) == 1
-
-    def test_no_summary_file_loads_all(self, workdir):
-        from metalsurfer.workflow.shared import _normalize_molecules_input
-
-        csv_path = workdir / "smiles.csv"
-        csv_path.write_text("O,water\nCCO,ethanol\n")
-        pairs, status, _ = _normalize_molecules_input(
-            str(csv_path),
-            skip_existing=True,
-            surface_type="manual",
-        )
-        assert status == "ok"
-        assert len(pairs) == 2
 
 
 def test_csv_preserves_numeric_context_hash_and_json_serializes_numpy(tmp_path):
@@ -1026,12 +965,12 @@ def test_write_saturation_csv_bundle_warns_when_prune_key_column_missing(
 
     with caplog.at_level(logging.WARNING, logger="metalsurfer.io_results"):
         caplog.clear()
-        _write_saturation_csv_bundle(
-            tmp_path,
-            detail_rows=[],
-            placement_rows=[],
-            summary_rows=[{"molecules": "co_water", "n_molecules_at_saturation": 0}],
-            save_all=False,
+        _merge_and_write_csv(
+            details_path,
+            [],
+            key_col=None,
+            prune_keys={"co_water"},
+            prune_key_col="molecules",
         )
     assert "Cannot prune stale rows" in caplog.text
     assert "'molecules'" in caplog.text
@@ -1046,14 +985,15 @@ def test_write_saturation_csv_bundle_warns_when_prune_key_column_missing(
     assert len(merged) == 1
 
 
-def test_run_metadata_config_round_trip_and_json_budgets():
+def test_run_metadata_config_round_trip_and_json_budgets(tmp_path, monkeypatch):
     """run_metadata.json round-trips via AdsorptionConfig.from_dict; budgets are JSON."""
     import json
 
     from metalsurfer.config import AdsorptionConfig, BOConfig, BOTransferConfig
-    from metalsurfer.io_results import _build_run_metadata
+    from metalsurfer.io_results import write_run_settings
     from metalsurfer.models import MultiMolSaturationStepResult
 
+    monkeypatch.chdir(tmp_path)
     cfg = AdsorptionConfig(
         num_placements=12,
         bo=BOConfig(
@@ -1063,7 +1003,8 @@ def test_run_metadata_config_round_trip_and_json_budgets():
         ),
         placement_filter=lambda _spec: True,
     )
-    meta = _build_run_metadata(surface_type="test_rt", config=cfg)
+    write_run_settings("test_rt", cfg)
+    meta = json.loads((tmp_path / "results_test_rt" / "run_metadata.json").read_text())
     assert meta["placement_filter_set"] is True
     assert "placement_filter" not in meta["config"]
     restored = AdsorptionConfig.from_dict(json.loads(json.dumps(meta["config"])))
@@ -1101,9 +1042,9 @@ def test_summary_csvs_record_context_hash_and_skip_existing_detects_conflict(wor
     from metalsurfer.io_results import (
         save_saturation_results,
         save_summary_results,
-        screening_run_result,
     )
     from metalsurfer.ml.schema import ComputationContext
+    from metalsurfer.models import ScreeningRunResult
     from metalsurfer.result_paths import ADSORPTION_ENERGY_SUMMARY_CSV
     from metalsurfer.workflow.shared import _select_molecules_for_processing
 
@@ -1115,7 +1056,7 @@ def test_summary_csvs_record_context_hash_and_skip_existing_detects_conflict(wor
 
     sr = make_screening_result(molecule="water", placement_id=0, energy_adsorption=-0.8)
     save_summary_results(
-        [screening_run_result("water", [sr])],
+        [ScreeningRunResult.from_results("water", [sr])],
         surface_type="ctx_summary",
         config=cfg_a,
         material_type="slab",
@@ -1241,7 +1182,8 @@ def test_debug_site_overlays_molecule_label_and_saturation_vasp_system_name(work
 
 def test_skip_existing_accepts_cuda_device_alias_and_rejects_mismatch(workdir):
     """Resume matches bare 'cuda' against 'cuda:0' alias while still rejecting real mismatches."""
-    from metalsurfer.io_results import save_summary_results, screening_run_result
+    from metalsurfer.io_results import save_summary_results
+    from metalsurfer.models import ScreeningRunResult
     from metalsurfer.workflow import shared as shared_mod
 
     cfg_cuda0 = AdsorptionConfig(seed=1, fmax=0.05, device="cuda:0")
@@ -1251,7 +1193,7 @@ def test_skip_existing_accepts_cuda_device_alias_and_rejects_mismatch(workdir):
 
     sr = make_screening_result(molecule="water", placement_id=0, energy_adsorption=-0.8)
     save_summary_results(
-        [screening_run_result("water", [sr])],
+        [ScreeningRunResult.from_results("water", [sr])],
         surface_type="cuda_alias_resume",
         config=cfg_cuda0,
         material_type="slab",

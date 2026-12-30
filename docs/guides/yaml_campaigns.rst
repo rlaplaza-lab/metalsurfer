@@ -59,9 +59,9 @@ Key                Required
 ================== ============================================================
 ``campaign``       Yes — one of ``adsorption``, ``adsorption_bo``,
                    ``saturation``, ``saturation_bo``
-``surface_type``   Yes — safe single-segment results folder label
-                   (``results_{surface_type}/``; at most 200 UTF-8 bytes; path
-                   separators and ``..`` raise)
+``surface_type``   No — safe single-segment results folder label
+                   (defaults to ``"default"`` → ``results_default/``; at most
+                   200 UTF-8 bytes; path separators and ``..`` raise)
 ``substrate``      Yes — exactly one of ``bulk_id``, ``slab_file``, or ``slab``
                    (``material_type`` required in this block)
 ``molecules``      Yes — non-empty list of ``{smiles, name}`` (each ``name``

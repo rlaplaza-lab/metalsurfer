@@ -60,7 +60,6 @@ from ..placement.generators import (
     log_site_sample,
 )
 from ..placement.site_context import SiteContext
-from ..placement.spec_height_policy import _dedupe_same_height_specs
 from ..reporting import (
     BOPlacementFailure,
     BOValidationFailure,
@@ -68,10 +67,7 @@ from ..reporting import (
     FilterFailure,
 )
 from ..surface_prep import Substrate
-from .placement_fill import (
-    _resolve_spec_grid_and_capacity,
-    _site_is_void_checker,
-)
+from .placement_fill import _resolve_spec_grid_and_capacity
 from .shared import (
     MoleculeScreeningContext,
     MoleculeScreenOutcome,
@@ -105,7 +101,7 @@ def _evaluate_placement_batch(
     slab_for_sites: Atoms | None = None,
     materialization_cache: dict[int, tuple[Atoms, PlacementDescriptor]] | None = None,
     surface_prefix_atoms: int | None = None,
-    surface_type: str = "manual",
+    surface_type: str = "default",
     debug_sites_step: int | None = None,
 ) -> tuple[list[ScreeningResult], list[PlacementFailureEvent]]:
     """Run placement wrap + optimization + validation for a batch of specs.
@@ -256,9 +252,6 @@ def _prepare_bo_pool_stage(
         material_type=slab.material_type,
     )
 
-    all_specs = _dedupe_same_height_specs(
-        all_specs, site_is_void=_site_is_void_checker(grid_info)
-    )
     n_specs = len(all_specs)
     if n_specs == 0:
         logger.warning("No candidate specs generated for BO")
@@ -669,8 +662,6 @@ def run_bo_acquisition_loop(
     state: _BOAcquisitionState,
     evaluate_batch: Callable[[list[int]], None],
     sigma_scale: np.ndarray | None = None,
-    log_acquisition_fallback: bool = False,
-    log_empty_selection: bool = False,
     expected_label_kind: str = "e_ads",
 ) -> int:
     """Select pool indices; *evaluate_batch* owns labels and eval counts.
@@ -725,11 +716,10 @@ def run_bo_acquisition_loop(
             acquisition = config.bo.acquisition
             f_best = state.best_energy if np.isfinite(state.best_energy) else None
             if acquisition in ("ei", "pi") and f_best is None:
-                if log_acquisition_fallback:
-                    logger.info(
-                        "BO: no valid E_ads yet; using LCB instead of %s for this batch",
-                        acquisition,
-                    )
+                logger.info(
+                    "BO: no valid E_ads yet; using LCB instead of %s for this batch",
+                    acquisition,
+                )
                 acquisition = "lcb"
             next_positions = score_and_select(
                 surrogate,
@@ -754,8 +744,7 @@ def run_bo_acquisition_loop(
                     exploration_fraction=config.bo.transfer.exploration_fraction,
                 )
         if not next_positions:
-            if log_empty_selection:
-                logger.info("BO: no more candidates to evaluate")
+            logger.info("BO: no more candidates to evaluate")
             break
         evaluate_batch(next_positions)
         batches_run += 1
@@ -797,7 +786,7 @@ def process_molecule_bayesian(
     ts_model=None,
     *,
     config: AdsorptionConfig,
-    surface_type: str = "manual",
+    surface_type: str = "default",
     reference_smiles: str | None = None,
     base_slab_for_frozen: Atoms | None = None,
     base_slab_for_sites: Atoms | None = None,
@@ -939,7 +928,6 @@ def process_molecule_bayesian(
                     ok, reason = check_decomposition(
                         r.atoms,
                         reference_smiles=reference_smiles,
-                        surface_symbols=None,
                         connectivity_multiplier=config.connectivity_multiplier,
                         adsorbate_prefix_atoms=r.slab_size,
                         material_type=slab.material_type,
@@ -1022,8 +1010,6 @@ def process_molecule_bayesian(
             state=acq_state,
             evaluate_batch=_run_batch,
             sigma_scale=pool.sigma_scale,
-            log_acquisition_fallback=True,
-            log_empty_selection=True,
         )
 
         oof_suffix = (
@@ -1073,7 +1059,6 @@ def process_molecule_bayesian(
             config=config,
             material_type=slab.material_type,
             surface_prefix_atoms=surface_prefix_atoms,
-            already_desorption_checked=True,
             already_topology_checked=True,
         )
         if not filtered:

@@ -183,12 +183,11 @@ def _make_fake_ts(
 def _patch_capacity_probe(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    scalers_fn: Any = None,
     probe_fn: Any = None,
     fix_atoms: Any = None,
     patch_torch: bool = False,
 ) -> None:
-    monkeypatch.setattr(_deps, "ts", SimpleNamespace())
+    monkeypatch.setattr(_deps, "ts", _make_fake_ts())
     monkeypatch.setattr(
         _deps,
         "ts_constraints",
@@ -196,8 +195,6 @@ def _patch_capacity_probe(
     )
     if patch_torch:
         monkeypatch.setattr(_deps, "torch", _fake_torch())
-    if scalers_fn is not None:
-        monkeypatch.setattr(_deps, "calculate_memory_scalers", scalers_fn)
     if probe_fn is not None:
         monkeypatch.setattr(_deps, "determine_max_batch_size", probe_fn)
 
@@ -611,12 +608,32 @@ def test_load_d3_params_env_fallback_and_dtype_coercion(
     monkeypatch.setattr(
         _deps, "torch", SimpleNamespace(float32=f32, float64=f64, bfloat16=bf16)
     )
-    params = _model._load_d3_params(device="cpu", dtype=f64)
+    params = _model._load_d3_params(_FakeD3Params, device="cpu", dtype=f64)
     assert loader_calls == [(str(custom_pt), True)]
     assert params.kwargs == _FAKE_D3_TABLE
     assert params.moved_to == ("cpu", f64)
-    assert _model._load_d3_params(device="cpu", dtype=bf16).moved_to == ("cpu", f32)
-    assert _model._load_d3_params(device="cpu", dtype=None).moved_to == ("cpu", f32)
+    assert _model._load_d3_params(_FakeD3Params, device="cpu", dtype=f32).moved_to == (
+        "cpu",
+        f32,
+    )
+
+    # _attach_d3 coerces half-precision / None backbone dtypes to float32 for both
+    # D3DispersionModel and D3Parameters so they match.
+    d3_seen: list[dict[str, Any]] = []
+    _install_fake_torchsim_models(
+        monkeypatch,
+        fairchem_cls=object,
+        d3_cls=lambda **kw: d3_seen.append(kw) or kw,
+        d3_loader=lambda *_a, **_k: dict(_FAKE_D3_TABLE),
+    )
+    _model._attach_d3(
+        SimpleNamespace(device="cpu", dtype=bf16), D3_BJ_PBE, compute_stress=False
+    )
+    _model._attach_d3(
+        SimpleNamespace(device="cpu", dtype=None), D3_BJ_PBE, compute_stress=False
+    )
+    assert [d["dtype"] for d in d3_seen] == [f32, f32]
+    assert [d["d3_params"].moved_to for d in d3_seen] == [("cpu", f32), ("cpu", f32)]
 
     # Direct torch.load fallback when FairChem's loader is absent + invalid table guard.
     monkeypatch.setitem(sys.modules, "fairchem.core.calculate.dftd3_calculator", None)
@@ -624,12 +641,10 @@ def test_load_d3_params_env_fallback_and_dtype_coercion(
     torch_stub.load.return_value = dict(_FAKE_D3_TABLE)
     monkeypatch.setattr(_deps, "torch", torch_stub)
     with pytest.raises(OptimizationError, match="METALSURFER_D3_PARAM_FILE"):
-        _model._load_d3_params(device="cpu", dtype="float32")
+        _model._load_d3_params(_FakeD3Params, device="cpu", dtype="float32")
     custom_pt.write_bytes(b"stub")
     assert (
-        _model._load_d3_params(
-            device="cpu", dtype="float32", param_file=custom_pt
-        ).kwargs
+        _model._load_d3_params(_FakeD3Params, device="cpu", dtype="float32").kwargs
         == _FAKE_D3_TABLE
     )
     torch_stub.load.assert_called_once_with(
@@ -637,7 +652,7 @@ def test_load_d3_params_env_fallback_and_dtype_coercion(
     )
     torch_stub.load.return_value = {"rcov": 1}
     with pytest.raises(OptimizationError, match="Invalid DFT-D3 parameter table"):
-        _model._load_d3_params(device="cpu", dtype="float32", param_file=custom_pt)
+        _model._load_d3_params(_FakeD3Params, device="cpu", dtype="float32")
 
     # Offline / download OSError from _load_dftd3_parameters maps to OptimizationError.
     def _offline_loader(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
@@ -706,8 +721,12 @@ def test_torchsim_calculator_ase_subclass_extras_and_pbc_cache(
     static_calls = {"n": 0}
 
     def _fake_atoms_to_state(atoms_arg: Any, **kwargs: Any) -> Any:
-        seen_extras.append(kwargs.get("system_extras_map"))
-        return atoms_arg
+        _ = kwargs
+        state = _FakeSimState(
+            [atoms_arg] if isinstance(atoms_arg, Atoms) else list(atoms_arg)
+        )
+        seen_extras.append(state)
+        return state
 
     def _static(system: Any, model: Any) -> list[dict[str, _FakeTensor]]:
         _ = (system, model)
@@ -719,14 +738,17 @@ def test_torchsim_calculator_ase_subclass_extras_and_pbc_cache(
         "ts",
         _make_fake_ts(atoms_to_state=_fake_atoms_to_state, static_fn=_static),
     )
-    calc = TorchSimCalculator(object())
+    monkeypatch.setattr(_deps, "torch", _fake_torch())
+    assert "stress" not in TorchSimCalculator(object()).implemented_properties
+    calc = TorchSimCalculator(SimpleNamespace(compute_stress=True))
+    assert "stress" in calc.implemented_properties
     atoms.calc = calc
     assert atoms.get_potential_energy() == pytest.approx(-42.5)
     assert atoms.get_potential_energy(force_consistent=True) == pytest.approx(-42.5)
     assert atoms.get_forces().shape == (6, 3)
     np.testing.assert_allclose(atoms.get_stress(), [0.1, 0.1, 0.1, 0.0, 0.0, 0.0])
     assert static_calls["n"] == 1
-    assert seen_extras == [{"charge": "charge", "spin": "spin"}]
+    assert seen_extras[0]._system_extras == {"charge": [-1.0], "spin": [2.0]}
 
     # Restoring material-aware [True, True, False] PBC must NOT invalidate cache!
     atoms.set_pbc([True, True, False])
@@ -770,7 +792,7 @@ def test_voigt_6_mapping_off_diagonal_shear_order(monkeypatch):
             ]
         ),
     )
-    calc = TorchSimCalculator(object())
+    calc = TorchSimCalculator(SimpleNamespace(compute_stress=True))
     atoms.calc = calc
     # ASE Voigt-6 order: (xx=1, yy=2, zz=3, yz=4, xz=5, xy=6)
     np.testing.assert_allclose(atoms.get_stress(), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
@@ -802,7 +824,6 @@ def test_estimate_parallel_capacity_respects_oom_backoff_cap(monkeypatch):
     probed_calls: list[int] = []
     _patch_capacity_probe(
         monkeypatch,
-        scalers_fn=lambda *_a, **_k: [4.0],
         probe_fn=lambda *_a, **_k: (probed_calls.append(1), 100)[1],
     )
     monkeypatch.setattr(_optimize, "_device_is_cuda", lambda _d: True)
@@ -955,22 +976,26 @@ def test_batch_static_forwards_extras_and_uses_binning_autobatcher_on_cuda(
         seen_kwargs=seen.setdefault("binning_kwargs", {}), default_scaler=512.0
     )
 
-    def _fake_atoms_to_state(atoms_list: list[Atoms], **kwargs: Any) -> list[Atoms]:
-        seen["extras_map"] = kwargs.get("system_extras_map")
-        return atoms_list
+    def _fake_atoms_to_state(atoms_list: list[Atoms], **kwargs: Any) -> Any:
+        _ = kwargs
+        state = _FakeSimState(atoms_list)
+        seen["state"] = state
+        return state
 
     def _static(
-        system: list[Atoms], model: Any, autobatcher: Any = False
+        system: Any, model: Any, autobatcher: Any = False
     ) -> list[dict[str, _FakeTensor]]:
         _ = model
         seen["autobatcher"] = autobatcher
-        return [_fake_ts_result(-1.0 - i, len(a))[0] for i, a in enumerate(system)]
+        items = system.items if hasattr(system, "items") else system
+        return [_fake_ts_result(-1.0 - i, len(a))[0] for i, a in enumerate(items)]
 
     monkeypatch.setattr(
         _deps,
         "ts",
         _make_fake_ts(atoms_to_state=_fake_atoms_to_state, static_fn=_static),
     )
+    monkeypatch.setattr(_deps, "torch", _fake_torch())
     monkeypatch.setattr(_deps, "BinningAutoBatcher", fake_binning)
 
     assert batch_static([], ts_model=object()) == []
@@ -985,7 +1010,7 @@ def test_batch_static_forwards_extras_and_uses_binning_autobatcher_on_cuda(
     assert len(out) == 2
     assert out[0][0] == pytest.approx(-1.0)
     assert out[1][1] is not None and out[1][1].shape == (4, 3)
-    assert seen["extras_map"] == {"charge": "charge", "spin": "spin"}
+    assert seen["state"]._system_extras == {"charge": [1.0, 0.0], "spin": [2.0, 1.0]}
     assert isinstance(seen["autobatcher"], fake_binning)
     key = _optimize._scaler_key(
         cuda_model,
@@ -1101,7 +1126,6 @@ def test_estimate_parallel_relaxation_capacity_caches_and_reuses_scaler(
 
     _patch_capacity_probe(
         monkeypatch,
-        scalers_fn=lambda state, _metric: [float(len(state))],
         probe_fn=_fake_probe,
         patch_torch=True,
     )
@@ -1140,20 +1164,23 @@ def test_estimate_parallel_relaxation_capacity_error_branches(
     monkeypatch: pytest.MonkeyPatch,
 ):
     atoms = _make_atoms_with_cell()
-    monkeypatch.setattr(_deps, "ts", SimpleNamespace())
+    monkeypatch.setattr(_deps, "ts", _make_fake_ts())
     monkeypatch.setattr(_deps, "ts_constraints", SimpleNamespace(FixAtoms=MagicMock()))
 
     cuda_model = SimpleNamespace(device="cuda")
-    monkeypatch.setattr(_deps, "calculate_memory_scalers", lambda *_a: [0.0])
-    with pytest.raises(OptimizationError, match="Invalid memory scaler metric"):
+    with pytest.raises(OptimizationError, match="Invalid representative_atoms length"):
         estimate_parallel_relaxation_capacity(
             cuda_model,
-            atoms,
+            Atoms(cell=[10, 10, 10], pbc=True),
             AdsorptionConfig(autobatcher_max_memory_scaler=100.0),
             frozen_indices=[],
         )
 
-    monkeypatch.setattr(_deps, "calculate_memory_scalers", lambda *_a: [100.0])
+    monkeypatch.setattr(
+        _optimize,
+        "_build_constrained_sim_state",
+        lambda *_a, **_k: SimpleNamespace(),
+    )
     monkeypatch.setattr(
         _deps,
         "determine_max_batch_size",
@@ -1163,7 +1190,7 @@ def test_estimate_parallel_relaxation_capacity_error_branches(
         cuda_model, atoms, AdsorptionConfig(), frozen_indices=[]
     )
     assert fallback.n_systems == 1
-    assert fallback.max_memory_scaler == float(len(atoms))
+    assert fallback.max_memory_scaler is None
 
     monkeypatch.setattr(
         _optimize,
@@ -1773,8 +1800,8 @@ def test_atoms_to_sim_state_none_extra_and_optimize_guards(
     a1.info["spin"] = 2
     a2.info["spin"] = 3
     st = _model._atoms_to_sim_state([a1, a2], device="cpu", dtype="float32")
-    assert seen_extras_maps == [{"spin": "spin"}]
     assert st._system_extras["charge"] == [0.0, 1.0]
+    assert st._system_extras["spin"] == [2.0, 3.0]
 
     # _build_constrained_sim_state rejects out-of-range frozen indices.
     with pytest.raises(ValueError, match="out of range"):
@@ -1848,8 +1875,7 @@ def test_backoff_uncached_floor_and_capacity_drain_and_stress_forwarding(
     try:
         res = _optimize._invoke_with_autobatcher_backoff(
             _invoke,
-            initial_batcher=SimpleNamespace(max_memory_scaler=None),
-            make_retry_batcher=lambda s: SimpleNamespace(max_memory_scaler=s),
+            make_batcher=lambda s: SimpleNamespace(max_memory_scaler=s),
             key=key,
             seeded_scaler=None,
             max_n_atoms=12,
@@ -1872,7 +1898,6 @@ def test_backoff_uncached_floor_and_capacity_drain_and_stress_forwarding(
     )
     _patch_capacity_probe(
         monkeypatch,
-        scalers_fn=lambda *_a: [8.0],
         probe_fn=lambda *_a, **_k: 4,
     )
     estimate_parallel_relaxation_capacity(
@@ -1918,7 +1943,7 @@ def test_missing_torch_sim_cpu_capacity_backoff_cap_and_empty_static(monkeypatch
     assert "pip install torch-sim-atomistic" in str(err)
 
     slab = _make_atoms_with_cell()
-    monkeypatch.setattr(_deps, "ts", SimpleNamespace())
+    monkeypatch.setattr(_deps, "ts", _make_fake_ts())
     monkeypatch.setattr(_deps, "ts_constraints", SimpleNamespace(FixAtoms=object))
     monkeypatch.setattr(
         _deps,
@@ -1945,7 +1970,7 @@ def test_missing_torch_sim_cpu_capacity_backoff_cap_and_empty_static(monkeypatch
         return "ok"
 
     for _ in range(2):
-        ab, make_ab, key, seeded, max_n = _optimize._prepare_autobatcher(
+        make_ab, key, seeded, max_n = _optimize._prepare_autobatcher(
             fake_batcher,
             ts_model=model,
             items=[slab, slab],
@@ -1959,8 +1984,7 @@ def test_missing_torch_sim_cpu_capacity_backoff_cap_and_empty_static(monkeypatch
         assert (
             _optimize._invoke_with_autobatcher_backoff(
                 _invoke,
-                initial_batcher=ab,
-                make_retry_batcher=make_ab,
+                make_batcher=make_ab,
                 key=key,
                 seeded_scaler=seeded,
                 max_n_atoms=max_n,
@@ -2007,7 +2031,6 @@ def test_estimate_parallel_capacity_rejects_non_positive_probe(monkeypatch):
     model = SimpleNamespace(device="cuda:0", dtype=None)
     _patch_capacity_probe(
         monkeypatch,
-        scalers_fn=lambda *_a, **_k: [float(len(slab))],
         probe_fn=lambda *_a, **_k: 0,
     )
     monkeypatch.setattr(
@@ -2507,20 +2530,23 @@ def test_atoms_to_sim_state_skips_non_numeric_ndarray_in_extras_map(monkeypatch)
 
     seen: dict = {}
 
-    def _fake_atoms_to_state(atoms, *, device, dtype, system_extras_map):
-        seen["extras_map"] = dict(system_extras_map)
-        return SimpleNamespace(_system_extras=None)
+    def _fake_atoms_to_state(atoms, *, device, dtype):
+        _ = (device, dtype)
+        state = _FakeSimState(list(atoms))
+        seen["state"] = state
+        return state
 
     monkeypatch.setattr(
         _model._deps,
         "ts",
         SimpleNamespace(io=SimpleNamespace(atoms_to_state=_fake_atoms_to_state)),
     )
+    monkeypatch.setattr(_model._deps, "torch", _fake_torch())
     slab = make_slab()
     slab.info["charge"] = np.array("1")
     slab.info["spin"] = np.array(2)
     _model._atoms_to_sim_state([slab], device="cpu", dtype=None)
-    assert seen["extras_map"] == {"spin": "spin"}
+    assert seen["state"]._system_extras == {"charge": [1.0], "spin": [2.0]}
 
 
 def test_make_convergence_fn_nonfinite_and_cell_forces_quick(monkeypatch):
@@ -2685,8 +2711,11 @@ def test_optimize_cell_forces_copy_info_zero_steps_and_probe_fallbacks(
         )
     monkeypatch.setattr(
         _optimize,
-        "batch_static",
-        lambda items, *_a, **_k: [(-5.0, np.zeros((len(a), 3))) for a in items],
+        "_run_batch_static_raw",
+        lambda items, *_a, **_k: (
+            [_fake_ts_result(-5.0, len(a))[0] for a in items],
+            None,
+        ),
     )
     res0 = _optimize._run_batched_optimize(
         [slab],
@@ -2698,23 +2727,17 @@ def test_optimize_cell_forces_copy_info_zero_steps_and_probe_fallbacks(
     )
     assert res0.converged == [True] and float(res0.energy_arr[0]) == pytest.approx(-5.0)
 
-    # 4. estimate_parallel_relaxation_capacity: non-positive metric raises; missing determine_max_batch_size falls back.
+    # 4. estimate_parallel_relaxation_capacity: empty atoms raises; missing determine_max_batch_size falls back.
     monkeypatch.setattr(
         _optimize, "_build_constrained_sim_state", lambda *_a, **_k: SimpleNamespace()
     )
-    monkeypatch.setattr(
-        _optimize._deps, "calculate_memory_scalers", lambda *_a, **_k: [0.0]
-    )
-    with pytest.raises(OptimizationError, match="Invalid memory scaler metric"):
+    with pytest.raises(OptimizationError, match="Invalid representative_atoms length"):
         _optimize.estimate_parallel_relaxation_capacity(
             SimpleNamespace(device="cuda:0"),
-            slab,
+            Atoms(cell=[10, 10, 10], pbc=True),
             frozen_indices=[],
             config=AdsorptionConfig(device="cuda"),
         )
-    monkeypatch.setattr(
-        _optimize._deps, "calculate_memory_scalers", lambda *_a, **_k: [4.0]
-    )
     monkeypatch.setattr(_optimize._deps, "determine_max_batch_size", None)
     cap = _optimize.estimate_parallel_relaxation_capacity(
         SimpleNamespace(device="cuda:0"),
@@ -2782,8 +2805,7 @@ def test_relax_structures_batched_full_mode_reports_both_ionic_and_cell_warnings
     with pytest.raises(RuntimeError, match="out of memory"):
         _optimize._invoke_with_autobatcher_backoff(
             _always_oom,
-            initial_batcher=SimpleNamespace(max_memory_scaler=10.0),
-            make_retry_batcher=lambda s: SimpleNamespace(max_memory_scaler=s),
+            make_batcher=lambda s: SimpleNamespace(max_memory_scaler=s),
             key=None,
             seeded_scaler=10.0,
             max_n_atoms=10,
@@ -2806,8 +2828,9 @@ def test_relax_structures_batched_full_mode_reports_both_ionic_and_cell_warnings
     assert (
         _optimize._invoke_with_autobatcher_backoff(
             _cap_then_ok,
-            initial_batcher=SimpleNamespace(max_memory_scaler=20.0),
-            make_retry_batcher=lambda s: SimpleNamespace(max_memory_scaler=s),
+            make_batcher=lambda s: SimpleNamespace(
+                max_memory_scaler=20.0 if s is None else s
+            ),
             key=None,
             seeded_scaler=None,
             max_n_atoms=10,
@@ -2831,8 +2854,7 @@ def test_relax_structures_batched_full_mode_reports_both_ionic_and_cell_warnings
     assert (
         _optimize._invoke_with_autobatcher_backoff(
             _mem_then_ok,
-            initial_batcher=SimpleNamespace(max_memory_scaler=20.0),
-            make_retry_batcher=lambda s: SimpleNamespace(max_memory_scaler=s),
+            make_batcher=lambda s: SimpleNamespace(max_memory_scaler=s),
             key=None,
             seeded_scaler=20.0,
             max_n_atoms=10,
@@ -2927,8 +2949,17 @@ def test_model_device_key_and_batch_optimize_invariants(
     )
     monkeypatch.setattr(
         _optimize,
-        "batch_static",
-        lambda items, *_a, **_k: [(-5.0, np.zeros((len(a), 3))) for a in items],
+        "_run_batch_static_raw",
+        lambda items, *_a, **_k: (
+            [
+                {
+                    "potential_energy": _FakeTensor([[-5.0]]),
+                    "forces": _FakeTensor(np.zeros((len(a), 3))),
+                }
+                for a in items
+            ],
+            None,
+        ),
     )
     with caplog.at_level(logging.WARNING, logger="metalsurfer.optimization._optimize"):
         caplog.clear()
@@ -3034,7 +3065,6 @@ def test_autobatcher_max_atoms_cap_clamps_cached_and_probed_scalers(
     fake_model = SimpleNamespace(device="cuda:0", dtype="float32")
     _patch_capacity_probe(
         monkeypatch,
-        scalers_fn=lambda _state, _how: [10.0],
         probe_fn=lambda _state, _model, **_kw: 50,
         patch_torch=True,
     )
@@ -3047,9 +3077,9 @@ def test_autobatcher_max_atoms_cap_clamps_cached_and_probed_scalers(
     cap1 = estimate_parallel_relaxation_capacity(
         fake_model, slab, cfg_cap_100, frozen_indices=[]
     )
-    # Unclamped would be 50 * 0.8 * 10 = 400; clamped to 100 -> 10 systems.
+    # Unclamped would be 50 * 0.8 * 8 = 320; clamped to 100 -> 12 systems.
     assert cap1.max_memory_scaler == pytest.approx(100.0)
-    assert cap1.n_systems == 10
+    assert cap1.n_systems == 100 // len(slab)
 
     cfg_cap_40 = AdsorptionConfig(
         device="cuda:0",
@@ -3060,11 +3090,11 @@ def test_autobatcher_max_atoms_cap_clamps_cached_and_probed_scalers(
         fake_model, slab, cfg_cap_40, frozen_indices=[]
     )
     assert cap2.max_memory_scaler == pytest.approx(40.0)
-    assert cap2.n_systems == 4
+    assert cap2.n_systems == 40 // len(slab)
 
     # _prepare_autobatcher also clamps cached scaler to config.autobatcher_max_atoms_to_try.
     seen_kwargs: dict[str, Any] = {}
-    _, _, _, seeded, _ = _optimize._prepare_autobatcher(
+    make_ab, _, seeded, _ = _optimize._prepare_autobatcher(
         _make_recording_batcher(seen_kwargs=seen_kwargs),
         ts_model=fake_model,
         items=[slab.copy(), slab.copy()],
@@ -3076,4 +3106,6 @@ def test_autobatcher_max_atoms_cap_clamps_cached_and_probed_scalers(
         config=cfg_cap_40,
     )
     assert seeded == pytest.approx(40.0)
+    assert make_ab is not None
+    make_ab(seeded)
     assert seen_kwargs["max_memory_scaler"] == pytest.approx(40.0)

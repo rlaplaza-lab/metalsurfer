@@ -1,12 +1,13 @@
 """Validate, describe, and emit placements from poses."""
 
 import logging
+import math
+from numbers import Real
 
 import numpy as np
 from ase import Atoms
 
 from ..._utils import cell_has_volume
-from ..._utils import is_finite_number as _is_finite_number
 from ...config import AdsorptionConfig
 from ...models import PlacementDescriptor, PlacementPose
 from .. import geometry as geom
@@ -22,12 +23,12 @@ from .context import (
     _PlacementContext,
     _PoseBatchCache,
     canonical_frame_for_conformer,
+    com_z_offset,
     pose_cache_cell,
     resolve_pose_cache_mol_radii,
 )
 from .recovery import (
     _recover_distance_failure,
-    _recover_z_offset,
     _set_adsorbate_at_center,
 )
 
@@ -131,12 +132,17 @@ def _finalize_placement(
             return None, fail_reason
 
     # COM height above surface_ref (contact-solved / fractional window at pose).
-    z_offset = _recover_z_offset(ctx, z_abs)
-    slab_indices: tuple[int, ...] | None = None
-    if ctx.site is not None:
-        slab_indices = ctx.site.slab_indices
-    cell = pose_cache_cell(pose_cache, slab)
     placement_xyz = np.array([pose.x_abs, pose.y_abs, z_abs], dtype=float)
+    z_offset = com_z_offset(
+        placement_xyz,
+        normal=ctx.normal,
+        surface_ref=ctx.surface_ref,
+        radial_origin=ctx.radial_origin,
+    )
+    slab_indices: tuple[int, ...] | None = (
+        ctx.site.slab_indices if ctx.site is not None else None
+    )
+    cell = pose_cache_cell(pose_cache, slab)
     xy_frac_a, xy_frac_b = _optional_slab_xy_frac(placement_xyz, cell)
 
     site_source = ctx.source if ctx.use_sites else "no_sites"
@@ -228,7 +234,12 @@ def generate_placement_from_pose(
             len(conformers),
         )
         return None
-    if not all(_is_finite_number(v) for v in (pose.x_abs, pose.y_abs, pose.z_abs)):
+    if not all(
+        isinstance(v, Real)
+        and not isinstance(v, (bool, np.bool_))
+        and math.isfinite(float(v))
+        for v in (pose.x_abs, pose.y_abs, pose.z_abs)
+    ):
         logger.warning("Pose must provide finite x_abs, y_abs, and z_abs")
         return None
 

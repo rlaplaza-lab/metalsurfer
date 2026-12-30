@@ -16,7 +16,10 @@ from ase import Atoms
 from scipy.spatial import KDTree
 
 from .._geom_pbc import project_out_normal, slab_outward_normal
-from .._numeric_defaults import CONTACT_COVALENT_SCALE_DEFAULT
+from .._numeric_defaults import (
+    CONTACT_COVALENT_SCALE_DEFAULT,
+    SURFACE_NORMAL_FALLBACK_NORM_EPS,
+)
 from .._utils import cell_has_volume
 from ._constants import (
     _DISTANCE_ZERO_EPS,
@@ -24,10 +27,10 @@ from ._constants import (
     _NP_BOND_MIN_COVALENT_SCALE,
     _SITE_DEDUP_TOLERANCE_ANG,
     _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
-    _SURFACE_NORMAL_FALLBACK_NORM_EPS,
 )
 from ._material import material_aware_pbc
 from .geometry import (
+    _mol_slab_pairwise_distances,
     _normalize_rows,
     framework_radii_from_symbols,
     tangent_basis_from_normal,
@@ -94,10 +97,10 @@ def ligand_local_sites(
         slab_outward_normal(sub_pos, cell)
         if material_type == "slab" and cell_has_volume(cell)
         else np.array([0.0, 0.0, 1.0]),
-        eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS,
+        eps=SURFACE_NORMAL_FALLBACK_NORM_EPS,
     )
     sub_com = np.mean(sub_pos, axis=0)
-    normals = _normalize_rows(raw_deltas, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS)
+    normals = _normalize_rows(raw_deltas, eps=SURFACE_NORMAL_FALLBACK_NORM_EPS)
     normals[np.linalg.norm(normals, axis=1) == 0.0] = fallback
 
     full_tree: KDTree | None = None
@@ -158,7 +161,7 @@ def ligand_local_sites(
                 ref_n = unit_normal(
                     sub_pos[j] - sub_com,
                     fallback=normal,
-                    eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS,
+                    eps=SURFACE_NORMAL_FALLBACK_NORM_EPS,
                 )
             else:
                 ref_n = normal
@@ -166,7 +169,7 @@ def ligand_local_sites(
                 perp = project_out_normal(ref_n, bond_hat)
                 cand_norms = [
                     unit_normal(
-                        perp, fallback=ref_n, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS
+                        perp, fallback=ref_n, eps=SURFACE_NORMAL_FALLBACK_NORM_EPS
                     ),
                     ref_n,
                 ]
@@ -178,14 +181,14 @@ def ligand_local_sites(
                     sub_tree_data[sub_tree.query_ball_point(sub_pos[j], r=max_bond)]
                     - sub_pos[j]
                 )
-                far = np.linalg.norm(vecs, axis=1) > _SURFACE_NORMAL_FALLBACK_NORM_EPS
+                far = np.linalg.norm(vecs, axis=1) > SURFACE_NORMAL_FALLBACK_NORM_EPS
                 away = -np.sum(vecs[far], axis=0)
                 perp_away = project_out_normal(away, bond_hat)
                 t1, t2 = tangent_basis_from_normal(bond_hat)
                 cand_norms = [t1, -t1, t2, -t2]
-                if float(np.linalg.norm(perp_away)) > _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+                if float(np.linalg.norm(perp_away)) > SURFACE_NORMAL_FALLBACK_NORM_EPS:
                     cand_norms.insert(
-                        0, unit_normal(perp_away, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS)
+                        0, unit_normal(perp_away, eps=SURFACE_NORMAL_FALLBACK_NORM_EPS)
                     )
             else:
                 continue
@@ -237,6 +240,11 @@ def ligand_local_sites(
                 acc_nn = np.asarray(
                     full_tree.query(_as_pts64(acc_mids), k=1)[0], dtype=float
                 ).ravel()
+            elif full_tree is None:
+                acc_nn = np.min(
+                    _mol_slab_pairwise_distances(acc_mids, positions, cell, list(pbc)),
+                    axis=1,
+                )
             else:
                 nn_tree = periodic_accessibility_tree(
                     positions, cell, pbc, float(max_half)
@@ -294,7 +302,7 @@ def _make_ligand_site(
     cell: np.ndarray,
     nn_distance: float | None = None,
 ) -> Site:
-    n_hat = unit_normal(normal, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS)
+    n_hat = unit_normal(normal, eps=SURFACE_NORMAL_FALLBACK_NORM_EPS)
     side = _side_label_from_normal(n_hat, material_type=material_type, cell=cell)
     return Site(
         xyz=np.asarray(xyz, dtype=float),

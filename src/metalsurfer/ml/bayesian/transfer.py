@@ -27,20 +27,22 @@ from ..._numeric_defaults import (
     RESIDUAL_OOF_MIN_SAMPLES,
 )
 from ..._utils import check_in_range, check_non_negative, check_positive
-from ...config import require_transfer_capable_surrogate
+from ...config import (
+    BOSurrogate,
+    BOTransferCapableSurrogate,
+    require_transfer_capable_surrogate,
+)
+from ...placement.geometry import valid_quaternion_norms_mask
 from ..features import _QUAT_FEATURE_NAMES, FEATURE_ABS_COLUMNS
 from ..regression import (
-    _kdtree_nn_distances_finite,
     _PoseMetricScaler,
     _sanitize_bool_mask,
     _sanitize_groups,
 )
-from ..schema import valid_quaternion_norms_mask
 from .surrogate import (
     _oof_splits,
     train_surrogate,
 )
-from .types import SurrogateType, TransferCapableSurrogateType
 
 logger = logging.getLogger(__name__)
 
@@ -161,10 +163,10 @@ def _min_feature_distances(
     r_valid_arr = scaled_valid[n_valid_p:]
     tree = KDTree(r_valid_arr)
     if n_valid_p == n_prior:
-        return _kdtree_nn_distances_finite(tree, p_valid_arr)
+        return np.asarray(tree.query(p_valid_arr, k=1)[0], dtype=float).ravel()
     out = np.full(n_prior, np.nan, dtype=float)
     if n_valid_p > 0:
-        out[valid_p] = _kdtree_nn_distances_finite(tree, p_valid_arr)
+        out[valid_p] = np.asarray(tree.query(p_valid_arr, k=1)[0], dtype=float).ravel()
     return out
 
 
@@ -172,15 +174,7 @@ def _align_to_columns(
     df: pd.DataFrame,
     ref: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Reindex ``df`` to ``ref``'s columns, filling missing non-pose columns neutrally.
-
-    Missing non-pose columns are filled with the finite median of ``ref[col]``
-    (or the nearest observed integer conformer index to the median for
-    ``conformer_index``, falling back to ``0.0`` when no finite values exist)
-    so prior rows stay neutral after downstream z-scoring. Missing required
-    pose/quaternion columns raise :class:`ValueError` so fake orientations or
-    coordinates are never synthesized.
-    """
+    """Reindex ``df`` to ``ref``'s columns, filling missing non-pose columns neutrally."""
     missing_pose = sorted(
         col
         for col in ref.columns
@@ -219,26 +213,13 @@ _TransferWeightBuilder = Callable[
 ]
 
 
-def prior_similarity_to_current(
+def _prior_similarity_to_current(
     X_prior: pd.DataFrame,
     X_current: pd.DataFrame,
     *,
     lengthscale: float,
 ) -> np.ndarray:
-    """Similarity of each prior row to the nearest current-step placement.
-
-    Distances use standardized pose features (see :func:`_min_feature_distances`);
-    ``lengthscale`` is in those standardized units.
-
-    Parameters
-    ----------
-    X_prior
-        Prior feature matrix.
-    X_current
-        Current feature matrix.
-    lengthscale
-        Length scale for the exponential similarity kernel.
-    """
+    """Similarity of each prior row to the nearest current-step placement."""
     ls = check_positive("lengthscale", lengthscale)
     min_dist = _min_feature_distances(X_prior, X_current)
     if len(min_dist) == 0:
@@ -247,57 +228,32 @@ def prior_similarity_to_current(
     return np.where(np.isfinite(min_dist), np.exp(-safe_dist / ls), 0.0)
 
 
-def prior_recency_weights(
+def _prior_recency_weights(
     step_ages: np.ndarray | list[int],
     *,
     lengthscale: float,
 ) -> np.ndarray:
-    """Exponential decay for older saturation-step observations (age 0 = most recent).
-
-    Parameters
-    ----------
-    step_ages
-        Ages of prior observations (0 = most recent).
-    lengthscale
-        Decay length scale.
-    """
-    ls = check_positive("lengthscale", lengthscale)
+    """Exponential decay for older saturation-step observations (age 0 = most recent)."""
     ages = np.asarray(step_ages, dtype=float)
     if ages.size == 0:
         return np.array([], dtype=float)
     if not bool(np.all(np.isfinite(ages))) or bool(np.any(ages < 0.0)):
         raise ValueError("step_ages must contain finite non-negative values")
-    return np.exp(-ages / ls)
+    return np.exp(-ages / lengthscale)
 
 
-def prior_proximity_weights(
+def _prior_proximity_weights(
     X_prior: pd.DataFrame,
     X_anchor: pd.DataFrame,
     *,
     lengthscale: float,
     floor: float = 0.0,
 ) -> np.ndarray:
-    """Weight prior observations by exponential proximity to anchor placements.
-
-    Prior rows close to *X_anchor* receive weights near ``1.0``, while distant
-    or non-finite rows decay toward *floor*.
-
-    Parameters
-    ----------
-    X_prior
-        Prior feature matrix.
-    X_anchor
-        Anchor feature matrix (e.g. current placements).
-    lengthscale
-        Length scale for the exponential distance kernel.
-    floor
-        Minimum weight value in ``[0.0, 1.0]``.
-    """
-    floor_val = check_in_range("floor", floor, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS)
-    proximity = prior_similarity_to_current(X_prior, X_anchor, lengthscale=lengthscale)
+    """Weight prior observations by exponential proximity to anchor placements."""
+    proximity = _prior_similarity_to_current(X_prior, X_anchor, lengthscale=lengthscale)
     if len(proximity) == 0:
         return proximity
-    return np.maximum(floor_val, proximity)
+    return np.maximum(floor, proximity)
 
 
 def _transfer_trust_gate(
@@ -307,7 +263,7 @@ def _transfer_trust_gate(
     y_prev: np.ndarray,
     transfer_weights: np.ndarray,
     *,
-    surrogate: SurrogateType,
+    surrogate: BOSurrogate,
     n_estimators: int,
     random_state: int,
     mae_tolerance: float = 0.0,
@@ -339,11 +295,15 @@ def _transfer_trust_gate(
                 if current_is_penalty is not None
                 else np.zeros(n_current, dtype=bool)
             )
-            prev_pen = (
-                prior_is_penalty
-                if prior_is_penalty is not None and len(prior_is_penalty) == len(y_prev)
-                else np.zeros(len(y_prev), dtype=bool)
-            )
+            if prior_is_penalty is not None:
+                if len(prior_is_penalty) != len(y_prev):
+                    raise ValueError(
+                        f"prior_is_penalty length ({len(prior_is_penalty)}) must match "
+                        f"y_prev ({len(y_prev)})"
+                    )
+                prev_pen = prior_is_penalty
+            else:
+                prev_pen = np.zeros(len(y_prev), dtype=bool)
             combined_pen = np.concatenate([cur_pen, prev_pen], axis=0)
         combined_groups: np.ndarray | None = None
         cur_groups = _sanitize_groups(groups, n_current, target_name="y_current")
@@ -499,13 +459,6 @@ def _transfer_trust_gate(
     )
 
 
-def _no_transfer(baseline: Any, transfer_bad_rounds: int) -> TransferSurrogateResult:
-    return TransferSurrogateResult(
-        surrogate=baseline,
-        transfer_bad_rounds=int(transfer_bad_rounds),
-    )
-
-
 def _finalize_transfer_trust(
     *,
     fit_baseline: Callable[[np.ndarray | None], Any],
@@ -589,20 +542,17 @@ def _similarity_transfer_weights(
     weight_cap: float,
 ) -> _TransferWeightResult | None:
     """Similarity-gate prior rows, then build capped recency-modulated weights."""
-    min_sim = check_in_range(
-        "min_similarity", min_similarity, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS
-    )
     if prior_recency is not None and len(prior_recency) != len(X_prior):
         raise ValueError(
             f"prior_recency length ({len(prior_recency)}) must match X_prior ({len(X_prior)})"
         )
 
-    similarity = prior_similarity_to_current(
+    similarity = _prior_similarity_to_current(
         X_prior,
         X_current,
         lengthscale=similarity_lengthscale,
     )
-    keep = np.flatnonzero(similarity >= min_sim)
+    keep = np.flatnonzero(similarity >= min_similarity)
     if keep.size == 0:
         return None
 
@@ -636,7 +586,7 @@ def _cumulative_refit_weights(
     """Proximity-weight the cumulative prior+current training set."""
     if len(X_prior) == 0:
         return None
-    prox = prior_proximity_weights(
+    prox = _prior_proximity_weights(
         X_prior,
         X_current,
         lengthscale=proximity_lengthscale,
@@ -657,7 +607,7 @@ def _run_transfer_round(
     observed_X_prev: pd.DataFrame | list[dict[str, float]],
     observed_y_prev: np.ndarray | list[float],
     *,
-    surrogate: TransferCapableSurrogateType,
+    surrogate: BOTransferCapableSurrogate,
     n_estimators: int,
     random_state: int,
     mae_tolerance: float,
@@ -728,6 +678,14 @@ def _run_transfer_round(
             )
         return baseline
 
+    def _no_transfer_res(
+        oof_residuals: np.ndarray | None = None,
+    ) -> TransferSurrogateResult:
+        return TransferSurrogateResult(
+            surrogate=_fit_baseline(oof_residuals),
+            transfer_bad_rounds=int(transfer_bad_rounds),
+        )
+
     if trust_patience <= 0:
         result = TransferSurrogateResult(
             surrogate=_fit_baseline(),
@@ -746,7 +704,7 @@ def _run_transfer_round(
         or len(X_current) < RESIDUAL_OOF_MIN_SAMPLES
         or (groups_arr is not None and int(np.unique(groups_arr).size) < 2)
     ):
-        return _no_transfer(_fit_baseline(), transfer_bad_rounds)
+        return _no_transfer_res()
 
     X_prev = (
         pd.DataFrame(observed_X_prev)
@@ -762,7 +720,7 @@ def _run_transfer_round(
             "pose/quaternion columns (%s); rejecting transfer for this round",
             ", ".join(missing_pose_cols),
         )
-        return _no_transfer(_fit_baseline(), transfer_bad_rounds)
+        return _no_transfer_res()
     X_prev = _align_to_columns(X_prev, X_current)
     if raw_columns != current_columns:
         logger.warning(
@@ -779,7 +737,7 @@ def _run_transfer_round(
     if not bool(np.all(finite_prior)):
         keep_finite = np.flatnonzero(finite_prior)
         if keep_finite.size == 0:
-            return _no_transfer(_fit_baseline(), transfer_bad_rounds)
+            return _no_transfer_res()
         X_prev = X_prev.iloc[keep_finite].reset_index(drop=True)
         y_prev = y_prev[keep_finite]
         if prior_pen_arr is not None:
@@ -791,7 +749,7 @@ def _run_transfer_round(
     y_prev_raw = y_prev
     weighted = build_transfer_weights(X_prev, y_prev, X_current, recency_arr)
     if weighted is None:
-        return _no_transfer(_fit_baseline(), transfer_bad_rounds)
+        return _no_transfer_res()
     X_prev, y_prev, transfer_weights, transfer_weight_share, prior_keep_idx = weighted
     prior_pen_used: np.ndarray | None = None
     if prior_pen_arr is not None:
@@ -826,7 +784,7 @@ def _run_transfer_round(
         groups=groups_arr,
     )
     if not evaluated_transfer:
-        return _no_transfer(_fit_baseline(base_oof_residuals), transfer_bad_rounds)
+        return _no_transfer_res(base_oof_residuals)
     result = _finalize_transfer_trust(
         fit_baseline=_fit_baseline,
         transfer_model=transfer_model,
@@ -857,7 +815,7 @@ def build_transfer_surrogate(
     observed_X_prev: pd.DataFrame | list[dict[str, float]],
     observed_y_prev: np.ndarray | list[float],
     *,
-    surrogate: TransferCapableSurrogateType = "random_forest",
+    surrogate: BOTransferCapableSurrogate = "random_forest",
     n_estimators: int = DEFAULT_BO_N_ESTIMATORS,
     random_state: int = DEFAULT_SEED,
     weight_cap: float = BO_TRANSFER_WEIGHT_CAP_DEFAULT,
@@ -920,14 +878,16 @@ def build_transfer_surrogate(
         group (e.g. identical ``trial_id``) are never split across OOF folds.
     """
     require_transfer_capable_surrogate(surrogate)
-    check_in_range(
+    cap_val = check_in_range(
         "weight_cap",
         weight_cap,
         *BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
         high_inclusive=False,
     )
-    check_positive("lengthscale", similarity_lengthscale)
-    check_in_range("min_similarity", min_similarity, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS)
+    sim_ls = check_positive("lengthscale", similarity_lengthscale)
+    min_sim = check_in_range(
+        "min_similarity", min_similarity, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS
+    )
     recency_ls = check_positive("lengthscale", recency_lengthscale)
     precomputed_recency: np.ndarray | None = None
     if prior_step_ages is not None:
@@ -936,7 +896,7 @@ def build_transfer_surrogate(
                 f"prior_step_ages length ({len(prior_step_ages)}) must match "
                 f"observed_X_prev ({len(observed_X_prev)})"
             )
-        precomputed_recency = prior_recency_weights(
+        precomputed_recency = _prior_recency_weights(
             prior_step_ages, lengthscale=recency_ls
         )
 
@@ -951,9 +911,9 @@ def build_transfer_surrogate(
             y_p,
             X_c,
             prior_recency=rec,
-            similarity_lengthscale=similarity_lengthscale,
-            min_similarity=min_similarity,
-            weight_cap=weight_cap,
+            similarity_lengthscale=sim_ls,
+            min_similarity=min_sim,
+            weight_cap=cap_val,
         )
 
     return _run_transfer_round(
@@ -982,7 +942,7 @@ def build_cumulative_refit_surrogate(
     observed_X_prev: pd.DataFrame | list[dict[str, float]],
     observed_y_prev: np.ndarray | list[float],
     *,
-    surrogate: TransferCapableSurrogateType,
+    surrogate: BOTransferCapableSurrogate,
     n_estimators: int = DEFAULT_BO_N_ESTIMATORS,
     random_state: int = DEFAULT_SEED,
     weight_cap: float = BO_TRANSFER_WEIGHT_CAP_DEFAULT,
@@ -1002,14 +962,16 @@ def build_cumulative_refit_surrogate(
     with proximity weights instead of similarity-gated prior rows.
     """
     require_transfer_capable_surrogate(surrogate)
-    check_in_range(
+    cap_val = check_in_range(
         "weight_cap",
         weight_cap,
         *BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
         high_inclusive=False,
     )
-    check_positive("lengthscale", proximity_lengthscale)
-    check_in_range("floor", proximity_floor, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS)
+    prox_ls = check_positive("lengthscale", proximity_lengthscale)
+    prox_floor = check_in_range(
+        "proximity_floor", proximity_floor, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS
+    )
 
     def _weight_builder(
         X_p: pd.DataFrame,
@@ -1021,9 +983,9 @@ def build_cumulative_refit_surrogate(
             X_p,
             y_p,
             X_c,
-            weight_cap=weight_cap,
-            proximity_lengthscale=proximity_lengthscale,
-            proximity_floor=proximity_floor,
+            weight_cap=cap_val,
+            proximity_lengthscale=prox_ls,
+            proximity_floor=prox_floor,
         )
 
     return _run_transfer_round(

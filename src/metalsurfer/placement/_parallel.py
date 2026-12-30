@@ -10,7 +10,7 @@ import numpy as np
 
 from .._numeric_defaults import DEFAULT_N_JOBS
 
-__all__ = ["DEFAULT_N_JOBS", "parallel_map", "resolve_materialize_workers"]
+__all__ = ["parallel_map", "resolve_materialize_workers"]
 
 _PARALLEL_BATCH_MULTIPLIER: int = 4
 
@@ -73,28 +73,28 @@ def parallel_map[T, R](
     min_tasks: int = 2,
 ) -> list[R]:
     """Map *fn* in order. Serial when workers are 1 or ``len(items) < min_tasks``."""
+    if isinstance(n_jobs, (bool, np.bool_)) or n_jobs == 0:
+        raise ValueError("n_jobs must be a non-zero integer")
     sequenced = list(items)
     count = len(sequenced)
+    if count < min_tasks or n_jobs == 1:
+        return [fn(item) for item in sequenced]
     workers = resolve_materialize_workers(n_jobs, n_tasks=count)
-    if workers <= 1 or count < min_tasks:
+    if workers <= 1:
         return [fn(item) for item in sequenced]
     target_batches = max(1, _PARALLEL_BATCH_MULTIPLIER * workers)
     batch_size = max(1, (count + target_batches - 1) // target_batches)
+
+    def _run_batch(batch: list[T]) -> list[R]:
+        return [fn(item) for item in batch]
+
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
-        if batch_size == 1:
-            futures = [pool.submit(fn, item) for item in sequenced]
-            results = [fut.result() for fut in futures]
-        else:
-
-            def _run_batch(batch: list[T]) -> list[R]:
-                return [fn(item) for item in batch]
-
-            batches = [
-                sequenced[idx : idx + batch_size] for idx in range(0, count, batch_size)
-            ]
-            batch_futures = [pool.submit(_run_batch, b) for b in batches]
-            results = [res for fut in batch_futures for res in fut.result()]
+        batches = [
+            sequenced[idx : idx + batch_size] for idx in range(0, count, batch_size)
+        ]
+        batch_futures = [pool.submit(_run_batch, b) for b in batches]
+        results = [res for fut in batch_futures for res in fut.result()]
     except BaseException:
         pool.shutdown(wait=True, cancel_futures=True)
         raise

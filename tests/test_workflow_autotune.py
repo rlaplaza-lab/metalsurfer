@@ -140,23 +140,10 @@ def test_resolve_workload_config_noop_returns_input_unchanged():
     assert resolved is config
 
 
-def test_resolve_workload_from_geometry_resolves_before_split(monkeypatch):
-    """Geometry workload resolution must plumb site/freeze context into capacity probe."""
+def test_resolve_workload_from_geometry_forwards_site_and_freeze_context(monkeypatch):
+    """Geometry workload resolution must plumb pre-resolved site/freeze context into capacity probe."""
     sentinel_site_context = object()
     recorded: dict[str, object] = {}
-
-    def _fake_site_context(
-        slab_for_sites,
-        config,
-        site_context=None,
-        *,
-        material_type="slab",
-        symmetry_broken=False,
-        full_slab=None,
-    ):
-        del material_type, full_slab
-        recorded["symmetry_broken"] = symmetry_broken
-        return sentinel_site_context
 
     def _fake_representative(
         conformers,
@@ -174,7 +161,6 @@ def test_resolve_workload_from_geometry_resolves_before_split(monkeypatch):
         recorded["smiles"] = smiles
         return _REPRESENTATIVE
 
-    monkeypatch.setattr(shared_mod, "site_context_for_sampling", _fake_site_context)
     monkeypatch.setattr(
         shared_mod, "build_representative_relaxation_atoms", _fake_representative
     )
@@ -193,13 +179,11 @@ def test_resolve_workload_from_geometry_resolves_before_split(monkeypatch):
         slab_for_sites=water,
         smiles="O",
         freeze_ref=None,
-        symmetry_broken=True,
         bo_enabled=False,
         material_type="slab",
-        site_context=None,
+        site_context=sentinel_site_context,  # type: ignore[arg-type]
     )
 
-    assert recorded["symmetry_broken"] is True
     assert recorded["smiles"] == "O"
     assert recorded["site_context_is_sentinel"] is True
     assert resolved.num_placements == 11
@@ -207,6 +191,9 @@ def test_resolve_workload_from_geometry_resolves_before_split(monkeypatch):
 
 
 def test_build_representative_combined_atoms_fallback_slab_and_porous(monkeypatch):
+    import numpy as np
+
+    from metalsurfer.placement.site_context import SiteContext
     from metalsurfer.workflow import shared as shared_mod
 
     from .conftest import make_slab, make_water
@@ -215,13 +202,28 @@ def test_build_representative_combined_atoms_fallback_slab_and_porous(monkeypatc
     slab = make_slab()
     water = make_water()
     cfg = AdsorptionConfig()
+    empty_ctx = SiteContext(sites=[], use_sites=False, source="no_sites")
     comb_slab = shared_mod.build_representative_relaxation_atoms(
-        [water], slab, slab, cfg, "O", material_type="slab", site_context=None
+        [water], slab, slab, cfg, "O", material_type="slab", site_context=empty_ctx
     )
     assert len(comb_slab) == len(slab) + len(water)
+    assert np.all(np.isfinite(comb_slab.get_positions()))
+    assert list(comb_slab.get_pbc()) == [True, True, True]
+    assert float(comb_slab.get_positions()[len(slab) :, 2].mean()) > float(
+        slab.get_positions()[:, 2].max()
+    )
+
     porous = slab.copy()
     porous.set_pbc([True, True, True])
     comb_por = shared_mod.build_representative_relaxation_atoms(
-        [water], porous, porous, cfg, "O", material_type="porous", site_context=None
+        [water],
+        porous,
+        porous,
+        cfg,
+        "O",
+        material_type="porous",
+        site_context=empty_ctx,
     )
     assert len(comb_por) == len(porous) + len(water)
+    assert np.all(np.isfinite(comb_por.get_positions()))
+    assert list(comb_por.get_pbc()) == [True, True, True]

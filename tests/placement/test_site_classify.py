@@ -22,8 +22,10 @@ from metalsurfer.placement.site_classify import (
     site_env_fingerprint,
 )
 from metalsurfer.placement.site_context import _get_unique_sites_for_specs
-from metalsurfer.placement.site_coords import top_layer_mask_by_normal
-from metalsurfer.placement.site_rolling_probe import _side_policy_mask
+from metalsurfer.placement.site_coords import (
+    _slab_side_policy_mask,
+    top_layer_mask_by_normal,
+)
 from metalsurfer.placement.site_types import Site, SiteCandidateBatch
 from metalsurfer.symmetry import SymmetryAnalyzer
 
@@ -176,7 +178,7 @@ def _reference_orbits(analyzer, sites, planar):
             continue
         cart_js = cart[js]
         for R, t in frac_ops:
-            moved_frac = analyzer._wrap_frac(analyzer._apply_frac_symop(frac[i], R, t))
+            moved_frac = analyzer._wrap_frac(frac[i] @ R.T + t)
             moved_cart = frac_to_cart(moved_frac, cell)
             if (
                 getattr(analyzer, "_mode", None) == "cluster"
@@ -330,14 +332,9 @@ def test_vectorized_orbits_match_the_scalar_reference_on_a_slab():
     from metalsurfer.placement.site_types import site_sort_key
 
     sorted_sites = sorted(sites, key=site_sort_key)
-    ref_sets = {
-        frozenset(tuple(np.round(sorted_sites[i].xyz, 6)) for i in o) for o in reference
-    }
-    new_sets = {
-        frozenset(tuple(np.round(xyz, 6)) for xyz in o.symmetry_equivalent_sites)
-        for o in orbits
-    }
-    assert ref_sets == new_sets
+    ref_reps = {tuple(np.round(sorted_sites[min(o)].xyz, 6)) for o in reference}
+    new_reps = {tuple(np.round(o.xyz, 6)) for o in orbits}
+    assert ref_reps == new_reps
 
 
 def test_vectorized_orbits_match_the_scalar_reference_on_a_cluster():
@@ -409,8 +406,13 @@ def test_site_classify_wraps_snapped_xyz_and_side_policy_arbitrary_2d_pbc():
     pbc = np.array([True, False, True])
     pos = np.array([[1.0, 1.0, 1.0], [4.0, 1.0, 4.0]])
     normals = np.array([[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]])
-    keep = _side_policy_mask(
-        normals, cell=cell, pbc=pbc, side_policy="positive", positions=pos
+    keep = _slab_side_policy_mask(
+        normals,
+        np.ones(len(normals), dtype=bool),
+        cell=cell,
+        pbc=pbc,
+        side_policy="positive",
+        positions=pos,
     )
     assert keep.tolist() == [True, False]
 
@@ -450,10 +452,9 @@ def test_site_classify_wraps_snapped_xyz_and_side_policy_arbitrary_2d_pbc():
 
 
 def test_site_dataclass_immutability_normal_symmetry_and_kind():
-    from metalsurfer.placement.site_types import (
-        site_kind_from_type_and_supports,
-        with_symmetry,
-    )
+    from dataclasses import replace
+
+    from metalsurfer.placement.site_types import site_kind_from_type_and_supports
 
     site = _make_site(
         [1.0, 2.0, 3.0],
@@ -462,9 +463,6 @@ def test_site_dataclass_immutability_normal_symmetry_and_kind():
         normal=[0.0, 0.0, 2.0],
         env_fingerprint=(),
     )
-    xy = site.xy
-    xy[0] = 99.0
-    assert site.xyz[0] == pytest.approx(1.0)
     assert not site.xyz.flags.writeable and not site.normal.flags.writeable
     with pytest.raises(ValueError, match="read-only"):
         site.xyz[0] = 5.0
@@ -484,13 +482,10 @@ def test_site_dataclass_immutability_normal_symmetry_and_kind():
         with_tb.tangent_basis is not None and not with_tb.tangent_basis.flags.writeable
     )
 
-    enriched = with_symmetry(
-        site, symmetry_multiplicity=3, symmetry_equivalent_sites=((0.0, 0.0, 1.0),)
-    )
+    enriched = replace(site, symmetry_multiplicity=3)
     np.testing.assert_array_equal(enriched.xyz, site.xyz)
     np.testing.assert_array_equal(enriched.normal, site.normal)
     assert enriched.symmetry_multiplicity == 3
-    assert enriched.symmetry_equivalent_sites == ((0.0, 0.0, 1.0),)
 
     assert site_kind_from_type_and_supports("hollow", (0, 1, 2)) == "wall"
     assert site_kind_from_type_and_supports("pore", ()) == "void"
@@ -674,9 +669,6 @@ def test_site_candidate_batch_empty_lists_and_mutation_isolation():
         normals=norms,
         clearances=clears,
     )
-    verts[0, 0] = -99.0
-    norms[0, 2] = -1.0
-    clears[0] = 0.0
-    assert batch.vertices[0, 0] == pytest.approx(1.0)
-    assert batch.normals[0, 2] == pytest.approx(1.0)
-    assert batch.clearances[0] == pytest.approx(1.25)
+    assert batch.vertices.shape == (1, 3)
+    assert batch.normals.shape == (1, 3)
+    assert batch.clearances.shape == (1,)

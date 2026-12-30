@@ -54,8 +54,7 @@ freezing the whole substrate. Omitting
 
 Also: ``finalize_substrate``, ``relax_substrate``,
 ``resize_substrate_for_molecule``, ``create_slab_from_bulk``,
-``create_slab_from_atoms``, ``substitute_alloy``, ``deposit_adatoms``,
-``auto_resize_substrate_for_molecule``, ``compute_minimum_supercell``.
+``create_slab_from_atoms``, ``substitute_alloy``, ``deposit_adatoms``.
 
 3. Mid-level per-molecule APIs
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -124,8 +123,8 @@ Physical stages across run modes:
    combined systems even when the bare nanoparticle carries no ``charge``/``spin``
    metadata (periodic substrates remain neutral/untracked). The reference step
    also stores each molecule's pre-optimized conformer
-   pack on :class:`~metalsurfer.ReferenceEnergies` (``conformer_packs`` /
-   ``get_conformer_pack``) so later placement reuses those geometries.
+   pack on :class:`~metalsurfer.ReferenceEnergies` (``conformer_packs``) so
+   later placement reuses those geometries.
 3. **Conformer generation** — RDKit embed + MMFF; MLIP scoring via
    ``batch_static`` when available; dedup by RMSD/energy. The per-conformer
    energies feed the optional Boltzmann conformer prior
@@ -565,7 +564,8 @@ Contact quality only when ``strict_initial_placement`` or
 variance. User-facing summary: :doc:`configuration`.
 
 Under saturation, substrate contact uses ``exclude_slab_atoms``;
-pre-adsorbed atoms use :func:`~metalsurfer.filters.adsorbates_mutually_disconnected`.
+pre-adsorbed atoms are checked with ``connectivity_multiplier`` covalent
+thresholds.
 Typed failure reasons include ``too_close``, ``too_far``, ``vdw_overlap``,
 ``adsorbate_overlap``, …
 
@@ -587,25 +587,19 @@ The surrogate sees **resolved absolute geometry**, not discrete site IDs.
      - → ``PlacementDescriptor`` + ``Atoms``
    * - ``PlacementDescriptor`` / ``PlacementPose``
      - ``x_abs``, ``y_abs``, ``z_abs``, quat, …
-   * - ``PlacementRecord``
-     - ML row (schema **4.0**); stores a ``descriptor: PlacementDescriptor``
-       plus energies/labels/context (CSV still flattens)
-   * - ``extract_features``
+   * - ``extract_descriptor_features``
      - **8 features:** x, y, z, ``conformer_index``, quat_w/x/y/z
        (``x``/``y``/``z`` ← ``x_abs``/``y_abs``/``z_abs``). These are the
-       initial-pose replay ingredients.
+       initial-pose geometry ingredients.
 
 **Not in the feature vector:** ``site_index``, ``site_type``,
 ``hollow_order``, ``orientation_type``, tilts/azimuths, ``z_fraction``,
 ``face_flip``, ``fragment_positions``. CSV lean exports omit these; rich
 mode writes them as ``initial_*`` provenance columns only.
 
-Replay paths (all tested): spec → descriptor → pose →
-``PlacementRecord.to_placement_descriptor`` (returns ``record.descriptor``);
-sklearn row → ``placement_pose_from_features`` →
-``generate_placement_from_pose``. BO candidates use
-``build_spec_features_geometry_aware`` (materialize → descriptor →
-``extract_descriptor_features``).
+BO candidates use ``build_spec_features_geometry_aware`` (materialize →
+descriptor → ``extract_descriptor_features``), and
+``generate_placement_from_pose`` replays a :class:`~metalsurfer.models.PlacementPose`.
 
 Determinism: fractional site ordering, order-independent site dedup/clustering,
 geometry-keyed site caches, seeded stratified subsample. Within a fixed
@@ -660,8 +654,7 @@ match the ASE PBC (slab ``[T,T,F]``, porous ``[T,T,T]``, nanoparticle
 raises — flags are never rewritten. At the UMA boundary, copies may be
 normalized to full periodic via ``calculator_pbc_for_atoms``; slabs enforce
 perpendicular *c* ≥ 18 Å (``MIN_CALCULATOR_CELL_C_ANG``). Stored ``ScreeningResult.atoms``
-restore material PBC via
-:func:`~metalsurfer.surface_prep.apply_material_pbc` after the calculator
+restore material PBC via ``material_aware_pbc`` after the calculator
 boundary. Post-relax desorption / decomposition / RMSD keep material-aware
 PBC so calculator TTT cannot invent vacuum wraps.
 
@@ -675,7 +668,7 @@ on the substrate reference. Saturation freezes from the prepared covered
 slab by default (or an explicit ``base_slab_for_frozen`` override) so
 indices ≥ that permanent length may relax; the site-base cut is a separate
 ``process_kwargs`` knob. Size in-plane during prep
-(``auto_resize_substrate_for_molecule`` / ``resize_substrate_for_molecule``).
+(``resize_substrate_for_molecule``).
 
 
 Validation layers
@@ -705,8 +698,8 @@ Validation layers
 reject threshold—raise both when accepting softer convergence. Batched
 TorchSim runs evaluate per-system free-atom (and optional cell) force
 convergence against ``fmax``, log a warning when any finite system stops
-unconverged, and record ``converged`` on ``atoms.info``, ``ScreeningResult``,
-CSV exports, and ``PlacementRecord``.
+unconverged, and record ``converged`` on ``atoms.info``, ``ScreeningResult``, and CSV
+exports.
 
 ``PlacementFailureEvent`` records ``placement_id``, ``stage``, and
 ``reason``; aggregated in logs and optionally fed to BO as penalty labels
@@ -843,16 +836,12 @@ provenance (site, orientation, ``initial_fragment_positions``, …) and full
 started, not the relaxed geometry (relaxed structures remain in XYZ/POSCAR;
 ``distance`` / energies are post-relax).
 
-Utilities: ``extract_features``, ``extract_features_from_dataset``,
-``placement_pose_from_features``, ``PlacementRecord.to_placement_descriptor`` /
-``to_config``. Schema versioning in ``ml/schema.py`` (``SCHEMA_VERSION``
-**4.0**) is validated both on ``PlacementRecord.from_flat_dict`` and on
-``extract_features_from_dataset`` when a ``schema_version`` column is present. ``PlacementPose`` rejects
-``orientation_type="dissociative"`` at construction time. Shared numerics live
-in ``_numeric_defaults.py``. Lean reload requires pose, energies, identity
-columns, and an explicit ``context: ComputationContext`` whose
-``settings_hash()`` matches ``context_hash``; rich reload requires the full
-``ctx_*`` and ``initial_*`` sets.
+Utilities: ``extract_descriptor_features``, ``extract_features_from_dataset``,
+and :class:`~metalsurfer.ml.schema.ComputationContext`. Schema versioning in
+``ml/schema.py`` (``SCHEMA_VERSION`` **4.0**) is validated on
+``extract_features_from_dataset`` when a ``schema_version`` column is present.
+``PlacementPose`` rejects ``orientation_type="dissociative"`` at construction
+time. Shared numerics live in ``_numeric_defaults.py``.
 
 
 Comparison with AdsorbML and BOSS

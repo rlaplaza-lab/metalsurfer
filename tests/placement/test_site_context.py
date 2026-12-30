@@ -5,8 +5,7 @@ import pytest
 from ase import Atoms
 
 from metalsurfer.config import AdsorptionConfig
-from metalsurfer.ml.features import extract_features
-from metalsurfer.ml.schema import PlacementRecord
+from metalsurfer.ml.features import extract_descriptor_features
 from metalsurfer.placement.generators import (
     _spec_grid_info,
     enumerate_placement_specs,
@@ -126,27 +125,21 @@ def test_unique_sites_cache_key_discriminators(
     ) != _unique_sites_cache_key(slab_b, AdsorptionConfig(**cfg_b), material_type=mat_b)
 
 
-def test_extract_features_depends_only_on_absolute_geometry():
-    record = PlacementRecord.from_descriptor(
-        make_placement_descriptor(
-            placement_id=1,
-            x_abs=1.25,
-            y_abs=2.5,
-            z_abs=7.75,
-            quat_w=0.9,
-            quat_x=0.1,
-            quat_y=0.2,
-            quat_z=0.3,
-        ),
-        molecule="water",
-        smiles="O",
-        surface_id="test",
-        material_type="slab",
+def test_extract_descriptor_features_depends_only_on_absolute_geometry():
+    desc = make_placement_descriptor(
+        placement_id=1,
+        x_abs=1.25,
+        y_abs=2.5,
+        z_abs=7.75,
+        quat_w=0.9,
+        quat_x=0.1,
+        quat_y=0.2,
+        quat_z=0.3,
     )
-    record.descriptor.site_index = 99
-    record.descriptor.surface_ref_z_abs = 0.0
-    record.descriptor.z_offset = 99.0
-    features = extract_features(record)
+    desc.site_index = 99
+    desc.surface_ref_z_abs = 0.0
+    desc.z_offset = 99.0
+    features = extract_descriptor_features(desc)
     assert set(features.keys()) == {
         "x",
         "y",
@@ -174,23 +167,10 @@ def test_site_context_cache_key_includes_config_symmetry_and_species():
         AdsorptionConfig(site_probe_radius=1.0),
         AdsorptionConfig(site_probe_radius=1.5),
     )
-    k1 = _site_context_cache_key(slab, c1, symmetry_broken=False, material_type="slab")
-    assert k1 != _site_context_cache_key(
-        slab, c1, symmetry_broken=True, material_type="slab"
-    )
-    assert k1 != _site_context_cache_key(
-        slab, c2, symmetry_broken=False, material_type="slab"
-    )
+    k1 = _site_context_cache_key(slab, c1, material_type="slab")
+    assert k1 != _site_context_cache_key(slab, c2, material_type="slab")
 
-    single, tuplet = (
-        AdsorptionConfig(saturation_molecules_per_step=1),
-        AdsorptionConfig(saturation_molecules_per_step=2),
-    )
-    assert _site_context_cache_key(
-        slab, single, symmetry_broken=False, material_type="slab"
-    ) != _site_context_cache_key(
-        slab, tuplet, symmetry_broken=False, material_type="slab"
-    )
+    tuplet = AdsorptionConfig(saturation_molecules_per_step=2)
     full = resolve_site_context_for_sampling(
         slab, tuplet, symmetry_broken=False, material_type="slab"
     )
@@ -215,12 +195,10 @@ def test_site_context_cache_key_includes_config_symmetry_and_species():
     assert _site_context_cache_key(
         cu,
         AdsorptionConfig(symmetry_tolerance=0.05),
-        symmetry_broken=False,
         material_type="slab",
     ) != _site_context_cache_key(
         cu,
         AdsorptionConfig(symmetry_tolerance=0.01),
-        symmetry_broken=False,
         material_type="slab",
     )
 
@@ -838,7 +816,6 @@ def test_attach_ligand_sites_content_key_caches_empty_extra():
         sites=list(ctx1.sites),
         use_sites=ctx1.use_sites,
         source=ctx1.source,
-        raw_unclustered=ctx1.raw_unclustered,
         clustered_sites=list(ctx1.clustered_sites or []),
         plugin_vertices=ctx1.plugin_vertices,
         symmetry_broken=ctx1.symmetry_broken,
@@ -962,7 +939,7 @@ def test_auto_void_relax_preserves_symmetry_from_no_sites_context():
     assert len(ctx_from_broken.sites) == len(ctx_from_broken.clustered_sites)
     assert len(ctx_from_broken.sites) > len(ctx_fresh.sites)
 
-    # _base_context_digest distinguishes different symmetry_equivalent_sites coordinates of equal length.
+    # _base_context_digest distinguishes different symmetry_multiplicity on otherwise equal sites.
     s_a = Site(
         xyz=np.array([0.0, 0.0, 1.0]),
         normal=np.array([0.0, 0.0, 1.0]),
@@ -972,7 +949,6 @@ def test_auto_void_relax_preserves_symmetry_from_no_sites_context():
         site_source="rolling_probe",
         env_fingerprint=(("Cu",), (0,), 1),
         symmetry_multiplicity=2,
-        symmetry_equivalent_sites=((0.0, 0.0, 1.0), (2.0, 0.0, 1.0)),
     )
     s_b = Site(
         xyz=np.array([0.0, 0.0, 1.0]),
@@ -982,8 +958,7 @@ def test_auto_void_relax_preserves_symmetry_from_no_sites_context():
         material_type="slab",
         site_source="rolling_probe",
         env_fingerprint=(("Cu",), (0,), 1),
-        symmetry_multiplicity=2,
-        symmetry_equivalent_sites=((0.0, 0.0, 1.0), (3.0, 0.0, 1.0)),
+        symmetry_multiplicity=4,
     )
     assert _base_context_digest(
         SiteContext(sites=[s_a], use_sites=True, source="symmetry_aware")

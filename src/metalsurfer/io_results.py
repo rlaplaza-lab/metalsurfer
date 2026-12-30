@@ -38,7 +38,6 @@ from .models import (
     ScreeningResult,
     ScreeningRunResult,
     _saturation_step_structure_paths,
-    build_molecule_summary,
     saturation_molecule_label,
 )
 from .result_paths import (
@@ -337,44 +336,28 @@ def _link_or_copy_replace(src: Path | str, dst: Path | str) -> None:
         raise
 
 
-def _build_run_metadata(
-    *,
-    surface_type: str,
-    config: AdsorptionConfig,
-    extra_fields: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Build the canonical run metadata payload."""
-    metadata: dict[str, Any] = {
-        "timestamp": datetime.now(UTC).isoformat(),
-        "surface_type": surface_type,
-        "config": config.to_dict(),
-        "placement_filter_set": config.placement_filter is not None,
-    }
-    if extra_fields:
-        metadata.update(extra_fields)
-    return metadata
-
-
 def _merge_run_metadata(
     existing: dict[str, Any] | None,
     updates: dict[str, Any],
+    *,
+    _top_level: bool = True,
 ) -> dict[str, Any]:
     """Merge *updates* into *existing* run metadata.
 
-    ``config`` is replaced wholesale (or deleted when ``None``). Non-empty
-    ``resolved_configs`` dicts are shallow-merged by molecule key
+    At top level, ``config`` is replaced wholesale (or deleted when ``None``),
+    and non-empty ``resolved_configs`` dicts are shallow-merged by molecule key
     (``{**existing_rc, **value}``) so each updated molecule replaces its own
     config wholesale while preserving untouched molecules; ``resolved_configs=None``
     deletes the key. Other nested dicts merge recursively.
     """
     merged = {} if existing is None else dict(existing)
     for key, value in updates.items():
-        if key == "config":
+        if _top_level and key == "config":
             if value is None:
                 merged.pop(key, None)
             else:
                 merged[key] = value
-        elif key == "resolved_configs":
+        elif _top_level and key == "resolved_configs":
             if value is None:
                 merged.pop(key, None)
             elif (
@@ -389,6 +372,7 @@ def _merge_run_metadata(
             merged[key] = _merge_run_metadata(
                 cast(dict[str, Any], merged[key]),
                 cast(dict[str, Any], value),
+                _top_level=False,
             )
         else:
             merged[key] = value
@@ -463,11 +447,13 @@ def write_run_settings(
         Optional additional run metadata fields.
     """
     results_dir = results_dir_for(surface_type)
-    metadata = _build_run_metadata(
-        surface_type=surface_type,
-        config=config,
-        extra_fields=run_info,
-    )
+    metadata: dict[str, Any] = {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "surface_type": surface_type,
+        "config": config.to_dict(),
+        "placement_filter_set": config.placement_filter is not None,
+        **run_info,
+    }
     path = _write_run_metadata_file(results_dir, metadata)
     logger.info("Run settings written to %s", path)
 
@@ -662,7 +648,7 @@ def _merge_and_write_csv(
 def save_molecule_results(
     molecule_name: str,
     results: list[ScreeningResult],
-    surface_type: str = "manual",
+    surface_type: str = "default",
     system_name: str | None = None,
     *,
     config: AdsorptionConfig,
@@ -690,8 +676,6 @@ def save_molecule_results(
     vasp_dir = molecule_all_vasp_dir(results_dir, molecule_name)
     xyz_dir.mkdir(parents=True, exist_ok=True)
     mol_xyz_dir.mkdir(parents=True, exist_ok=True)
-    if config.write_vasp_inputs:
-        vasp_dir.mkdir(parents=True, exist_ok=True)
     _write_placement_batch_artifacts(
         results,
         xyz_dir=xyz_dir,
@@ -701,27 +685,6 @@ def save_molecule_results(
         system_name=system_name,
         config=config,
         log_save=True,
-    )
-
-
-def screening_run_result(
-    molecule_name: str,
-    results: list[ScreeningResult],
-) -> ScreeningRunResult:
-    """Build a :class:`ScreeningRunResult` for :func:`save_summary_results` after a campaign.
-
-    Parameters
-    ----------
-    molecule_name
-        Name of the molecule.
-    results
-        Screening results to include in the run result.
-    """
-    summary = build_molecule_summary(molecule_name, results)
-    return ScreeningRunResult(
-        molecule=molecule_name,
-        results=results,
-        summary=summary,
     )
 
 
@@ -815,7 +778,7 @@ def _merge_preserving_existing_molecules(
 
 def save_summary_results(
     run_results: list[ScreeningRunResult],
-    surface_type: str = "manual",
+    surface_type: str = "default",
     *,
     config: AdsorptionConfig,
     material_type: str,
@@ -881,93 +844,6 @@ def save_summary_results(
     logger.info("Saved summary results to %s", results_dir)
 
 
-def _write_saturation_csv_bundle(
-    results_dir: str | Path,
-    *,
-    detail_rows: list[dict[str, Any]],
-    placement_rows: list[dict[str, Any]],
-    summary_rows: list[dict[str, Any]],
-    save_all: bool,
-) -> None:
-    """Write the saturation CSV bundle, preserving untouched molecules.
-
-    When a rerun produces zero steps for a molecule, any stale detail or
-    placement rows for that molecule are pruned from existing CSVs.
-    """
-    results_root = Path(results_dir)
-    replaced_key_col = saturation_key_col({key for row in summary_rows for key in row})
-    replaced_keys = {
-        str(row[replaced_key_col])
-        for row in summary_rows
-        if row.get(replaced_key_col) not in (None, "")
-    }
-
-    _merge_and_write_csv(
-        results_root / SATURATION_DETAILS_CSV,
-        detail_rows,
-        key_col=None,
-        prune_keys=replaced_keys,
-        prune_key_col=replaced_key_col,
-    )
-    _merge_and_write_csv(
-        results_root / SATURATION_PLACEMENTS_DETAILED_CSV,
-        placement_rows if save_all else [],
-        key_col=None,
-        prune_keys=replaced_keys,
-        prune_key_col=replaced_key_col,
-    )
-    if summary_rows:
-        _merge_and_write_csv(
-            results_root / SATURATION_SUMMARY_CSV,
-            summary_rows,
-            key_col=None,
-        )
-
-
-def _write_saturation_step_bundle(
-    best: ScreeningResult,
-    *,
-    mol_dir: Path,
-    step: int,
-    vasp_mol_dir: Path | None,
-    molecule_name: str,
-    config: AdsorptionConfig,
-    system_name: str | None = None,
-) -> None:
-    _write_saturation_step_xyz(best, mol_dir, step)
-    if vasp_mol_dir is not None:
-        _write_vasp_inputs(
-            best.atoms,
-            vasp_mol_dir / f"step_{step:03d}",
-            molecule_name,
-            system_name=system_name,
-            config=config,
-        )
-
-
-def _write_saturation_placement_tree(
-    results: Sequence[ScreeningResult],
-    *,
-    step_xyz: Path,
-    step_vasp: Path | None,
-    molecule_name: str,
-    config: AdsorptionConfig,
-    system_name: str | None = None,
-) -> None:
-    if not results:
-        return
-    _write_placement_batch_artifacts(
-        results,
-        xyz_dir=step_xyz,
-        adsorbate_xyz_dir=step_xyz,
-        vasp_parent=step_vasp,
-        molecule_name=molecule_name,
-        system_name=system_name,
-        config=config,
-        log_save=False,
-    )
-
-
 def _write_saturation_run_structures(
     *,
     mol_dir: Path,
@@ -981,94 +857,54 @@ def _write_saturation_run_structures(
     """Write per-step best slabs and optional placement trees for a saturation run."""
     for step_result in steps:
         step = step_result.step
-        _write_saturation_step_bundle(
-            step_result.best_result,
-            mol_dir=mol_dir,
-            step=step,
-            vasp_mol_dir=vasp_mol_dir,
-            molecule_name=molecule_name_for_step(step_result),
-            config=config,
-            system_name=system_name,
-        )
+        _write_saturation_step_xyz(step_result.best_result, mol_dir, step)
+        if vasp_mol_dir is not None:
+            _write_vasp_inputs(
+                step_result.best_result.atoms,
+                vasp_mol_dir / f"step_{step:03d}",
+                molecule_name_for_step(step_result),
+                system_name=system_name,
+                config=config,
+            )
         if not save_all:
             continue
         rel = step_placements_dirname(step)
         if isinstance(step_result, MultiMolSaturationStepResult):
-            for pmol, res_list in step_result.per_molecule_results.items():
-                safe_pmol = validate_safe_path_label(pmol, field_name="molecule_name")
-                _write_saturation_placement_tree(
+            trees = [
+                (
                     res_list,
-                    step_xyz=mol_dir / rel / safe_pmol,
-                    step_vasp=(
-                        vasp_mol_dir / rel / safe_pmol
-                        if vasp_mol_dir is not None
-                        else None
-                    ),
-                    molecule_name=safe_pmol,
-                    config=config,
-                    system_name=system_name,
+                    mol_dir / rel / safe_pmol,
+                    vasp_mol_dir / rel / safe_pmol
+                    if vasp_mol_dir is not None
+                    else None,
+                    safe_pmol,
                 )
+                for pmol, res_list in step_result.per_molecule_results.items()
+                for safe_pmol in (
+                    validate_safe_path_label(pmol, field_name="molecule_name"),
+                )
+            ]
         else:
-            _write_saturation_placement_tree(
-                step_result.all_results,
-                step_xyz=mol_dir / rel,
-                step_vasp=(vasp_mol_dir / rel if vasp_mol_dir is not None else None),
-                molecule_name=step_result.molecule,
-                config=config,
-                system_name=system_name,
-            )
-
-
-def _persist_saturation_outputs(
-    *,
-    config: AdsorptionConfig,
-    results_dir: Path,
-    detail_rows: list[dict[str, Any]],
-    placement_rows: list[dict[str, Any]],
-    summary_rows: list[dict[str, Any]],
-    structure_runs: Sequence[
-        tuple[
-            str,
-            Sequence[SaturationStepResult | MultiMolSaturationStepResult],
-            Atoms | None,
-            Any,
-        ]
-    ],
-    log_message: str,
-    system_name: str | None = None,
-) -> None:
-    """Shared writer for single- and multi-molecule saturation artifacts.
-
-    Writes detail/placement/summary CSVs and per-run step trees + final slabs.
-    Callers only specialize label columns when building rows.
-    """
-    save_all = config.saturation_save_all_placements
-    _write_saturation_csv_bundle(
-        results_dir,
-        detail_rows=detail_rows,
-        placement_rows=placement_rows,
-        summary_rows=summary_rows,
-        save_all=save_all,
-    )
-    for dir_label, steps, final_slab_atoms, molecule_name_for_step in structure_runs:
-        mol_dir = saturation_xyz_dir(results_dir, dir_label)
-        vasp_mol_dir = (
-            saturation_vasp_dir(results_dir, dir_label)
-            if config.write_vasp_inputs
-            else None
-        )
-        _write_saturation_run_structures(
-            mol_dir=mol_dir,
-            vasp_mol_dir=vasp_mol_dir,
-            steps=steps,
-            config=config,
-            save_all=save_all,
-            molecule_name_for_step=molecule_name_for_step,
-            system_name=system_name,
-        )
-        if final_slab_atoms is not None:
-            _write_clean_xyz(final_slab_atoms, mol_dir / FINAL_SATURATED_SLAB_XYZ)
-    logger.info(log_message, results_dir.as_posix())
+            trees = [
+                (
+                    step_result.all_results,
+                    mol_dir / rel,
+                    vasp_mol_dir / rel if vasp_mol_dir is not None else None,
+                    step_result.molecule,
+                )
+            ]
+        for res_list, step_xyz, step_vasp, mol_name in trees:
+            if res_list:
+                _write_placement_batch_artifacts(
+                    res_list,
+                    xyz_dir=step_xyz,
+                    adsorbate_xyz_dir=step_xyz,
+                    vasp_parent=step_vasp,
+                    molecule_name=mol_name,
+                    system_name=system_name,
+                    config=config,
+                    log_save=False,
+                )
 
 
 def _collect_saturation_csv_rows(
@@ -1124,9 +960,9 @@ def _collect_saturation_csv_rows(
 
 def _persist_saturation_run(
     *,
-    surface_type: str,
+    results_dir_path: Path,
     config: AdsorptionConfig,
-    material_type: str,
+    context_row: dict[str, Any],
     batches: Sequence[
         tuple[
             Sequence[SaturationStepResult | MultiMolSaturationStepResult],
@@ -1147,19 +983,13 @@ def _persist_saturation_run(
 ) -> None:
     """Shared persistence path for single- and multi-molecule saturation runs.
 
-    Summary rows and structure trees are supplied by the caller; the summary CSV
-    keeps the run-specific label column (``molecule`` vs ``molecules``).
+    Writes detail/placement/summary CSVs (pruning stale rows for replaced
+    molecules) and per-run step structure trees + final slabs.
     """
     write_vasp = config.write_vasp_inputs
-    results_dir_path = results_dir_for(surface_type)
     results_dir_path.mkdir(parents=True, exist_ok=True)
     results_dir = results_dir_path.as_posix()
     include_provenance = bool(config.export_placement_provenance)
-    context_row = config_to_context_row(
-        config,
-        material_type=material_type,
-        include_provenance=include_provenance,
-    )
     context_meta = {
         key: context_row[key]
         for key in ("schema_version", "context_hash")
@@ -1183,21 +1013,56 @@ def _persist_saturation_run(
     summary_rows = [
         {**row, **context_meta} for row in summary_rows_factory(results_dir)
     ]
-    _persist_saturation_outputs(
-        config=config,
-        results_dir=results_dir_path,
-        detail_rows=detail_rows,
-        placement_rows=placement_rows,
-        summary_rows=summary_rows,
-        structure_runs=structure_runs,
-        log_message=log_message,
-        system_name=system_name,
+
+    replaced_key_col = saturation_key_col({key for row in summary_rows for key in row})
+    replaced_keys = {
+        str(row[replaced_key_col])
+        for row in summary_rows
+        if row.get(replaced_key_col) not in (None, "")
+    }
+    _merge_and_write_csv(
+        results_dir_path / SATURATION_DETAILS_CSV,
+        detail_rows,
+        key_col=None,
+        prune_keys=replaced_keys,
+        prune_key_col=replaced_key_col,
     )
+    _merge_and_write_csv(
+        results_dir_path / SATURATION_PLACEMENTS_DETAILED_CSV,
+        placement_rows if save_all else [],
+        key_col=None,
+        prune_keys=replaced_keys,
+        prune_key_col=replaced_key_col,
+    )
+    if summary_rows:
+        _merge_and_write_csv(
+            results_dir_path / SATURATION_SUMMARY_CSV,
+            summary_rows,
+            key_col=None,
+        )
+
+    for dir_label, steps, final_slab_atoms, molecule_name_for_step in structure_runs:
+        mol_dir = saturation_xyz_dir(results_dir_path, dir_label)
+        vasp_mol_dir = (
+            saturation_vasp_dir(results_dir_path, dir_label) if write_vasp else None
+        )
+        _write_saturation_run_structures(
+            mol_dir=mol_dir,
+            vasp_mol_dir=vasp_mol_dir,
+            steps=steps,
+            config=config,
+            save_all=save_all,
+            molecule_name_for_step=molecule_name_for_step,
+            system_name=system_name,
+        )
+        if final_slab_atoms is not None:
+            _write_clean_xyz(final_slab_atoms, mol_dir / FINAL_SATURATED_SLAB_XYZ)
+    logger.info(log_message, results_dir)
 
 
 def save_saturation_results(
     saturation_results: Sequence[SaturationRunResult | MultiMolSaturationRunResult],
-    surface_type: str = "manual",
+    surface_type: str = "default",
     *,
     config: AdsorptionConfig,
     material_type: str,
@@ -1249,12 +1114,19 @@ def save_saturation_results(
     if not singles and not multis:
         return
 
+    results_dir_path = results_dir_for(surface_type)
+    context_row = config_to_context_row(
+        config,
+        material_type=material_type,
+        include_provenance=bool(config.export_placement_provenance),
+    )
+
     if multis:
         labeled = [(saturation_molecule_label(r.molecules), r) for r in multis]
         _persist_saturation_run(
-            surface_type=surface_type,
+            results_dir_path=results_dir_path,
             config=config,
-            material_type=material_type,
+            context_row=context_row,
             batches=[
                 (r.steps, {"molecules_label": mol_label}) for mol_label, r in labeled
             ],
@@ -1281,9 +1153,9 @@ def save_saturation_results(
 
     if singles:
         _persist_saturation_run(
-            surface_type=surface_type,
+            results_dir_path=results_dir_path,
             config=config,
-            material_type=material_type,
+            context_row=context_row,
             batches=[
                 (sr.steps, {"saturation_molecule": sr.molecule}) for sr in singles
             ],

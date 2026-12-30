@@ -43,16 +43,15 @@ from metalsurfer.reporting import (
 )
 from metalsurfer.surface_prep import (
     Substrate,
-    auto_resize_substrate_for_molecule,
     prepare_substrate,
 )
+from metalsurfer.surface_prep._surfaces import _auto_resize_substrate_for_molecule
 from metalsurfer.workflow import run_saturation_screening
 from metalsurfer.workflow.joint_tuplet import (
     JointTupletScreenOutcome,
     _build_joint_topology_check,
 )
 from metalsurfer.workflow.saturation import (
-    _n_at_saturation_from_steps,
     _reference_smiles_units_multi_molecule,
     _slab_after_saturation_step,
 )
@@ -81,7 +80,6 @@ from .conftest import (
 from .factories import (
     make_multi_mol_saturation_run,
     make_saturation_run,
-    make_saturation_step,
 )
 from .mlip_marks import gpu_mlip_test
 
@@ -211,9 +209,15 @@ def _patch_saturation_mocks(
         energy = -10.0 if slab_energy is None else slab_energy
 
     if patch_normalize:
+
+        def _fake_normalize(*_a, all_names_out=None, **_kw):
+            if all_names_out is not None:
+                all_names_out.extend(name for _, name in pairs)
+            return pairs, "ok", "<inline-molecules>"
+
         monkeypatch.setattr(
             "metalsurfer.workflow.saturation._normalize_molecules_input",
-            lambda *_a, **_kw: (pairs, "ok", "<inline-molecules>"),
+            _fake_normalize,
         )
     monkeypatch.setattr(
         "metalsurfer.workflow.saturation._bootstrap_screening_run",
@@ -224,7 +228,7 @@ def _patch_saturation_mocks(
         lambda *_a, **_kw: energy,
     )
     monkeypatch.setattr(
-        "metalsurfer.workflow.saturation.create_conformers_from_smiles",
+        "metalsurfer.workflow.shared.create_conformers_from_smiles",
         lambda *_a, **_kw: ([make_water()], [0.0]),
     )
     if multi:
@@ -592,7 +596,7 @@ def test_saturation_slab_for_sites_uses_resized_slab():
         f"Test setup: slab cell {cell_diag:.1f} A must be < {required:.1f} A "
         "to trigger resize"
     )
-    resized, was_resized = auto_resize_substrate_for_molecule(
+    resized, was_resized = _auto_resize_substrate_for_molecule(
         slab, [h2], min_separation=min_sep
     )
     assert was_resized, (
@@ -984,7 +988,7 @@ def test_missing_reference_or_conformers_recorded(
     )
     if missing_kind == "conformers":
         monkeypatch.setattr(
-            "metalsurfer.workflow.saturation.create_conformers_from_smiles",
+            "metalsurfer.workflow.shared.create_conformers_from_smiles",
             lambda *_a, **_k: None,
         )
     summaries: dict = {}
@@ -2397,40 +2401,6 @@ def test_single_mol_n_tuplet_divides_autotuned_budget(monkeypatch):
     assert out[0].steps[0].n_added == 2
 
 
-def test_enumerate_tuplet_compositions_two_species_n2():
-    from metalsurfer.workflow.joint_tuplet import enumerate_tuplet_compositions
-
-    comps = enumerate_tuplet_compositions(["water", "OH"], 2)
-    assert comps == [
-        {"water": 0, "OH": 2},
-        {"water": 1, "OH": 1},
-        {"water": 2, "OH": 0},
-    ]
-
-
-def test_joint_winning_molecule_label_pack_order():
-    from metalsurfer.workflow.joint_tuplet import joint_winning_molecule_label
-
-    slab = make_slab()
-    group = _make_joint_config(slab, [("OH", 0, 2.5), ("water", 1, 7.0)])
-    assert joint_winning_molecule_label(group) == "OH+water"
-    assert joint_winning_molecule_label(group[:1]) == "OH"
-
-
-def test_n_at_saturation_from_steps_sums_added():
-    """Total adsorbates = sum of per-step n_added (unbound final adds zero)."""
-    steps = [
-        replace(make_saturation_step(step=1, n_molecules_on_slab=0), n_added=1),
-        replace(make_saturation_step(step=2, n_molecules_on_slab=1), n_added=1),
-        replace(
-            make_saturation_step(step=3, n_molecules_on_slab=2, energy_adsorption=0.5),
-            n_added=0,
-        ),
-    ]
-    assert _n_at_saturation_from_steps(steps) == 2
-    assert _n_at_saturation_from_steps([]) == 0
-
-
 def test_resolve_saturation_activities_validates_bounds():
     for bad in (0.0, -1.0, float("nan"), float("inf"), True, np.bool_(True), None):
         with pytest.raises(ValueError, match="saturation_activities.*finite and > 0"):
@@ -2489,7 +2459,7 @@ def test_multi_mol_bo_distributes_bo_budget_and_skips_missing_reference(monkeypa
         budget_fn=distribute_placement_budget,
     )
     monkeypatch.setattr(
-        "metalsurfer.workflow.saturation.create_conformers_from_smiles",
+        "metalsurfer.workflow.shared.create_conformers_from_smiles",
         lambda smi, **_k: (
             [make_water()] * (3 if smi == "O=C=O" else 1),
             [0.0] * (3 if smi == "O=C=O" else 1),
@@ -2579,6 +2549,9 @@ def test_resolve_step_workload_config_only_divides_autotuned_tuplet_fields(monke
         saturation_molecules_per_step=2,
         bo=BOConfig(initial_random=6, batch_size=None),
     )
+    from metalsurfer.placement.site_context import site_context_for_sampling
+
+    ctx = site_context_for_sampling(slab, cfg, material_type="slab")
     resolved = sat_mod._resolve_step_workload_config(
         cfg,
         bo_enabled=True,
@@ -2588,8 +2561,8 @@ def test_resolve_step_workload_config_only_divides_autotuned_tuplet_fields(monke
         slab_for_sites=slab,
         smiles="O",
         base_slab_for_frozen=slab,
-        symmetry_broken=False,
         material_type="slab",
+        site_context=ctx,
     )
     assert resolved.num_placements == 10
     assert resolved.bo.initial_random == 6
@@ -2793,7 +2766,7 @@ def test_multi_mol_joint_bo_preflight(monkeypatch):
         saturation_molecules_per_step=2,
         bo=BOConfig(initial_random=2, batch_size=2, total_batches=1),
     )
-    with pytest.raises(ValueError, match="single-species only"):
+    with pytest.raises(ValueError, match="multi_molecule_saturation"):
         run_saturation_screening(
             slab,
             [("O", "water"), ("[H][H]", "h2")],
