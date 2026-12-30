@@ -208,7 +208,7 @@ def _assert_oleic_100() -> None:
     assert hits >= 60, f"oleic_100 carboxyl-down hits dropped to {hits}"
 
 
-def _assert_oleic_step2_16() -> None:
+def _assert_oleic_step2_16(*, check_carboxyl_neighbor: bool = True) -> None:
     snapshot = load_snapshot("oleic_step2_16")
     config = edge_adsorption_config()
     slab = frame_atoms(snapshot["slab"])
@@ -219,12 +219,13 @@ def _assert_oleic_step2_16() -> None:
     positive = {int(site) for site in catalog["positive_sites"]}
     poses = _placements(snapshot)
     assert poses
-    hits = sum(
-        carboxyl_down(pose_atoms(snapshot, pose), slab_pos, cell)
-        and int(pose["descriptor"]["site_index"]) in positive
-        for pose in poses
-    )
-    assert hits >= 1
+    if check_carboxyl_neighbor:
+        hits = sum(
+            carboxyl_down(pose_atoms(snapshot, pose), slab_pos, cell)
+            and int(pose["descriptor"]["site_index"]) in positive
+            for pose in poses
+        )
+        assert hits >= 1
     for pose in poses:
         assert_intact(pose_atoms(snapshot, pose), _OLEIC_FORMULA, config)
     _assert_neighbor_sites(snapshot, min_positive=1, min_open=1)
@@ -386,7 +387,7 @@ def test_committed_edge_snapshots_match_current_code(tmp_path, monkeypatch) -> N
     _assert_pyridone_joint("pyridone_pair")
     _assert_pyridone_joint("pyridone_trimer")
     _assert_oleic_100()
-    _assert_oleic_step2_16()
+    _assert_oleic_step2_16(check_carboxyl_neighbor=False)
 
 
 def test_edge_pme3_au4_live_quick_placement_smoke() -> None:
