@@ -62,11 +62,11 @@ def top_layer_indices_by_height(
 ) -> list[int]:
     """Return atom indices within *tolerance* of the top surface height along slab normal.
 
-    By default returns the strict primary height band (``include_terrace=False``)
-    so alloy/site callers do not expand stepped terraces. When
-    *include_sparse_decorations* is ``True``, anchors the band to the outermost
-    dense atomic layer so sparse adatoms/decorations and the exposed top
-    substrate layer beneath them both remain selected.
+    By default returns the strict primary height band so alloy/site callers do
+    not expand stepped terraces. When *include_sparse_decorations* is ``True``,
+    anchors the band to the outermost dense atomic layer so sparse
+    adatoms/decorations and the exposed top substrate layer beneath them both
+    remain selected.
 
     Parameters
     ----------
@@ -121,9 +121,11 @@ def identify_relaxable_surface_indices(
     tolerance
         Distance tolerance in Å.
     substrate_indices
-        Optional indices identifying substrate atoms explicitly; when given for
-        slabs, anchors the top substrate height to these atoms and leaves all
-        atoms at or above ``h_top_substrate - tolerance`` free.
+        Optional indices identifying substrate atoms explicitly; supported for
+        ``"slab"`` and ``"nanoparticle"`` (raises :class:`ValueError` for
+        ``"porous"``). For slabs, anchors the top substrate height to these
+        atoms and leaves all atoms at or above ``h_top_substrate - tolerance``
+        free.
     """
     validate_material_type(material_type)
     _check_positive("tolerance", tolerance)
@@ -137,6 +139,10 @@ def identify_relaxable_surface_indices(
 
     sub_idx: list[int] | None = None
     if substrate_indices is not None:
+        if material_type == "porous":
+            raise ValueError(
+                "substrate_indices is not supported for material_type='porous'"
+            )
         sub_idx = [int(i) for i in substrate_indices]
         if not sub_idx:
             raise ValueError("substrate_indices must be non-empty when provided")
@@ -151,7 +157,7 @@ def identify_relaxable_surface_indices(
         n_hat = slab_normal(cell)
         raw_heights = positions @ n_hat
         if sub_idx is not None:
-            h_lo, h_hi = _slab_dense_height_bounds(raw_heights[sub_idx])
+            h_lo, h_hi = _slab_dense_height_bounds(raw_heights[sub_idx], layer_tol=tol)
             face_sign = _face_sign_for_height_bounds(h_lo, h_hi, cell, n_hat)
             heights = raw_heights * face_sign
             h_top_substrate = float(np.max(heights[sub_idx]))
@@ -168,36 +174,62 @@ def identify_relaxable_surface_indices(
                 interior_elems: set[str] = set().union(*cluster_elems[start:stop])
                 return cluster_elems[idx].isdisjoint(interior_elems)
 
+            def _peel_paired_symmetric(lo: int, hi: int) -> tuple[int, int]:
+                while hi - lo >= 3:
+                    interior_elems: set[str] = set().union(*cluster_elems[lo + 1 : hi])
+                    if (
+                        cluster_elems[lo].isdisjoint(interior_elems)
+                        and cluster_elems[hi].isdisjoint(interior_elems)
+                        and not cluster_elems[lo].isdisjoint(cluster_elems[hi])
+                    ):
+                        lo += 1
+                        hi -= 1
+                    else:
+                        break
+                return lo, hi
+
             lo_s, hi_s = 0, len(clusters) - 1
             while hi_s > lo_s and counts[hi_s] <= sparse_max:
                 hi_s -= 1
             while hi_s > lo_s and counts[lo_s] <= sparse_max:
                 lo_s += 1
 
-            hi_e = hi_s
-            while hi_e > lo_s and (
-                counts[hi_e] <= sparse_max or _is_disjoint_overlayer(hi_e, lo_s, hi_e)
-            ):
-                hi_e -= 1
+            lo_e, hi_e = lo_s, hi_s
+            while True:
+                prev = (lo_e, hi_e)
+                while hi_e - lo_e >= 2 and (
+                    counts[hi_e] <= sparse_max
+                    or _is_disjoint_overlayer(hi_e, lo_e, hi_e)
+                ):
+                    hi_e -= 1
+                lo_e, hi_e = _peel_paired_symmetric(lo_e, hi_e)
+                if (lo_e, hi_e) == prev:
+                    break
 
             face_sign = _face_sign_for_height_bounds(
-                float(raw_heights[clusters[lo_s][0]]),
+                float(raw_heights[clusters[lo_e][0]]),
                 float(raw_heights[clusters[hi_e][-1]]),
                 cell,
                 n_hat,
             )
-            lo_e = lo_s
+            lo_bot = lo_e
             if face_sign < 0.0:
-                while lo_e < hi_s and (
-                    counts[lo_e] <= sparse_max
-                    or _is_disjoint_overlayer(lo_e, lo_e + 1, hi_s + 1)
-                ):
-                    lo_e += 1
+                hi_bot = hi_e
+                while True:
+                    prev_bot = (lo_bot, hi_bot)
+                    while hi_bot - lo_bot >= 2 and (
+                        counts[lo_bot] <= sparse_max
+                        or _is_disjoint_overlayer(lo_bot, lo_bot + 1, hi_bot + 1)
+                    ):
+                        lo_bot += 1
+                    lo_bot, hi_bot = _peel_paired_symmetric(lo_bot, hi_bot)
+                    if (lo_bot, hi_bot) == prev_bot:
+                        break
             heights = raw_heights * face_sign
             h_top_substrate = (
                 float(heights[clusters[hi_e][-1]])
                 if face_sign > 0.0
-                else float(heights[clusters[lo_e][0]])
+                else float(heights[clusters[lo_bot][0]])
             )
         return [int(i) for i in np.nonzero(heights >= h_top_substrate - tol - 1e-12)[0]]
 
@@ -296,9 +328,10 @@ def compute_frozen_indices(
     remain free depends on *material_type* (see
     :func:`identify_relaxable_surface_indices`).
     If ``freeze_symbols`` is a non-empty list, only atoms whose symbol is in
-    that list are frozen (regardless of layer). ``None`` and ``[]`` both mean
-    "use the default layer policy" (freeze everything when
-    ``relax_top_layer=False``).
+    that list are frozen (regardless of layer); combining non-empty
+    ``freeze_symbols`` with ``relax_top_layer=True`` raises :class:`ValueError`.
+    ``None`` and ``[]`` both mean "use the default layer policy" (freeze
+    everything when ``relax_top_layer=False``).
 
     Parameters
     ----------

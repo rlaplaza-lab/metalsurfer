@@ -1009,3 +1009,114 @@ def test_run_campaign_rejects_missing_or_invalid_material_type():
         )
         with pytest.raises(ValueError, match="material_type"):
             run_campaign(doc, skip_existing=True)
+
+
+def test_run_saturation_skip_existing_preserves_prior_resolved_configs(
+    workdir, monkeypatch
+):
+    """skip_existing=True subset resume preserves prior molecules' resolved_configs; skip_existing=False replaces (#17)."""
+    import json
+    from dataclasses import replace
+
+    from metalsurfer.campaign_schema import parse_campaign_dict
+    from metalsurfer.campaigns import run_campaign
+
+    cfg = AdsorptionConfig(num_placements=None, seed=7)
+    st = "sat_resume_resolved"
+    meta_path = workdir / f"results_{st}" / "run_metadata.json"
+
+    def _run_with(mols, resolved_map, *, skip_existing: bool, via_yaml: bool = False):
+        def _fake_screening(**kwargs):
+            meta = kwargs["run_metadata_out"]
+            assert meta is not None
+            meta.update(
+                molecules=[name for _, name in mols],
+                n_molecules=len(mols),
+                total_configs=2,
+                t_ref_s=0.1,
+                t_total_s=0.2,
+                resolved_configs=resolved_map,
+            )
+            return [make_saturation_run(molecule=name, steps=[]) for _, name in mols]
+
+        _patch_saturation_campaign(
+            monkeypatch,
+            screening_fn=_fake_screening,
+            save_fn=lambda *_a, **_k: None,
+        )
+        if via_yaml:
+            doc = parse_campaign_dict(
+                {
+                    "campaign": "saturation",
+                    "surface_type": st,
+                    "substrate": {"slab": make_slab(), "material_type": "slab"},
+                    "molecules": [{"smiles": s, "name": n} for s, n in mols],
+                    "config": {"num_placements": None, "seed": 7},
+                }
+            )
+            monkeypatch.setattr(
+                "metalsurfer.campaigns.prepare_substrate",
+                lambda **_kw: make_substrate(),
+            )
+            run_campaign(
+                doc,
+                skip_existing=skip_existing,
+                save_results=False,
+                write_settings=True,
+            )
+        else:
+            run_saturation(
+                substrate=make_substrate(),
+                molecules=mols,
+                config=cfg,
+                surface_type=st,
+                skip_existing=skip_existing,
+                save_results=False,
+                write_settings=True,
+            )
+
+    # Initial run writes water + methane resolved_configs.
+    _run_with(
+        [("O", "water"), ("C", "methane")],
+        {
+            "water": replace(cfg, num_placements=12).to_dict(),
+            "methane": replace(cfg, num_placements=16).to_dict(),
+        },
+        skip_existing=False,
+    )
+    # Resumed subset run with skip_existing=True preserves water + methane and adds ethanol.
+    _run_with(
+        [("CCO", "ethanol")],
+        {"ethanol": replace(cfg, num_placements=10).to_dict()},
+        skip_existing=True,
+    )
+    resumed = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert set(resumed["resolved_configs"]) == {"water", "methane", "ethanol"}
+    assert resumed["resolved_configs"]["water"]["num_placements"] == 12
+    assert resumed["resolved_configs"]["ethanol"]["num_placements"] == 10
+
+    # YAML run_campaign(..., skip_existing=True) also preserves prior resolved_configs.
+    _run_with(
+        [("CO", "methanol")],
+        {"methanol": replace(cfg, num_placements=14).to_dict()},
+        skip_existing=True,
+        via_yaml=True,
+    )
+    resumed_yaml = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert set(resumed_yaml["resolved_configs"]) == {
+        "water",
+        "methane",
+        "ethanol",
+        "methanol",
+    }
+    assert resumed_yaml["resolved_configs"]["methanol"]["num_placements"] == 14
+
+    # Fresh run with skip_existing=False replaces resolved_configs wholesale.
+    _run_with(
+        [("N", "ammonia")],
+        {"ammonia": replace(cfg, num_placements=8).to_dict()},
+        skip_existing=False,
+    )
+    replaced = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert set(replaced["resolved_configs"]) == {"ammonia"}
+    assert replaced["resolved_configs"]["ammonia"]["num_placements"] == 8

@@ -1127,8 +1127,7 @@ def _relax_structures_with_torchsim(
     material_type: str | None = None,
 ) -> list[Atoms | None]:
     """Batch-relax *atoms_list* via TorchSim, restoring caller PBC and constraints."""
-    from ..optimization import TorchSimCalculator
-    from ..optimization._optimize import relax_structures_batched
+    from ..optimization import TorchSimCalculator, relax_structures_batched
 
     assert isinstance(calculator, TorchSimCalculator)
 
@@ -2058,18 +2057,6 @@ def deposit_adatoms(
             continue
         seen_subsets.add(best_key)
         n_accepted = len(best_indices)
-        if n_accepted < n_place:
-            logger.warning(
-                "deposit_adatoms: placed %d/%d candidate sites (%.1f%%) due to "
-                "min_adatom_separation=%.2f A clashes (target %d from requested "
-                "%.1f%%); continuing with the achievable count",
-                n_accepted,
-                n_cand,
-                100.0 * n_accepted / n_cand,
-                min_sep,
-                n_place,
-                100.0 * coverage_fraction,
-            )
         variant = base.copy()
         adatoms = Atoms(
             symbols=[adatom_symbol] * n_accepted,
@@ -2082,6 +2069,18 @@ def deposit_adatoms(
         variant_counts.append(n_accepted)
 
     max_accepted = max(variant_counts)
+    if max_accepted < n_place:
+        logger.warning(
+            "deposit_adatoms: placed %d/%d candidate sites (%.1f%%) due to "
+            "min_adatom_separation=%.2f A clashes (target %d from requested "
+            "%.1f%%); continuing with the achievable count",
+            max_accepted,
+            n_cand,
+            100.0 * max_accepted / n_cand,
+            min_sep,
+            n_place,
+            100.0 * coverage_fraction,
+        )
     if len(set(variant_counts)) > 1:
         candidate_variants = [
             var

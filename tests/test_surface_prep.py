@@ -1227,3 +1227,39 @@ def test_ensure_slab_z_alignment_never_wraps_nonperiodic_c():
     z = aligned.get_positions()[:, 2]
     assert float(z.min()) == pytest.approx(0.0, abs=1e-9)
     assert float(z.max() - z.min()) == pytest.approx(19.0, abs=1e-9)
+
+
+def test_prepare_substrate_termination_index_forwarding_and_validation(monkeypatch):
+    """#26: prepare_substrate forwards termination_index and rejects invalid values."""
+    shared, _ = _patch_prepare_substrate(monkeypatch)
+    cfg = AdsorptionConfig(device="cpu", slab_relaxation_mode="none")
+
+    prepare_substrate(
+        bulk_id="mp-33",
+        termination_index=2,
+        material_type="slab",
+        config=cfg,
+    )
+    assert shared["create_kwargs"]["termination_index"] == 2
+
+    with pytest.raises(ValueError, match="termination_index.*non-negative integer"):
+        prepare_substrate(
+            bulk_id="mp-33",
+            termination_index=-1,
+            material_type="slab",
+            config=cfg,
+        )
+    with pytest.raises(ValueError, match="termination_index.*non-negative integer"):
+        prepare_substrate(
+            bulk_id="mp-33",
+            termination_index=True,  # type: ignore[arg-type]
+            material_type="slab",
+            config=cfg,
+        )
+    with pytest.raises(ValueError, match="termination_index.*can only be used with"):
+        prepare_substrate(
+            slab=make_slab(),
+            termination_index=1,
+            material_type="slab",
+            config=cfg,
+        )

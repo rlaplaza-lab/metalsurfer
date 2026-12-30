@@ -197,6 +197,13 @@ class EnsembleRegressor(BaseEstimator, RegressorMixin):
                     "sample_weight is not supported when gaussian_process is the "
                     "only ensemble member"
                 )
+            if len(active_specs) < len(self.member_surrogates):
+                logger.log(
+                    logging.WARNING if attach_uncertainty else logging.DEBUG,
+                    "EnsembleRegressor: excluding 'gaussian_process' member because "
+                    "sample_weight was provided; using %s",
+                    active_specs,
+                )
         else:
             active_specs = tuple(self.member_surrogates)
         self.active_member_surrogates_: tuple[str, ...] = active_specs

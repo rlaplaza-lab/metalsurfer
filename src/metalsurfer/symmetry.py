@@ -473,6 +473,14 @@ class SymmetryAnalyzer:
                 len(rots),
                 pbc.tolist(),
             )
+        elif has_non_pbc and len(ops) < len(rots):
+            logger.debug(
+                "Non-PBC symmetry filter retained %d of %d spglib operation(s) "
+                "for pbc=%s",
+                len(ops),
+                len(rots),
+                pbc.tolist(),
+            )
         self._operations_frac = ops
         return self._operations_frac
 
@@ -798,6 +806,13 @@ class SymmetryAnalyzer:
             non_id_ops = self._non_identity_ops(frac_ops)
             n = len(sorted_sites)
             if not non_id_ops or n < 2:
+                if n >= 2 and not non_id_ops:
+                    logger.debug(
+                        "analyze_site_symmetry: no non-identity symmetry operations "
+                        "(%d total); returning %d singleton orbits",
+                        len(frac_ops),
+                        n,
+                    )
                 return self._build_orbit_output(sorted_sites, [[i] for i in range(n)])
 
             frac_pts = self._wrap_frac(self._cart_to_frac(cart_arr))

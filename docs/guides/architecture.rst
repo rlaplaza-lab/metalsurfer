@@ -28,7 +28,10 @@ BO mode is the entry point (or YAML ``campaign: *_bo``), not a config flag.
 ``bo_*`` keys are rejected). All four take a prepared ``Substrate``,
 ``molecules``, config, and ``surface_type`` (results folder label).
 ``material_type`` lives on the substrate. ``save_results=True`` (default)
-writes the usual CSVs; ``skip_existing=True`` skips molecules already present.
+writes the usual CSVs; ``skip_existing=True`` skips molecules already present
+after validating ``context_hash`` against existing CSVs (raising ``ValueError``
+on settings mismatch — use a distinct ``surface_type`` or
+``skip_existing=False`` to run with different settings).
 
 2. Surface preparation
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -41,9 +44,11 @@ slab cell relaxation), optionally alloys / deposits adatoms (batch-relaxing
 adatom variants in one ``ts.optimize()`` call), and attaches ASE ``FixAtoms``
 via prep kwargs (default: freeze the entire substrate). Freeze policy is
 **prep-only**. For slabs,
-``relax_top_layer=True`` frees a simple height band within
-``top_layer_tolerance`` of the exposed surface (not the stepped site-discovery
-mask). Empty freeze sets fall back to freezing the whole substrate. Omitting
+``relax_top_layer=True`` clusters heights along the slab normal, peels sparse
+decorations and chemically disjoint adsorbate overlayers to locate the top
+substrate layer, and frees all atoms within ``top_layer_tolerance`` of or above
+that layer (not the stepped site-discovery mask). Empty freeze sets fall back to
+freezing the whole substrate. Omitting
 ``FixAtoms`` is allowed (campaigns warn). See :doc:`../api/surface_prep` and
 :doc:`surface_engineering`.
 
@@ -488,8 +493,9 @@ Enumeration / materialization
   half-width makes a 0.2 ``z_fraction`` step the same distance as the wall
   step from 0.5 to 0.7. When a ligand suffix is present, pair clearance
   includes those atoms. Empty intervals fail as ``infeasible_pose``;
-  failed multi-contact at nominal fails as ``insufficient_contact_atoms`` when
-  ``placement_distance_recovery=False`` (otherwise defers to recovery).
+  failed multi-contact at nominal on wall sites defers to recovery only when
+  ``placement_distance_recovery=True`` and lateral XY recovery range is
+  non-zero (otherwise fails immediately as ``insufficient_contact_atoms``).
   ``surface_ref`` is always local (support plane or void vertex).
 - **Distance recovery** (default on): residual ``too_close`` / ``too_far`` /
   ``contact_distance_too_large`` / ``insufficient_contact_atoms`` /
@@ -524,13 +530,18 @@ Enumeration / materialization
 
 Placement fill
 ~~~~~~~~~~~~~~
-One-shot fill enumerates ``min(capacity, num_placements *
-placement_retry_oversample_max)`` specs, materializes them in chunks of about
-``num_placements`` (threaded via ``placement_materialize_workers``), and stops
-early once the target is met. Family / overlap bans apply to the rest of the
-current pool between chunks. When ``placement_retry_enabled``, the first pass
-is short, and at least one spec failed materialization, one diversity round
-re-enumerates excluding those exact failed-spec keys plus reason-aware bans:
+One-shot fill clamps the target and request count to enumerable spec
+``capacity`` only when ``placement_fill_clamp_to_capacity=True`` (default,
+enumerating ``min(capacity, effective_target * placement_retry_oversample_max)``
+specs; when ``False``, requesting ``effective_target *
+placement_retry_oversample_max`` without capacity clamping), materializes them
+in chunks of about ``effective_target`` (threaded via
+``placement_materialize_workers``), and stops early once the target is met.
+Family / overlap bans apply to the rest of the current pool between chunks.
+When ``placement_retry_enabled``, the first pass is short, and either at least
+one spec failed materialization or the initial pool was undersized
+(``0 < len(pool) < effective_target``), one diversity round re-enumerates
+excluding those exact failed-spec keys plus reason-aware bans:
 ``adsorbate_overlap`` bans same-height ``z_fraction`` siblings immediately
 and bans ``(conformer_index, site_index)`` after 3 repeated overlaps;
 ``too_close`` / ``vdw_overlap`` ban same-height ``z_fraction`` siblings;
@@ -683,9 +694,9 @@ Validation layers
    coordination distances so distinct sites remain separate. The same binding
    pose on another terrace site or periodic image collapses, and the lowest
    energy inside ``energy_dedup_threshold`` is kept.
-3. **Saturation step** (``_filter_saturation_topology_results`` and joint
-   ``_joint_topology_check``): adsorbate pool must have expected
-   connected-fragment count (disabled when
+3. **Saturation step** (``_filter_adsorbate_unit_count`` /
+   ``_adsorbate_unit_count_ok`` and joint ``_joint_topology_check``): adsorbate
+   pool must have expected connected-fragment count (disabled when
    ``saturation_discard_topology_rearrangements=False`` or
    ``skip_topology_check=True``). In joint n-tuplet mode,
    ``_joint_topology_check`` also runs per-unit ``check_decomposition``
@@ -793,9 +804,23 @@ Root: ``results_{surface_type}/`` (see :func:`~metalsurfer.results_dir_for`).
   ``sites_plugin_{label}_stepNNN.xyz`` / ``sites_final_{label}_stepNNN.xyz``
   for saturation — and ``initial_*.xyz`` / ``stepNN_*initial_*.xyz`` when
   ``debug_write_initial_placements=True``), optional ``vasp_inputs/``,
-  ``run_metadata.json`` (serialized read-modify-write). Atomic writers
-  ``fsync`` both the temporary file and its parent directory before/after
-  ``os.replace``.
+  ``run_metadata.json``, and the ``.metalsurfer.lock`` POSIX ``flock`` sidecar
+  (created in the results directory to serialize read-modify-write metadata/CSV
+  merges and multi-file saturation-step XYZ updates across threads and
+  processes, falling back to in-process locking on unsupported filesystems and
+  listed in ``.gitignore``). Atomic writers ``fsync`` both the temporary file
+  and its parent directory before/after ``os.replace``.
+- ``run_metadata.json`` records top-level ``timestamp``, ``surface_type``,
+  as-authored ``config`` (callables omitted), ``placement_filter_set``,
+  optional campaign keys (``campaign``, ``campaign_kind``, ``mode``,
+  ``molecules``, ``n_molecules``, ``resolved_configs`` for per-run/molecule
+  autotuned saturation configs), and ``input`` / ``results`` / ``timing``
+  blocks. Repeated writes merge nested dicts recursively, whereas ``config``
+  and ``resolved_configs`` use atomic-replace/delete semantics (a non-``None``
+  value replaces wholesale; ``None`` deletes the key; saturation resumes with
+  ``skip_existing=True`` shallow-merge top-level molecule keys in
+  ``resolved_configs`` so prior molecules are preserved while updated molecules
+  replace wholesale).
 
 Writers and CSV row builders share path layout via :mod:`metalsurfer.result_paths`
 (directory helpers such as ``molecule_all_xyz_dir`` / ``saturation_xyz_dir``,

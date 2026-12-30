@@ -147,7 +147,7 @@ def generate_placements_from_specs(
             for spec in uncached
         )
         dissoc_specs = [s for s in uncached if s.orientation_type == "dissociative"]
-        if pose_cache is None and has_nondissoc:
+        if pose_cache is None and (has_nondissoc or dissoc_specs):
             pose_cache = build_pose_batch_cache(
                 placement_ref, conformers, full_slab=full_slab
             )

@@ -56,7 +56,6 @@ from ..optimization import (
     optimize_adsorbate_slab_batched,
     setup_single_model,
 )
-from ..optimization._model import _device_key
 from ..placement._material import (
     MATERIAL_PBC,
     calculator_pbc_for_atoms,
@@ -1817,12 +1816,6 @@ def _select_molecules_for_processing(
                 if str(v).strip()
             }
             if existing_hashes:
-                active_cuda = _device_key("cuda")
-                device_aliases = {config.device}
-                if config.device == "cuda":
-                    device_aliases.add(active_cuda)
-                elif config.device == active_cuda:
-                    device_aliases.add("cuda")
                 candidate_materials = (
                     (material_type,)
                     if material_type is not None
@@ -1830,9 +1823,8 @@ def _select_molecules_for_processing(
                 )
                 allowed_hashes = {
                     ComputationContext.from_config(
-                        replace(config, device=dev), material_type=mt
+                        config, material_type=mt
                     ).settings_hash()
-                    for dev in device_aliases
                     for mt in candidate_materials
                 }
                 mismatched = sorted(existing_hashes - allowed_hashes)

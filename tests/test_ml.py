@@ -1484,3 +1484,43 @@ def test_ml_schema_label_source_lean_merge_and_dissociative_pose():
             half_rich_no_ctx[k] = None
     with pytest.raises(ValueError):
         PlacementRecord.from_flat_dict(half_rich_no_ctx)
+
+
+def test_computation_context_to_config_high_fmax_and_cuda_device_hash():
+    """#1: to_config raises max_force_convergence when fmax > DEFAULT_FMAX;
+    #2/#56: CUDA device indices normalize to 'cuda' in settings_hash only.
+    """
+    cfg = AdsorptionConfig(fmax=0.2, max_force_convergence=0.2)
+    ctx = ComputationContext.from_config(cfg, material_type="slab")
+    rebuilt_cfg = ctx.to_config()
+    assert rebuilt_cfg.fmax == pytest.approx(0.2)
+    assert rebuilt_cfg.max_force_convergence == pytest.approx(0.2)
+
+    rec = make_placement_record(0)
+    rec.context = ctx
+    rec_cfg = rec.to_config()
+    assert rec_cfg.fmax == pytest.approx(0.2)
+    assert rec_cfg.max_force_convergence == pytest.approx(0.2)
+
+    # CUDA device aliases produce the pinned default slab hash without mutating device.
+    ctx_cuda = ComputationContext(material_type="slab", device="cuda")
+    ctx_cuda0 = ComputationContext(material_type="slab", device="cuda:0")
+    ctx_cuda1 = ComputationContext(material_type="slab", device="cuda:1")
+    ctx_cpu = ComputationContext(material_type="slab", device="cpu")
+    assert (
+        ctx_cuda.settings_hash()
+        == ctx_cuda0.settings_hash()
+        == ctx_cuda1.settings_hash()
+        == "847460d02151"
+    )
+    assert ctx_cuda0.device == "cuda:0"
+    assert ctx_cuda1.device == "cuda:1"
+    assert ctx_cpu.settings_hash() != "847460d02151"
+
+    # Lean CSV row written with device="cuda:0" reconstructs cleanly.
+    rec_cuda0 = make_placement_record(3, energy=-0.75)
+    rec_cuda0.context = ctx_cuda0
+    lean_cuda0 = rec_cuda0.to_flat_dict(include_provenance=False)
+    rebuilt = PlacementRecord.from_flat_dict(lean_cuda0)
+    assert rebuilt.context.material_type == "slab"
+    assert rebuilt.context.settings_hash() == "847460d02151"

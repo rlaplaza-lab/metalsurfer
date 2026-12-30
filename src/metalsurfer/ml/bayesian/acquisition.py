@@ -23,7 +23,12 @@ from ...config import (
 )
 from ...models import PlacementDescriptor, PlacementSpec
 from ...placement import generators as placement_generators
+from ...placement.pose import build_pose_batch_cache
 from ...placement.site_context import SiteContext
+from ...placement.spec_height_policy import (
+    _height_interval_family_key,
+    _round_grid_float,
+)
 from ..features import FEATURE_ABS_COLUMNS, FEATURE_NAMES, extract_descriptor_features
 from ..regression import _PoseMetricScaler
 from .surrogate import _median_nn_lengthscale, predict_with_uncertainty
@@ -816,6 +821,9 @@ def build_spec_features_geometry_aware(
     if not specs:
         return pd.DataFrame(rows, columns=FEATURE_NAMES), valid_indices
 
+    placement_ref = slab_for_sites if slab_for_sites is not None else slab
+    full_slab = slab if slab_for_sites is not None else None
+    pose_cache = build_pose_batch_cache(placement_ref, conformers, full_slab=full_slab)
     generated = placement_generators.generate_placements_from_specs(
         specs,
         conformers,
@@ -826,7 +834,12 @@ def build_spec_features_geometry_aware(
         site_context=site_context,
         slab_for_sites=slab_for_sites,
         materialization_cache=materialization_cache,
+        pose_cache=pose_cache,
     )
+    with pose_cache.lock:
+        degenerate_fams = frozenset(pose_cache.degenerate_families)
+    seen_degen_families: set[tuple] = set()
+    seen_dissoc_heights: set[tuple[int, int, float]] = set()
     for i, (spec, (result, _fail_reason)) in enumerate(
         zip(specs, generated, strict=True)
     ):
@@ -837,6 +850,29 @@ def build_spec_features_geometry_aware(
             )
             continue
         adsorbate, descriptor = result
+        if degenerate_fams:
+            fam = _height_interval_family_key(spec)
+            if fam in degenerate_fams:
+                if fam in seen_degen_families:
+                    logger.debug(
+                        "Skipping duplicate degenerate-family spec placement_index=%d",
+                        spec.placement_index,
+                    )
+                    continue
+                seen_degen_families.add(fam)
+        if descriptor.orientation_type == "dissociative":
+            dissoc_key = (
+                int(descriptor.conformer_index),
+                int(descriptor.site_index),
+                _round_grid_float(descriptor.z_offset),
+            )
+            if dissoc_key in seen_dissoc_heights:
+                logger.debug(
+                    "Skipping duplicate dissociative-height spec placement_index=%d",
+                    spec.placement_index,
+                )
+                continue
+            seen_dissoc_heights.add(dissoc_key)
         if (
             materialization_cache is not None
             and int(descriptor.placement_index) not in materialization_cache

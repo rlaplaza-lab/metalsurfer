@@ -1380,7 +1380,7 @@ def test_surface_prep_torchsim_relaxation_and_batched_deposit_adatoms(
         ]
 
     monkeypatch.setattr(
-        "metalsurfer.optimization._optimize.relax_structures_batched",
+        "metalsurfer.optimization.relax_structures_batched",
         _fake_relax_batched,
     )
     monkeypatch.setattr(
@@ -2219,7 +2219,7 @@ def test_deposit_adatoms_full_mode_stress_upgrade_skips_redundant_batch_static(
 
     monkeypatch.setattr("metalsurfer.optimization.setup_single_model", _fake_setup)
     monkeypatch.setattr(
-        "metalsurfer.optimization._optimize.relax_structures_batched",
+        "metalsurfer.optimization.relax_structures_batched",
         lambda structures, _model, **_k: [
             (at.copy(), -25.0 - idx, np.zeros((len(at), 3)), None)
             for idx, at in enumerate(structures)
@@ -2624,7 +2624,7 @@ def test_relax_structures_with_torchsim_forwards_precomputed_stress(monkeypatch)
     """_relax_structures_with_torchsim calls relax_structures_batched and caches stress (#88)."""
     from types import SimpleNamespace
 
-    from metalsurfer.optimization import TorchSimCalculator, _optimize
+    from metalsurfer.optimization import TorchSimCalculator
     from metalsurfer.surface_prep._surfaces import _relax_structures_with_torchsim
 
     slab = make_slab()
@@ -2647,7 +2647,9 @@ def test_relax_structures_with_torchsim_forwards_precomputed_stress(monkeypatch)
             for at in items
         ]
 
-    monkeypatch.setattr(_optimize, "relax_structures_batched", _fake_relax)
+    monkeypatch.setattr(
+        "metalsurfer.optimization.relax_structures_batched", _fake_relax
+    )
 
     relaxed_list = _relax_structures_with_torchsim(
         [slab],
@@ -2664,3 +2666,30 @@ def test_relax_structures_with_torchsim_forwards_precomputed_stress(monkeypatch)
     relaxed = relaxed_list[0]
     assert isinstance(relaxed.calc, TorchSimCalculator)
     assert np.allclose(relaxed.get_stress(), expected_stress)
+
+
+def test_deposit_adatoms_shortfall_warns_at_most_once_across_variants(tmp_path, caplog):
+    """#25: Shortfall warning is emitted once per call, not once per variant."""
+    import logging
+
+    slab = make_slab(nx=3, ny=3)
+    stub = StubCalculator(energy=-10.0)
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep._surfaces"):
+        caplog.clear()
+        deposit_adatoms(
+            Substrate(slab, material_type="slab"),
+            "Au",
+            coverage_fraction=0.9,
+            calculator=stub,
+            n_variants=4,
+            min_adatom_separation=6.0,
+            relaxation_mode="none",
+            results_dir=str(tmp_path / "shortfall_once"),
+            config=AdsorptionConfig(device="cpu", slab_relaxation_mode="none"),
+        )
+    shortfall_warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "min_adatom_separation" in r.getMessage()
+    ]
+    assert len(shortfall_warnings) == 1

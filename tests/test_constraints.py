@@ -649,3 +649,97 @@ def test_identify_relaxable_surface_bottom_passivated_slab_keeps_top_face():
         inv_slab, material_type="slab", tolerance=0.5
     )
     assert free_inv == [0, 1, 2, 3, 4, 5, 6, 7]
+
+
+def test_identify_relaxable_surface_symmetric_overlayers_and_porous_guard():
+    """#5/#22/#23/#46/#57: symmetric overlayers, bottom passivation, oxide, custom tol, porous guard."""
+    xy = [(0.0, 0.0), (2.2, 0.0), (0.0, 2.2), (2.2, 2.2)]
+
+    def _layered_slab(layers: list[tuple[float, str]], c: float = 22.0) -> Atoms:
+        pos, syms = [], []
+        for z, sym in layers:
+            for x, y in xy:
+                pos.append([x, y, z])
+                syms.append(sym)
+        return Atoms(
+            symbols=syms,
+            positions=pos,
+            cell=[4.4, 4.4, c],
+            pbc=[True, True, False],
+        )
+
+    # (a) Symmetric [O, Cu, Cu, Cu, O] peels both O overlayers -> top Cu + top O free.
+    sym_o_cu = _layered_slab(
+        [(2.0, "O"), (3.5, "Cu"), (5.5, "Cu"), (7.5, "Cu"), (9.0, "O")], c=22.0
+    )
+    assert identify_relaxable_surface_indices(
+        sym_o_cu, material_type="slab", tolerance=0.5
+    ) == [12, 13, 14, 15, 16, 17, 18, 19]
+
+    # (b) Bottom-passivated [H, Si, Si, Si] with top O overlayer keeps face_sign=+1
+    # and frees top Si + top O (bottom H stays frozen).
+    passivated_with_o = _layered_slab(
+        [(5.0, "H"), (8.0, "Si"), (10.0, "Si"), (12.0, "Si"), (13.5, "O")], c=18.5
+    )
+    assert identify_relaxable_surface_indices(
+        passivated_with_o, material_type="slab", tolerance=0.5
+    ) == [12, 13, 14, 15, 16, 17, 18, 19]
+
+    # (c) Inverted bottom-exposed symmetric [O, Cu, Cu, Cu, O] frees bottom O + bottom Cu.
+    inv_sym = _layered_slab(
+        [(11.0, "O"), (12.5, "Cu"), (14.5, "Cu"), (16.5, "Cu"), (18.0, "O")], c=20.0
+    )
+    assert identify_relaxable_surface_indices(
+        inv_sym, material_type="slab", tolerance=0.5
+    ) == [0, 1, 2, 3, 4, 5, 6, 7]
+
+    # (d) Alternating oxide O-Ru-O-Ru-O is NOT over-peeled: only top O is free.
+    oxide = _layered_slab(
+        [(2.0, "O"), (3.3, "Ru"), (4.6, "O"), (5.9, "Ru"), (7.2, "O")], c=20.0
+    )
+    assert identify_relaxable_surface_indices(
+        oxide, material_type="slab", tolerance=0.5
+    ) == [16, 17, 18, 19]
+
+    # (e) Custom tolerance=1.5 with substrate_indices uses layer_tol=1.5 so a stepped
+    # top layer 1.0 Å above the next layer merges into the dense core rather than
+    # being peeled as sparse at default layer_tol=0.5.
+    stepped = Atoms(
+        symbols=["Cu"] * 9,
+        positions=[
+            [0.0, 0.0, 14.0],
+            [2.2, 0.0, 14.0],
+            [0.0, 2.2, 14.0],
+            [2.2, 2.2, 14.0],
+            [0.0, 0.0, 16.0],
+            [2.2, 0.0, 16.0],
+            [0.0, 2.2, 16.0],
+            [2.2, 2.2, 16.0],
+            [1.1, 1.1, 17.0],
+        ],
+        cell=[4.4, 4.4, 20.0],
+        pbc=[True, True, False],
+    )
+    free_stepped = identify_relaxable_surface_indices(
+        stepped,
+        material_type="slab",
+        tolerance=1.5,
+        substrate_indices=list(range(len(stepped))),
+    )
+    # Inverted (vac_minus=14.0 >> vac_plus=3.0): bottom layer (0..3) is free.
+    assert free_stepped == [0, 1, 2, 3]
+
+    # (f) #46: substrate_indices on porous raises ValueError explicitly.
+    cage = Atoms(
+        "Cu4",
+        positions=[[0, 0, 0], [5, 0, 0], [0, 5, 0], [5, 5, 0]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=[True, True, True],
+    )
+    with pytest.raises(
+        ValueError,
+        match="substrate_indices is not supported for material_type='porous'",
+    ):
+        identify_relaxable_surface_indices(
+            cage, material_type="porous", substrate_indices=[0, 1]
+        )

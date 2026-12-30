@@ -309,6 +309,7 @@ def prepare_substrate(
     bulk_id: str | None = None,
     miller_indices: tuple[int, int, int] | None = None,
     supercell: tuple[int, int, int] | None = None,
+    termination_index: int = 0,
     slab_file: str | None = None,
     slab: Substrate | Atoms | None = None,
     results_dir: str = "results_manual",
@@ -371,6 +372,8 @@ def prepare_substrate(
         Miller indices for cleavage.
     supercell
         Supercell dimensions.
+    termination_index
+        Zero-based slab termination index for ``bulk_id`` cleavage.
     slab_file
         Path to a structure file.
     slab
@@ -449,6 +452,7 @@ def prepare_substrate(
         slab=slab,
         miller_indices=miller_indices,
         supercell=supercell,
+        termination_index=termination_index,
         alloy_fraction=alloy_fraction,
         alloy_guest=alloy_guest,
         enforce_top_layer_fraction=enforce_top_layer_fraction,
@@ -524,6 +528,7 @@ def prepare_substrate(
             calculator=calculator,
             material_type=material_type,
             config=config,
+            termination_index=termination_index,
             **slab_relax,
         )
         # Clear FairChem auto-attached partial FixAtoms so default finalize_substrate

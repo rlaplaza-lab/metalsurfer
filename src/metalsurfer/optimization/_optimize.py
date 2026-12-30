@@ -224,14 +224,18 @@ def _resolve_effective_scaler(
     key: _ScalerKey,
     configured_scaler: float | None,
     max_n_atoms: int,
+    *,
+    max_cap: float | None = None,
 ) -> float | None:
     """Resolve effective scaler from config/cache clamped by any recorded OOM cap."""
     with _CACHE_LOCK:
         cached = _SCALER_CACHE.get(key)
         backoff_cap = _BACKOFF_SCALER_CAPS.get(key)
-    raw = configured_scaler or cached
+    raw = configured_scaler if configured_scaler is not None else cached
     if backoff_cap is not None:
         raw = min(raw, backoff_cap) if raw is not None else backoff_cap
+    if configured_scaler is None and max_cap is not None and raw is not None:
+        raw = min(raw, max_cap)
     return None if raw is None else max(raw, float(max(1, max_n_atoms)))
 
 
@@ -621,7 +625,14 @@ def estimate_parallel_relaxation_capacity(
                 f"Invalid memory scaler metric from probe: {first_metric!r}"
             )
 
-        resolved_scaler = _resolve_effective_scaler(key, configured_scaler, max_n_atoms)
+        configured_cap = (
+            float(config.autobatcher_max_atoms_to_try)
+            if config.autobatcher_max_atoms_to_try is not None
+            else None
+        )
+        resolved_scaler = _resolve_effective_scaler(
+            key, configured_scaler, max_n_atoms, max_cap=configured_cap
+        )
         if resolved_scaler is not None:
             scaler = resolved_scaler
             n_systems = max(1, int(scaler // first_metric))
@@ -656,7 +667,13 @@ def estimate_parallel_relaxation_capacity(
                 return ParallelCapacity(
                     n_systems=1, max_memory_scaler=float(max(1, max_n_atoms))
                 )
-            scaler = max(float(probed_val) * padding * first_metric, first_metric)
+            scaler = max(
+                min(
+                    float(probed_val) * padding * first_metric,
+                    float(resolved_max_atoms_to_try),
+                ),
+                first_metric,
+            )
             n_systems = max(1, int(scaler // first_metric))
             _record_scaler(key, scaler, ts_model=ts_model)
 
@@ -807,9 +824,15 @@ def _prepare_autobatcher(
                     len(items),
                 )
         configured_scaler = _valid_positive_scaler(config.autobatcher_max_memory_scaler)
+        configured_cap = (
+            float(config.autobatcher_max_atoms_to_try)
+            if config.autobatcher_max_atoms_to_try is not None
+            else None
+        )
     else:
         max_atoms_to_try = _dynamic_max_atoms_to_try(max_n_atoms, len(items))
         configured_scaler = None
+        configured_cap = None
 
     key = _scaler_key(
         ts_model,
@@ -820,7 +843,9 @@ def _prepare_autobatcher(
         include_cell_forces=include_cell_forces,
         optimizer_name=optimizer_name,
     )
-    seeded_scaler = _resolve_effective_scaler(key, configured_scaler, max_n_atoms)
+    seeded_scaler = _resolve_effective_scaler(
+        key, configured_scaler, max_n_atoms, max_cap=configured_cap
+    )
     cls_name = getattr(batcher_cls, "__name__", type(batcher_cls).__name__)
 
     def _make_batcher(scaler: float | None) -> Any:

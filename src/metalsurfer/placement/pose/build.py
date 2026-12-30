@@ -583,7 +583,7 @@ def _context_from_pose(
     com_lo: float | None = None
     com_nominal: float | None = None
     com_hi: float | None = None
-    if allow_distance_recovery:
+    if allow_distance_recovery and config.placement_distance_recovery:
         interval: _HeightInterval | None = None
         if (
             site is not None

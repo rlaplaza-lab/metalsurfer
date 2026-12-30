@@ -43,18 +43,18 @@ from .workflow.shared import (
 
 logger = logging.getLogger(__name__)
 
-_CAMPAIGN_PREFLIGHT_DONE: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "metalsurfer_campaign_preflight_done", default=False
+_CAMPAIGN_PREFLIGHT_SKIP: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
+    "metalsurfer_campaign_preflight_skip", default=None
 )
 
 
 @contextmanager
-def _preflight_completed():
-    token = _CAMPAIGN_PREFLIGHT_DONE.set(True)
+def _preflight_completed(*, skip_existing: bool = False):
+    token = _CAMPAIGN_PREFLIGHT_SKIP.set(bool(skip_existing))
     try:
         yield
     finally:
-        _CAMPAIGN_PREFLIGHT_DONE.reset(token)
+        _CAMPAIGN_PREFLIGHT_SKIP.reset(token)
 
 
 def _timing_kwargs_from_run_metadata(
@@ -93,6 +93,7 @@ def _write_campaign_run_settings(
     t_ref_s: float | None = None,
     t_total_s: float | None = None,
     resolved_configs: dict[str, Any] | None = None,
+    merge_resolved_configs: bool = False,
 ) -> None:
     """Write campaign settings (and optional timing) in one metadata RMW."""
     run_info: dict[str, Any] = {
@@ -118,7 +119,13 @@ def _write_campaign_run_settings(
                 t_total_s=t_total_s,
             )
         )
-    write_run_settings(surface_type, config, mode=mode, **run_info)
+    write_run_settings(
+        surface_type,
+        config,
+        merge_resolved_configs=merge_resolved_configs,
+        mode=mode,
+        **run_info,
+    )
 
 
 def _needs_output_directories(
@@ -539,8 +546,10 @@ def _run_saturation_campaign(
     system_name: str | None = None,
 ) -> SaturationCampaignResult:
     substrate = accept_substrate_for_api(substrate, config=config)
-    if _CAMPAIGN_PREFLIGHT_DONE.get():
+    preflight_skip = _CAMPAIGN_PREFLIGHT_SKIP.get()
+    if preflight_skip is not None:
         forwarded_molecules, forwarded_skip, empty = molecules, skip_existing, None
+        merge_resolved_configs = preflight_skip
     else:
         forwarded_molecules, forwarded_skip, empty = _preflight_worklist(
             molecules,
@@ -551,6 +560,7 @@ def _run_saturation_campaign(
             skip_existing=skip_existing,
             material_type=substrate.material_type,
         )
+        merge_resolved_configs = bool(skip_existing)
     if empty is not None:
         _populate_empty_run_metadata(run_metadata_out, is_saturation=True)
         return cast(SaturationCampaignResult, empty)
@@ -624,6 +634,7 @@ def _run_saturation_campaign(
             resolved_configs=(
                 resolved_configs if isinstance(resolved_configs, dict) else None
             ),
+            merge_resolved_configs=merge_resolved_configs,
             **_timing_kwargs_from_run_metadata(local_metadata, molecules),
         )
 
@@ -821,7 +832,7 @@ def run_campaign(
         config=document.config,
         results_dir=document.results_dir,
     )
-    with _preflight_completed():
+    with _preflight_completed(skip_existing=skip_existing):
         return _RUNNERS[document.campaign](
             substrate=substrate,
             molecules=forwarded_molecules,

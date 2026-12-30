@@ -52,8 +52,11 @@ keyword arguments ``relax_top_layer``, ``freeze_symbols``, and
 | ``relax_top_layer=True``       | Material-aware shortcut: interior frozen;     |
 |                                | exposed surface free (see table below)        |
 +--------------------------------+-----------------------------------------------+
-| ``freeze_symbols`` set         | Only listed elements frozen (ignores layer    |
-|                                | policy)                                       |
+| ``freeze_symbols`` set         | Only listed elements frozen (set              |
+|                                | ``relax_top_layer=False``; combining          |
+|                                | non-empty ``freeze_symbols`` with             |
+|                                | ``relax_top_layer=True`` raises               |
+|                                | ``ValueError``)                               |
 +--------------------------------+-----------------------------------------------+
 
 When ``relax_top_layer=True``, which atoms stay free depends on the
@@ -64,9 +67,12 @@ When ``relax_top_layer=True``, which atoms stay free depends on the
 +--------------------+---------------------------------------------------------+
 | ``material_type``  | Free atoms (within ``top_layer_tolerance``)             |
 +====================+=========================================================+
-| ``"slab"``         | Simple height band along the slab normal (within        |
-|                    | tolerance of max height). Not the stepped               |
-|                    | ``top_layer_mask_by_normal`` used for site discovery.   |
+| ``"slab"``         | Height-clustered outermost dense substrate layer (after |
+|                    | peeling sparse decorations and chemically disjoint      |
+|                    | adsorbate overlayers) plus all atoms within             |
+|                    | ``top_layer_tolerance`` of or above that layer. Not the |
+|                    | stepped ``top_layer_mask_by_normal`` used for site      |
+|                    | discovery.                                              |
 +--------------------+---------------------------------------------------------+
 | ``"nanoparticle"`` | Outermost shell (max distance from centre of mass)      |
 +--------------------+---------------------------------------------------------+
@@ -228,8 +234,14 @@ Relaxation knob mapping:
 | ``slab_relaxation_steps``      | ``slab_relaxation_steps``                     |
 +--------------------------------+-----------------------------------------------+
 | ``adatom_relaxation_*``        | defaults to ``slab_relaxation_*`` on *config* |
-|                                | when unset                                    |
+|                                | when unset (``adatom_relaxation_fmax=None``   |
+|                                | falls back to ``config.slab_relaxation_fmax`` |
+|                                | and then ``config.fmax``)                     |
 +--------------------------------+-----------------------------------------------+
+
+The ``fmax <= max_force_convergence`` check on
+:class:`~metalsurfer.AdsorptionConfig` applies only to placement ``fmax`` (not
+prep ``slab_relaxation_fmax`` or ``adatom_relaxation_fmax``).
 
 When each stage runs
 ~~~~~~~~~~~~~~~~~~~~

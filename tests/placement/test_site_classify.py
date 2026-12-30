@@ -648,3 +648,34 @@ def test_site_candidate_batch_validates_shapes_and_lengths():
     for overrides, match in invalid_cases:
         with pytest.raises(ValueError, match=match):
             _make_batch(**overrides)
+
+
+def test_site_candidate_batch_empty_lists_and_mutation_isolation():
+    """#31: Empty lists reshape to (0, 3) and caller array mutations do not alias batch."""
+    empty = SiteCandidateBatch(
+        vertices=[],  # type: ignore[arg-type]
+        source_hints=[],
+        atom_indices=[],
+        normals=[],  # type: ignore[arg-type]
+        clearances=[],  # type: ignore[arg-type]
+    )
+    assert empty.vertices.shape == (0, 3)
+    assert empty.normals.shape == (0, 3)
+    assert empty.clearances.shape == (0,)
+
+    verts = np.array([[1.0, 2.0, 3.0]], dtype=float)
+    norms = np.array([[0.0, 0.0, 1.0]], dtype=float)
+    clears = np.array([1.25], dtype=float)
+    batch = SiteCandidateBatch(
+        vertices=verts,
+        source_hints=["rolling_probe"],
+        atom_indices=[(0,)],
+        normals=norms,
+        clearances=clears,
+    )
+    verts[0, 0] = -99.0
+    norms[0, 2] = -1.0
+    clears[0] = 0.0
+    assert batch.vertices[0, 0] == pytest.approx(1.0)
+    assert batch.normals[0, 2] == pytest.approx(1.0)
+    assert batch.clearances[0] == pytest.approx(1.25)

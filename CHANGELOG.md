@@ -151,8 +151,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     overflow and `NaN`/`±inf` ordering.
   - Fixed `_grow_packed_group` dropping `next_phase` write-back during
     `n >= 3` round-robin packing, recorded fallback species slots in
-    `screen_joint_tuplet_multi`, propagated autotuned saturation
-    `resolved_config` into campaign persistence, routed empty inline molecule
+    `screen_joint_tuplet_multi`, propagated per-run/molecule autotuned
+    saturation `resolved_configs` into campaign persistence (preserving
+    as-authored `config`), routed empty inline molecule
     lists to the same early exit as empty CSVs, warned on saturation CSV
     prune-key mismatches, rejected lean CSV rows missing `context_hash`, matched
     `PANDAS_NA_VALUES` case-sensitively so `"Na"` (sodium) is never treated as

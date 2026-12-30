@@ -3410,3 +3410,155 @@ def test_surrogate_oof_and_transfer_alignment_regressions(
     assert transfer_oof is not None and len(transfer_oof) == len(y_cur) + len(y_prev)
     assert np.all(np.isfinite(transfer_oof[: len(y_cur)]))
     assert np.all(np.isnan(transfer_oof[len(y_cur) :]))
+
+
+def test_transfer_conformer_fill_group_overflow_gp_warning_and_oof_rounds(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Cover #8 (conformer_index integer fill), #9 (int64/uint64 group overflow),
+    #18 (EnsembleRegressor GP exclusion warning), and #61 (oof_failed_rounds tracking).
+    """
+    import logging
+
+    from metalsurfer.config import AdsorptionConfig, BOConfig
+    from metalsurfer.ml.bayesian import surrogate as sur_mod
+    from metalsurfer.ml.bayesian import transfer as transfer_mod
+    from metalsurfer.ml.bayesian.surrogate import EnsembleRegressor
+    from metalsurfer.workflow.bayesian import (
+        _BOAcquisitionState,
+        _build_round_surrogate,
+        _pack_bo_outputs,
+        _TransferRoundState,
+    )
+
+    X, y = _make_synthetic_training_data(20)
+
+    # #8: Even-length ref["conformer_index"]=[4, 5] fills an observed integer, not 4.5.
+    ref_df = X.iloc[:2].copy()
+    ref_df["conformer_index"] = [4, 5]
+    prior_no_conf = X.iloc[2:4].drop(columns=["conformer_index"], errors="ignore")
+    aligned = transfer_mod._align_to_columns(prior_no_conf, ref_df)
+    filled = aligned["conformer_index"].to_numpy(dtype=float)
+    assert np.all(filled == 4.0)
+    assert all(v in (4.0, 5.0) for v in filled)
+
+    ref_nan_conf = X.iloc[:2].copy()
+    ref_nan_conf["conformer_index"] = [np.nan, np.nan]
+    aligned_empty = transfer_mod._align_to_columns(prior_no_conf, ref_nan_conf)
+    assert np.all(aligned_empty["conformer_index"].to_numpy(dtype=float) == 0.0)
+
+    # #9: int64.min and uint64 (> int64.max) group IDs combine without overflow/wraparound.
+    X_cur = X.iloc[:8].reset_index(drop=True)
+    y_cur = y.iloc[:8].to_numpy(dtype=float)
+    X_prev = X.iloc[8:14].reset_index(drop=True)
+    y_prev = y.iloc[8:14].to_numpy(dtype=float)
+    i64_min = np.iinfo(np.int64).min
+    boundary_group_cases = [
+        np.array(
+            [i64_min, i64_min, i64_min + 1, i64_min + 1, 0, 0, 1, 1], dtype=np.int64
+        ),
+        np.array(
+            [
+                2**63 + 5,
+                2**63 + 5,
+                2**63 + 6,
+                2**63 + 6,
+                2**63 + 7,
+                2**63 + 7,
+                2**63 + 8,
+                2**63 + 8,
+            ],
+            dtype=np.uint64,
+        ),
+    ]
+    real_train = transfer_mod.train_surrogate
+    for cur_groups in boundary_group_cases:
+        seen_combined: list[np.ndarray] = []
+
+        def _capture_train(*args, _seen=seen_combined, **kwargs):
+            if kwargs.get("attach_uncertainty", True):
+                _seen.append(kwargs["groups"])
+            return real_train(*args, **kwargs)
+
+        monkeypatch.setattr(transfer_mod, "train_surrogate", _capture_train)
+        _, _, t_model, _, evaluated = transfer_mod._transfer_trust_gate(
+            X_cur,
+            y_cur,
+            X_prev,
+            y_prev,
+            np.full(len(y_prev), 0.25, dtype=float),
+            surrogate="ridge",
+            n_estimators=5,
+            random_state=0,
+            mae_tolerance=1e6,
+            n_jobs=1,
+            build_fold_transfer_weights=lambda xp, yp, *_a: (
+                xp,
+                yp,
+                np.full(len(yp), 0.25, dtype=float),
+                0.2,
+                None,
+            ),
+            X_prev_raw=X_prev,
+            y_prev_raw=y_prev,
+            groups=cur_groups,
+        )
+        assert evaluated is True and t_model is not None
+        assert len(seen_combined) == 1
+        comb = seen_combined[0]
+        assert comb.dtype == object
+        cur_part = [int(v) for v in comb[: len(y_cur)]]
+        prev_part = [int(v) for v in comb[len(y_cur) :]]
+        assert cur_part == [int(g) for g in cur_groups]
+        assert len(set(prev_part)) == len(y_prev)
+        assert set(cur_part).isdisjoint(set(prev_part))
+        assert all(p < min(cur_part) for p in prev_part)
+    monkeypatch.undo()
+
+    # #18: EnsembleRegressor logs WARNING when excluding GP with attach_uncertainty=True,
+    # and only DEBUG when attach_uncertainty=False.
+    weights = np.ones(len(X), dtype=float)
+    with caplog.at_level(logging.DEBUG, logger="metalsurfer.ml.bayesian.surrogate"):
+        caplog.clear()
+        EnsembleRegressor(
+            member_surrogates=("ridge", "gaussian_process"),
+            n_estimators=5,
+            random_state=0,
+        ).fit(X, y, sample_weight=weights, attach_uncertainty=True)
+        warn_recs = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("gaussian_process" in r.getMessage() for r in warn_recs)
+
+        caplog.clear()
+        EnsembleRegressor(
+            member_surrogates=("ridge", "gaussian_process"),
+            n_estimators=5,
+            random_state=0,
+        ).fit(X, y, sample_weight=weights, attach_uncertainty=False)
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+        debug_recs = [r for r in caplog.records if r.levelno == logging.DEBUG]
+        assert any("gaussian_process" in r.getMessage() for r in debug_recs)
+
+    # #61: _TransferRoundState tracks oof_failed_rounds and forwards it to BOTransferInfo.
+    monkeypatch.setattr(
+        sur_mod,
+        "_oof_splits",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("synthetic oof boom")),
+    )
+    cfg = AdsorptionConfig(bo=BOConfig(surrogate="ridge", n_estimators=5))
+    t_state = _TransferRoundState()
+    surrogate, transfer_active = _build_round_surrogate(
+        X_current=X_cur,
+        y_current=y_cur,
+        transfer_memory=None,
+        state=t_state,
+        config=cfg,
+    )
+    assert transfer_active is False
+    assert getattr(surrogate, "bo_oof_failed_", False) is True
+    assert t_state.oof_failed_rounds == 1
+
+    acq_state = _BOAcquisitionState()
+    _, info = _pack_bo_outputs(acq_state, t_state)
+    assert info.oof_failed_rounds == 1
+    assert info.to_saturation_columns()["bo_oof_failed_rounds"] == 1

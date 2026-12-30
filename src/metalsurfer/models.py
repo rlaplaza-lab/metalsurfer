@@ -644,11 +644,13 @@ class ScreeningRunResult:
         Parameters
         ----------
         results_dir
-            Optional base directory for writing structure files.
+            Optional base directory used to format structure path strings
+            (no files are written).
         context_row
             Optional extra context fields to merge into each row.
         write_vasp_inputs
-            If True, write VASP input directories.
+            If True, include formatted ``poscar_path`` strings for periodic
+            placements (no files are written).
         include_provenance
             If True, include pre-relax provenance columns.
         """
@@ -713,32 +715,31 @@ class BOTransferInfo:
     transfer_bad_rounds: int = 0
     transfer_last_mae_delta: float | None = None
     transfer_weight_share: float = 0.0
+    oof_failed_rounds: int = 0
 
     def to_saturation_columns(self) -> dict[str, Any]:
-        """Flatten to stable ``bo_transfer_*`` CSV column names."""
+        """Flatten to stable ``bo_transfer_*`` and ``bo_oof_*`` CSV column names."""
         return {
             "bo_transfer_used": self.transfer_used,
             "bo_transfer_disabled_reason": self.transfer_disabled_reason,
             "bo_transfer_weight_share": self.transfer_weight_share,
             "bo_transfer_bad_rounds": self.transfer_bad_rounds,
             "bo_transfer_last_mae_delta": self.transfer_last_mae_delta,
+            "bo_oof_failed_rounds": self.oof_failed_rounds,
         }
 
 
 def _require_step_transfer(
     bo_transfer_enabled: bool,
     transfer: BOTransferInfo | None,
-    *,
-    screened: bool = True,
 ) -> BOTransferInfo:
     """Return transfer info for CSV export.
 
-    When BO transfer is enabled and the molecule was screened, missing info is
-    an error. Unscreened molecules (empty result lists) export zeroed columns.
+    When BO transfer is enabled, missing transfer info is an error.
     """
     if transfer is not None:
         return transfer
-    if bo_transfer_enabled and screened:
+    if bo_transfer_enabled:
         raise ValueError("bo_transfer_enabled is True but transfer info is missing")
     return BOTransferInfo()
 
@@ -915,7 +916,8 @@ class SaturationStepResult:
         Parameters
         ----------
         results_dir
-            Base directory for writing structure files.
+            Base directory used to format structure path strings (no files are
+            written).
         saturation_molecule
             Molecule label for the saturation run.
         context_row
@@ -951,16 +953,20 @@ class SaturationStepResult:
         Parameters
         ----------
         results_dir
-            Base directory for writing structure files.
+            Base directory used to format structure path strings (no files are
+            written).
         saturation_molecule
             Molecule label for the saturation run.
         context_row
             Optional extra context fields to merge into each row.
         write_vasp_inputs
-            If True, write VASP input directories.
+            If True, include formatted ``poscar_path`` strings for periodic
+            placements (no files are written).
         include_provenance
             If True, include pre-relax provenance columns.
         """
+        if not self.all_results:
+            return []
         step_xyz, step_vasp = _saturation_step_placement_dirs(
             results_dir,
             saturation_molecule,
@@ -970,7 +976,6 @@ class SaturationStepResult:
         info = _require_step_transfer(
             self.bo_transfer_enabled,
             self.transfer,
-            screened=bool(self.all_results),
         )
         return _placement_rows_for_results(
             self.all_results,
@@ -1198,7 +1203,8 @@ class MultiMolSaturationStepResult:
         Parameters
         ----------
         results_dir
-            Base directory for writing structure files.
+            Base directory used to format structure path strings (no files are
+            written).
         molecules_label
             Label for the multi-molecule saturation run.
         context_row
@@ -1206,9 +1212,9 @@ class MultiMolSaturationStepResult:
         include_provenance
             If True, include pre-relax provenance columns.
         """
-        transfer = self.transfer_by_molecule.get(
-            self.winning_molecule
-        ) or self.transfer_by_molecule.get(self.best_result.molecule)
+        transfer = self.transfer_by_molecule.get(self.best_result.molecule)
+        if transfer is None:
+            transfer = self.transfer_by_molecule.get(self.winning_molecule)
         info = _require_step_transfer(
             self.bo_transfer_enabled,
             transfer,
@@ -1246,13 +1252,15 @@ class MultiMolSaturationStepResult:
         Parameters
         ----------
         results_dir
-            Base directory for writing structure files.
+            Base directory used to format structure path strings (no files are
+            written).
         molecules_label
             Label for the multi-molecule saturation run.
         context_row
             Optional extra context fields to merge into each row.
         write_vasp_inputs
-            If True, write VASP input directories.
+            If True, include formatted ``poscar_path`` strings for periodic
+            placements (no files are written).
         include_provenance
             If True, include pre-relax provenance columns.
         """
@@ -1265,10 +1273,11 @@ class MultiMolSaturationStepResult:
         rows: list[dict[str, Any]] = []
         for pmol, res_list in self.per_molecule_results.items():
             safe_pmol = validate_safe_path_label(pmol, field_name="molecule_name")
+            if not res_list:
+                continue
             info = _require_step_transfer(
                 self.bo_transfer_enabled,
                 self.transfer_by_molecule.get(pmol),
-                screened=bool(res_list),
             )
             rows.extend(
                 _placement_rows_for_results(

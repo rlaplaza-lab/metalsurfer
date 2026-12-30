@@ -3020,3 +3020,100 @@ def test_model_device_key_and_batch_optimize_invariants(
     )
     assert relaxed_out[0] is not None and len(relaxed_out[0]) == 4
     np.testing.assert_allclose(relaxed_out[0][3], expected_voigt)  # type: ignore[arg-type]
+
+
+def test_autobatcher_max_atoms_cap_clamps_cached_and_probed_scalers(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """#43: autobatcher_max_atoms_to_try caps cached and freshly probed scalers."""
+    clear_autobatcher_cache()
+    try:
+        key = _optimize._ScalerKey(
+            model_id=123,
+            device="cuda:0",
+            padding=0.8,
+            mode="optimize",
+            periodic_3d=True,
+            include_cell_forces=False,
+            optimizer_name="fire",
+        )
+        _optimize._record_scaler(key, 500.0)
+        # Cached scaler is clamped by max_cap when configured_scaler is None.
+        assert _optimize._resolve_effective_scaler(
+            key, None, max_n_atoms=20, max_cap=120.0
+        ) == pytest.approx(120.0)
+        # Still floored at max_n_atoms when max_cap < max_n_atoms.
+        assert _optimize._resolve_effective_scaler(
+            key, None, max_n_atoms=20, max_cap=10.0
+        ) == pytest.approx(20.0)
+        # Explicit configured_scaler is not overridden by max_cap.
+        assert _optimize._resolve_effective_scaler(
+            key, 300.0, max_n_atoms=20, max_cap=120.0
+        ) == pytest.approx(300.0)
+
+        # Fresh probe in estimate_parallel_relaxation_capacity clamps at resolved_max_atoms_to_try
+        # and subsequent call with a tighter autobatcher_max_atoms_to_try clamps the cached value.
+        clear_autobatcher_cache()
+        slab = _make_atoms_with_cell()[:10]
+        fake_model = SimpleNamespace(device="cuda:0", dtype="float32")
+        monkeypatch.setattr(_deps, "ts", _make_fake_ts())
+        monkeypatch.setattr(_deps, "torch", _fake_torch())
+        monkeypatch.setattr(
+            _deps, "calculate_memory_scalers", lambda state, _how: [10.0]
+        )
+        monkeypatch.setattr(
+            _deps,
+            "determine_max_batch_size",
+            lambda _state, _model, **_kw: 50,
+        )
+        monkeypatch.setattr(
+            _optimize,
+            "_build_constrained_sim_state",
+            lambda items, **_kw: _FakeSimState(list(items), device="cuda:0"),
+        )
+
+        cfg_cap_100 = AdsorptionConfig(
+            device="cuda:0",
+            autobatcher_max_atoms_to_try=100,
+            autobatcher_max_memory_padding=0.8,
+        )
+        cap1 = estimate_parallel_relaxation_capacity(
+            fake_model, slab, cfg_cap_100, frozen_indices=[]
+        )
+        # Unclamped would be 50 * 0.8 * 10 = 400; clamped to 100 -> 10 systems.
+        assert cap1.max_memory_scaler == pytest.approx(100.0)
+        assert cap1.n_systems == 10
+
+        cfg_cap_40 = AdsorptionConfig(
+            device="cuda:0",
+            autobatcher_max_atoms_to_try=40,
+            autobatcher_max_memory_padding=0.8,
+        )
+        cap2 = estimate_parallel_relaxation_capacity(
+            fake_model, slab, cfg_cap_40, frozen_indices=[]
+        )
+        assert cap2.max_memory_scaler == pytest.approx(40.0)
+        assert cap2.n_systems == 4
+
+        # _prepare_autobatcher also clamps cached scaler to config.autobatcher_max_atoms_to_try.
+        seen_kwargs: list[dict[str, Any]] = []
+
+        class _FakeBatcher:
+            def __init__(self, _model, **kwargs):
+                seen_kwargs.append(kwargs)
+
+        _, _, _, seeded, _ = _optimize._prepare_autobatcher(
+            _FakeBatcher,
+            ts_model=fake_model,
+            items=[slab.copy(), slab.copy()],
+            device="cuda:0",
+            padding=0.8,
+            mode="optimize",
+            context="test",
+            optimizer_name=cfg_cap_40.ts_optimizer,
+            config=cfg_cap_40,
+        )
+        assert seeded == pytest.approx(40.0)
+        assert seen_kwargs[-1]["max_memory_scaler"] == pytest.approx(40.0)
+    finally:
+        clear_autobatcher_cache()

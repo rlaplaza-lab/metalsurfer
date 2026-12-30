@@ -39,6 +39,7 @@ from ._material import validate_material_type
 from .geometry import framework_radii_from_symbols
 from .site_coords import (
     SidePolicy,
+    _require_side_policy,
     _slab_vacuum_face_sign,
     exposed_lower_band_indices,
     framework_median_nn,
@@ -248,6 +249,7 @@ class TopologyGenerator:
         return self._generate_slab(ctx)
 
     def _generate_slab(self, ctx: SiteGenerationContext) -> SiteCandidateBatch:
+        policy = _require_side_policy(ctx.side_policy)
         positions = ctx.positions
         cell = ctx.cell
         pbc = ctx.pbc
@@ -260,12 +262,14 @@ class TopologyGenerator:
         effective_margin = tree_margin + _PERIODIC_IMAGE_MARGIN_PAD_ANG
 
         vac_sign = float(_slab_vacuum_face_sign(positions, cell))
-        if ctx.side_policy == "positive":
+        if policy == "positive":
             face_signs: tuple[float, ...] = (vac_sign,)
-        elif ctx.side_policy == "negative":
+        elif policy == "negative":
             face_signs = (-vac_sign,)
-        else:
+        elif policy == "all":
             face_signs = (vac_sign, -vac_sign)
+        else:  # pragma: no cover - guarded by _require_side_policy
+            raise ValueError(f"Unknown side_policy {policy!r}")
 
         all_nn = framework_median_nn(positions, cell, pbc)
         face_batches: list[SiteCandidateBatch] = []

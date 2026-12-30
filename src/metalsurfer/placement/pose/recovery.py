@@ -430,7 +430,12 @@ def _wrap_aligned_slab_center(
             <= _FRAME_PROJECTION_TIE_EPS
         ):
             wrapped = frac_to_cart(_wrapped_slab_fractional(arr, cell), cell)
-            if abs(float(np.dot(wrapped - arr, n_hat))) <= _GEOM_TOL_TINY:
+            if (
+                abs(float(np.dot(wrapped - arr, n_hat)))
+                <= _FRAME_PROJECTION_TIE_EPS
+                * max(1.0, float(np.linalg.norm(wrapped - arr)))
+                + _GEOM_TOL_TINY
+            ):
                 return wrapped
     return arr
 
@@ -847,6 +852,56 @@ def _try_clash_descent_recovery(
     ), None
 
 
+def _spherical_mic_mask(
+    origin: np.ndarray,
+    positions: np.ndarray,
+    *,
+    cell: np.ndarray,
+    pbc: list[bool],
+    cutoff: float,
+) -> np.ndarray:
+    """Boolean mask of *positions* within MIC distance *cutoff* of *origin*."""
+    pos_arr = np.asarray(positions, dtype=float)
+    if pos_arr.size == 0:
+        return np.zeros(0, dtype=bool)
+    dists = geom._mol_slab_pairwise_distances(
+        np.asarray(origin, dtype=float).reshape(1, 3),
+        pos_arr,
+        cell,
+        pbc,
+    ).reshape(-1)
+    return dists <= float(cutoff)
+
+
+def cull_fixed_cloud_within_radius(
+    origin: np.ndarray,
+    fixed_pos: np.ndarray,
+    fixed_cov_radii: np.ndarray,
+    *,
+    n_substrate: int,
+    cell: np.ndarray,
+    pbc: list[bool],
+    cutoff: float,
+    fixed_vdw_radii: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, int, np.ndarray | None]:
+    """Cull *fixed_pos* to atoms within MIC *cutoff* of *origin*, updating *n_substrate*."""
+    pos_arr = np.asarray(fixed_pos, dtype=float)
+    cov_arr = np.asarray(fixed_cov_radii, dtype=float).reshape(-1)
+    n_fixed = len(pos_arr)
+    n_sub = max(0, min(int(n_substrate), n_fixed))
+    if n_fixed == 0:
+        vdw_empty = np.empty(0, dtype=float) if fixed_vdw_radii is not None else None
+        return pos_arr.reshape(0, 3), cov_arr, 0, vdw_empty
+    near = _spherical_mic_mask(origin, pos_arr, cell=cell, pbc=pbc, cutoff=cutoff)
+    new_n_sub = int(np.count_nonzero(near[:n_sub]))
+    culled_vdw = (
+        np.asarray(fixed_vdw_radii, dtype=float).reshape(-1)[near]
+        if fixed_vdw_radii is not None
+        else None
+    )
+    return pos_arr[near], cov_arr[near], new_n_sub, culled_vdw
+
+
 def _clash_recovery_fixed_cloud(
     slab: Atoms,
     slab_scratch: geom._SlabDistanceScratch,
@@ -862,15 +917,13 @@ def _clash_recovery_fixed_cloud(
     n_substrate = 0
 
     def _nearby_mask(positions: np.ndarray) -> np.ndarray:
-        if positions.size == 0:
-            return np.zeros(0, dtype=bool)
-        dists = geom._mol_slab_pairwise_distances(
-            ads_com.reshape(1, 3),
+        return _spherical_mic_mask(
+            ads_com,
             positions,
-            slab_scratch.cell,
-            slab_scratch.pbc,
-        ).reshape(-1)
-        return dists <= cutoff
+            cell=slab_scratch.cell,
+            pbc=slab_scratch.pbc,
+            cutoff=cutoff,
+        )
 
     def _masked_radii(
         syms_src: list[str],

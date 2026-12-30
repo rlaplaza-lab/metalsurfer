@@ -657,3 +657,18 @@ def test_topology_tree_margin_helper():
     assert _topology_tree_margin(np.array([1.1, 1.5]), 0.8) > _topology_tree_margin(
         np.array([1.1]), 0.8
     )
+
+
+def test_topology_generator_rejects_invalid_side_policy():
+    """#30: TopologyGenerator._generate_slab validates ctx.side_policy explicitly."""
+    slab = make_slab()
+    ctx = SiteGenerationContext(
+        positions=np.asarray(slab.get_positions(), dtype=float),
+        cell=np.asarray(slab.get_cell(), dtype=float),
+        pbc=np.asarray(slab.get_pbc(), dtype=bool),
+        symbols=list(slab.get_chemical_symbols()),
+        material_type="slab",
+        side_policy="top",  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match="Unknown side_policy"):
+        TopologyGenerator().generate(ctx)

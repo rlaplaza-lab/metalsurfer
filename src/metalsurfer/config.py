@@ -732,6 +732,7 @@ def _validate_substrate_prep_options(
     slab: Any = None,
     miller_indices: Any = None,
     supercell: Any = None,
+    termination_index: Any = 0,
     alloy_fraction: Any = 0.0,
     alloy_guest: Any = None,
     enforce_top_layer_fraction: bool = False,
@@ -751,12 +752,16 @@ def _validate_substrate_prep_options(
         raise ValueError(
             f"{subject} must specify exactly one of bulk_id, slab_file, or slab"
         )
+    termination_index = _check_non_negative_int(
+        f"{prefix}termination_index", termination_index
+    )
     if bulk_id is None:
         bulk_only = [
             f"{prefix}{key}"
             for key, val in (
                 ("miller_indices", miller_indices),
                 ("supercell", supercell),
+                ("termination_index", termination_index or None),
             )
             if val is not None
         ]
@@ -1222,7 +1227,7 @@ class AdsorptionConfig:
     max_force_convergence: float = DEFAULT_FMAX
     binding_distance_threshold: float = BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM
     strict_initial_placement: bool = False
-    # Also reject d <= vdw_overlap_scale * (R_i + R_j) on van der Waals radii (substrate and pre-adsorbates).
+    # Also reject d <= vdw_overlap_scale * (R_i + R_j) on van der Waals radii (substrate, pre-adsorbates, and co-packed adsorbates).
     reject_vdw_overlaps: bool = False
     vdw_overlap_scale: float = DEFAULT_VDW_OVERLAP_SCALE
     # In-plane site occupancy clearance (not adsorbate–adsorbate bonding).

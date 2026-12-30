@@ -3390,3 +3390,118 @@ def test_wrap_aligned_slab_center_does_not_wrap_slightly_tilted_normal():
     assert float(np.dot(out_aligned, aligned_n)) == pytest.approx(
         float(np.dot(center, aligned_n)), abs=1e-12
     )
+
+    # #4: Tiny fitted-normal tilt (5e-7 rad <= _FRAME_PROJECTION_TIE_EPS) wraps cleanly
+    # even across a 10 Å in-plane cell shift where dot-drift ~5e-6 > _GEOM_TOL_TINY.
+    tiny_theta = 5e-7
+    tiny_tilted_n = np.array([np.sin(tiny_theta), 0.0, np.cos(tiny_theta)], dtype=float)
+    assert (
+        float(np.linalg.norm(np.cross(tiny_tilted_n, [0.0, 0.0, 1.0])))
+        <= _FRAME_PROJECTION_TIE_EPS
+    )
+    ctx_tiny = _make_ctx(pose, normal=tiny_tilted_n)
+    out_tiny = _wrap_aligned_slab_center(center, ctx_tiny, slab, tiny_tilted_n)
+    np.testing.assert_allclose(out_tiny, [9.5, 2.0, 5.0], atol=1e-12)
+
+
+def test_build_spec_features_geometry_aware_dedups_degenerate_and_dissociative(
+    monkeypatch,
+):
+    """#3: BO feature extraction skips duplicate collapsed height families and dissociative heights."""
+    from metalsurfer.ml.bayesian.acquisition import build_spec_features_geometry_aware
+    from metalsurfer.placement import generators as gen_mod
+    from metalsurfer.placement.generators import generate_placements_from_specs
+
+    slab = make_slab(nx=3, ny=3)
+    h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    cfg = AdsorptionConfig(
+        enable_dissociative_placement=True,
+        max_initial_distance=2.0,
+        placement_distance_recovery=False,
+    )
+
+    # Dissociative-only batches must still build a PoseBatchCache when omitted (#3).
+    built_caches: list[object] = []
+    orig_build = gen_mod.build_pose_batch_cache
+
+    def _spy_build(*args, **kwargs):
+        cache = orig_build(*args, **kwargs)
+        built_caches.append(cache)
+        return cache
+
+    monkeypatch.setattr(gen_mod, "build_pose_batch_cache", _spy_build)
+    dissoc_specs = [
+        make_placement_spec(
+            placement_index=i,
+            conformer_index=0,
+            site_index=0,
+            orientation_type="dissociative",
+            z_fraction=zf,
+            azimuth_deg=0.0,
+            tilt_deg=0.0,
+        )
+        for i, zf in enumerate((0.2, 0.5, 0.8))
+    ]
+    raw_dissoc = generate_placements_from_specs(
+        dissoc_specs, [h2], slab, cfg, material_type="slab"
+    )
+    assert len(built_caches) == 1
+    assert all(res is not None for res, _ in raw_dissoc)
+    # z_fraction=0.2 and 0.5 collapse to the same contact-gap z_offset while 0.8 is distinct.
+    assert raw_dissoc[0][0] is not None and raw_dissoc[1][0] is not None
+    assert raw_dissoc[0][0][1].z_offset == pytest.approx(raw_dissoc[1][0][1].z_offset)
+    df_dissoc, valid_dissoc = build_spec_features_geometry_aware(
+        dissoc_specs, [h2], slab, cfg, material_type="slab"
+    )
+    assert valid_dissoc == [0, 2]
+    assert len(df_dissoc) == 2
+
+    # Non-dissociative degenerate height family: confined porous void triggers
+    # interval.degenerate=True so multiple z_fractions collapse to one identical pose.
+    from metalsurfer.placement.site_context import SiteContext
+
+    cage = Atoms(
+        "Cu2",
+        positions=[[5.0, 5.0, 3.5], [5.0, 5.0, 6.5]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=[True, True, True],
+    )
+    void_site = _make_site(
+        [5.0, 5.0, 5.0],
+        normal=[0.0, 0.0, 1.0],
+        site_type="pore",
+        source="voronoi",
+        slab_indices=(),
+        material_type="porous",
+        kind="void",
+        clearance=1.5,
+    )
+    ctx_void = SiteContext(sites=[void_site], use_sites=True, source="voronoi")
+    water = make_water()
+    nondissoc_cfg = AdsorptionConfig(
+        placement_distance_recovery=True,
+        min_contact_ratio=0.8,
+    )
+    nondissoc_specs = [
+        make_placement_spec(
+            placement_index=10 + i,
+            conformer_index=0,
+            site_index=0,
+            site_type="pore",
+            orientation_type="parallel",
+            z_fraction=zf,
+            azimuth_deg=0.0,
+            tilt_deg=0.0,
+        )
+        for i, zf in enumerate((0.2, 0.5, 0.8))
+    ]
+    df_nd, valid_nd = build_spec_features_geometry_aware(
+        nondissoc_specs,
+        [water],
+        cage,
+        nondissoc_cfg,
+        material_type="porous",
+        site_context=ctx_void,
+    )
+    assert valid_nd == [0]
+    assert len(df_nd) == 1

@@ -1145,3 +1145,105 @@ def test_grow_packed_group_advances_phase_between_members(monkeypatch):
     assert chosen == [1, 2, 3]
     assert seen_phases == [5, 6, 7]
     assert final_phase == 8
+
+
+def test_pack_exact_tuplet_enforces_reject_vdw_overlaps_on_copacked_and_preads():
+    """#6: _is_clear rejects co-packed and pre-adsorbate pairs inside vdw_overlap_scale."""
+    slab = make_slab(nx=5, ny=5)
+    # Two waters separated by Δx = 2.6 Å: O-O covalent threshold ~1.58 Å (covalently
+    # clear!), while O-O vdW sum is ~3.04 Å (at scale=1.0 -> 3.04 Å > 2.6 Å -> overlap!).
+    w1 = _winner(slab, pid=0, e_ads=-1.0, x_shift=3.0, y_shift=3.0, z_offset=3.0)
+    w2 = _winner(slab, pid=1, e_ads=-0.9, x_shift=5.6, y_shift=3.0, z_offset=3.0)
+
+    cfg_no_vdw = AdsorptionConfig(
+        placement_clash_descent=False,
+        reject_vdw_overlaps=False,
+    )
+    cfg_vdw = AdsorptionConfig(
+        placement_clash_descent=False,
+        reject_vdw_overlaps=True,
+        vdw_overlap_scale=1.0,
+    )
+    assert (
+        pack_exact_tuplet([w1, w2], slab, cfg_no_vdw, material_type="slab") is not None
+    )
+    assert pack_exact_tuplet([w1, w2], slab, cfg_vdw, material_type="slab") is None
+
+    # Pre-adsorbate vdW overlap is also rejected consistently when n_substrate < len(slab).
+    pre_slab = w1.atoms.copy()
+    far_atoms = (
+        pre_slab
+        + place_molecule_on_slab(
+            slab, make_water(), z_offset=3.0, x_shift=9.0, y_shift=9.0
+        )[len(slab) :]
+    )
+    near_pre_atoms = pre_slab + w2.atoms[len(slab) :]
+    w_far = make_screening_result(
+        molecule="water",
+        placement_id=2,
+        energy_adsorption=-0.8,
+        atoms=far_atoms,
+        slab_size=len(pre_slab),
+        distance=2.5,
+    )
+    w_near_pre = make_screening_result(
+        molecule="water",
+        placement_id=3,
+        energy_adsorption=-0.7,
+        atoms=near_pre_atoms,
+        slab_size=len(pre_slab),
+        distance=2.5,
+    )
+    assert (
+        pack_exact_tuplet(
+            [w_far, w_near_pre],
+            pre_slab,
+            cfg_no_vdw,
+            material_type="slab",
+            n_substrate=len(slab),
+        )
+        is not None
+    )
+    assert (
+        pack_exact_tuplet(
+            [w_far, w_near_pre],
+            pre_slab,
+            cfg_vdw,
+            material_type="slab",
+            n_substrate=len(slab),
+        )
+        is None
+    )
+
+
+def test_cull_fixed_cloud_within_radius_updates_n_substrate():
+    """#58: Shared MIC neighbor culling filters distant atoms and updates n_substrate."""
+    from metalsurfer.placement.pose.recovery import cull_fixed_cloud_within_radius
+
+    pos = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [6.0, 0.0, 0.0],
+        ],
+        dtype=float,
+    )
+    cov = np.array([1.0, 1.1, 1.2, 0.7, 0.8], dtype=float)
+    vdw = np.array([2.0, 2.1, 2.2, 1.5, 1.6], dtype=float)
+    c_pos, c_cov, c_nsub, c_vdw = cull_fixed_cloud_within_radius(
+        np.array([0.0, 0.0, 0.0]),
+        pos,
+        cov,
+        n_substrate=3,
+        cell=np.diag([20.0, 20.0, 20.0]),
+        pbc=[True, True, False],
+        cutoff=2.0,
+        fixed_vdw_radii=vdw,
+    )
+    assert c_nsub == 2
+    assert c_pos.shape == (3, 3)
+    np.testing.assert_allclose(c_cov, [1.0, 1.1, 0.7])
+    assert c_vdw is not None
+    np.testing.assert_allclose(c_vdw, [2.0, 2.1, 1.5])

@@ -210,6 +210,11 @@ Set defaults once on :class:`~metalsurfer.AdsorptionConfig` or pass explicit
        slab_relaxation_steps=250,
    )
 
+The ``fmax <= max_force_convergence`` check applies only to placement ``fmax``
+(not prep ``slab_relaxation_fmax`` or ``adatom_relaxation_fmax``), and
+``adatom_relaxation_fmax=None`` falls back to ``config.slab_relaxation_fmax``
+(and then ``config.fmax``).
+
 The ``calculator`` argument is **optional** for both
 :func:`~metalsurfer.surface_prep.substitute_alloy` and
 :func:`~metalsurfer.surface_prep.deposit_adatoms`:
@@ -346,10 +351,13 @@ fixed; which atoms remain free depends on the substrate
 +--------------------+---------------------------------------------------------+
 | ``material_type``  | Atoms left free during placement relaxation             |
 +====================+=========================================================+
-| ``"slab"``         | Simple height band along the slab normal (within        |
-|                    | tolerance of maximum height). Distinct from the stepped |
-|                    | site-discovery mask; e.g. ``top_layer_tolerance≈2.1`` Å |
-|                    | frees ~2 Cu(111) layers on a 4-layer slab.              |
+| ``"slab"``         | Height-clustered outermost dense substrate layer (after |
+|                    | peeling sparse decorations and chemically disjoint      |
+|                    | adsorbate overlayers) plus all atoms within             |
+|                    | ``top_layer_tolerance`` of or above that layer.         |
+|                    | Distinct from the stepped site-discovery mask; e.g.     |
+|                    | ``top_layer_tolerance≈2.1`` Å frees ~2 Cu(111) layers   |
+|                    | on a 4-layer slab.                                      |
 | ``"nanoparticle"`` | Outermost shell (within tolerance of max COM distance)  |
 | ``"porous"``       | Pore-wall atoms within ``top_layer_tolerance`` of each  |
 |                    | pore site's nearest framework distance                  |
@@ -380,8 +388,10 @@ finalize with custom constraints instead of ``relax_top_layer``.
 
 Symbol-specific freeze
 ~~~~~~~~~~~~~~~~~~~~~~
-(``freeze_symbols=[...]``): only listed elements are
-frozen; layer policy is ignored.
+(``freeze_symbols=[...]``): only listed elements are frozen. Set
+``relax_top_layer=False`` (the default) when using ``freeze_symbols`` —
+combining non-empty ``freeze_symbols`` with ``relax_top_layer=True`` raises
+``ValueError``.
 
 Saturation stores the prepared covered slab once as the growing start and the
 default freeze reference; ``FixAtoms`` indices on that structure stay fixed as

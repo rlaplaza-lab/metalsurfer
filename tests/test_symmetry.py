@@ -1303,3 +1303,59 @@ def test_periodic_mode_warns_on_all_false_pbc_and_filtered_ops(caplog, monkeypat
         "Non-PBC symmetry filter retained 0 of 1" in r.getMessage()
         for r in caplog.records
     )
+
+
+def test_symmetry_debug_logs_partial_filter_and_singleton_orbits(caplog):
+    """#34: Debug logs fire for partial non-PBC op filtering and identity-only site orbits."""
+    import logging
+
+    # Partial non-PBC filtering: symmetric Cu4 slab has spglib 3D ops including
+    # z-mirror/inversions, while 2D PBC retains >1 ops (< total spglib ops) when
+    # slab atoms are asymmetric in z (e.g. Cu at z=0, O at z=2) so z-reflections drop.
+    asym_slab = Atoms(
+        "Cu4O4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.5, 0.0, 0.0],
+            [0.0, 2.5, 0.0],
+            [2.5, 2.5, 0.0],
+            [0.0, 0.0, 2.0],
+            [2.5, 0.0, 2.0],
+            [0.0, 2.5, 2.0],
+            [2.5, 2.5, 2.0],
+        ],
+        cell=[5.0, 5.0, 4.0],
+        pbc=[True, True, False],
+    )
+    an_partial = SymmetryAnalyzer(asym_slab, symmetry_tolerance=0.05, mode="periodic")
+    with caplog.at_level(logging.DEBUG, logger="metalsurfer.symmetry"):
+        caplog.clear()
+        ops = an_partial._frac_ops_from_dataset()
+    assert len(ops) > 1
+    assert any(
+        r.levelno == logging.DEBUG
+        and "Non-PBC symmetry filter retained" in r.getMessage()
+        for r in caplog.records
+    )
+
+    # Identity-only structure with >= 2 sites logs debug singleton-orbit message.
+    p1_slab = Atoms(
+        "CuFeNi",
+        positions=[[0.1, 0.2, 0.0], [2.3, 0.7, 0.4], [1.1, 3.2, 1.3]],
+        cell=[5.0, 6.0, 15.0],
+        pbc=[True, True, False],
+    )
+    an_p1 = SymmetryAnalyzer(p1_slab, symmetry_tolerance=0.05, mode="periodic")
+    sites = [
+        _make_site([0.1, 0.2, 2.0], slab_indices=(0,)),
+        _make_site([2.3, 0.7, 2.0], slab_indices=(1,)),
+    ]
+    with caplog.at_level(logging.DEBUG, logger="metalsurfer.symmetry"):
+        caplog.clear()
+        out = an_p1.analyze_site_symmetry(sites)
+    assert len(out) == 2
+    assert any(
+        r.levelno == logging.DEBUG
+        and "no non-identity symmetry operations" in r.getMessage()
+        for r in caplog.records
+    )

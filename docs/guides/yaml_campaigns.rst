@@ -21,8 +21,10 @@ Or use the demo runner::
    python examples/run_campaign_yaml.py examples/ethene_ru_slab_binding_energy.yaml
 
 The default for :func:`~metalsurfer.run_campaign` is ``skip_existing=True``
-(skip molecules already listed in result CSVs). Pass ``skip_existing=False``
-or delete the results directory to force a fresh run. The demo runner
+(skip molecules already listed in result CSVs after validating ``context_hash``;
+settings mismatches raise ``ValueError``). Use a distinct ``surface_type``,
+pass ``skip_existing=False``, or delete the results directory to run with
+different settings. The demo runner
 ``examples/run_campaign_yaml.py`` also locks best E_ads to a QC band.
 
 Limitations
@@ -36,7 +38,9 @@ YAML covers the same four run modes, with these limits:
 - Substrate from file only — use ``bulk_id`` or ``slab_file``. Hand-built
   clusters and custom ASE structures need the Python API.
 - Molecules are an inline ``{smiles, name}`` list — no CSV path.
-- Only ``skip_existing`` is available as a ``run_campaign`` option.
+- ``run_campaign`` exposes ``skip_existing``, ``save_results``,
+  ``write_settings``, ``run_metadata_out``, ``process_kwargs``, and
+  ``system_name`` (forwarding them to the selected runner).
 - The YAML API itself has no post-run validation hooks; the demo runner
   ``examples/run_campaign_yaml.py`` adds best-E_ads locks for known demos.
 - Still needs the MLIP stack (and usually a GPU).
@@ -56,11 +60,12 @@ Key                Required
 ``campaign``       Yes — one of ``adsorption``, ``adsorption_bo``,
                    ``saturation``, ``saturation_bo``
 ``surface_type``   Yes — safe single-segment results folder label
-                   (``results_{surface_type}/``; path separators and ``..`` raise)
+                   (``results_{surface_type}/``; at most 200 UTF-8 bytes; path
+                   separators and ``..`` raise)
 ``substrate``      Yes — exactly one of ``bulk_id``, ``slab_file``, or ``slab``
                    (``material_type`` required in this block)
 ``molecules``      Yes — non-empty list of ``{smiles, name}`` (each ``name``
-                   must be a unique, safe path label)
+                   must be a unique, safe path label of at most 200 UTF-8 bytes)
 ``config``         No — maps to :class:`~metalsurfer.AdsorptionConfig` fields
                    (including ``site_generator``, rolling-probe / void knobs,
                    fingerprint clustering, and reservoir / Ω-shift settings)
@@ -75,7 +80,9 @@ Allowed keys match :func:`~metalsurfer.surface_prep.prepare_substrate` (see
 :doc:`surface_engineering`): ``material_type`` (**required**), ``bulk_id``,
 ``slab_file``, ``slab``, ``miller_indices``, ``supercell``, alloy / adatom
 knobs, ``align``, ``slab_relaxation_*``, ``adatom_relaxation_*``,
-``relax_top_layer``, ``freeze_symbols``, ``top_layer_tolerance``.
+``relax_top_layer``, ``freeze_symbols``, ``top_layer_tolerance``. Combining a
+non-empty ``freeze_symbols`` list with ``relax_top_layer: true`` raises
+``ValueError`` (set ``relax_top_layer: false`` when using ``freeze_symbols``).
 
 Unknown substrate keys raise. ``miller_indices`` and ``supercell`` must be
 3-element lists (parsed as tuples). From a YAML **file**, use ``bulk_id`` or

@@ -182,9 +182,13 @@ class SiteCandidateBatch:
 
     def __post_init__(self) -> None:
         """Validate parallel array shapes and sequence lengths."""
-        self.vertices = np.asarray(self.vertices, dtype=float)
-        self.normals = np.asarray(self.normals, dtype=float)
-        self.clearances = np.asarray(self.clearances, dtype=float)
+        self.vertices = np.array(self.vertices, dtype=float, copy=True)
+        if self.vertices.ndim == 1 and self.vertices.size == 0:
+            self.vertices = self.vertices.reshape(0, 3)
+        self.normals = np.array(self.normals, dtype=float, copy=True)
+        if self.normals.ndim == 1 and self.normals.size == 0:
+            self.normals = self.normals.reshape(0, 3)
+        self.clearances = np.array(self.clearances, dtype=float, copy=True)
         if self.vertices.ndim != 2 or self.vertices.shape[1] != 3:
             raise ValueError(
                 "SiteCandidateBatch.vertices must have shape (n, 3), "

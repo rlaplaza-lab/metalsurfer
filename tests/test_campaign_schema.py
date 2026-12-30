@@ -501,3 +501,40 @@ def test_run_campaign_forwards_optional_runner_kwargs(monkeypatch):
     assert captured["run_metadata_out"] is meta
     assert captured["process_kwargs"] is proc_kw
     assert captured["system_name"] == "Cu111_yaml"
+
+
+def test_parse_campaign_termination_index_validation_and_forwarding():
+    """#26: substrate.termination_index is accepted with bulk_id and validated."""
+    doc = parse_campaign_dict(
+        {
+            **_VALID_BASE,
+            "substrate": {**_VALID_BASE["substrate"], "termination_index": 2},
+        }
+    )
+    assert doc.substrate["termination_index"] == 2
+
+    with pytest.raises(ValueError, match="termination_index.*non-negative integer"):
+        parse_campaign_dict(
+            {
+                **_VALID_BASE,
+                "substrate": {**_VALID_BASE["substrate"], "termination_index": -1},
+            }
+        )
+    with pytest.raises(ValueError, match="termination_index.*non-negative integer"):
+        parse_campaign_dict(
+            {
+                **_VALID_BASE,
+                "substrate": {**_VALID_BASE["substrate"], "termination_index": True},
+            }
+        )
+    with pytest.raises(ValueError, match="termination_index.*can only be used with"):
+        parse_campaign_dict(
+            {
+                **_VALID_BASE,
+                "substrate": {
+                    "slab_file": "slab.xyz",
+                    "material_type": "slab",
+                    "termination_index": 1,
+                },
+            }
+        )

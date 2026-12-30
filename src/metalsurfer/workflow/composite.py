@@ -43,6 +43,7 @@ from ..models import PlacementDescriptor, ScreeningResult, saturation_molecule_l
 from ..optimization import optimize_adsorbate_slab_batched
 from ..placement._constants import (
     _CONTACT_CLEARANCE_PAD_ANGSTROM,
+    _CONTACT_SHELL_MARGIN_ANGSTROM,
     _GEOM_TOL_FINE,
     _MOTIF_NOVELTY_WEIGHT,
     _VECTOR_NORM_EPS,
@@ -69,6 +70,7 @@ from ..placement.occupancy import incoming_inplane_radius, lateral_contact_shell
 from ..placement.pose.checks import _validate_posed_adsorbate
 from ..placement.pose.context import com_z_offset, no_site_radial_origin
 from ..placement.pose.finalize import _optional_slab_xy_frac
+from ..placement.pose.recovery import cull_fixed_cloud_within_radius
 from ..placement.site_context import SiteContext
 from ..placement.site_coords import _slab_normal
 from ..surface_prep.freeze import frozen_indices_from_constraints
@@ -230,7 +232,7 @@ def _fixed_cloud_from_coverage_and_results(
     slab_cloud: _SlabRescueCloud | None = None,
     include_vdw: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Return coverage-slab positions, covalent radii, and optional vdW radii, plus packed suffixes."""
+    """Return positions, covalent radii, and optional vdW radii for *slab_atoms* concatenated with packed *suffixes*."""
     if slab_cloud is not None:
         pos_chunks = [slab_cloud.positions]
         rad_chunks = [slab_cloud.covalent_radii]
@@ -368,11 +370,11 @@ def _try_rescue_suffix(
     config: AdsorptionConfig,
     material_type: str = "slab",
     site_context: SiteContext | None = None,
-    fixed_vdw_radii: np.ndarray | None = None,
+    fixed_vdw_radii: np.ndarray | None,
 ) -> ScreeningResult | None:
     """Clash-descend a candidate suffix against *fixed_pos*; None if unsalvageable."""
     ads = candidate.atoms[candidate.slab_size :].copy()
-    _, origin = _unwrapped_positions_and_com(
+    unwrapped_pos, origin = _unwrapped_positions_and_com(
         np.asarray(ads.get_positions(), dtype=float), cell=cell, pbc=pbc
     )
     n_hat = _resolve_site_normal(candidate, slab_atoms, site_context=site_context)
@@ -389,24 +391,77 @@ def _try_rescue_suffix(
     n_sub = int(n_substrate)
     enforce_vdw = bool(config.reject_vdw_overlaps) and len(fixed_radii) > 0
     fix_vdw = fixed_vdw_radii if enforce_vdw else None
-    thresholds = mixed_covalent_vdw_thresholds(
-        moving_r,
+    moving_vdw = atom_radii_for_symbols(ads_syms, use_vdw=True) if enforce_vdw else None
+    x_range, y_range, dz_bound = bounds
+    max_dz = (
+        max(abs(float(dz_bound[0])), abs(float(dz_bound[1])))
+        if isinstance(dz_bound, tuple)
+        else abs(float(dz_bound))
+    )
+    max_shift = math.hypot(
+        max(abs(float(x_range[0])), abs(float(x_range[1]))),
+        max(abs(float(y_range[0])), abs(float(y_range[1]))),
+        max_dz,
+    )
+    mol_extent = (
+        float(np.max(np.linalg.norm(unwrapped_pos - origin, axis=1)))
+        if len(unwrapped_pos) > 0
+        else 0.0
+    )
+    max_gate = float(config.min_initial_distance)
+    if moving_r.size > 0 and len(fixed_radii) > 0:
+        max_mov_cov = float(np.max(moving_r))
+        if n_sub > 0:
+            max_gate = max(
+                max_gate,
+                float(config.min_contact_ratio)
+                * (max_mov_cov + float(np.max(fixed_radii[:n_sub]))),
+            )
+        if n_sub < len(fixed_radii):
+            max_gate = max(
+                max_gate,
+                float(config.connectivity_multiplier)
+                * (max_mov_cov + float(np.max(fixed_radii[n_sub:]))),
+            )
+        if (
+            enforce_vdw
+            and moving_vdw is not None
+            and fix_vdw is not None
+            and len(fix_vdw) > 0
+        ):
+            max_gate = max(
+                max_gate,
+                float(config.vdw_overlap_scale)
+                * (float(np.max(moving_vdw)) + float(np.max(fix_vdw))),
+            )
+    cutoff = mol_extent + max_shift + max_gate + _CONTACT_SHELL_MARGIN_ANGSTROM
+    culled_pos, culled_radii, culled_n_sub, culled_vdw = cull_fixed_cloud_within_radius(
+        origin,
+        fixed_pos,
         fixed_radii,
         n_substrate=n_sub,
+        cell=cell,
+        pbc=pbc,
+        cutoff=cutoff,
+        fixed_vdw_radii=fix_vdw,
+    )
+    use_vdw = enforce_vdw and len(culled_radii) > 0
+    thresholds = mixed_covalent_vdw_thresholds(
+        moving_r,
+        culled_radii,
+        n_substrate=culled_n_sub,
         substrate_scale=float(config.min_contact_ratio),
         adsorbate_scale=float(config.connectivity_multiplier),
         absolute_floor=float(config.min_initial_distance),
-        enforce_vdw=enforce_vdw,
-        moving_vdw_radii=(
-            atom_radii_for_symbols(ads_syms, use_vdw=True) if enforce_vdw else None
-        ),
-        fixed_vdw_radii=fix_vdw,
+        enforce_vdw=use_vdw,
+        moving_vdw_radii=moving_vdw if use_vdw else None,
+        fixed_vdw_radii=culled_vdw if use_vdw else None,
         vdw_scale=float(config.vdw_overlap_scale),
     )
     new_pos, az_delta, ok = resolve_rigid_clash(
         ads,
-        fixed_pos,
-        fixed_radii,
+        culled_pos,
+        culled_radii,
         origin=origin,
         site_frame=frame,
         cell=cell,
@@ -483,6 +538,7 @@ class _PackingContext:
     pre_ads_frag: Atoms | None
     pre_ads_pos: np.ndarray | None
     pre_ads_radii: np.ndarray | None
+    pre_ads_vdw_radii: np.ndarray | None
 
 
 def _make_packing_context(
@@ -520,6 +576,13 @@ def _make_packing_context(
         if pre_ads_frag is not None and len(pre_ads_frag) > 0
         else None
     )
+    pre_ads_vdw_radii = (
+        tabulated_radii(list(pre_ads_frag.get_chemical_symbols()), kind="vdw")
+        if config.reject_vdw_overlaps
+        and pre_ads_frag is not None
+        and len(pre_ads_frag) > 0
+        else None
+    )
     cloud = (
         slab_cloud
         if slab_cloud is not None or not resolve_slab_cloud
@@ -546,6 +609,7 @@ def _make_packing_context(
         pre_ads_frag=pre_ads_frag,
         pre_ads_pos=pre_ads_pos,
         pre_ads_radii=pre_ads_radii,
+        pre_ads_vdw_radii=pre_ads_vdw_radii,
     )
 
 
@@ -573,14 +637,18 @@ def _append_to_packed_tuplet(
         else fragments
     )
 
+    enforce_vdw = bool(config.reject_vdw_overlaps)
+    vdw_scale = float(config.vdw_overlap_scale)
+
     def _clear_of_pre_ads(frag: Atoms) -> bool:
         if pack_ctx.pre_ads_pos is None or pack_ctx.pre_ads_radii is None:
             return True
         pos_f = np.asarray(frag.get_positions(), dtype=float)
         if pos_f.size == 0:
             return True
-        rad_f = tabulated_radii(list(frag.get_chemical_symbols()), kind="covalent")
-        return (
+        syms_f = list(frag.get_chemical_symbols())
+        rad_f = tabulated_radii(syms_f, kind="covalent")
+        if (
             _min_covalent_ratio_from_arrays(
                 pos_f,
                 rad_f,
@@ -589,8 +657,50 @@ def _append_to_packed_tuplet(
                 cell=cell,
                 pbc=pack_ctx.ratio_pbc,
             )
-            > adsorbate_scale
-        )
+            <= adsorbate_scale
+        ):
+            return False
+        if enforce_vdw and pack_ctx.pre_ads_vdw_radii is not None:
+            vdw_f = tabulated_radii(syms_f, kind="vdw")
+            if (
+                _min_covalent_ratio_from_arrays(
+                    pos_f,
+                    vdw_f,
+                    pack_ctx.pre_ads_pos,
+                    pack_ctx.pre_ads_vdw_radii,
+                    cell=cell,
+                    pbc=pack_ctx.ratio_pbc,
+                )
+                <= vdw_scale
+            ):
+                return False
+        return True
+
+    def _vdw_clear_of_group(frag: Atoms) -> bool:
+        if not enforce_vdw:
+            return True
+        pos_f = np.asarray(frag.get_positions(), dtype=float)
+        if pos_f.size == 0:
+            return True
+        vdw_f = tabulated_radii(list(frag.get_chemical_symbols()), kind="vdw")
+        for other in fragments:
+            pos_o = np.asarray(other.get_positions(), dtype=float)
+            if pos_o.size == 0:
+                continue
+            vdw_o = tabulated_radii(list(other.get_chemical_symbols()), kind="vdw")
+            if (
+                _min_covalent_ratio_from_arrays(
+                    pos_f,
+                    vdw_f,
+                    pos_o,
+                    vdw_o,
+                    cell=cell,
+                    pbc=pack_ctx.ratio_pbc,
+                )
+                <= vdw_scale
+            ):
+                return False
+        return True
 
     def _is_clear(frag: Atoms, *, check_group: bool = True) -> bool:
         if check_group and not all(
@@ -603,6 +713,8 @@ def _append_to_packed_tuplet(
             )
             for other in fragments
         ):
+            return False
+        if not _vdw_clear_of_group(frag):
             return False
         return _clear_of_pre_ads(frag)
 

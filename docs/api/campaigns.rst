@@ -21,9 +21,11 @@ The Python ``run_*`` functions accept ``write_settings=True`` (default) to write
 ``run_metadata.json``; set ``write_settings=False`` to suppress it. When both
 ``save_results=False`` and ``write_settings=False`` (and debug structure flags
 are off), no results directories are created on disk. ``surface_type`` and
-molecule names must be safe single-segment path labels (non-empty, without path
-separators or ``.`` / ``..``). ``run_campaign`` does not expose ``write_settings``
-(YAML runs always write ``run_metadata.json``).
+molecule names must be safe single-segment path labels (non-empty, at most
+200 UTF-8 bytes, without path separators or ``.`` / ``..``).
+:func:`~metalsurfer.run_campaign` exposes ``skip_existing``, ``save_results``,
+``write_settings``, ``run_metadata_out``, ``process_kwargs``, and
+``system_name`` (forwarding them to the selected runner).
 
 BO vs non-BO is chosen by **which function you call** (or the YAML
 ``campaign`` field below)—not by a flag on

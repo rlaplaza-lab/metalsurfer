@@ -66,6 +66,7 @@ dmypy.json
 Thumbs.db
 
 # Project-specific: run outputs and caches
+.metalsurfer.lock
 logs/
 results*/
 examples/*/

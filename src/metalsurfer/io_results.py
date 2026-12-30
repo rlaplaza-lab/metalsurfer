@@ -108,14 +108,14 @@ _DIR_LOCKS_GUARD = threading.Lock()
 _DIR_LOCKS: dict[Path, list[Any]] = {}
 _FLOCK_UNSUPPORTED_ERRNOS: frozenset[int] = frozenset(
     code
-    for name in ("ENOSYS", "EOPNOTSUPP", "ENOTSUP", "ENOLCK", "EPERM", "EINVAL")
+    for name in ("ENOSYS", "EOPNOTSUPP", "ENOTSUP", "ENOLCK")
     if isinstance(code := getattr(errno, name, None), int)
 )
 
 
 @contextlib.contextmanager
 def _results_dir_lock(results_dir: Path):
-    """Serialize mutating results-directory I/O across threads and processes."""
+    """Serialize read-modify-write metadata/CSV merges and multi-file saturation-step XYZ updates across threads and processes."""
     resolved = Path(results_dir).resolve()
     with _DIR_LOCKS_GUARD:
         entry = _DIR_LOCKS.get(resolved)
@@ -363,13 +363,30 @@ _ATOMIC_REPLACE_METADATA_KEYS: frozenset[str] = frozenset(
 def _merge_run_metadata(
     existing: dict[str, Any] | None,
     updates: dict[str, Any],
+    *,
+    merge_resolved_configs: bool = False,
 ) -> dict[str, Any]:
-    """Merge *updates* into *existing* run metadata (replacing atomic keys wholesale)."""
+    """Merge *updates* into *existing* run metadata (replacing atomic keys wholesale).
+
+    When *merge_resolved_configs* is ``True`` and *updates* supplies a non-empty
+    ``resolved_configs`` mapping alongside an existing ``resolved_configs``
+    mapping, top-level molecule keys are shallow-merged
+    (``{**existing_rc, **new_rc}``) so untouched molecules are preserved while
+    each updated molecule's config is still replaced wholesale.
+    """
     merged = {} if existing is None else dict(existing)
     for key, value in updates.items():
         if key in _ATOMIC_REPLACE_METADATA_KEYS:
             if value is None:
                 merged.pop(key, None)
+            elif (
+                key == "resolved_configs"
+                and merge_resolved_configs
+                and isinstance(value, dict)
+                and value
+                and isinstance(merged.get(key), dict)
+            ):
+                merged[key] = {**cast(dict[str, Any], merged[key]), **value}
             else:
                 merged[key] = value
         elif (
@@ -384,7 +401,12 @@ def _merge_run_metadata(
     return merged
 
 
-def _write_run_metadata_file(results_dir: Path, metadata: dict[str, Any]) -> Path:
+def _write_run_metadata_file(
+    results_dir: Path,
+    metadata: dict[str, Any],
+    *,
+    merge_resolved_configs: bool = False,
+) -> Path:
     """Write run metadata JSON under *results_dir*, merging with any existing file."""
     results_dir.mkdir(parents=True, exist_ok=True)
     path = results_dir / "run_metadata.json"
@@ -407,7 +429,9 @@ def _write_run_metadata_file(results_dir: Path, metadata: dict[str, Any]) -> Pat
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 _warn_unreadable_existing(path, exc)
                 existing = None
-        merged = _merge_run_metadata(existing, metadata)
+        merged = _merge_run_metadata(
+            existing, metadata, merge_resolved_configs=merge_resolved_configs
+        )
         _atomic_write_json(path, merged)
     return path
 
@@ -415,12 +439,33 @@ def _write_run_metadata_file(results_dir: Path, metadata: dict[str, Any]) -> Pat
 def write_run_settings(
     surface_type: str,
     config: AdsorptionConfig,
+    *,
+    merge_resolved_configs: bool = False,
     **run_info: Any,
 ) -> None:
     """Persist run config and optional run info to ``run_metadata.json``.
 
-    Merges with any existing metadata in the results directory (for example
-    timing blocks written via :func:`_timing_extra_fields`).
+    Standard top-level keys written to ``run_metadata.json`` are:
+
+    - ``timestamp``: UTC ISO-8601 timestamp of the write.
+    - ``surface_type``: Campaign surface type label.
+    - ``config``: As-authored JSON-safe :class:`~metalsurfer.AdsorptionConfig`
+      mapping (callables such as ``placement_filter`` omitted).
+    - ``placement_filter_set``: Whether ``config.placement_filter`` was set.
+    - Optional campaign/timing fields passed via ``**run_info``, such as
+      ``campaign``, ``campaign_kind``, ``mode``, ``molecules``,
+      ``n_molecules``, ``resolved_configs`` (per-run/molecule autotuned
+      saturation configs), ``input``, ``results``, and ``timing``.
+
+    Existing metadata in the results directory is merged under a directory lock:
+    nested dict blocks (such as ``input``, ``results``, and ``timing``) are
+    merged recursively, whereas ``config`` and ``resolved_configs`` use
+    atomic-replace/delete semantics — a non-``None`` value replaces the block
+    wholesale and ``None`` deletes the key. When *merge_resolved_configs* is
+    ``True`` and a non-empty ``resolved_configs`` dict is supplied alongside an
+    existing dict, top-level molecule keys are shallow-merged
+    (``{**existing, **new}``) so resumed subset runs preserve prior molecules
+    while replacing updated molecules' configs wholesale.
 
     Parameters
     ----------
@@ -428,6 +473,9 @@ def write_run_settings(
         Campaign surface type label.
     config
         Adsorption configuration.
+    merge_resolved_configs
+        When ``True``, shallow-merge a non-empty ``resolved_configs`` dict into
+        existing ``resolved_configs`` instead of replacing it wholesale.
     **run_info
         Optional additional run metadata fields.
     """
@@ -437,7 +485,9 @@ def write_run_settings(
         config=config,
         extra_fields=run_info,
     )
-    path = _write_run_metadata_file(results_dir, metadata)
+    path = _write_run_metadata_file(
+        results_dir, metadata, merge_resolved_configs=merge_resolved_configs
+    )
     logger.info("Run settings written to %s", path)
 
 
@@ -574,7 +624,7 @@ def _merge_and_write_csv(
 ) -> None:
     """Merge *rows* into *path* (preserving untouched keys), optionally pruning stale keys."""
     prune_set = {str(k) for k in prune_keys} if prune_keys else set()
-    if not rows and not prune_set:
+    if not rows and (not prune_set or not path.exists()):
         return
     with _results_dir_lock(path.parent):
         if rows:
@@ -1533,8 +1583,11 @@ def _write_saturation_step_xyz(
     with _results_dir_lock(lock_dir):
         _write_clean_xyz(best.atoms, primary)
         _link_or_copy_replace(primary, energy_path)
+        stale_re = re.compile(
+            rf"step_{step:03d}_Eads_[-+]?(?:\d+\.\d{{4}}|nan|inf)\.xyz"
+        )
         for stale in mol_dir_path.glob(f"step_{step:03d}_Eads_*.xyz"):
-            if stale != energy_path:
+            if stale != energy_path and stale_re.fullmatch(stale.name):
                 stale.unlink(missing_ok=True)
         adsorbate = best.atoms[best.slab_size :]
         _write_clean_xyz(adsorbate, paths["step_adsorbate_path"])

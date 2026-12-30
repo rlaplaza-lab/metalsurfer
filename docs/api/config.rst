@@ -42,10 +42,11 @@ substrate (:doc:`surface_prep`). See :doc:`../guides/configuration`.
 
    Thickness along the surface normal used to (1) identify top-layer atoms for
    the optional ``topology`` slab plugin and (2), when ``relax_top_layer=True``
-   on prep, define the **simple height band** of substrate atoms left free
-   during adsorption (distinct from the stepped site-discovery mask). Larger
-   values (e.g. ``≈2.1`` Å) free multiple Cu(111) layers on thin multi-layer
-   slabs.
+   on prep, cluster slab heights and peel sparse decorations and chemically
+   disjoint adsorbate overlayers to anchor the top substrate layer, leaving all
+   atoms within ``top_layer_tolerance`` of (or above) that layer free during
+   adsorption (distinct from the stepped site-discovery mask). Larger values
+   (e.g. ``≈2.1`` Å) free multiple Cu(111) layers on thin multi-layer slabs.
 
 ``symmetry_tolerance``
    **Type:** ``float`` · **Default:** ``0.1`` (Å)
@@ -96,7 +97,10 @@ substrate (:doc:`surface_prep`). See :doc:`../guides/configuration`.
    **Type:** ``float | None`` · **Default:** ``None``
 
    Force convergence threshold for prep relaxation. When ``None``, falls back to
-   ``fmax``.
+   ``fmax``. The ``fmax <= max_force_convergence`` validation applies only to
+   placement ``fmax`` (not prep ``slab_relaxation_fmax`` or
+   ``adatom_relaxation_fmax``); ``adatom_relaxation_fmax=None`` falls back to
+   ``config.slab_relaxation_fmax`` (and then ``config.fmax``).
 
 ``slab_relaxation_steps``
    **Type:** ``int`` · **Default:** ``200``

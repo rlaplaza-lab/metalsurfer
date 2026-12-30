@@ -175,10 +175,11 @@ def _align_to_columns(
     """Reindex ``df`` to ``ref``'s columns, filling missing non-pose columns neutrally.
 
     Missing non-pose columns are filled with the finite median of ``ref[col]``
-    (falling back to ``0.0`` when no finite values exist) so prior rows stay
-    neutral after downstream z-scoring. Missing required pose/quaternion
-    columns remain zero-filled so pose validation never synthesizes fake
-    orientations.
+    (or the nearest observed integer conformer index to the median for
+    ``conformer_index``, falling back to ``0.0`` when no finite values exist)
+    so prior rows stay neutral after downstream z-scoring. Missing required
+    pose/quaternion columns remain zero-filled so pose validation never
+    synthesizes fake orientations.
     """
     out = df.reindex(columns=ref.columns)
     for col in ref.columns:
@@ -189,7 +190,16 @@ def _align_to_columns(
             continue
         ref_vals = pd.to_numeric(ref[col], errors="coerce").to_numpy(dtype=float)
         finite_vals = ref_vals[np.isfinite(ref_vals)]
-        out[col] = float(np.median(finite_vals)) if finite_vals.size > 0 else 0.0
+        if finite_vals.size == 0:
+            fill = 0.0
+        elif col == "conformer_index":
+            nearest = finite_vals[
+                int(np.argmin(np.abs(finite_vals - np.median(finite_vals))))
+            ]
+            fill = float(int(round(float(nearest))))
+        else:
+            fill = float(np.median(finite_vals))
+        out[col] = fill
     return out
 
 
@@ -333,10 +343,23 @@ def _transfer_trust_gate(
         if cur_groups is not None:
             n_prev = len(y_prev)
             if np.issubdtype(cur_groups.dtype, np.integer):
-                cur_int = cur_groups.astype(np.int64, copy=False)
-                base = int(cur_int.min()) - 1 if cur_int.size else -1
-                prev_groups = base - np.arange(n_prev, dtype=np.int64)
-                combined_groups = np.concatenate([cur_int, prev_groups], axis=0)
+                i64 = np.iinfo(np.int64)
+                min_g = int(cur_groups.min()) if cur_groups.size else 0
+                max_g = int(cur_groups.max()) if cur_groups.size else 0
+                if min_g >= int(i64.min) + n_prev and max_g <= int(i64.max):
+                    cur_int = cur_groups.astype(np.int64, copy=False)
+                    if n_prev > 0:
+                        base = np.int64(min_g - 1)
+                        prev_groups = base - np.arange(n_prev, dtype=np.int64)
+                        combined_groups = np.concatenate([cur_int, prev_groups], axis=0)
+                    else:
+                        combined_groups = cur_int
+                else:
+                    combined_groups = np.array(
+                        [int(g) for g in cur_groups]
+                        + [min_g - 1 - i for i in range(n_prev)],
+                        dtype=object,
+                    )
             else:
                 cur_obj = np.array([f"cur:{g}" for g in cur_groups], dtype=object)
                 prev_obj = np.array([f"prior:{i}" for i in range(n_prev)], dtype=object)

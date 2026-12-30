@@ -482,7 +482,11 @@ class ComputationContext:
 
     def settings_hash(self) -> str:
         """Deterministic hash of computation settings (first 12 hex chars)."""
-        blob = json.dumps(self.to_dict(), sort_keys=True).encode()
+        payload = self.to_dict()
+        dev = payload.get("device")
+        if isinstance(dev, str) and (dev == "cuda" or dev.startswith("cuda:")):
+            payload["device"] = "cuda"
+        blob = json.dumps(payload, sort_keys=True).encode()
         return hashlib.sha256(blob).hexdigest()[:_SETTINGS_HASH_HEX_LEN]
 
     def to_flat_row(
@@ -509,7 +513,8 @@ class ComputationContext:
                 spec.name: getattr(self, spec.name)
                 for spec in _CONTEXT_FIELDS
                 if spec.name != "material_type"
-            }
+            },
+            max_force_convergence=max(DEFAULT_FMAX, float(self.fmax)),
         )
 
 

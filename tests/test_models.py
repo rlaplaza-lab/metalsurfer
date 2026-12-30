@@ -890,3 +890,70 @@ def test_saturation_molecule_label_strips_dangling_escape_at_truncation_boundary
         assert label.startswith("a" * 161 + "~h")
         assert len(label.encode("utf-8")) <= 180
         assert validate_safe_path_label(label) == label
+
+
+def test_step_to_rows_empty_skip_detail_transfer_precedence_and_oof_column():
+    """#51 & #61: empty step rows early-return/skip transfer check, detail row
+    prefers best_result.molecule, and BOTransferInfo exports bo_oof_failed_rounds.
+    """
+    from metalsurfer.models import BOTransferInfo, MultiMolSaturationStepResult
+
+    assert BOTransferInfo().to_saturation_columns()["bo_oof_failed_rounds"] == 0
+    assert (
+        BOTransferInfo(oof_failed_rounds=3).to_saturation_columns()[
+            "bo_oof_failed_rounds"
+        ]
+        == 3
+    )
+
+    sr_a = make_screening_result(molecule="A", placement_id=0, energy_adsorption=-1.0)
+    # SaturationStepResult.to_rows early-returns [] when all_results is empty even
+    # if bo_transfer_enabled=True and transfer is None.
+    empty_step = SaturationStepResult(
+        step=1,
+        molecule="A",
+        n_molecules_on_slab=0,
+        best_result=sr_a,
+        all_results=[],
+        bo_transfer_enabled=True,
+        transfer=None,
+    )
+    assert empty_step.to_rows(results_dir="results_test", saturation_molecule="A") == []
+
+    # MultiMolSaturationStepResult.to_rows skips empty per-molecule lists before
+    # checking transfer, while still validating molecule path labels.
+    info_a = BOTransferInfo(transfer_used=True, oof_failed_rounds=2)
+    info_ab = BOTransferInfo(transfer_used=False, oof_failed_rounds=9)
+    mm_step = MultiMolSaturationStepResult(
+        step=1,
+        winning_molecule="A+B",
+        n_molecules_on_slab=0,
+        best_result=sr_a,
+        per_molecule_results={"A": [sr_a], "B": []},
+        per_molecule_budgets={"A": 2, "B": 0},
+        bo_transfer_enabled=True,
+        transfer_by_molecule={"A": info_a, "A+B": info_ab},
+    )
+    rows = mm_step.to_rows(results_dir="results_test", molecules_label="A_B")
+    assert len(rows) == 1
+    assert rows[0]["molecule"] == "A"
+    assert rows[0]["bo_oof_failed_rounds"] == 2
+
+    # to_detail_row prefers best_result.molecule ("A") over winning_molecule ("A+B").
+    detail = mm_step.to_detail_row(results_dir="results_test", molecules_label="A_B")
+    assert detail["bo_transfer_used"] is True
+    assert detail["bo_oof_failed_rounds"] == 2
+
+    # Unsafe empty molecule label still fails path validation.
+    bad_mm_step = MultiMolSaturationStepResult(
+        step=1,
+        winning_molecule="A",
+        n_molecules_on_slab=0,
+        best_result=sr_a,
+        per_molecule_results={"../escape": []},
+        per_molecule_budgets={"../escape": 0},
+        bo_transfer_enabled=True,
+        transfer_by_molecule={},
+    )
+    with pytest.raises(ValueError):
+        bad_mm_step.to_rows(results_dir="results_test", molecules_label="A")

@@ -432,6 +432,7 @@ class _TransferRoundState:
     disabled_reason: str | None = None
     last_mae_delta: float | None = None
     weight_share: float = 0.0
+    oof_failed_rounds: int = 0
 
 
 def _build_round_surrogate(
@@ -524,6 +525,8 @@ def _build_round_surrogate(
         if result.transfer_disabled:
             state.disabled = True
             state.disabled_reason = result.transfer_disabled_reason
+        if getattr(result.surrogate, "bo_oof_failed_", False):
+            state.oof_failed_rounds += 1
         return result.surrogate, not state.disabled
 
     surrogate = train_surrogate(
@@ -536,6 +539,8 @@ def _build_round_surrogate(
         is_penalty=current_is_penalty,
         groups=current_groups,
     )
+    if getattr(surrogate, "bo_oof_failed_", False):
+        state.oof_failed_rounds += 1
     return surrogate, False
 
 
@@ -647,6 +652,7 @@ def _pack_bo_outputs(
         transfer_bad_rounds=int(transfer_state.bad_rounds),
         transfer_last_mae_delta=transfer_state.last_mae_delta,
         transfer_weight_share=float(transfer_state.weight_share),
+        oof_failed_rounds=int(transfer_state.oof_failed_rounds),
     )
     return memory, info
 
@@ -1021,14 +1027,20 @@ def process_molecule_bayesian(
             log_empty_selection=True,
         )
 
+        oof_suffix = (
+            f", oof_failed_rounds={transfer_state.oof_failed_rounds}"
+            if transfer_state.oof_failed_rounds > 0
+            else ""
+        )
         logger.info(
-            "BO complete: %d total evaluated (%d acquisition batches), %d valid results, best E_ads=%.4f eV",
+            "BO complete: %d total evaluated (%d acquisition batches), %d valid results, best E_ads=%.4f eV%s",
             acq_state.total_evaluated,
             batches_run,
             len(all_results),
             acq_state.best_energy
             if np.isfinite(acq_state.best_energy)
             else float("nan"),
+            oof_suffix,
         )
         _summarize_failure_events(
             bo_failure_events, label=f"{molecule_name} BO evaluation"

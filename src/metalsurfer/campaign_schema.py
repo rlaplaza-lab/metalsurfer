@@ -14,6 +14,7 @@ from .config import (
     _check_bool,
     _check_choice,
     _check_non_empty_str,
+    _check_non_negative_int,
     _reject_unknown_keys,
     _require_mapping,
     _validate_miller_and_supercell,
@@ -37,6 +38,7 @@ _SUBSTRATE_KEYS = frozenset(
         "bulk_id",
         "miller_indices",
         "supercell",
+        "termination_index",
         "slab_file",
         "slab",
         "alloy_host",
@@ -125,6 +127,10 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
         substrate["supercell"] = supercell_tuple
     else:
         substrate.pop("supercell", None)
+    if "termination_index" in substrate:
+        substrate["termination_index"] = _check_non_negative_int(
+            "substrate.termination_index", substrate["termination_index"]
+        )
     for prefix in ("slab_relaxation", "adatom_relaxation"):
         _validate_relaxation_settings(
             substrate.get(f"{prefix}_mode"),
@@ -220,6 +226,7 @@ def parse_campaign_dict(data: Mapping[str, Any]) -> CampaignDocument:
         slab=substrate.get("slab"),
         miller_indices=substrate.get("miller_indices"),
         supercell=substrate.get("supercell"),
+        termination_index=substrate.get("termination_index", 0),
         alloy_fraction=substrate.get("alloy_fraction", 0.0),
         alloy_guest=substrate.get("alloy_guest"),
         enforce_top_layer_fraction=substrate.get("enforce_top_layer_fraction", False),

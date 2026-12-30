@@ -1240,18 +1240,10 @@ def test_debug_site_overlays_molecule_label_and_saturation_vasp_system_name(work
     assert "SYSTEM = water on Cu111_demo" in incar
 
 
-def test_skip_existing_accepts_cuda_device_alias_and_rejects_mismatch(
-    workdir, monkeypatch
-):
-    """Resume matches bare 'cuda' against active 'cuda:0' alias while still rejecting real mismatches (#1)."""
+def test_skip_existing_accepts_cuda_device_alias_and_rejects_mismatch(workdir):
+    """Resume matches bare 'cuda' against 'cuda:0' alias while still rejecting real mismatches (#1)."""
     from metalsurfer.io_results import save_summary_results, screening_run_result
     from metalsurfer.workflow import shared as shared_mod
-
-    monkeypatch.setattr(
-        shared_mod,
-        "_device_key",
-        lambda dev: "cuda:0" if str(dev).strip().lower() == "cuda" else str(dev),
-    )
 
     cfg_cuda0 = AdsorptionConfig(seed=1, fmax=0.05, device="cuda:0")
     cfg_cuda = AdsorptionConfig(seed=1, fmax=0.05, device="cuda")
@@ -1361,6 +1353,114 @@ def test_merge_run_metadata_replaces_and_clears_resolved_configs(workdir):
     write_run_settings(
         surface_type="resolved_merge_test",
         config=AdsorptionConfig(num_placements=5, seed=3),
+        resolved_configs=None,
+    )
+    meta_cleared = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert "resolved_configs" not in meta_cleared
+
+
+@pytest.mark.parametrize("err_code", [errno.EPERM, errno.EINVAL])
+def test_results_dir_lock_reraises_eperm_and_einval(tmp_path, monkeypatch, err_code):
+    """_results_dir_lock propagates EPERM/EINVAL rather than treating them as unsupported flock (#27)."""
+    import metalsurfer.io_results as io_mod
+
+    if io_mod.fcntl is None:
+        pytest.skip("fcntl unavailable on this platform")
+
+    io_mod._DIR_LOCKS.clear()
+
+    def _fail(_fd, _op):
+        raise OSError(err_code, "lock denied")
+
+    monkeypatch.setattr(io_mod.fcntl, "flock", _fail)
+    with pytest.raises(OSError) as exc_info, io_mod._results_dir_lock(tmp_path):
+        pass
+    assert exc_info.value.errno == err_code
+    assert io_mod._DIR_LOCKS == {}
+
+
+def test_merge_and_write_csv_prune_nonexistent_does_not_create_dir_or_lock(tmp_path):
+    """Pruning a nonexistent CSV path exits before creating the parent dir or lock file (#28)."""
+    from metalsurfer.io_results import _merge_and_write_csv
+
+    missing_dir = tmp_path / "never_created"
+    missing_csv = missing_dir / "saturation_details.csv"
+    _merge_and_write_csv(missing_csv, [], prune_keys={"water"})
+    assert not missing_dir.exists()
+    assert not (missing_dir / ".metalsurfer.lock").exists()
+
+
+def test_write_saturation_step_xyz_preserves_non_generated_eads_files(tmp_path):
+    """Stale cleanup unlinks only generated step_NNN_Eads_<float|nan|inf>.xyz files (#41)."""
+    slab = _tiny_cu_slab()
+    mol_dir = tmp_path / "mol"
+    mol_dir.mkdir()
+
+    old_generated = mol_dir / "step_001_Eads_-1.0000.xyz"
+    old_generated.write_text("old generated\n", encoding="utf-8")
+    old_nan = mol_dir / "step_001_Eads_nan.xyz"
+    old_nan.write_text("old nan\n", encoding="utf-8")
+    user_ref = mol_dir / "step_001_Eads_dft_ref.xyz"
+    user_ref.write_text("user dft reference\n", encoding="utf-8")
+
+    best = make_screening_result(
+        atoms=slab, energy_adsorption=-1.25, slab_size=len(slab)
+    )
+    _write_saturation_step_xyz(best, str(mol_dir), step=1)
+
+    assert (mol_dir / "step_001_Eads_-1.2500.xyz").exists()
+    assert not old_generated.exists()
+    assert not old_nan.exists()
+    assert user_ref.exists()
+    assert user_ref.read_text(encoding="utf-8") == "user dft reference\n"
+
+
+def test_merge_run_metadata_resolved_configs_shallow_merge_vs_replace(workdir):
+    """merge_resolved_configs=True preserves untouched molecules while replacing updated ones wholesale (#17)."""
+    from metalsurfer.io_results import write_run_settings
+
+    cfg = AdsorptionConfig(num_placements=None, seed=3)
+    write_run_settings(
+        surface_type="resolved_shallow_merge",
+        config=cfg,
+        resolved_configs={
+            "water": {"num_placements": 8, "bo": {"initial_random": 4, "stale": 1}},
+            "methane": {"num_placements": 12},
+        },
+    )
+    # Shallow merge keeps methane and replaces water's dict wholesale (dropping "stale").
+    write_run_settings(
+        surface_type="resolved_shallow_merge",
+        config=cfg,
+        merge_resolved_configs=True,
+        resolved_configs={
+            "water": {"num_placements": 10, "bo": {"initial_random": 6}},
+            "ethanol": {"num_placements": 14},
+        },
+    )
+    meta_path = workdir / "results_resolved_shallow_merge" / "run_metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["resolved_configs"] == {
+        "water": {"num_placements": 10, "bo": {"initial_random": 6}},
+        "methane": {"num_placements": 12},
+        "ethanol": {"num_placements": 14},
+    }
+
+    # merge_resolved_configs=False replaces wholesale.
+    write_run_settings(
+        surface_type="resolved_shallow_merge",
+        config=cfg,
+        merge_resolved_configs=False,
+        resolved_configs={"co": {"num_placements": 6}},
+    )
+    meta_replaced = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta_replaced["resolved_configs"] == {"co": {"num_placements": 6}}
+
+    # resolved_configs=None deletes the key even when merge_resolved_configs=True.
+    write_run_settings(
+        surface_type="resolved_shallow_merge",
+        config=cfg,
+        merge_resolved_configs=True,
         resolved_configs=None,
     )
     meta_cleared = json.loads(meta_path.read_text(encoding="utf-8"))
