@@ -12,7 +12,6 @@ Registered plugins:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -30,11 +29,15 @@ from .._numeric_defaults import (
 from ..config import validate_site_generator_for_material
 from ..site_plugin_ids import PLUGIN_ALLOWED_MATERIALS, SITE_GENERATORS
 from ._material import validate_material_type
-from .geometry import framework_radii_from_symbols
+from .cutoffs import tabulated_radii
 from .site_coords import SidePolicy
 from .site_rolling_probe import generate_rolling_probe_sites
 from .site_topology import generate_topology_sites
-from .site_types import SiteCandidateBatch, empty_candidate_batch
+from .site_types import (
+    SiteCandidateBatch,
+    concat_candidate_batches,
+    empty_candidate_batch,
+)
 from .site_voronoi import generate_voronoi_void_sites
 
 __all__ = [
@@ -76,83 +79,8 @@ class SiteGenerationContext:
     def resolved_framework_radii(self) -> np.ndarray:
         """Return cached per-atom framework radii, computing them once on demand."""
         if self.framework_radii is None:
-            self.framework_radii = framework_radii_from_symbols(self.symbols)
+            self.framework_radii = tabulated_radii(self.symbols, kind="covalent")
         return self.framework_radii
-
-
-def concat_candidate_batches(
-    batches: Sequence[SiteCandidateBatch],
-) -> SiteCandidateBatch:
-    """Concatenate plugin batches preserving the richest accessibility tree."""
-    if len(batches) == 1:
-        return batches[0]
-    non_empty = [b for b in batches if len(b.vertices) > 0]
-    best_tree = None
-    best_margin: float | None = None
-    for b in batches:
-        if b.accessibility_tree is not None:
-            m = float(b.accessibility_tree_margin or 0.0)
-            if best_tree is None or best_margin is None or m > best_margin:
-                best_tree = b.accessibility_tree
-                best_margin = m
-    if not non_empty:
-        return empty_candidate_batch(
-            accessibility_tree=best_tree,
-            accessibility_tree_margin=best_margin,
-        )
-    if len(non_empty) == 1:
-        only = non_empty[0]
-        if (
-            only.accessibility_tree is best_tree
-            and only.accessibility_tree_margin == best_margin
-        ):
-            return only
-        return SiteCandidateBatch(
-            vertices=only.vertices,
-            source_hints=list(only.source_hints),
-            atom_indices=list(only.atom_indices),
-            normals=only.normals,
-            clearances=only.clearances,
-            accessibility_tree=best_tree,
-            accessibility_tree_margin=best_margin,
-            support_positions=(
-                list(only.support_positions)
-                if only.support_positions is not None
-                else None
-            ),
-            nn_distances=only.nn_distances,
-        )
-    has_any_supp = any(b.support_positions is not None for b in non_empty)
-    merged_supp: list[np.ndarray] | None = None
-    if has_any_supp:
-        merged_supp = []
-        for b in non_empty:
-            if b.support_positions is not None:
-                merged_supp.extend(b.support_positions)
-            else:
-                merged_supp.extend(np.empty((0, 3), dtype=float) for _ in b.vertices)
-    has_any_nn = any(b.nn_distances is not None for b in non_empty)
-    merged_nn: np.ndarray | None = None
-    if has_any_nn:
-        merged_nn = np.concatenate(
-            [
-                b.nn_distances
-                if b.nn_distances is not None
-                else np.full(len(b.vertices), np.nan, dtype=float)
-                for b in non_empty
-            ]
-        )
-    return SiteCandidateBatch(
-        vertices=np.vstack([b.vertices for b in non_empty]),
-        source_hints=[h for b in non_empty for h in b.source_hints],
-        atom_indices=[a for b in non_empty for a in b.atom_indices],
-        normals=np.vstack([b.normals for b in non_empty]),
-        clearances=np.concatenate([b.clearances for b in non_empty]),
-        accessibility_tree=best_tree,
-        accessibility_tree_margin=best_margin,
-        support_positions=merged_supp,
-        nn_distances=merged_nn,
-    )
 
 
 class SiteGenerator(Protocol):

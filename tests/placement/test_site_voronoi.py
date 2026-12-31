@@ -7,7 +7,7 @@ from scipy.spatial import KDTree
 
 import metalsurfer.placement.site_voronoi as site_voronoi_module
 from metalsurfer._geom_pbc import resolve_reduced_periodic_basis
-from metalsurfer.placement.geometry import framework_radii_from_symbols
+from metalsurfer.placement.cutoffs import tabulated_radii
 from metalsurfer.placement.site_enumeration import get_unified_sites
 from metalsurfer.placement.site_voronoi import generate_voronoi_void_sites
 
@@ -21,7 +21,7 @@ def test_voronoi_void_nn_and_clearance_match_periodic_images():
     cell = np.asarray(porous.get_cell(), dtype=float)
     pbc = np.asarray(porous.get_pbc(), dtype=bool)
     symbols = list(porous.get_chemical_symbols())
-    radii = framework_radii_from_symbols(symbols)
+    radii = tabulated_radii(symbols, kind="covalent")
 
     verts, nn_dists, clearances, _normals, tree, margin = generate_voronoi_void_sites(
         positions,
@@ -265,7 +265,7 @@ def test_voronoi_sheared_3d_cell_ret_tree_nn_clearance_and_normals(monkeypatch):
     # Two-atom pillar breaks z symmetry slightly so cage-shell normals are non-trivial.
     positions = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.0]], dtype=float)
     symbols = ["Si", "Si"]
-    radii = framework_radii_from_symbols(symbols)
+    radii = tabulated_radii(symbols, kind="covalent")
 
     v_o, nn_o, c_o, _n_o, tree_o, _ = generate_voronoi_void_sites(
         positions,

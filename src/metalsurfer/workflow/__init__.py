@@ -8,8 +8,8 @@ from .shared import MoleculeScreenOutcome
 
 __all__ = [
     "MoleculeScreenOutcome",
+    "calculate_reference_energies",
     "process_molecule",
     "process_molecule_bayesian",
-    "calculate_reference_energies",
     "run_saturation_screening",
 ]

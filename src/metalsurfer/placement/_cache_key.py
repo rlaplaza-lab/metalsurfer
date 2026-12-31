@@ -70,7 +70,7 @@ def pack_atoms_geometry_bytes(atoms: Atoms, *, include_pbc: bool = False) -> byt
         dtype="<i4",
     )
     parts = [
-        struct.pack("<i", int(len(atoms))),
+        struct.pack("<i", len(atoms)),
         _pack_f64_bytes(atoms.get_positions()),
         _pack_f64_bytes(atoms.get_cell()),
     ]

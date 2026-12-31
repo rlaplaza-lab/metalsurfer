@@ -24,7 +24,7 @@ from scipy.spatial import ConvexHull, QhullError
 
 from metalsurfer._numeric_defaults import DEFAULT_SITE_VOID_MIN_CLEARANCE
 from metalsurfer.placement._material import material_aware_pbc
-from metalsurfer.placement.geometry import framework_radii_from_symbols
+from metalsurfer.placement.cutoffs import tabulated_radii
 from metalsurfer.placement.site_coords import (
     batch_clearances,
     mic_support_positions,
@@ -179,7 +179,7 @@ def measure_system_baseline(
     pbc = np.asarray(material_aware_pbc(system.material_type), dtype=bool)
     pos = np.asarray(atoms.get_positions(), dtype=float)
     syms = list(atoms.get_chemical_symbols())
-    radii = framework_radii_from_symbols(syms)
+    radii = tabulated_radii(syms, kind="covalent")
 
     clustered = _cluster_equivalent_sites(raw, cell)
     sym = get_symmetry_aware_sites(

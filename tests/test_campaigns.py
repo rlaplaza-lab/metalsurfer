@@ -40,7 +40,7 @@ def _patch_binding_bootstrap(monkeypatch, slab_container, ref=None):
     )
 
 
-def _patch_saturation_screening(monkeypatch, slab_container, processed):
+def _patch_saturation_screening(monkeypatch, processed):
     from metalsurfer.workflow.shared import ScreeningRunBootstrap
     from tests.conftest import DummyReferenceEnergies, make_water
 
@@ -386,7 +386,7 @@ def test_run_saturation_skip_existing_inline_list(workdir, monkeypatch):
 
     processed = []
     slab_container = make_substrate()
-    _patch_saturation_screening(monkeypatch, slab_container, processed)
+    _patch_saturation_screening(monkeypatch, processed)
     monkeypatch.setattr(
         "metalsurfer.campaigns.setup_directories",
         lambda surface_types, **kwargs: None,
@@ -423,7 +423,7 @@ def test_run_saturation_logs_when_all_skipped(workdir, monkeypatch, caplog):
 
     processed = []
     slab_container = make_substrate()
-    _patch_saturation_screening(monkeypatch, slab_container, processed)
+    _patch_saturation_screening(monkeypatch, processed)
     monkeypatch.setattr(
         "metalsurfer.campaigns.setup_directories",
         lambda surface_types, **kwargs: None,
@@ -1120,3 +1120,19 @@ def test_run_saturation_skip_existing_preserves_prior_resolved_configs(
         "methanol",
     }
     assert resumed_yaml["resolved_configs"]["methanol"]["num_placements"] == 14
+
+
+def test_run_campaign_skip_existing_false_validates_molecule_names(workdir):
+    """run_campaign(skip_existing=False) must still validate molecule names and SMILES."""
+    from metalsurfer.campaign_schema import CampaignDocument
+    from metalsurfer.campaigns import run_campaign
+
+    doc = CampaignDocument(
+        campaign="adsorption",
+        surface_type="validate_names",
+        substrate={"slab": make_slab(), "material_type": "slab"},
+        molecules=[("O", "../escape")],
+        config=AdsorptionConfig(seed=1),
+    )
+    with pytest.raises(ValueError, match="molecule_name"):
+        run_campaign(doc, skip_existing=False, save_results=False, write_settings=False)

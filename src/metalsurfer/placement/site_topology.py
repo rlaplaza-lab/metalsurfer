@@ -39,9 +39,9 @@ from ._constants import (
     _SITE_DEDUP_TOLERANCE_ANG,
     _SURFACE_COVALENT_RADIUS_FALLBACK,
 )
+from .cutoffs import tabulated_radii
 from .geometry import (
     _normalize_rows,
-    framework_radii_from_symbols,
     tangent_basis_from_normal,
     unit_normal,
 )
@@ -62,10 +62,13 @@ from .site_coords import (
     wrap_anchors_with_supports,
     wrap_if_periodic,
 )
-from .site_types import SiteCandidateBatch, empty_candidate_batch
+from .site_types import (
+    SiteCandidateBatch,
+    concat_candidate_batches,
+    empty_candidate_batch,
+)
 
 _TOPOLOGY_TREE_MARGIN_PAD_ANG: float = 1.0
-_SURFACE_NORMAL_FALLBACK_NORM_EPS = SURFACE_NORMAL_FALLBACK_NORM_EPS
 
 logger = logging.getLogger(__name__)
 
@@ -157,13 +160,13 @@ def _surface_atom_normals(
     signed = _hull_signed_distances(positions[surf_idx], hull)
     on_facet = np.abs(signed) <= _NP_HULL_SURFACE_EPS
     normals = _normalize_rows(
-        on_facet.astype(float) @ eqs[:, :3], eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS
+        on_facet.astype(float) @ eqs[:, :3], eps=SURFACE_NORMAL_FALLBACK_NORM_EPS
     )
-    missing = np.linalg.norm(normals, axis=1) < _SURFACE_NORMAL_FALLBACK_NORM_EPS
+    missing = np.linalg.norm(normals, axis=1) < SURFACE_NORMAL_FALLBACK_NORM_EPS
     if np.any(missing):
         com = np.mean(positions, axis=0)
         normals[missing] = _normalize_rows(
-            positions[surf_idx[missing]] - com, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS
+            positions[surf_idx[missing]] - com, eps=SURFACE_NORMAL_FALLBACK_NORM_EPS
         )
     return normals
 
@@ -172,7 +175,7 @@ def _is_planar_quad(pts: np.ndarray, *, tol: float) -> bool:
     p = np.asarray(pts, dtype=float).reshape(4, 3)
     normal = np.cross(p[1] - p[0], p[2] - p[0])
     nrm = float(np.linalg.norm(normal))
-    if nrm < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+    if nrm < SURFACE_NORMAL_FALLBACK_NORM_EPS:
         return False
     return abs(float(np.dot(p[3] - p[0], normal / nrm))) < float(tol)
 
@@ -204,8 +207,8 @@ def _fallback_cluster_normals(positions: np.ndarray) -> np.ndarray:
     if is_planar:
         return np.broadcast_to(n_hat.reshape(1, 3), (n, 3)).copy()
     centered = pos - np.mean(pos, axis=0)
-    out = _normalize_rows(centered, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS)
-    missing = np.linalg.norm(out, axis=1) < _SURFACE_NORMAL_FALLBACK_NORM_EPS
+    out = _normalize_rows(centered, eps=SURFACE_NORMAL_FALLBACK_NORM_EPS)
+    missing = np.linalg.norm(out, axis=1) < SURFACE_NORMAL_FALLBACK_NORM_EPS
     if np.any(missing):
         _, eigvecs = principal_axes(pos)
         out[missing] = tangent_basis_from_normal(
@@ -227,7 +230,7 @@ def _local_dent_normals(
     if len(dent_arr) == 0:
         return np.empty((0, 3), dtype=float)
     pos = np.asarray(positions, dtype=float)
-    out = _normalize_rows(pos[dent_arr] - com, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS)
+    out = _normalize_rows(pos[dent_arr] - com, eps=SURFACE_NORMAL_FALLBACK_NORM_EPS)
     if float(neighbor_radius) <= 0.0 or len(pos) < 2:
         return out
     full_tree = local_tree if local_tree is not None else KDTree(pos)
@@ -241,7 +244,7 @@ def _local_dent_normals(
         if hits:
             lift = pos[ai_i] - np.mean(pos[hits], axis=0)
             nrm = float(np.linalg.norm(lift))
-            if nrm >= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+            if nrm >= SURFACE_NORMAL_FALLBACK_NORM_EPS:
                 out[row] = lift / nrm
     return out
 
@@ -493,7 +496,7 @@ def _merge_delaunay_quads(
         # Aspect ratio <= 1.48 supports both square fcc(100) (1.0) and
         # rectangular fcc(110) (sqrt(2) ≈ 1.414) 4-fold hollows.
         if (
-            p_min <= _SURFACE_NORMAL_FALLBACK_NORM_EPS
+            p_min <= SURFACE_NORMAL_FALLBACK_NORM_EPS
             or p_max / p_min > _SLAB_QUAD_ASPECT_MAX
             or (bridge_cutoff is not None and p_max > bridge_cutoff)
         ):
@@ -668,7 +671,7 @@ def _generate_slab_topology_sites(
     radii = (
         framework_radii
         if framework_radii is not None
-        else framework_radii_from_symbols(list(symbols))
+        else tabulated_radii(list(symbols), kind="covalent")
     )
     max_r = float(np.max(radii[top_atom_indices]))
 
@@ -759,11 +762,11 @@ def _generate_slab_topology_sites(
         if sources[k] == "topology_bridge" and len(supports[k]) == 2:
             bond = supports[k][1] - supports[k][0]
             b_norm = float(np.linalg.norm(bond))
-            if b_norm > _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+            if b_norm > SURFACE_NORMAL_FALLBACK_NORM_EPS:
                 b_hat = bond / b_norm
                 n_perp = project_out_normal(n_hat, b_hat)
                 perp_norm = float(np.linalg.norm(n_perp))
-                if perp_norm > _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+                if perp_norm > SURFACE_NORMAL_FALLBACK_NORM_EPS:
                     lift_dir = n_perp / perp_norm
         probe_pts[k] = verts[k] + (site_r + float(probe_radius)) * lift_dir
     probe_pts = wrap_if_periodic(probe_pts, cell, pbc)
@@ -813,10 +816,10 @@ def _collect_np_hollow_motifs(
         idxs: Sequence[int], raw_normal: np.ndarray, centroid: np.ndarray
     ) -> None:
         nrm = float(np.linalg.norm(raw_normal))
-        if nrm < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+        if nrm < SURFACE_NORMAL_FALLBACK_NORM_EPS:
             return
         ref_out = np.sum(atom_out[list(idxs)], axis=0)
-        if float(np.linalg.norm(ref_out)) < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+        if float(np.linalg.norm(ref_out)) < SURFACE_NORMAL_FALLBACK_NORM_EPS:
             ref_out = centroid - com
         n_hat = raw_normal / nrm
         if float(np.dot(n_hat, ref_out)) < 0.0:
@@ -872,6 +875,97 @@ def _collect_np_hollow_motifs(
     return motifs
 
 
+def _nanoparticle_surface_skin(
+    positions: np.ndarray,
+    radii: np.ndarray,
+    hull: ConvexHull | None,
+    *,
+    hull_surface_indices: np.ndarray | None,
+    dent_radius: float,
+    com: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    accessibility_tree: KDTree,
+    accessibility_tree_margin: float | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(surf_idx, atom_out)`` for outer hull atoms plus exposed interior dents."""
+    if hull is None:
+        return np.arange(len(positions), dtype=int), _fallback_cluster_normals(
+            positions
+        )
+    surf_idx = (
+        np.asarray(hull_surface_indices, dtype=int)
+        if hull_surface_indices is not None
+        else np.nonzero(_convex_hull_surface_mask(positions, hull=hull))[0].astype(int)
+    )
+    if len(surf_idx) == 0:
+        return surf_idx, np.empty((0, 3), dtype=float)
+    atom_out = _surface_atom_normals(positions, surf_idx, hull)
+    not_hull = np.ones(len(positions), dtype=bool)
+    not_hull[surf_idx] = False
+    near_idx = np.nonzero(not_hull)[0]
+    if len(near_idx) > 0 and dent_radius > 0.0:
+        near_dist, _ = KDTree(positions[surf_idx]).query(
+            _as_pts64(positions[near_idx]), k=1
+        )
+        near_idx = near_idx[np.asarray(near_dist, dtype=float).ravel() <= dent_radius]
+    if len(near_idx) > 0:
+        outward = _local_dent_normals(
+            positions,
+            near_idx,
+            neighbor_radius=dent_radius,
+            com=com,
+            local_tree=accessibility_tree,
+        )
+        alive = np.linalg.norm(outward, axis=1) > SURFACE_NORMAL_FALLBACK_NORM_EPS
+        near_idx, outward = near_idx[alive], outward[alive]
+        exposed = ray_exposure_mask(
+            positions[near_idx],
+            outward,
+            positions,
+            radii,
+            exclude_indices=near_idx,
+            cell=cell,
+            pbc=pbc,
+            tree=accessibility_tree,
+            tree_margin=accessibility_tree_margin,
+        )
+        if np.any(exposed):
+            surf_idx = np.concatenate([surf_idx, near_idx[exposed].astype(int)])
+            atom_out = np.vstack([atom_out, outward[exposed]])
+    return surf_idx, atom_out
+
+
+def _nanoparticle_surface_graph(
+    surf_pos: np.ndarray,
+    surf_radii: np.ndarray,
+    *,
+    bond_scale: float,
+    max_pair_bond: float,
+) -> tuple[dict[int, set[int]], list[tuple[int, int]], KDTree | None]:
+    """Build covalent adjacency graph and KDTree over nanoparticle surface atoms."""
+    adj: dict[int, set[int]] = defaultdict(set)
+    edges: list[tuple[int, int]] = []
+    if len(surf_pos) < 2:
+        return adj, edges, None
+    surf_tree = KDTree(surf_pos)
+    raw_pairs = sorted(surf_tree.query_pairs(r=max_pair_bond))
+    if raw_pairs:
+        pair_arr = np.asarray(raw_pairs, dtype=int)
+        pair_d = np.linalg.norm(
+            surf_pos[pair_arr[:, 0]] - surf_pos[pair_arr[:, 1]], axis=1
+        )
+        r_sum = surf_radii[pair_arr[:, 0]] + surf_radii[pair_arr[:, 1]]
+        keep_bond = (pair_d >= _NP_BOND_MIN_COVALENT_SCALE * r_sum) & (
+            pair_d <= bond_scale * r_sum
+        )
+        for i, j in pair_arr[keep_bond].tolist():
+            adj[i].add(j)
+            adj[j].add(i)
+            edges.append((i, j))
+    return adj, edges, surf_tree
+
+
 def _generate_nanoparticle_topology_sites(
     positions: np.ndarray,
     accessibility_tree: KDTree,
@@ -902,7 +996,7 @@ def _generate_nanoparticle_topology_sites(
     radii = (
         framework_radii
         if framework_radii is not None
-        else framework_radii_from_symbols(symbols)
+        else tabulated_radii(symbols, kind="covalent")
     )
     max_r = float(np.max(radii)) if len(radii) else _SURFACE_COVALENT_RADIUS_FALLBACK
     com = np.mean(positions, axis=0)
@@ -911,78 +1005,26 @@ def _generate_nanoparticle_topology_sites(
     dent_radius = max(float(metal_nn) * _NP_NN_BOND_MAX_SCALE, max_pair_bond)
     planar_tol = float(metal_nn) * _NP_PLANAR_4RING_TOL_SCALE
 
-    if hull is None:
-        surf_idx = np.arange(len(positions), dtype=int)
-        atom_out = _fallback_cluster_normals(positions)
-    else:
-        surf_idx = (
-            np.asarray(hull_surface_indices, dtype=int)
-            if hull_surface_indices is not None
-            else np.nonzero(_convex_hull_surface_mask(positions, hull=hull))[0].astype(
-                int
-            )
-        )
-        if len(surf_idx) == 0:
-            return empty
-        atom_out = _surface_atom_normals(positions, surf_idx, hull)
-        not_hull = np.ones(len(positions), dtype=bool)
-        not_hull[surf_idx] = False
-        near_idx = np.nonzero(not_hull)[0]
-        if len(near_idx) > 0 and dent_radius > 0.0:
-            near_dist, _ = KDTree(positions[surf_idx]).query(
-                _as_pts64(positions[near_idx]), k=1
-            )
-            near_idx = near_idx[
-                np.asarray(near_dist, dtype=float).ravel() <= dent_radius
-            ]
-        if len(near_idx) > 0:
-            outward = _local_dent_normals(
-                positions,
-                near_idx,
-                neighbor_radius=dent_radius,
-                com=com,
-                local_tree=accessibility_tree,
-            )
-            alive = np.linalg.norm(outward, axis=1) > _SURFACE_NORMAL_FALLBACK_NORM_EPS
-            near_idx, outward = near_idx[alive], outward[alive]
-            exposed = ray_exposure_mask(
-                positions[near_idx],
-                outward,
-                positions,
-                radii,
-                exclude_indices=near_idx,
-                cell=cell,
-                pbc=pbc,
-                tree=accessibility_tree,
-                tree_margin=accessibility_tree_margin,
-            )
-            if np.any(exposed):
-                surf_idx = np.concatenate([surf_idx, near_idx[exposed].astype(int)])
-                atom_out = np.vstack([atom_out, outward[exposed]])
+    surf_idx, atom_out = _nanoparticle_surface_skin(
+        positions,
+        radii,
+        hull,
+        hull_surface_indices=hull_surface_indices,
+        dent_radius=dent_radius,
+        com=com,
+        cell=cell,
+        pbc=pbc,
+        accessibility_tree=accessibility_tree,
+        accessibility_tree_margin=accessibility_tree_margin,
+    )
+    if len(surf_idx) == 0:
+        return empty
 
     surf_pos = positions[surf_idx]
-    surf_radii = radii[surf_idx]
     local_to_global = {int(i): int(g) for i, g in enumerate(surf_idx)}
-
-    adj: dict[int, set[int]] = defaultdict(set)
-    edges: list[tuple[int, int]] = []
-    surf_tree: KDTree | None = None
-    if len(surf_pos) >= 2:
-        surf_tree = KDTree(surf_pos)
-        raw_pairs = sorted(surf_tree.query_pairs(r=max_pair_bond))
-        if raw_pairs:
-            pair_arr = np.asarray(raw_pairs, dtype=int)
-            pair_d = np.linalg.norm(
-                surf_pos[pair_arr[:, 0]] - surf_pos[pair_arr[:, 1]], axis=1
-            )
-            r_sum = surf_radii[pair_arr[:, 0]] + surf_radii[pair_arr[:, 1]]
-            keep_bond = (pair_d >= _NP_BOND_MIN_COVALENT_SCALE * r_sum) & (
-                pair_d <= bond_scale * r_sum
-            )
-            for i, j in pair_arr[keep_bond].tolist():
-                adj[i].add(j)
-                adj[j].add(i)
-                edges.append((i, j))
+    adj, edges, surf_tree = _nanoparticle_surface_graph(
+        surf_pos, radii[surf_idx], bond_scale=bond_scale, max_pair_bond=max_pair_bond
+    )
 
     pending_pts: list[np.ndarray] = []
     pending_probes: list[np.ndarray] = []
@@ -1012,26 +1054,26 @@ def _generate_nanoparticle_topology_sites(
 
     for i, ai in enumerate(surf_idx):
         n_hat = atom_out[i]
-        if float(np.linalg.norm(n_hat)) >= _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+        if float(np.linalg.norm(n_hat)) >= SURFACE_NORMAL_FALLBACK_NORM_EPS:
             _add(positions[int(ai)], "topology_atop", (int(ai),), normal=n_hat)
 
     for i, j in edges:
         bond = surf_pos[j] - surf_pos[i]
         b_norm = float(np.linalg.norm(bond))
         raw_sum = atom_out[i] + atom_out[j]
-        if b_norm > _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+        if b_norm > SURFACE_NORMAL_FALLBACK_NORM_EPS:
             b_hat = bond / b_norm
             perp = project_out_normal(raw_sum, b_hat)
             n_hat = unit_normal(
-                perp, fallback=None, eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS
+                perp, fallback=None, eps=SURFACE_NORMAL_FALLBACK_NORM_EPS
             )
-            if float(np.linalg.norm(n_hat)) < _SURFACE_NORMAL_FALLBACK_NORM_EPS:
+            if float(np.linalg.norm(n_hat)) < SURFACE_NORMAL_FALLBACK_NORM_EPS:
                 n_hat = tangent_basis_from_normal(b_hat)[0]
         else:
             n_hat = unit_normal(
                 raw_sum,
                 fallback=np.array([0.0, 0.0, 1.0], dtype=float),
-                eps=_SURFACE_NORMAL_FALLBACK_NORM_EPS,
+                eps=SURFACE_NORMAL_FALLBACK_NORM_EPS,
             )
         _add(
             0.5 * (surf_pos[i] + surf_pos[j]),
@@ -1115,7 +1157,7 @@ def generate_topology_sites(
     radii = (
         framework_radii
         if framework_radii is not None
-        else framework_radii_from_symbols(symbols)
+        else tabulated_radii(symbols, kind="covalent")
     )
     tree_margin = _topology_tree_margin(radii, probe_radius)
     if material_type == "nanoparticle":
@@ -1200,20 +1242,4 @@ def generate_topology_sites(
             accessibility_tree=accessibility_tree,
             accessibility_tree_margin=effective_margin,
         )
-    if len(face_batches) == 1:
-        return face_batches[0]
-    return SiteCandidateBatch(
-        vertices=np.vstack([b.vertices for b in face_batches]),
-        source_hints=[h for b in face_batches for h in b.source_hints],
-        atom_indices=[a for b in face_batches for a in b.atom_indices],
-        normals=np.vstack([b.normals for b in face_batches]),
-        clearances=np.concatenate([b.clearances for b in face_batches]),
-        accessibility_tree=accessibility_tree,
-        accessibility_tree_margin=effective_margin,
-        support_positions=[
-            s
-            for b in face_batches
-            if b.support_positions is not None
-            for s in b.support_positions
-        ],
-    )
+    return concat_candidate_batches(face_batches)

@@ -37,37 +37,21 @@ _CONSTANT_FEATURE_TRANSITION_HI = 1e-3
 _CONSTANT_FEATURE_EPS_SCALE = 0.1
 
 
-def _sanitize_bool_mask(
-    mask: Any,
+def _sanitize_1d_array(
+    values: Any,
     n: int,
     *,
-    name: str = "is_penalty",
+    name: str,
     target_name: str = "y",
+    dtype: Any = None,
 ) -> np.ndarray | None:
-    """Validate optional 1-D boolean mask length against *n*."""
-    if mask is None:
+    """Validate optional 1-D array length against *n*."""
+    if values is None:
         return None
-    arr = np.asarray(mask, dtype=bool).ravel()
+    arr = np.asarray(values, dtype=dtype).ravel()
     if arr.shape[0] != n:
         raise ValueError(
             f"{name} length ({arr.shape[0]}) must match {target_name} ({n})"
-        )
-    return arr
-
-
-def _sanitize_groups(
-    groups: Any,
-    n: int,
-    *,
-    target_name: str = "y",
-) -> np.ndarray | None:
-    """Validate optional 1-D CV group array length against *n*."""
-    if groups is None:
-        return None
-    arr = np.asarray(groups).ravel()
-    if arr.shape[0] != n:
-        raise ValueError(
-            f"groups length ({arr.shape[0]}) must match {target_name} ({n})"
         )
     return arr
 
@@ -255,19 +239,16 @@ class _PoseMetricScaler(BaseEstimator, TransformerMixin):
         if n_lead > 0:
             lead = arr[:, lead_idx]
             finite_rows = np.all(np.isfinite(lead), axis=1)
-            if weights is not None:
-                active = finite_rows & (weights > 0.0)
-                if np.any(active):
-                    mean, std = _column_mean_std_safe(lead[active], weights[active])
-                else:
-                    mean = np.zeros(n_lead, dtype=float)
-                    std = np.zeros(n_lead, dtype=float)
+            active = (
+                finite_rows & (weights > 0.0) if weights is not None else finite_rows
+            )
+            if np.any(active):
+                mean, std = _column_mean_std_safe(
+                    lead[active], None if weights is None else weights[active]
+                )
             else:
-                if np.any(finite_rows):
-                    mean, std = _column_mean_std_safe(lead[finite_rows])
-                else:
-                    mean = np.zeros(n_lead, dtype=float)
-                    std = np.zeros(n_lead, dtype=float)
+                mean = np.zeros(n_lead, dtype=float)
+                std = np.zeros(n_lead, dtype=float)
             self.mean_ = np.where(np.isfinite(mean), mean, 0.0)
             threshold = max(
                 check_non_negative("scale_floor", self.scale_floor), _SCALER_FLOOR_MIN

@@ -60,6 +60,7 @@ from .shared import (
     _dump_debug_sites_if_enabled,
     _missing_molecule_reference,
     _normalize_molecules_input,
+    _populate_empty_run_metadata,
     _resolve_or_create_conformers,
     empty_worklist_early_exit,
     joint_config_ranking_energy,
@@ -238,32 +239,6 @@ def _require_bo_transfer_info(
             f"Bayesian screening for {molecule_name!r} returned no transfer_info"
         )
     return transfer_info
-
-
-def _step_ranking_snapshot(
-    *,
-    committed: Sequence[ScreeningResult],
-    pool_best: ScreeningResult,
-    activity_by_molecule: Mapping[str, float],
-    temperature: float,
-    pressure: float,
-    ranked_group: Sequence[ScreeningResult] | None = None,
-    omega_shift_by_molecule: Mapping[str, float] | None = None,
-) -> tuple[float, float, str]:
-    """Return ``(Ω, E_ads, label)`` matching the stop-condition ranking."""
-    group = committed or ranked_group or (pool_best,)
-    omega = joint_config_ranking_energy(
-        group,
-        activity_by_molecule=activity_by_molecule,
-        temperature=temperature,
-        pressure=pressure,
-        omega_shift_by_molecule=omega_shift_by_molecule,
-    )
-    return (
-        omega,
-        float(group[0].energy_adsorption),
-        "Ω_tuplet" if len(group) > 1 else "Ω",
-    )
 
 
 def _slab_after_saturation_step(atoms: Atoms, material_type: str) -> Substrate:
@@ -487,15 +462,16 @@ def _log_step_ranking(
     omega_shift_by_molecule: Mapping[str, float] | None = None,
 ) -> None:
     """Log the stop-condition Ω / Ω_tuplet snapshot for one saturation step."""
-    omega, e_ads, label = _step_ranking_snapshot(
-        committed=committed,
-        pool_best=pool_best,
+    group = committed or ranked_group or (pool_best,)
+    omega = joint_config_ranking_energy(
+        group,
         activity_by_molecule=activity_by_molecule,
         temperature=temperature,
         pressure=pressure,
-        ranked_group=ranked_group,
         omega_shift_by_molecule=omega_shift_by_molecule,
     )
+    e_ads = float(group[0].energy_adsorption)
+    label = "Ω_tuplet" if len(group) > 1 else "Ω"
     score = f"{label} = {omega:.4f} eV (E_ads = {e_ads:.4f} eV"
     if winning_molecule is None:
         if len(committed) > 1:
@@ -1075,12 +1051,6 @@ def _run_multi_molecule_saturation(
     config: AdsorptionConfig,
 ) -> MultiMolSaturationRunResult | None:
     """Run a competitive multi-molecule saturation loop."""
-    if ctx.bo_enabled and int(config.saturation_molecules_per_step) > 1:
-        raise ValueError(
-            "Joint n-tuplet Bayesian screening is single-species only; "
-            "multi_molecule_saturation with saturation_molecules_per_step > 1 "
-            "cannot use bo_enabled=True"
-        )
     active_config = config
     combo_label = saturation_molecule_label(molecules)
     temperature = active_config.saturation_temperature
@@ -1140,7 +1110,7 @@ def _run_multi_molecule_saturation(
         )
         active_config = step_config
 
-        # _validate_multi_mol_bo_tuplet enforces saturation_molecules_per_step <= 1 when bo_enabled.
+        # validate_saturation_campaign_options enforces saturation_molecules_per_step <= 1 when bo_enabled.
         num_placements: int | None = (
             step_config.num_placements
             if ctx.bo_enabled
@@ -1191,11 +1161,6 @@ def _run_multi_molecule_saturation(
                 mol: float(max(1, len(conformer_cache[mol][0])))
                 for mol in active_molecules
             }
-            budgets = (
-                distribute_placement_budget(step_complexities, num_placements)
-                if num_placements is not None
-                else {}
-            )
             if ctx.bo_enabled:
                 bo_init, bo_batch = require_resolved_bo_batch_fields(
                     step_config, context="multi-molecule BO saturation"
@@ -1222,22 +1187,20 @@ def _run_multi_molecule_saturation(
                     if funded_mols
                     else {}
                 )
-                mol_bo_by_mol = {
-                    mol: replace(
+                mol_bo_by_mol = {}
+                funded = {}
+                for mol in funded_mols:
+                    init_n = max(1, bo_init_budgets.get(mol, 1))
+                    batch_n = max(1, bo_batch_budgets.get(mol, 1))
+                    mol_bo_by_mol[mol] = replace(
                         step_config.bo,
-                        initial_random=max(1, bo_init_budgets.get(mol, 1)),
-                        batch_size=max(1, bo_batch_budgets.get(mol, 1)),
+                        initial_random=init_n,
+                        batch_size=batch_n,
                     )
-                    for mol in funded_mols
-                }
-                funded = {
-                    mol: (
-                        int(mol_bo.initial_random or 1)
-                        + step_config.bo.total_batches * int(mol_bo.batch_size or 1)
-                    )
-                    for mol, mol_bo in mol_bo_by_mol.items()
-                }
+                    funded[mol] = init_n + step_config.bo.total_batches * batch_n
             else:
+                assert num_placements is not None
+                budgets = distribute_placement_budget(step_complexities, num_placements)
                 mol_bo_by_mol = {}
                 funded = {mol: count for mol, count in budgets.items() if count > 0}
             logger.info(
@@ -1468,14 +1431,7 @@ def run_saturation_screening(
             surface_type=surface_type,
             listed_csv_name=SATURATION_SUMMARY_CSV,
         ):
-            if run_metadata_out is not None:
-                run_metadata_out.update(
-                    molecules=[],
-                    n_molecules=0,
-                    total_configs=0,
-                    t_ref_s=0.0,
-                    t_total_s=0.0,
-                )
+            _populate_empty_run_metadata(run_metadata_out, is_saturation=True)
             return []
 
         validate_saturation_campaign_options(

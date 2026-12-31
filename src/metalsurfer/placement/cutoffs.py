@@ -35,9 +35,9 @@ __all__ = [
     "max_pair_gate",
     "mixed_covalent_vdw_thresholds",
     "pair_thresholds",
+    "radii_or_cached",
     "radius_for_symbol",
     "substrate_floor_thresholds",
-    "radii_or_cached",
     "tabulated_radii",
     "within_cutoff",
 ]

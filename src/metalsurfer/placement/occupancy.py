@@ -271,24 +271,3 @@ def _footprint_clearances_from_mic(
         return np.full(len(sites), np.inf, dtype=float)
     r_exist = np.asarray(existing_radii, dtype=float).reshape(1, -1)
     return np.min(arr - r_exist, axis=1) - float(incoming_radius)
-
-
-def filter_sites_by_occupancy(
-    sites: Sequence[Site],
-    existing_positions: np.ndarray | None,
-    *,
-    cell: np.ndarray,
-    pbc: list[bool],
-    min_separation: float,
-) -> list[Site]:
-    """Keep sites that pass in-plane occupancy (order preserved)."""
-    if existing_positions is None or np.asarray(existing_positions).size == 0:
-        return list(sites)
-    anchor_mask, _, _ = _sites_clearance_and_anchor_mask(
-        sites,
-        existing_positions,
-        cell=cell,
-        pbc=pbc,
-        min_separation=min_separation,
-    )
-    return [sites[i] for i, keep in enumerate(anchor_mask) if keep]

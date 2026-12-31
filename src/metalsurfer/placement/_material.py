@@ -45,13 +45,7 @@ def material_aware_pbc(material_type: str) -> list[bool]:
     material_type
         Material type string (``"slab"``, ``"porous"``, or ``"nanoparticle"``).
     """
-    try:
-        return list(MATERIAL_PBC[material_type])
-    except (KeyError, TypeError) as exc:
-        raise ValueError(
-            f"material_type must be one of {sorted(MATERIAL_PBC)}, "
-            f"got {material_type!r}"
-        ) from exc
+    return list(MATERIAL_PBC[validate_material_type(material_type)])
 
 
 def require_atoms_pbc_matches_material(

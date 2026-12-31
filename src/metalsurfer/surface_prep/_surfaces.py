@@ -41,15 +41,18 @@ from .._numeric_defaults import (
     SLAB_VACUUM_FACE_MARGIN_ANG,
     SURFACE_CELL_GEOM_DET_EPS,
 )
-from .._utils import cell_has_volume, check_non_negative_int
+from .._utils import (
+    cell_has_volume,
+    check_in_range,
+    check_non_negative,
+    check_non_negative_int,
+    check_positive,
+    check_positive_int,
+)
 from ..config import (
     SLAB_RELAXATION_MODE,
     SLAB_RELAXATION_OPTIMIZER,
     AdsorptionConfig,
-    _check_in_range,
-    _check_non_negative,
-    _check_positive,
-    _check_positive_int,
     _validate_miller_and_supercell,
     _validate_relaxation_settings,
     validate_site_generator_for_material,
@@ -67,7 +70,8 @@ from ..placement._material import (
     validate_material_type,
     validate_slab_c_spacing,
 )
-from ..placement.geometry import _get_covalent_radius, unit_normal
+from ..placement.cutoffs import radius_for_symbol
+from ..placement.geometry import unit_normal
 from ..placement.site_enumeration import _get_hollow_sites_for_adatoms
 from .freeze import (
     compute_frozen_indices,
@@ -294,7 +298,7 @@ def ensure_slab_z_alignment(
         cell_changed = True
 
     if abs(h_min) > DEFAULT_BOTTOM_ANCHOR_TRANSLATE_EPS:
-        pos = pos.copy() - h_min * n_hat
+        pos = pos - h_min * n_hat
         # FairChem slabs may carry FixAtoms; bypass so the whole slab shifts.
         aligned.set_positions(pos, apply_constraint=False)
         h_max -= h_min
@@ -865,7 +869,7 @@ def create_slab_from_atoms(
 
 def _round_half_up(value: float) -> int:
     """Round non-negative *value* half-up (avoids Python banker's rounding)."""
-    return int(math.floor(float(value) + 0.5))
+    return math.floor(float(value) + 0.5)
 
 
 def _reference_slab_stem(
@@ -981,22 +985,16 @@ def _resolve_slab_relaxation_settings(
     return mode, opt, float(fmax), int(steps)
 
 
-def _cached_calc_matches(calc: Any, calculator: Any) -> bool:
-    """Return True when cached *calc* matches *calculator* identity or model."""
-    if calculator is None or calc is calculator:
-        return True
-    if (
-        getattr(calculator, "_model", None) is None
-        or getattr(calc, "_model", None) is None
-    ):
-        return False
-    from ..optimization import TorchSimCalculator
-
-    return (
-        isinstance(calculator, TorchSimCalculator)
-        and isinstance(calc, TorchSimCalculator)
-        and calc._model is calculator._model
-    )
+def _extract_cached_energy(calc: Any) -> float | None:
+    """Return finite cached energy float from *calc*, or ``None`` if absent/invalid."""
+    results = getattr(calc, "results", None)
+    if not isinstance(results, dict) or "energy" not in results:
+        return None
+    try:
+        energy = float(results["energy"])
+    except (TypeError, ValueError):
+        return None
+    return energy if math.isfinite(energy) else None
 
 
 def _has_valid_cached_energy(
@@ -1010,16 +1008,21 @@ def _has_valid_cached_energy(
     calc = atoms.calc if calc_override is None else calc_override
     if calc is None or not callable(getattr(calc, "check_state", None)):
         return False
-    if not _cached_calc_matches(calc, calculator):
-        return False
-    results = getattr(calc, "results", None)
-    if not isinstance(results, dict) or "energy" not in results:
-        return False
-    try:
-        energy = float(results["energy"])
-    except (TypeError, ValueError):
-        return False
-    if not math.isfinite(energy):
+    if calculator is not None and calc is not calculator:
+        if (
+            getattr(calculator, "_model", None) is None
+            or getattr(calc, "_model", None) is None
+        ):
+            return False
+        from ..optimization import TorchSimCalculator
+
+        if not (
+            isinstance(calculator, TorchSimCalculator)
+            and isinstance(calc, TorchSimCalculator)
+            and calc._model is calculator._model
+        ):
+            return False
+    if _extract_cached_energy(calc) is None:
         return False
     try:
         changes = calc.check_state(atoms)
@@ -1190,44 +1193,6 @@ def _relax_structures_with_torchsim(
     return out
 
 
-def _validate_relax_pbc(
-    atoms_list: Sequence[Atoms],
-    mode: str,
-    context: str,
-    *,
-    material_type: str | None = None,
-) -> None:
-    if mode not in ("cell_only", "full"):
-        return
-    if material_type == "nanoparticle":
-        raise ValueError(
-            f"{context} relaxation mode={mode!r} is not supported on non-periodic "
-            "(0D nanoparticle) structures; use 'ionic_only' or 'none'"
-        )
-    for at in atoms_list:
-        if not any(at.get_pbc()):
-            raise ValueError(
-                f"{context} relaxation mode={mode!r} is not supported on non-periodic "
-                "(0D nanoparticle) structures; use 'ionic_only' or 'none'"
-            )
-
-
-def _warn_if_all_atoms_frozen_for_ionic(
-    atoms: Atoms, *, mode: SLAB_RELAXATION_MODE, context: str
-) -> None:
-    if (
-        mode == "ionic_only"
-        and len(atoms) > 0
-        and len(frozen_indices_from_constraints(atoms)) >= len(atoms)
-    ):
-        logger.warning(
-            "%s relaxation mode='ionic_only' with all %d atoms frozen by FixAtoms; "
-            "ionic relaxation is a no-op",
-            context,
-            len(atoms),
-        )
-
-
 def _relax_slab_ase_single(
     atoms: Atoms,
     calculator,
@@ -1297,50 +1262,16 @@ def _relax_slab_ase_single(
             f"{context} relaxation produced non-finite positions or cell in mode={mode!r}"
         )
     cached_results = getattr(calculator, "results", None)
-    if isinstance(cached_results, dict) and "energy" in cached_results:
-        try:
-            cached_e = float(cached_results["energy"])
-        except (TypeError, ValueError):
-            cached_e = float("nan")
-        if not math.isfinite(cached_e):
-            raise OptimizationError(
-                f"{context} relaxation produced non-finite energy {cached_results['energy']!r} "
-                f"in mode={mode!r}"
-            )
-    return relaxed
-
-
-def _prepare_relaxation_dispatch(
-    atoms_list: Sequence[Atoms],
-    calculator: Any,
-    *,
-    mode: SLAB_RELAXATION_MODE,
-    optimizer_name: SLAB_RELAXATION_OPTIMIZER,
-    fmax: float,
-    steps: int,
-    config: AdsorptionConfig | None,
-    context: str,
-    material_type: str | None,
-) -> tuple[Any, bool]:
-    """Validate relaxation settings/PBC, upgrade stress calculator, and pick backend."""
-    _validate_relaxation_settings(
-        mode=mode,
-        optimizer=optimizer_name,
-        fmax=fmax,
-        steps=steps,
-        require_mode_opt_steps=True,
-        require_fmax=True,
-    )
-    if calculator is None:
-        raise ValueError(
-            f"{context} relaxation mode={mode!r} requires a calculator, got None"
+    if (
+        isinstance(cached_results, dict)
+        and "energy" in cached_results
+        and _extract_cached_energy(calculator) is None
+    ):
+        raise OptimizationError(
+            f"{context} relaxation produced non-finite energy {cached_results['energy']!r} "
+            f"in mode={mode!r}"
         )
-    _validate_relax_pbc(atoms_list, mode, context, material_type=material_type)
-    calculator = _ensure_stress_calculator(calculator, mode=mode, config=config)
-    use_ts = _can_relax_with_torchsim(
-        atoms_list, calculator, mode=mode, material_type=material_type
-    )
-    return calculator, use_ts
+    return relaxed
 
 
 def _relax_slab_structure(
@@ -1573,8 +1504,8 @@ def substitute_alloy(
     """
     slab = coerce_substrate(slab, material_type=material_type)
 
-    _check_positive_int("n_variants", n_variants)
-    _check_in_range("guest_fraction", guest_fraction, 0.0, 1.0)
+    check_positive_int("n_variants", n_variants)
+    check_in_range("guest_fraction", guest_fraction, 0.0, 1.0)
     resolved_mode, opt_name, fmax, steps = _resolve_slab_relaxation_settings(
         config,
         relaxation_mode=relaxation_mode,
@@ -1615,7 +1546,7 @@ def substitute_alloy(
             if top_layer_tolerance is not None
             else config.top_layer_tolerance
         )
-        _check_positive("top_layer_tolerance", tol)
+        check_positive("top_layer_tolerance", tol)
         top_set = set(
             identify_relaxable_surface_indices(
                 base, material_type=slab.material_type, tolerance=float(tol)
@@ -1731,20 +1662,42 @@ def _relax_variant_batch(
     """Relax one or more slab variants via TorchSim batch or ASE fallback."""
     if not candidate_variants or mode == "none":
         return list(candidate_variants), calculator, None
-    calculator, use_ts = _prepare_relaxation_dispatch(
-        candidate_variants,
-        calculator,
+    _validate_relaxation_settings(
         mode=mode,
-        optimizer_name=optimizer_name,
+        optimizer=optimizer_name,
         fmax=fmax,
         steps=steps,
-        config=config,
-        context=context,
-        material_type=material_type,
+        require_mode_opt_steps=True,
+        require_fmax=True,
     )
-    for v, variant in enumerate(candidate_variants):
-        label = context if single else f"{context} variant {v}"
-        _warn_if_all_atoms_frozen_for_ionic(variant, mode=mode, context=label)
+    if calculator is None:
+        raise ValueError(
+            f"{context} relaxation mode={mode!r} requires a calculator, got None"
+        )
+    if mode in ("cell_only", "full") and (
+        material_type == "nanoparticle"
+        or any(not any(at.get_pbc()) for at in candidate_variants)
+    ):
+        raise ValueError(
+            f"{context} relaxation mode={mode!r} is not supported on non-periodic "
+            "(0D nanoparticle) structures; use 'ionic_only' or 'none'"
+        )
+    calculator = _ensure_stress_calculator(calculator, mode=mode, config=config)
+    use_ts = _can_relax_with_torchsim(
+        candidate_variants, calculator, mode=mode, material_type=material_type
+    )
+    if mode == "ionic_only":
+        for v, variant in enumerate(candidate_variants):
+            if len(variant) > 0 and len(
+                frozen_indices_from_constraints(variant)
+            ) >= len(variant):
+                label = context if single else f"{context} variant {v}"
+                logger.warning(
+                    "%s relaxation mode='ionic_only' with all %d atoms frozen by "
+                    "FixAtoms; ionic relaxation is a no-op",
+                    label,
+                    len(variant),
+                )
 
     relaxed_variants: list[Atoms] = []
     if use_ts:
@@ -1807,22 +1760,97 @@ def _relax_variant_batch(
             last_opt_err = exc
             continue
         relaxed_variants.append(relaxed)
-        cached_results = getattr(calculator, "results", None)
-        snap_e: float | None = None
-        if isinstance(cached_results, dict) and "energy" in cached_results:
-            try:
-                val = float(cached_results["energy"])
-                if math.isfinite(val):
-                    snap_e = val
-            except (TypeError, ValueError):
-                pass
-        cached_energies.append(snap_e)
+        cached_energies.append(_extract_cached_energy(calculator))
     if not relaxed_variants:
         raise OptimizationError(
             f"{context} relaxation failed for all "
             f"{len(candidate_variants)} variants in mode={mode!r}"
         ) from last_opt_err
     return relaxed_variants, calculator, cached_energies
+
+
+def _sample_adatom_variants(
+    base: Atoms,
+    cand_pos: np.ndarray,
+    clashes: np.ndarray,
+    *,
+    adatom_symbol: str,
+    n_place: int,
+    n_draws: int,
+    seed: int,
+    min_sep: float,
+    coverage_fraction: float,
+) -> list[Atoms]:
+    """Sample deduplicated clash-free adatom placement variants on *base*."""
+    n_cand = len(cand_pos)
+    rng = np.random.RandomState(seed)
+    candidate_variants: list[Atoms] = []
+    variant_counts: list[int] = []
+    seen_subsets: set[frozenset[int]] = set()
+    for _ in range(n_draws):
+        best_indices: list[int] = []
+        best_is_new = False
+        for _ in range(_VARIANT_DEDUP_MAX_ATTEMPTS):
+            chosen: list[int] = []
+            for raw_i in rng.permutation(n_cand):
+                i_int = int(raw_i)
+                if any(bool(clashes[i_int, prev]) for prev in chosen):
+                    continue
+                chosen.append(i_int)
+                if len(chosen) >= n_place:
+                    break
+            is_new = frozenset(chosen) not in seen_subsets
+            if (len(chosen), is_new) > (len(best_indices), best_is_new):
+                best_indices = chosen
+                best_is_new = is_new
+            if len(chosen) >= n_place and is_new:
+                break
+        best_key = frozenset(best_indices)
+        if best_key in seen_subsets and candidate_variants:
+            continue
+        seen_subsets.add(best_key)
+        n_accepted = len(best_indices)
+        variant = base.copy()
+        adatoms = Atoms(
+            symbols=[adatom_symbol] * n_accepted,
+            positions=cand_pos[best_indices],
+        )
+        adatoms.set_cell(variant.get_cell())
+        adatoms.set_pbc(variant.get_pbc())
+        variant += adatoms
+        candidate_variants.append(variant)
+        variant_counts.append(n_accepted)
+
+    max_accepted = max(variant_counts)
+    if max_accepted < n_place:
+        logger.warning(
+            "deposit_adatoms: placed %d/%d candidate sites (%.1f%%) due to "
+            "min_adatom_separation=%.2f A clashes (target %d from requested "
+            "%.1f%%); continuing with the achievable count",
+            max_accepted,
+            n_cand,
+            100.0 * max_accepted / n_cand,
+            min_sep,
+            n_place,
+            100.0 * coverage_fraction,
+        )
+    if len(set(variant_counts)) > 1:
+        candidate_variants = [
+            var
+            for var, cnt in zip(candidate_variants, variant_counts, strict=True)
+            if cnt == max_accepted
+        ]
+    logger.info(
+        "deposit_adatoms: placing %d/%d %s adatoms (%.1f%% achieved; target %d "
+        "from requested %.1f%%)",
+        max_accepted,
+        n_cand,
+        adatom_symbol,
+        100.0 * max_accepted / n_cand,
+        n_place,
+        100.0 * coverage_fraction,
+    )
+    return candidate_variants
 
 
 def deposit_adatoms(
@@ -1901,13 +1929,13 @@ def deposit_adatoms(
 
     slab = coerce_substrate(slab, material_type=material_type)
 
-    _check_positive_int("n_variants", n_variants)
-    _check_in_range("coverage_fraction", coverage_fraction, 0.0, 1.0)
-    _check_non_negative("adsorption_height", adsorption_height)
+    check_positive_int("n_variants", n_variants)
+    check_in_range("coverage_fraction", coverage_fraction, 0.0, 1.0)
+    check_non_negative("adsorption_height", adsorption_height)
     if min_adatom_separation is not None:
-        _check_positive("min_adatom_separation", min_adatom_separation)
+        check_positive("min_adatom_separation", min_adatom_separation)
     if top_layer_tolerance is not None:
-        _check_positive("top_layer_tolerance", top_layer_tolerance)
+        check_positive("top_layer_tolerance", top_layer_tolerance)
 
     if coverage_fraction == 0.0:
         logger.info("coverage_fraction=0; no adatoms added; returning base slab")
@@ -1951,12 +1979,13 @@ def deposit_adatoms(
             "coverage_fraction=0 for no deposition"
         )
     if min_adatom_separation is None:
-        sym_r = _get_covalent_radius(adatom_symbol)
-        if sym_r is None:
+        try:
+            sym_r = radius_for_symbol(adatom_symbol, "covalent")
+        except ValueError as exc:
             raise GeometryValidationError(
                 f"Unknown covalent radius for adatom symbol {adatom_symbol!r}; "
                 "pass min_adatom_separation explicitly"
-            )
+            ) from exc
         min_sep = 2.0 * float(sym_r)
     else:
         min_sep = float(min_adatom_separation)
@@ -1978,74 +2007,16 @@ def deposit_adatoms(
         else np.array([False, False, False], dtype=bool)
     )
     _, pair_dists = mic_pairwise_deltas_and_distances(cand_pos, cell, use_pbc)
-    clashes = pair_dists < min_sep
-
-    rng = np.random.RandomState(seed)
-    candidate_variants: list[Atoms] = []
-    variant_counts: list[int] = []
-    seen_subsets: set[frozenset[int]] = set()
-    for _ in range(1 if calculator is None else n_variants):
-        best_indices: list[int] = []
-        best_is_new = False
-        for _ in range(_VARIANT_DEDUP_MAX_ATTEMPTS):
-            chosen: list[int] = []
-            for raw_i in rng.permutation(n_cand):
-                i_int = int(raw_i)
-                if any(bool(clashes[i_int, prev]) for prev in chosen):
-                    continue
-                chosen.append(i_int)
-                if len(chosen) >= n_place:
-                    break
-            is_new = frozenset(chosen) not in seen_subsets
-            if (len(chosen), is_new) > (len(best_indices), best_is_new):
-                best_indices = chosen
-                best_is_new = is_new
-            if len(chosen) >= n_place and is_new:
-                break
-        best_key = frozenset(best_indices)
-        if best_key in seen_subsets and candidate_variants:
-            continue
-        seen_subsets.add(best_key)
-        n_accepted = len(best_indices)
-        variant = base.copy()
-        adatoms = Atoms(
-            symbols=[adatom_symbol] * n_accepted,
-            positions=cand_pos[best_indices].copy(),
-        )
-        adatoms.set_cell(variant.get_cell())
-        adatoms.set_pbc(variant.get_pbc())
-        variant += adatoms
-        candidate_variants.append(variant)
-        variant_counts.append(n_accepted)
-
-    max_accepted = max(variant_counts)
-    if max_accepted < n_place:
-        logger.warning(
-            "deposit_adatoms: placed %d/%d candidate sites (%.1f%%) due to "
-            "min_adatom_separation=%.2f A clashes (target %d from requested "
-            "%.1f%%); continuing with the achievable count",
-            max_accepted,
-            n_cand,
-            100.0 * max_accepted / n_cand,
-            min_sep,
-            n_place,
-            100.0 * coverage_fraction,
-        )
-    if len(set(variant_counts)) > 1:
-        candidate_variants = [
-            var
-            for var, cnt in zip(candidate_variants, variant_counts, strict=True)
-            if cnt == max_accepted
-        ]
-    logger.info(
-        "deposit_adatoms: placing %d/%d %s adatoms (%.1f%% achieved; target %d "
-        "from requested %.1f%%)",
-        max_accepted,
-        n_cand,
-        adatom_symbol,
-        100.0 * max_accepted / n_cand,
-        n_place,
-        100.0 * coverage_fraction,
+    candidate_variants = _sample_adatom_variants(
+        base,
+        cand_pos,
+        pair_dists < min_sep,
+        adatom_symbol=adatom_symbol,
+        n_place=n_place,
+        n_draws=1 if calculator is None else n_variants,
+        seed=seed,
+        min_sep=min_sep,
+        coverage_fraction=coverage_fraction,
     )
 
     relaxed_variants, effective_calculator, cached_energies = _relax_variant_batch(
@@ -2139,9 +2110,9 @@ def _minimum_repeats(
     material_type: str,
 ) -> tuple[int, int, int]:
     """Minimal ``(nx, ny, nz)`` repeats for 2D slabs (``nz=1``) or 3D porous cells."""
-    required = _check_non_negative(
+    required = check_non_negative(
         "molecule_diameter", molecule_diameter
-    ) + _check_non_negative("min_separation", min_separation)
+    ) + check_non_negative("min_separation", min_separation)
     is_porous = material_type == "porous"
     if is_porous:
         if not cell_has_volume(cell):

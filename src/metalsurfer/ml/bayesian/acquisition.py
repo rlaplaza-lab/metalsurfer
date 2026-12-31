@@ -16,7 +16,12 @@ from ..._numeric_defaults import (
     DEFAULT_SEED,
     DEFAULT_UCB_KAPPA,
 )
-from ..._utils import require_finite_float
+from ..._utils import (
+    check_in_range,
+    check_non_negative,
+    check_positive,
+    require_finite_float,
+)
 from ...config import (
     BO_INITIAL_SAMPLING_OPTIONS,
     AdsorptionConfig,
@@ -133,9 +138,7 @@ def lcb_scores(
     kappa
         Exploration-exploitation trade-off parameter.
     """
-    kappa_val = require_finite_float(kappa, "kappa")
-    if kappa_val < 0.0:
-        raise ValueError(f"kappa must be >= 0, got {kappa!r}")
+    kappa_val = check_non_negative("kappa", kappa)
     mu_arr, sigma_arr, valid = _validate_mu_sigma(mu, sigma)
     safe_mu = np.where(valid, mu_arr, 0.0)
     safe_sigma = np.where(valid, sigma_arr, 0.0)
@@ -216,22 +219,6 @@ def _apply_log_tail_fallback(
     return out
 
 
-def _prepare_improvement_inputs(
-    mu: np.ndarray,
-    sigma: np.ndarray,
-    f_best: float,
-    xi: float,
-) -> tuple[np.ndarray, np.ndarray, float, float, np.ndarray, np.ndarray, np.ndarray]:
-    """Validate EI/PI inputs and build ``(valid, pos_sigma, zero_sigma)`` masks."""
-    f_best_val = require_finite_float(f_best, "f_best")
-    xi_val = require_finite_float(xi, "xi")
-    if xi_val < 0.0:
-        raise ValueError(f"xi must be >= 0, got {xi!r}")
-    mu_arr, sigma_arr, valid = _validate_mu_sigma(mu, sigma)
-    pos_sigma = valid & (sigma_arr > ACQUISITION_SIGMA_FLOOR)
-    return mu_arr, sigma_arr, f_best_val, xi_val, valid, pos_sigma, valid & ~pos_sigma
-
-
 def _improvement_scores(
     kind: str,
     mu: np.ndarray,
@@ -240,9 +227,11 @@ def _improvement_scores(
     xi: float,
 ) -> tuple[np.ndarray, bool]:
     """Compute EI or PI scores plus a flag indicating whether log-tail fallback ran."""
-    mu, sigma, f_best_val, xi_val, valid, pos_sigma, zero_sigma = (
-        _prepare_improvement_inputs(mu, sigma, f_best, xi)
-    )
+    f_best_val = require_finite_float(f_best, "f_best")
+    xi_val = check_non_negative("xi", xi)
+    mu, sigma, valid = _validate_mu_sigma(mu, sigma)
+    pos_sigma = valid & (sigma > ACQUISITION_SIGMA_FLOOR)
+    zero_sigma = valid & ~pos_sigma
     if mu.size == 0:
         return np.array([], dtype=float), False
     if not np.any(pos_sigma):
@@ -311,10 +300,7 @@ def _greedy_farthest_fill(
     finite_rows = np.all(np.isfinite(scaled), axis=1)
     min_dists = np.where(finite_rows, np.inf, -1.0)
     finite_chosen = [idx for idx in chosen if bool(finite_rows[idx])]
-    if len(finite_chosen) == 1:
-        d0 = np.linalg.norm(scaled - scaled[finite_chosen[0]], axis=1)
-        min_dists = np.where(finite_rows, np.where(np.isfinite(d0), d0, np.inf), -1.0)
-    elif len(finite_chosen) > 1:
+    if finite_chosen:
         d0 = cdist(scaled, scaled[finite_chosen]).min(axis=1)
         min_dists = np.where(finite_rows, np.where(np.isfinite(d0), d0, np.inf), -1.0)
     min_dists[chosen] = -1.0
@@ -531,16 +517,11 @@ def select_candidates_batch_diverse(
         scaled = _resolve_scaled_features(features, scaled_features)
     else:
         scaled = None
-    if diversity_lengthscale is not None:
-        lengthscale = require_finite_float(
-            diversity_lengthscale, "diversity_lengthscale"
-        )
-        if lengthscale <= 0.0:
-            raise ValueError(
-                f"diversity_lengthscale must be > 0, got {diversity_lengthscale!r}"
-            )
-    else:
-        lengthscale = None
+    lengthscale = (
+        check_positive("diversity_lengthscale", diversity_lengthscale)
+        if diversity_lengthscale is not None
+        else None
+    )
     if batch_size == 1 or len(available) == 1:
         avail_arr = np.asarray(available, dtype=np.intp)
         avail_scores = s[avail_arr]
@@ -813,14 +794,12 @@ def score_and_select(
         raise ValueError(f"Unknown acquisition: {acquisition!r}")
     f_best_val: float = 0.0
     if acquisition == "lcb":
-        if require_finite_float(kappa, "kappa") < 0.0:
-            raise ValueError(f"kappa must be >= 0, got {kappa!r}")
+        check_non_negative("kappa", kappa)
     else:
         if f_best is None:
             raise ValueError("f_best is required for EI and PI acquisition")
         f_best_val = require_finite_float(f_best, "f_best")
-        if require_finite_float(xi, "xi") < 0.0:
-            raise ValueError(f"xi must be >= 0, got {xi!r}")
+        check_non_negative("xi", xi)
 
     n_pool = len(candidate_features)
     sigma_scale_arr: np.ndarray | None = None
@@ -897,11 +876,7 @@ def splice_exploration_picks(
 
     Returns a new list; *chosen* is not modified.
     """
-    frac = require_finite_float(exploration_fraction, "exploration_fraction")
-    if frac < 0.0 or frac > 1.0:
-        raise ValueError(
-            f"exploration_fraction must be in [0.0, 1.0], got {exploration_fraction!r}"
-        )
+    frac = check_in_range("exploration_fraction", exploration_fraction, 0.0, 1.0)
     if frac == 0.0 or not chosen:
         return list(chosen)
     blocked = set(evaluated_indices or ())

@@ -18,7 +18,6 @@ from metalsurfer.placement import (
 )
 from metalsurfer.placement.clash import (
     _MERIT_CLEARANCE_PAD_ANGSTROM,
-    _acceptance_thresholds,
     _overlap_merit_and_grad,
     compose_quaternion_with_azimuth,
     resolve_rigid_clash,
@@ -27,6 +26,7 @@ from metalsurfer.placement.clash import (
 from metalsurfer.placement.cutoffs import (
     max_pair_gate,
     mixed_covalent_vdw_thresholds,
+    pair_thresholds,
     radii_or_cached,
     radius_for_symbol,
     tabulated_radii,
@@ -56,7 +56,13 @@ def _overlap_penalty_and_pos_grad(
     r_f = np.asarray(fixed_radii, dtype=float).reshape(-1)
     if r_m.shape[0] != mov.shape[0] or r_f.shape[0] != fix.shape[0]:
         raise ValueError("radii length must match positions")
-    acc = _acceptance_thresholds(r_m, r_f, pair_scales, thresholds)
+    acc = (
+        np.asarray(thresholds, dtype=float)
+        if thresholds is not None
+        else pair_thresholds(
+            r_m, r_f, 1.0 if pair_scales is None else float(pair_scales)
+        )
+    )
     thresh = acc + _MERIT_CLEARANCE_PAD_ANGSTROM
     return _overlap_merit_and_grad(
         mov, fix, thresh * thresh, resolve_reduced_periodic_basis(cell, pbc)
@@ -165,6 +171,7 @@ def test_resolve_rigid_clash_separates_near_overlap():
         dx=1.1, placement_clash_descent=True
     )
     scale = float(config.connectivity_multiplier)
+    mov_r = tabulated_radii(list(moving.get_chemical_symbols()), kind="covalent")
 
     new_pos, az, ok = resolve_rigid_clash(
         moving,
@@ -175,10 +182,11 @@ def test_resolve_rigid_clash_separates_near_overlap():
         cell=cell,
         pbc=pbc,
         config=config,
-        fixed_pair_scales=scale,
+        thresholds=pair_thresholds(mov_r, fixed_radii, scale),
+        moving_radii=mov_r,
     )
     assert ok
-    assert az is not None
+    assert isinstance(az, float)
     moving.set_positions(new_pos)
     min_d = geom.calculate_min_distance(
         new_pos, fixed_pos, cell, use_pbc=False, pbc=pbc
@@ -201,6 +209,7 @@ def test_resolve_rigid_clash_fails_when_stacked():
     frame = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
     cell = np.eye(3) * 20.0
     pbc = [False, False, False]
+    mov_r = tabulated_radii(["O"], kind="covalent")
     pos_out, az_out, ok = resolve_rigid_clash(
         a,
         fixed,
@@ -210,7 +219,10 @@ def test_resolve_rigid_clash_fails_when_stacked():
         cell=cell,
         pbc=pbc,
         config=config,
-        fixed_pair_scales=float(config.connectivity_multiplier),
+        thresholds=pair_thresholds(
+            mov_r, fixed_radii, float(config.connectivity_multiplier)
+        ),
+        moving_radii=mov_r,
     )
     assert not ok
     assert isinstance(az_out, float)
@@ -221,6 +233,7 @@ def test_resolve_rigid_clash_fails_when_stacked():
 
 def test_resolve_rigid_clash_deterministic():
     moving, fixed, fixed_radii, frame, cell, pbc, config = _water_clash_setup(dx=1.2)
+    mov_r = tabulated_radii(list(moving.get_chemical_symbols()), kind="covalent")
     kwargs = dict(
         fixed_pos=fixed,
         fixed_radii=fixed_radii,
@@ -229,7 +242,10 @@ def test_resolve_rigid_clash_deterministic():
         cell=cell,
         pbc=pbc,
         config=config,
-        fixed_pair_scales=float(config.connectivity_multiplier),
+        thresholds=pair_thresholds(
+            mov_r, fixed_radii, float(config.connectivity_multiplier)
+        ),
+        moving_radii=mov_r,
     )
     p1, a1, ok1 = resolve_rigid_clash(moving, **kwargs)
     p2, a2, ok2 = resolve_rigid_clash(moving, **kwargs)
@@ -350,13 +366,12 @@ def test_equality_on_cutoff_is_not_a_successful_descent():
         cell=np.eye(3) * 20.0,
         pbc=[False, False, False],
         config=config,
-        fixed_pair_scales=scale,
+        thresholds=pair_thresholds(np.array([r]), np.array([r]), scale),
         moving_radii=np.array([r]),
         bounds=((0.0, 0.0), (0.0, 0.0), 0.0),
-        rotate_azimuth=False,
     )
     assert not ok
-    assert az_out is None
+    assert az_out == 0.0
     np.testing.assert_allclose(pos_out, moving.get_positions(), atol=1e-12)
 
 
@@ -399,6 +414,7 @@ def test_resolve_rigid_clash_final_coords_use_one_mic(monkeypatch):
 
     monkeypatch.setattr(clash_mod, "_overlap_f_and_max_violation", counting_combo)
 
+    mov_r = tabulated_radii(list(moving.get_chemical_symbols()), kind="covalent")
     resolve_rigid_clash(
         moving,
         fixed,
@@ -408,31 +424,18 @@ def test_resolve_rigid_clash_final_coords_use_one_mic(monkeypatch):
         cell=cell,
         pbc=pbc,
         config=config,
-        fixed_pair_scales=float(config.connectivity_multiplier),
-        moving_radii=tabulated_radii(
-            list(moving.get_chemical_symbols()), kind="covalent"
+        thresholds=pair_thresholds(
+            mov_r, fixed_radii, float(config.connectivity_multiplier)
         ),
+        moving_radii=mov_r,
     )
     # Initial check reuses the iteration-0 combined merit+gradient call, so only
     # the final coordinate verification calls _overlap_f_and_max_violation.
     assert final_mic_calls["n"] == 1
 
 
-def test_clash_normalize_pair_scales_and_zero_width_bounds() -> None:
-    from metalsurfer.placement.clash import _normalize_pair_scales
-
-    out_seq = _normalize_pair_scales([1.0, 1.2], 2)
-    assert out_seq is not None
-    np.testing.assert_allclose(out_seq, np.array([1.0, 1.2], dtype=float))
-    out_0d = _normalize_pair_scales(np.array(1.15), 3)
-    assert out_0d is not None
-    np.testing.assert_allclose(out_0d, np.array([1.15, 1.15, 1.15], dtype=float))
-    with pytest.raises(ValueError, match="positive"):
-        _normalize_pair_scales([0.0, 1.0], 2)
-    with pytest.raises(ValueError, match="finite|positive"):
-        _normalize_pair_scales([float("nan"), 1.0], 2)
-
-    # Zero lateral travel + zero z window + zero azimuth bound resolves cleanly without crash.
+def test_clash_zero_width_bounds() -> None:
+    # Zero lateral travel + zero z window resolves cleanly without crash.
     moving = Atoms("H", positions=[[0.0, 0.0, 0.0]])
     fixed = np.array([[5.0, 0.0, 0.0]], dtype=float)
     frame = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
@@ -445,7 +448,6 @@ def test_clash_normalize_pair_scales_and_zero_width_bounds() -> None:
         cell=np.eye(3) * 20.0,
         pbc=[False, False, False],
         config=AdsorptionConfig(),
-        rotate_azimuth=False,
         bounds=((0.0, 0.0), (0.0, 0.0), 0.0),
     )
     assert resolved
@@ -511,17 +513,19 @@ def test_resolve_rigid_clash_azimuth_only_and_pose_replay():
     normal = np.array([0.0, 0.0, 1.0], dtype=float)
     frame = compute_surface_site_frame(normal)
     cfg = AdsorptionConfig(seed=0, connectivity_multiplier=1.3)
+    mov_r = tabulated_radii(list(moving.get_chemical_symbols()), kind="covalent")
+    fix_r = tabulated_radii(["O"], kind="covalent")
     new_pos, az_delta, ok = resolve_rigid_clash(
         moving,
         obstacle_pos.reshape(1, 3),
-        tabulated_radii(["O"], kind="covalent"),
+        fix_r,
         origin=origin,
         site_frame=frame,
         cell=np.asarray(slab.get_cell(), dtype=float),
         pbc=[True, True, False],
         config=cfg,
-        rotate_azimuth=True,
-        fixed_pair_scales=float(cfg.connectivity_multiplier),
+        thresholds=pair_thresholds(mov_r, fix_r, float(cfg.connectivity_multiplier)),
+        moving_radii=mov_r,
         bounds=((0.0, 0.0), (0.0, 0.0), 0.0),
     )
     assert ok
@@ -587,8 +591,8 @@ def test_resolve_rigid_clash_across_periodic_boundary():
             placement_y_range=(-2.5, 2.5),
             connectivity_multiplier=scale,
         ),
-        fixed_pair_scales=scale,
-        rotate_azimuth=False,
+        thresholds=pair_thresholds(r_o, r_o, scale),
+        moving_radii=r_o,
     )
     assert ok
     mic_d = geom.calculate_min_distance(new_pos, fixed, cell, use_pbc=True, pbc=pbc)
@@ -819,7 +823,6 @@ def test_resolve_rigid_clash_smooth_at_small_azimuth():
         cell=np.eye(3) * 20.0,
         pbc=[False, False, False],
         config=AdsorptionConfig(),
-        rotate_azimuth=True,
         bounds=((0.0, 0.0), (0.0, 0.0), (0.0, 0.0)),
         moving_radii=mov_r,
     )

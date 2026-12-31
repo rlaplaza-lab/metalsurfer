@@ -3109,3 +3109,69 @@ def test_autobatcher_max_atoms_cap_clamps_cached_and_probed_scalers(
     assert make_ab is not None
     make_ab(seeded)
     assert seen_kwargs["max_memory_scaler"] == pytest.approx(40.0)
+
+
+def test_batched_precomputed_stress_wrapper_and_nonfinite_zero_step_stress(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Precomputed stress attaches on wrappers without compute_stress; max_steps=0 drops non-finite stress."""
+    slab = Atoms(
+        "Cu2",
+        positions=[[0.0, 0.0, 0.0], [1.8, 1.8, 1.8]],
+        cell=[3.6, 3.6, 3.6],
+        pbc=True,
+    )
+    finite_voigt = np.array([0.1, 0.2, 0.3, 0.0, 0.0, 0.0], dtype=float)
+    nan_stress_3x3 = np.full((3, 3), np.nan, dtype=float)
+
+    # 1) Wrapper without .compute_stress still attaches precomputed stress in optimize_adsorbate_slab_batched.
+    wrapper = SimpleNamespace(device="cpu", dtype="float32")
+    cfg = AdsorptionConfig(device="cpu", relaxation_steps=1)
+    monkeypatch.setattr(
+        _optimize,
+        "_run_batched_optimize",
+        lambda systems, **_kw: _optimize._BatchOptimizeResult(
+            [a.copy() for a in systems],
+            np.array([-5.0], dtype=float),
+            [np.zeros((len(systems[0]), 3), dtype=float)],
+            "cpu",
+            converged=[True],
+            stress_list=[finite_voigt],
+        ),
+    )
+    out_finite = optimize_adsorbate_slab_batched(
+        [slab.copy()], slab, wrapper, config=cfg
+    )
+    assert out_finite[0] is not None and out_finite[0].calc is not None
+    np.testing.assert_allclose(out_finite[0].calc.results["stress"], finite_voigt)
+
+    # 2) max_steps=0 with include_cell_forces=True preserves non-finite stress so _finalize_batch_result drops it.
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        _deps,
+        "ts",
+        _make_fake_ts(
+            static_fn=lambda system, model, **_kw: [
+                {
+                    "energy": np.array(-5.0),
+                    "forces": np.zeros((len(a), 3), dtype=float),
+                    "stress": nan_stress_3x3,
+                }
+                for a in system
+            ]
+        ),
+    )
+    monkeypatch.setattr(_deps, "torch", _fake_torch())
+    opt_res = _optimize._run_batched_optimize(
+        [slab.copy()],
+        ts_model=wrapper,
+        config=cfg,
+        fmax=0.05,
+        max_steps=0,
+        context="zero_step_nan_stress",
+        include_cell_forces=True,
+    )
+    finalized = _optimize._finalize_batch_result(
+        opt_res, label="test", fmax=0.05, steps=0, require_forces=True
+    )
+    assert finalized == [None]

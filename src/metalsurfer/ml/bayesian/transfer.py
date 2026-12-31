@@ -26,7 +26,12 @@ from ..._numeric_defaults import (
     DEFAULT_SEED,
     RESIDUAL_OOF_MIN_SAMPLES,
 )
-from ..._utils import check_in_range, check_non_negative, check_positive
+from ..._utils import (
+    check_in_range,
+    check_non_negative,
+    check_non_negative_int,
+    check_positive,
+)
 from ...config import (
     BOSurrogate,
     BOTransferCapableSurrogate,
@@ -36,8 +41,7 @@ from ...placement.geometry import valid_quaternion_norms_mask
 from ..features import _QUAT_FEATURE_NAMES, FEATURE_ABS_COLUMNS
 from ..regression import (
     _PoseMetricScaler,
-    _sanitize_bool_mask,
-    _sanitize_groups,
+    _sanitize_1d_array,
 )
 from .surrogate import (
     _oof_splits,
@@ -61,12 +65,7 @@ def _capped_prior_weights(
     unscaled so small prior pools are never amplified above their raw values
     and uniform recency/proximity decay is preserved.
     """
-    if (
-        isinstance(n_current, (bool, np.bool_))
-        or not isinstance(n_current, (int, np.integer))
-        or int(n_current) < 0
-    ):
-        raise ValueError(f"n_current must be an integer >= 0, got {n_current!r}")
+    n_cur = check_non_negative_int("n_current", n_current)
     cap = check_in_range(
         "weight_cap",
         weight_cap,
@@ -79,23 +78,12 @@ def _capped_prior_weights(
     if not bool(np.all(np.isfinite(raw_arr))) or bool(np.any(raw_arr < 0.0)):
         raise ValueError("raw prior weights must be finite and >= 0")
     total = float(np.sum(raw_arr))
-    if total <= 0.0 or cap == 0.0 or int(n_current) == 0:
+    if total <= 0.0 or cap == 0.0 or n_cur == 0:
         return np.zeros(len(raw_arr), dtype=float)
-    scale = int(n_current) * cap / max(1.0 - cap, _WEIGHT_CAP_DENOM_FLOOR)
+    scale = n_cur * cap / max(1.0 - cap, _WEIGHT_CAP_DENOM_FLOOR)
     if total > scale:
         return raw_arr * (scale / total)
     return raw_arr.copy()
-
-
-def _finalize_prior_weights(
-    raw: np.ndarray, *, n_current: int, weight_cap: float
-) -> tuple[np.ndarray, float] | None:
-    """Cap *raw* prior weights and return ``(weights, share)`` or ``None`` if zero."""
-    weights = _capped_prior_weights(raw, n_current=n_current, weight_cap=weight_cap)
-    prior_sum = float(np.sum(weights))
-    if prior_sum <= 0.0:
-        return None
-    return weights, prior_sum / (prior_sum + float(n_current))
 
 
 @dataclass
@@ -197,7 +185,7 @@ def _align_to_columns(
             nearest = finite_vals[
                 int(np.argmin(np.abs(finite_vals - np.median(finite_vals))))
             ]
-            fill = float(int(round(float(nearest))))
+            fill = float(round(float(nearest)))
         else:
             fill = float(np.median(finite_vals))
         out[col] = fill
@@ -251,8 +239,6 @@ def _prior_proximity_weights(
 ) -> np.ndarray:
     """Weight prior observations by exponential proximity to anchor placements."""
     proximity = _prior_similarity_to_current(X_prior, X_anchor, lengthscale=lengthscale)
-    if len(proximity) == 0:
-        return proximity
     return np.maximum(floor, proximity)
 
 
@@ -306,7 +292,9 @@ def _transfer_trust_gate(
                 prev_pen = np.zeros(len(y_prev), dtype=bool)
             combined_pen = np.concatenate([cur_pen, prev_pen], axis=0)
         combined_groups: np.ndarray | None = None
-        cur_groups = _sanitize_groups(groups, n_current, target_name="y_current")
+        cur_groups = _sanitize_1d_array(
+            groups, n_current, name="groups", target_name="y_current"
+        )
         if cur_groups is not None:
             cur_codes, uniques = pd.factorize(cur_groups, sort=False)
             prev_codes = np.arange(
@@ -459,49 +447,6 @@ def _transfer_trust_gate(
     )
 
 
-def _finalize_transfer_trust(
-    *,
-    fit_baseline: Callable[[np.ndarray | None], Any],
-    transfer_model: Pipeline | None,
-    transfer_weight_share: float,
-    mae_delta: float,
-    mae_tolerance: float,
-    transfer_bad_rounds: int,
-    trust_patience: int,
-    base_oof_residuals: np.ndarray | None,
-) -> TransferSurrogateResult:
-    """Apply patience / OOF outcomes shared by similarity and cumulative transfer."""
-    bad_rounds = int(transfer_bad_rounds)
-    if not math.isfinite(mae_delta) or mae_delta > mae_tolerance:
-        bad_rounds += 1
-    elif transfer_model is not None:
-        bad_rounds = 0
-
-    if bad_rounds >= trust_patience:
-        return TransferSurrogateResult(
-            surrogate=fit_baseline(base_oof_residuals),
-            transfer_weight_share=0.0,
-            transfer_mae_delta=mae_delta,
-            transfer_bad_rounds=bad_rounds,
-            transfer_disabled=True,
-            transfer_disabled_reason="trust_degraded_on_current_step_residuals",
-        )
-    if transfer_model is None:
-        return TransferSurrogateResult(
-            surrogate=fit_baseline(base_oof_residuals),
-            transfer_weight_share=0.0,
-            transfer_mae_delta=mae_delta,
-            transfer_bad_rounds=bad_rounds,
-        )
-    return TransferSurrogateResult(
-        surrogate=transfer_model,
-        transfer_used_this_round=True,
-        transfer_weight_share=transfer_weight_share,
-        transfer_mae_delta=mae_delta,
-        transfer_bad_rounds=bad_rounds,
-    )
-
-
 def _pack_positive_prior_weights(
     X_prior: pd.DataFrame,
     y_prior: np.ndarray,
@@ -512,12 +457,13 @@ def _pack_positive_prior_weights(
     keep_idx: np.ndarray | None = None,
 ) -> _TransferWeightResult | None:
     """Cap *raw_weights* and slice out zero-weight prior rows."""
-    finalized = _finalize_prior_weights(
+    weights = _capped_prior_weights(
         raw_weights, n_current=n_current, weight_cap=weight_cap
     )
-    if finalized is None:
+    prior_sum = float(np.sum(weights))
+    if prior_sum <= 0.0:
         return None
-    weights, weight_share = finalized
+    weight_share = prior_sum / (prior_sum + float(n_current))
     pos = weights > 0.0
     if not bool(np.all(pos)):
         pos_idx = np.flatnonzero(pos)
@@ -601,6 +547,54 @@ def _cumulative_refit_weights(
     )
 
 
+def _prepare_prior_features(
+    observed_X_prev: pd.DataFrame | list[dict[str, float]],
+    y_prev: np.ndarray,
+    X_current: pd.DataFrame,
+    prior_pen_arr: np.ndarray | None,
+    prior_recency: np.ndarray | None,
+) -> tuple[pd.DataFrame, np.ndarray, np.ndarray | None, np.ndarray | None] | None:
+    """Validate required pose columns, align prior features, and filter invalid rows."""
+    X_prev = (
+        pd.DataFrame(observed_X_prev)
+        if not isinstance(observed_X_prev, pd.DataFrame)
+        else observed_X_prev.copy()
+    )
+    raw_columns = set(X_prev.columns)
+    current_columns = set(X_current.columns)
+    missing_pose_cols = sorted((current_columns & _POSE_REQUIRED_COLUMNS) - raw_columns)
+    if missing_pose_cols:
+        logger.warning(
+            "Transfer surrogate: prior feature columns missing required "
+            "pose/quaternion columns (%s); rejecting transfer for this round",
+            ", ".join(missing_pose_cols),
+        )
+        return None
+    X_prev = _align_to_columns(X_prev, X_current)
+    if raw_columns != current_columns:
+        logger.warning(
+            "Transfer surrogate: prior feature columns differ from current "
+            "(extra_in_prior={%s}, median_filled_missing={%s})",
+            ", ".join(sorted(raw_columns - current_columns)),
+            ", ".join(sorted(current_columns - raw_columns)),
+        )
+
+    # Drop any non-finite or zero-norm quaternion prior rows before weighting/scaling
+    # so degenerate orientations cannot fail in _PoseMetricScaler.
+    finite_prior = np.isfinite(y_prev) & _valid_pose_rows_mask(X_prev)
+    if not bool(np.all(finite_prior)):
+        keep_finite = np.flatnonzero(finite_prior)
+        if keep_finite.size == 0:
+            return None
+        X_prev = X_prev.iloc[keep_finite].reset_index(drop=True)
+        y_prev = y_prev[keep_finite]
+        if prior_pen_arr is not None:
+            prior_pen_arr = prior_pen_arr[keep_finite]
+        if prior_recency is not None:
+            prior_recency = prior_recency[keep_finite]
+    return X_prev, y_prev, prior_pen_arr, prior_recency
+
+
 def _run_transfer_round(
     X_current: pd.DataFrame,
     y_current: np.ndarray,
@@ -633,13 +627,16 @@ def _run_transfer_round(
             f"X_current/y_current length mismatch: {len(X_current)} vs "
             f"{len(y_current_arr)}"
         )
-    pen_arr = _sanitize_bool_mask(
+    pen_arr = _sanitize_1d_array(
         current_is_penalty,
         len(y_current_arr),
         name="current_is_penalty",
         target_name="y_current",
+        dtype=bool,
     )
-    groups_arr = _sanitize_groups(groups, len(y_current_arr), target_name="y_current")
+    groups_arr = _sanitize_1d_array(
+        groups, len(y_current_arr), name="groups", target_name="y_current"
+    )
 
     n_prev_x = len(observed_X_prev)
     y_prev = np.asarray(observed_y_prev, dtype=float).ravel()
@@ -648,11 +645,12 @@ def _run_transfer_round(
             f"observed_X_prev/observed_y_prev length mismatch: {n_prev_x} vs "
             f"{len(y_prev)}"
         )
-    prior_pen_arr = _sanitize_bool_mask(
+    prior_pen_arr = _sanitize_1d_array(
         prior_is_penalty,
         n_prev_x,
         name="prior_is_penalty",
         target_name="observed_y_prev",
+        dtype=bool,
     )
     if prior_recency is not None and len(prior_recency) != n_prev_x:
         raise ValueError(
@@ -687,67 +685,33 @@ def _run_transfer_round(
         )
 
     if trust_patience <= 0:
-        result = TransferSurrogateResult(
+        logger.warning(
+            "BO transfer disabled immediately (trust_patience=%d <= 0)",
+            trust_patience,
+        )
+        return TransferSurrogateResult(
             surrogate=_fit_baseline(),
             transfer_bad_rounds=int(transfer_bad_rounds),
             transfer_disabled=True,
             transfer_disabled_reason="trust_patience_non_positive",
         )
-        logger.warning(
-            "BO transfer disabled immediately (trust_patience=%d <= 0)",
-            trust_patience,
-        )
-        return result
 
     if (
         n_prev_x == 0
         or len(X_current) < RESIDUAL_OOF_MIN_SAMPLES
+        or (pen_arr is not None and int(np.count_nonzero(~pen_arr)) < 2)
         or (groups_arr is not None and int(np.unique(groups_arr).size) < 2)
     ):
         return _no_transfer_res()
 
-    X_prev = (
-        pd.DataFrame(observed_X_prev)
-        if not isinstance(observed_X_prev, pd.DataFrame)
-        else observed_X_prev.copy()
+    prepared = _prepare_prior_features(
+        observed_X_prev, y_prev, X_current, prior_pen_arr, prior_recency
     )
-    raw_columns = set(X_prev.columns)
-    current_columns = set(X_current.columns)
-    missing_pose_cols = sorted((current_columns & _POSE_REQUIRED_COLUMNS) - raw_columns)
-    if missing_pose_cols:
-        logger.warning(
-            "Transfer surrogate: prior feature columns missing required "
-            "pose/quaternion columns (%s); rejecting transfer for this round",
-            ", ".join(missing_pose_cols),
-        )
+    if prepared is None:
         return _no_transfer_res()
-    X_prev = _align_to_columns(X_prev, X_current)
-    if raw_columns != current_columns:
-        logger.warning(
-            "Transfer surrogate: prior feature columns differ from current "
-            "(extra_in_prior={%s}, median_filled_missing={%s})",
-            ", ".join(sorted(raw_columns - current_columns)),
-            ", ".join(sorted(current_columns - raw_columns)),
-        )
+    X_prev_raw, y_prev_raw, prior_pen_arr, recency_arr = prepared
 
-    # Drop any non-finite or zero-norm quaternion prior rows before weighting/scaling
-    # so degenerate orientations cannot fail in _PoseMetricScaler.
-    finite_prior = np.isfinite(y_prev) & _valid_pose_rows_mask(X_prev)
-    recency_arr = prior_recency
-    if not bool(np.all(finite_prior)):
-        keep_finite = np.flatnonzero(finite_prior)
-        if keep_finite.size == 0:
-            return _no_transfer_res()
-        X_prev = X_prev.iloc[keep_finite].reset_index(drop=True)
-        y_prev = y_prev[keep_finite]
-        if prior_pen_arr is not None:
-            prior_pen_arr = prior_pen_arr[keep_finite]
-        if recency_arr is not None:
-            recency_arr = recency_arr[keep_finite]
-
-    X_prev_raw = X_prev
-    y_prev_raw = y_prev
-    weighted = build_transfer_weights(X_prev, y_prev, X_current, recency_arr)
+    weighted = build_transfer_weights(X_prev_raw, y_prev_raw, X_current, recency_arr)
     if weighted is None:
         return _no_transfer_res()
     X_prev, y_prev, transfer_weights, transfer_weight_share, prior_keep_idx = weighted
@@ -785,28 +749,41 @@ def _run_transfer_round(
     )
     if not evaluated_transfer:
         return _no_transfer_res(base_oof_residuals)
-    result = _finalize_transfer_trust(
-        fit_baseline=_fit_baseline,
-        transfer_model=transfer_model,
-        transfer_weight_share=transfer_weight_share,
-        mae_delta=transfer_mae - base_mae,
-        mae_tolerance=mae_tolerance,
-        transfer_bad_rounds=transfer_bad_rounds,
-        trust_patience=trust_patience,
-        base_oof_residuals=base_oof_residuals,
-    )
-    if result.transfer_disabled:
-        delta_str = (
-            "n/a"
-            if result.transfer_mae_delta is None
-            else f"{result.transfer_mae_delta:.4f}"
-        )
+    mae_delta = transfer_mae - base_mae
+    bad_rounds = int(transfer_bad_rounds)
+    if not math.isfinite(mae_delta) or mae_delta > mae_tolerance:
+        bad_rounds += 1
+    elif transfer_model is not None:
+        bad_rounds = 0
+
+    if bad_rounds >= trust_patience:
         logger.warning(
-            "BO transfer disabled after %d degraded rounds (last MAE delta %s)",
-            result.transfer_bad_rounds,
-            delta_str,
+            "BO transfer disabled after %d degraded rounds (last MAE delta %.4f)",
+            bad_rounds,
+            mae_delta,
         )
-    return result
+        return TransferSurrogateResult(
+            surrogate=_fit_baseline(base_oof_residuals),
+            transfer_weight_share=0.0,
+            transfer_mae_delta=mae_delta,
+            transfer_bad_rounds=bad_rounds,
+            transfer_disabled=True,
+            transfer_disabled_reason="trust_degraded_on_current_step_residuals",
+        )
+    if transfer_model is None:
+        return TransferSurrogateResult(
+            surrogate=_fit_baseline(base_oof_residuals),
+            transfer_weight_share=0.0,
+            transfer_mae_delta=mae_delta,
+            transfer_bad_rounds=bad_rounds,
+        )
+    return TransferSurrogateResult(
+        surrogate=transfer_model,
+        transfer_used_this_round=True,
+        transfer_weight_share=transfer_weight_share,
+        transfer_mae_delta=mae_delta,
+        transfer_bad_rounds=bad_rounds,
+    )
 
 
 def build_transfer_surrogate(
@@ -884,11 +861,11 @@ def build_transfer_surrogate(
         *BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
         high_inclusive=False,
     )
-    sim_ls = check_positive("lengthscale", similarity_lengthscale)
+    sim_ls = check_positive("similarity_lengthscale", similarity_lengthscale)
     min_sim = check_in_range(
         "min_similarity", min_similarity, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS
     )
-    recency_ls = check_positive("lengthscale", recency_lengthscale)
+    recency_ls = check_positive("recency_lengthscale", recency_lengthscale)
     precomputed_recency: np.ndarray | None = None
     if prior_step_ages is not None:
         if len(prior_step_ages) != len(observed_X_prev):
@@ -968,7 +945,7 @@ def build_cumulative_refit_surrogate(
         *BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
         high_inclusive=False,
     )
-    prox_ls = check_positive("lengthscale", proximity_lengthscale)
+    prox_ls = check_positive("proximity_lengthscale", proximity_lengthscale)
     prox_floor = check_in_range(
         "proximity_floor", proximity_floor, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS
     )

@@ -8,9 +8,8 @@ import numpy as np
 from ase import Atoms
 
 from ..._geom_pbc import (
-    apply_reduced_basis_mic,
     frac_to_cart,
-    resolve_reduced_periodic_basis,
+    minimum_image_cartesian_delta,
     slab_normal,
 )
 from ..._utils import cell_has_volume
@@ -46,8 +45,7 @@ from .checks import (
     _config_mixed_thresholds,
     _ensure_slab_distance_scratch,
     _saturation_exclude_count,
-    _scratch_all_fixed_syms_and_cov,
-    _scratch_all_fixed_vdw,
+    _scratch_all_fixed_arrays,
     _validate_posed_adsorbate,
 )
 from .context import (
@@ -109,6 +107,7 @@ def _contact_penetration_detail(
     use_vdw: bool = False,
     mol_radii: np.ndarray | None = None,
     pairwise_distances: np.ndarray | None = None,
+    _scratch_verified: bool = False,
 ) -> tuple[float, float, float | None]:
     """Return ``(actual_min, max_penetration, signed_n_dot)`` for the worst/nearest pair."""
     exclude_n = _saturation_exclude_count(slab, slab_for_sites)
@@ -120,6 +119,7 @@ def _contact_penetration_detail(
             exclude_slab_atoms=exclude_n,
             pairwise_distances=pairwise_distances,
             slab_scratch=slab_scratch,
+            _scratch_verified=_scratch_verified,
         )
     )
     if dists.size == 0:
@@ -213,6 +213,7 @@ def _analytic_height_recovery(
     signed_dot: float | None = None,
     mol_cov_r: np.ndarray | None = None,
     pairwise_distances: np.ndarray | None = None,
+    _scratch_verified: bool = False,
 ) -> tuple[np.ndarray, float] | None:
     """One signed height nudge along the placement normal; None if nothing to fix."""
     pose = ctx.pose
@@ -228,9 +229,8 @@ def _analytic_height_recovery(
     if height_mode == "insufficient_contact_atoms":
         if com_h <= com_lo_f + _DISTANCE_ZERO_EPS:
             return None
-        min_contacts = max(
-            int(config.min_contact_atoms),
-            2 if config.require_multiple_contact else 0,
+        min_contacts = geom.required_contact_atom_count(
+            config.min_contact_atoms, config.require_multiple_contact
         )
         if len(adsorbate) < min_contacts or min_contacts <= 0:
             return None
@@ -243,6 +243,7 @@ def _analytic_height_recovery(
                 exclude_slab_atoms=exclude_n,
                 pairwise_distances=pairwise_distances,
                 slab_scratch=slab_scratch,
+                _scratch_verified=_scratch_verified,
             )
         )
         if dists.size == 0 or dists.shape[0] < min_contacts:
@@ -264,12 +265,12 @@ def _analytic_height_recovery(
         if nth_shortfall <= _DISTANCE_ZERO_EPS:
             return None
         nth_slab = int(best_j[nth_mol])
-        pair_vec = np.asarray(_sp[nth_slab], dtype=float) - np.asarray(
-            _mp[nth_mol], dtype=float
+        pair_vec = minimum_image_cartesian_delta(
+            np.asarray(_sp[nth_slab], dtype=float)
+            - np.asarray(_mp[nth_mol], dtype=float),
+            _cell,
+            _pbc,
         )
-        basis = resolve_reduced_periodic_basis(_cell, _pbc)
-        if basis is not None:
-            pair_vec = apply_reduced_basis_mic(pair_vec.reshape(1, 3), basis)[0]
         pair_hat = geom.unit_normal(pair_vec, fallback=None)
         pair_n_dot: float | None = (
             float(np.dot(pair_hat, n_hat))
@@ -504,6 +505,7 @@ def _recover_distance_failure(
             slab_scratch=slab_scratch,
             mol_cov_r=mol_cov_r,
             pairwise_distances=initial_dists,
+            _scratch_verified=_scratch_verified,
         )
     elif fail_reason in _HEIGHT_RECOVERY_REASONS:
         use_vdw = fail_reason == "vdw_overlap"
@@ -525,6 +527,7 @@ def _recover_distance_failure(
             use_vdw=use_vdw,
             mol_radii=pen_mol_r,
             pairwise_distances=initial_dists,
+            _scratch_verified=_scratch_verified,
         )
         abs_dot = (
             1.0
@@ -562,6 +565,7 @@ def _recover_distance_failure(
                 signed_dot=signed_dot,
                 mol_cov_r=mol_cov_r,
                 pairwise_distances=initial_dists,
+                _scratch_verified=_scratch_verified,
             )
 
     if (
@@ -652,7 +656,7 @@ def _try_clash_descent_recovery(
     if (
         not scratch_verified
         or slab_scratch is None
-        or (enforce_vdw and _scratch_all_fixed_vdw(slab_scratch) is None)
+        or (enforce_vdw and _scratch_all_fixed_arrays(slab_scratch)[2] is None)
     ):
         _, slab_scratch = _ensure_slab_distance_scratch(
             slab, slab_for_sites, ctx.mat_type, slab_scratch, include_vdw=enforce_vdw
@@ -700,19 +704,14 @@ def _try_clash_descent_recovery(
         if len(ctx.rotated_pos) > 0
         else 0.0
     )
-    all_fixed_syms, raw_fixed_cov_r = _scratch_all_fixed_syms_and_cov(slab_scratch)
+    all_fixed_pos, all_fixed_syms, raw_fixed_cov_r, raw_fixed_vdw_r = (
+        _scratch_all_fixed_arrays(slab_scratch, include_vdw=enforce_vdw)
+    )
     all_fixed_cov_r = radii_or_cached(all_fixed_syms, raw_fixed_cov_r, kind="covalent")
     all_fixed_vdw_r = (
-        radii_or_cached(
-            all_fixed_syms, _scratch_all_fixed_vdw(slab_scratch), kind="vdw"
-        )
+        radii_or_cached(all_fixed_syms, raw_fixed_vdw_r, kind="vdw")
         if enforce_vdw
         else None
-    )
-    all_fixed_pos = (
-        np.vstack([slab_scratch.slab_pos, slab_scratch.pre_ads_pos])
-        if slab_scratch.pre_ads_pos is not None and slab_scratch.pre_ads_pos.size
-        else slab_scratch.slab_pos
     )
     fixed_pos, fixed_cov_r, thresholds = prepare_culled_clash_inputs(
         work_arr,

@@ -8,13 +8,11 @@ from typing import Any, Literal, get_args
 import yaml
 from ase import Atoms
 
-from ._utils import require_unique_molecule_names
+from ._utils import check_bool, require_unique_molecule_names
 from .config import (
     AdsorptionConfig,
-    _check_bool,
     _check_choice,
     _check_non_empty_str,
-    _check_non_negative_int,
     _reject_unknown_keys,
     _require_mapping,
     _validate_miller_and_supercell,
@@ -128,11 +126,7 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
         substrate["supercell"] = supercell_tuple
     else:
         substrate.pop("supercell", None)
-    if substrate.get("termination_index") is not None:
-        substrate["termination_index"] = _check_non_negative_int(
-            "substrate.termination_index", substrate["termination_index"]
-        )
-    else:
+    if substrate.get("termination_index") is None:
         substrate.pop("termination_index", None)
     for defaulted_key in (
         "alloy_fraction",
@@ -163,7 +157,7 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
             )
         substrate["freeze_symbols"] = [sym.strip() for sym in fs]
     if "align" in substrate and substrate["align"] is not None:
-        _check_bool("substrate.align", substrate["align"])
+        check_bool("substrate.align", substrate["align"])
     for str_key in (
         "bulk_id",
         "slab_file",
@@ -188,12 +182,6 @@ def _normalize_substrate(raw: Any) -> dict[str, Any]:
     return substrate
 
 
-def _parse_campaign_kind(raw: Any) -> CampaignKind:
-    allowed = get_args(CampaignKind)
-    _check_choice("campaign", raw, allowed=allowed)
-    return raw
-
-
 def parse_campaign_dict(data: Mapping[str, Any]) -> CampaignDocument:
     """Validate a campaign mapping and return a :class:`CampaignDocument`.
 
@@ -209,7 +197,8 @@ def parse_campaign_dict(data: Mapping[str, Any]) -> CampaignDocument:
         context="campaign",
         suffix=f"Allowed root keys: {sorted(_ROOT_KEYS)}",
     )
-    campaign = _parse_campaign_kind(mapping.get("campaign"))
+    campaign: CampaignKind = mapping.get("campaign")  # type: ignore[assignment]
+    _check_choice("campaign", campaign, allowed=get_args(CampaignKind))
     raw_surface_type = mapping.get("surface_type")
     safe_surface_type = validate_safe_path_label(
         "default" if raw_surface_type is None else raw_surface_type,

@@ -172,6 +172,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     prune-key mismatches, rejected lean CSV rows missing `context_hash`, matched
     `PANDAS_NA_VALUES` case-sensitively so `"Na"` (sodium) is never treated as
     missing, and added `__reduce__` to custom exceptions for pickle round-trips.
+  - Fixed `resize_substrate_for_molecule` raising `TypeError` instead of
+    `AttributeError` on invalid non-`Substrate`/`Atoms` inputs.
+  - Fixed `TorchSimCalculator.from_precomputed` stress attachment for wrappers
+    without a `.compute_stress` attribute, and dropped non-finite stress on
+    zero-step (`max_steps <= 0`) cell-force relaxations.
+  - Normalized residual weights before `np.average` in
+    `_attach_residual_uncertainty` to prevent float64 overflow on extreme
+    weights, validated molecule names and SMILES when
+    `run_campaign(..., skip_existing=False)` is called, and ignored non-finite
+    cached TorchSim energies in `_compute_slab_energy`.
+  - Removed unreachable branches across `_logging.py`, `io_results.py`, and
+    `workflow/shared.py` (`mypy --warn-unreachable` clean), flattened
+    `_results_dir_lock` nesting, eliminated remaining `ruff` modernization and
+    global-state smells, and decomposed all functions above McCabe complexity 19
+    across `conformers`, `surface_prep`, `placement`, `ml/bayesian`, and
+    `workflow`.
   - Fixed Kaggle GPU runner dependency resolution, signal/timeout kernel
     cancellation, stale-log guards, and auto-extracted `<dataset>/metalsurfer-src/`
     input layout detection.
@@ -180,7 +196,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Cached SVD-free reduced periodic bases, BLAS matrix-form MIC deltas,
   precomputed wall-near image shifts, BFS occupancy neighbor graphs, KDTree
-  nearest-neighbor lookups, and precomputed RDKit reference fingerprints;
+  nearest-neighbor lookups, precomputed RDKit reference fingerprints, scalar
+  `normalize_quaternion` fast path, shared read-only `Site.tangent_basis`
+  arrays, pose-cache-backed `_build_slab_distance_scratch` slicing, cached
+  slab rescue clouds and lateral pose covalent radii in joint n-tuplet packing,
+  and deduplicated frozen-index sorting in batched optimization;
   vectorized simplex edge distances, rolling-probe contacts, and orbit
   connectivity; dropped the sole `scipy.stats` import via masked `_norm_pdf`;
   and added pre-flight `skip_existing` short-circuiting and zero-threshold
@@ -219,8 +239,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `max_frozen_substrate_displacement`), `Site.xy` /
   `Site.symmetry_equivalent_sites` / `with_symmetry`, `SiteContext.raw_unclustered`,
   `_span_ranked_clearances`, `_dedupe_same_height_specs`, `reset_warned_once` /
-  `log_prefix_context`, `screening_run_result`, and duplicate private constant
-  re-exports in `placement._constants`).
+  `log_prefix_context`, `screening_run_result`,
+  `placement.occupancy.filter_sites_by_occupancy`,
+  `placement.geometry.framework_radii_from_symbols`, unused
+  `resolve_rigid_clash` parameters (`fixed_pair_scales`, `rotate_azimuth`),
+  and duplicate private constant re-exports in `placement._constants`).
 
 ## [0.11.0] - 2026-12-01
 

@@ -52,7 +52,7 @@ def site_env_fingerprint(
         ()
         if support_distances is None
         else tuple(
-            int(round(float(d) / _SITE_ENV_FP_DIST_BIN))
+            round(float(d) / _SITE_ENV_FP_DIST_BIN)
             for d in sorted(float(x) for x in support_distances)
         )
     )
@@ -229,7 +229,10 @@ def build_site_records(
         n_key = _pack_f64_bytes(normal)
         tb = tangent_cache.get(n_key)
         if tb is None:
-            tb = tangent_basis_from_normal(normal)
+            tb = np.asarray(tangent_basis_from_normal(normal), dtype=float).reshape(
+                2, 3
+            )
+            tb.flags.writeable = False
             tangent_cache[n_key] = tb
         sites.append(
             Site(

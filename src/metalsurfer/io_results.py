@@ -16,11 +16,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
-
 import numpy as np
 import pandas as pd
 from ase import Atoms
@@ -63,6 +58,14 @@ from .result_paths import (
 )
 
 logger = logging.getLogger(__name__)
+
+fcntl: Any = None
+try:
+    import fcntl as _fcntl
+
+    fcntl = _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    pass
 
 _STRING_KEY_COLUMNS: frozenset[str] = frozenset(
     {"molecule", "molecules", "winning_molecule", "committed_molecule"}
@@ -113,6 +116,39 @@ _FLOCK_UNSUPPORTED_ERRNOS: frozenset[int] = frozenset(
 
 
 @contextlib.contextmanager
+def _flock_file(lock_path: Path):
+    """Acquire an exclusive ``flock`` on *lock_path* when supported by the OS/FS."""
+    if fcntl is None:
+        yield
+        return
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        locked = False
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            locked = True
+        except OSError as exc:
+            if exc.errno not in _FLOCK_UNSUPPORTED_ERRNOS:
+                raise
+            warn_once(
+                logger,
+                f"flock_unsupported:{exc.errno}",
+                "File locking (flock) unsupported for %s (%s); "
+                "continuing with in-process locking only",
+                lock_path,
+                exc,
+            )
+        try:
+            yield
+        finally:
+            if locked:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                except OSError as exc:
+                    if exc.errno not in _FLOCK_UNSUPPORTED_ERRNOS:
+                        raise
+
+
+@contextlib.contextmanager
 def _results_dir_lock(results_dir: Path):
     """Serialize read-modify-write metadata/CSV merges and multi-file saturation-step XYZ updates across threads and processes."""
     resolved = Path(results_dir).resolve()
@@ -126,35 +162,8 @@ def _results_dir_lock(results_dir: Path):
     try:
         with thread_lock:
             resolved.mkdir(parents=True, exist_ok=True)
-            if fcntl is None:
+            with _flock_file(resolved / ".metalsurfer.lock"):
                 yield
-                return
-            lock_path = resolved / ".metalsurfer.lock"
-            with lock_path.open("a+", encoding="utf-8") as lock_file:
-                locked = False
-                try:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                    locked = True
-                except OSError as exc:
-                    if exc.errno not in _FLOCK_UNSUPPORTED_ERRNOS:
-                        raise
-                    warn_once(
-                        logger,
-                        f"flock_unsupported:{exc.errno}",
-                        "File locking (flock) unsupported for %s (%s); "
-                        "continuing with in-process locking only",
-                        lock_path,
-                        exc,
-                    )
-                try:
-                    yield
-                finally:
-                    if locked:
-                        try:
-                            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-                        except OSError as exc:
-                            if exc.errno not in _FLOCK_UNSUPPORTED_ERRNOS:
-                                raise
     finally:
         with _DIR_LOCKS_GUARD:
             entry[1] -= 1
@@ -238,16 +247,6 @@ def _atomic_write_text(path: Path, content: str, *, fsync: bool = True) -> None:
 
 def _json_default(obj: Any) -> Any:
     return obj.item() if isinstance(obj, np.generic) else str(obj)
-
-
-def _atomic_write_json(path: Path, payload: Any) -> None:
-    """Atomically write *payload* as indented UTF-8 JSON."""
-
-    def _write(tmp: Path) -> None:
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, default=_json_default)
-
-    _atomic_replace_write(path, _write)
 
 
 def _atomic_to_csv(df: pd.DataFrame, path: Path) -> None:
@@ -406,7 +405,12 @@ def _write_run_metadata_file(
                 _warn_unreadable_existing(path, exc)
                 existing = None
         merged = _merge_run_metadata(existing, metadata)
-        _atomic_write_json(path, merged)
+        _atomic_replace_write(
+            path,
+            lambda tmp: tmp.write_text(
+                json.dumps(merged, indent=2, default=_json_default), encoding="utf-8"
+            ),
+        )
     return path
 
 
@@ -480,80 +484,6 @@ def setup_directories(
             (results_dir / "vasp_inputs").mkdir(parents=True, exist_ok=True)
 
 
-def _write_placement_artifacts(
-    entry: ScreeningResult,
-    *,
-    xyz_dir: Path | str,
-    adsorbate_xyz_dir: Path | str,
-    vasp_parent: Path | str | None,
-    molecule_name: str,
-    system_name: str | None,
-    config: AdsorptionConfig,
-    log_save: bool = True,
-    seen_atoms: dict[int, _WrittenAtomsRecord] | None = None,
-) -> None:
-    """Write full-slab XYZ, adsorbate-only XYZ, and VASP inputs for one placement."""
-    pid = entry.placement_id
-    xyz_base = Path(xyz_dir)
-    ads_base = Path(adsorbate_xyz_dir)
-    xyz_file = xyz_base / conformer_xyz_name(pid)
-    adsorbate_xyz_file = ads_base / conformer_adsorbate_xyz_name(pid)
-    vasp_subdir = (
-        Path(vasp_parent) / conformer_dir_name(pid)
-        if config.write_vasp_inputs and vasp_parent is not None
-        else None
-    )
-
-    atoms_id = id(entry.atoms)
-    prior = seen_atoms.get(atoms_id) if seen_atoms is not None else None
-    if prior is not None and prior.atoms_ref is entry.atoms:
-        if prior.xyz_file != xyz_file:
-            _link_or_copy_replace(prior.xyz_file, xyz_file)
-        if prior.slab_size == entry.slab_size:
-            if prior.adsorbate_xyz_file != adsorbate_xyz_file:
-                _link_or_copy_replace(prior.adsorbate_xyz_file, adsorbate_xyz_file)
-        else:
-            adsorbate_atoms = entry.atoms[entry.slab_size :]
-            _write_clean_xyz(adsorbate_atoms, str(adsorbate_xyz_file))
-        if vasp_subdir is not None and prior.vasp_subdir != vasp_subdir:
-            _write_vasp_inputs(
-                entry.atoms,
-                str(vasp_subdir),
-                molecule_name,
-                system_name=system_name,
-                config=config,
-            )
-    else:
-        _write_clean_xyz(entry.atoms, str(xyz_file))
-        adsorbate_atoms = entry.atoms[entry.slab_size :]
-        _write_clean_xyz(adsorbate_atoms, str(adsorbate_xyz_file))
-        if vasp_subdir is not None:
-            _write_vasp_inputs(
-                entry.atoms,
-                str(vasp_subdir),
-                molecule_name,
-                system_name=system_name,
-                config=config,
-            )
-        if seen_atoms is not None:
-            seen_atoms[atoms_id] = _WrittenAtomsRecord(
-                atoms_ref=entry.atoms,
-                xyz_file=xyz_file,
-                slab_size=entry.slab_size,
-                adsorbate_xyz_file=adsorbate_xyz_file,
-                vasp_subdir=vasp_subdir,
-            )
-
-    if log_save:
-        logger.info(
-            "Saved placement %d: E_ads = %.4f eV -> %s (adsorbate: %s)",
-            pid,
-            entry.energy_adsorption,
-            xyz_file,
-            adsorbate_xyz_file,
-        )
-
-
 def _write_placement_batch_artifacts(
     results: Sequence[ScreeningResult],
     *,
@@ -568,17 +498,60 @@ def _write_placement_batch_artifacts(
     """Write XYZ/VASP artifacts for a batch of results, deduplicating shared atoms."""
     seen_atoms: dict[int, _WrittenAtomsRecord] = {}
     for entry in results:
-        _write_placement_artifacts(
-            entry,
-            xyz_dir=xyz_dir,
-            adsorbate_xyz_dir=adsorbate_xyz_dir,
-            vasp_parent=vasp_parent,
-            molecule_name=molecule_name,
-            system_name=system_name,
-            config=config,
-            log_save=log_save,
-            seen_atoms=seen_atoms,
+        pid = entry.placement_id
+        xyz_file = xyz_dir / conformer_xyz_name(pid)
+        adsorbate_xyz_file = adsorbate_xyz_dir / conformer_adsorbate_xyz_name(pid)
+        vasp_subdir = (
+            vasp_parent / conformer_dir_name(pid)
+            if config.write_vasp_inputs and vasp_parent is not None
+            else None
         )
+
+        atoms_id = id(entry.atoms)
+        prior = seen_atoms.get(atoms_id)
+        if prior is not None and prior.atoms_ref is entry.atoms:
+            if prior.xyz_file != xyz_file:
+                _link_or_copy_replace(prior.xyz_file, xyz_file)
+            if prior.slab_size == entry.slab_size:
+                if prior.adsorbate_xyz_file != adsorbate_xyz_file:
+                    _link_or_copy_replace(prior.adsorbate_xyz_file, adsorbate_xyz_file)
+            else:
+                _write_clean_xyz(entry.atoms[entry.slab_size :], adsorbate_xyz_file)
+            if vasp_subdir is not None and prior.vasp_subdir != vasp_subdir:
+                _write_vasp_inputs(
+                    entry.atoms,
+                    str(vasp_subdir),
+                    molecule_name,
+                    system_name=system_name,
+                    config=config,
+                )
+        else:
+            _write_clean_xyz(entry.atoms, xyz_file)
+            _write_clean_xyz(entry.atoms[entry.slab_size :], adsorbate_xyz_file)
+            if vasp_subdir is not None:
+                _write_vasp_inputs(
+                    entry.atoms,
+                    str(vasp_subdir),
+                    molecule_name,
+                    system_name=system_name,
+                    config=config,
+                )
+            seen_atoms[atoms_id] = _WrittenAtomsRecord(
+                atoms_ref=entry.atoms,
+                xyz_file=xyz_file,
+                slab_size=entry.slab_size,
+                adsorbate_xyz_file=adsorbate_xyz_file,
+                vasp_subdir=vasp_subdir,
+            )
+
+        if log_save:
+            logger.info(
+                "Saved placement %d: E_ads = %.4f eV -> %s (adsorbate: %s)",
+                pid,
+                entry.energy_adsorption,
+                xyz_file,
+                adsorbate_xyz_file,
+            )
 
 
 def _merge_and_write_csv(
@@ -671,16 +644,11 @@ def save_molecule_results(
     if not results:
         return
     results_dir = results_dir_for(surface_type)
-    xyz_dir = molecule_all_xyz_dir(results_dir, molecule_name)
-    mol_xyz_dir = molecule_adsorbate_only_dir(results_dir, molecule_name)
-    vasp_dir = molecule_all_vasp_dir(results_dir, molecule_name)
-    xyz_dir.mkdir(parents=True, exist_ok=True)
-    mol_xyz_dir.mkdir(parents=True, exist_ok=True)
     _write_placement_batch_artifacts(
         results,
-        xyz_dir=xyz_dir,
-        adsorbate_xyz_dir=mol_xyz_dir,
-        vasp_parent=vasp_dir,
+        xyz_dir=molecule_all_xyz_dir(results_dir, molecule_name),
+        adsorbate_xyz_dir=molecule_adsorbate_only_dir(results_dir, molecule_name),
+        vasp_parent=molecule_all_vasp_dir(results_dir, molecule_name),
         molecule_name=molecule_name,
         system_name=system_name,
         config=config,
@@ -1100,16 +1068,11 @@ def save_saturation_results(
 
     singles: list[SaturationRunResult] = []
     multis: list[MultiMolSaturationRunResult] = []
-    n_unknown = 0
     for item in saturation_results:
         if isinstance(item, MultiMolSaturationRunResult):
             multis.append(item)
-        elif isinstance(item, SaturationRunResult):
-            singles.append(item)
         else:
-            n_unknown += 1
-    if n_unknown:
-        logger.warning("Skipping %d unrecognized saturation result(s)", n_unknown)
+            singles.append(item)
 
     if not singles and not multis:
         return
@@ -1318,13 +1281,17 @@ def _write_site_overlay_xyz(
     filename: str | Path,
 ) -> None:
     """Write *slab* with atomic-number-0 markers at *positions* as extxyz."""
-    overlay = slab.copy()
+    overlay = _clean_atoms_for_xyz(slab)
     coords = np.asarray(positions, dtype=float).reshape(-1, 3)
     if len(coords) > 0:
         overlay.extend(
             Atoms(numbers=np.zeros(len(coords), dtype=int), positions=coords)
         )
-    _write_clean_xyz(overlay, str(filename))
+    _atomic_replace_write(
+        Path(filename),
+        lambda tmp: overlay.write(str(tmp), format="extxyz"),
+        fsync=False,
+    )
 
 
 def _write_debug_site_overlays(

@@ -1303,6 +1303,11 @@ def test_compute_slab_energy_strips_periodic_charge_spin_and_skips_stale_cache()
     clean_slab.calc = _FakeTSCalc(model, energy=-250.0)
     cached_energy = _compute_slab_energy(clean_slab, fresh_calc, label="clean_slab")
     assert cached_energy == pytest.approx(-250.0)
+    # Non-finite cached TorchSim energy must be ignored and recomputed.
+    nan_slab = make_slab(nx=2, ny=2)
+    nan_slab.calc = _FakeTSCalc(model, energy=float("nan"))
+    recomputed = _compute_slab_energy(nan_slab, fresh_calc, label="nan_slab")
+    assert recomputed == pytest.approx(-123.4)
 
 
 def test_propagate_charge_and_spin_on_unannotated_cluster():

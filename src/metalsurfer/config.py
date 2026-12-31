@@ -78,28 +78,15 @@ from ._numeric_defaults import (
     STANDARD_TEMPERATURE_K,
 )
 from ._utils import (
-    check_bool as _check_bool,
-)
-from ._utils import (
-    check_in_range as _check_in_range,
-)
-from ._utils import (
-    check_non_negative as _check_non_negative,
-)
-from ._utils import (
-    check_non_negative_int as _check_non_negative_int,
-)
-from ._utils import (
-    check_positive as _check_positive,
-)
-from ._utils import (
-    check_positive_int as _check_positive_int,
-)
-from ._utils import (
-    is_exact_int as _is_exact_int,
-)
-from ._utils import (
-    require_real as _require_real,
+    check_bool,
+    check_in_range,
+    check_non_negative,
+    check_non_negative_int,
+    check_positive,
+    check_positive_int,
+    is_exact_int,
+    require_finite_float,
+    require_real,
 )
 from .models import PlacementSpec
 from .reporting import BO_FAILURE_PENALTY_KEYS, BO_FAILURE_PENALTY_STAGES
@@ -271,7 +258,7 @@ def _coerce_config_dataclass[T](
     known: frozenset[str],
     *,
     context: str,
-    format_unknown: Callable[[Any], str] = str,
+    suggestion_keys: frozenset[str] | None = None,
     **extra: Any,
 ) -> T:
     """Build *cls* from *data*, rejecting unknown keys with *context*."""
@@ -280,18 +267,14 @@ def _coerce_config_dataclass[T](
     if isinstance(data, cls):
         return data
     mapping = _require_mapping(data, context=context)
-    _reject_unknown_keys(mapping, known, context=context, format_unknown=format_unknown)
-    return cls(**dict(mapping), **extra)
-
-
-def _bo_transfer_from_mapping(data: Mapping[str, Any] | None) -> BOTransferConfig:
-    return _coerce_config_dataclass(
-        BOTransferConfig,
-        data,
-        _BO_TRANSFER_FIELDS,
-        context="bo.transfer",
-        format_unknown=lambda key: _format_unknown_key(key, _BO_TRANSFER_FIELDS),
+    allowed = known if suggestion_keys is None else suggestion_keys
+    _reject_unknown_keys(
+        mapping,
+        known,
+        context=context,
+        format_unknown=lambda key: _format_unknown_key(key, allowed),
     )
+    return cls(**dict(mapping), **extra)
 
 
 def _bo_config_from_mapping(data: Mapping[str, Any] | None) -> BOConfig:
@@ -299,7 +282,14 @@ def _bo_config_from_mapping(data: Mapping[str, Any] | None) -> BOConfig:
         payload = dict(data)
         raw_transfer = payload.pop("transfer")
         extra = (
-            {"transfer": _bo_transfer_from_mapping(raw_transfer)}
+            {
+                "transfer": _coerce_config_dataclass(
+                    BOTransferConfig,
+                    raw_transfer,
+                    _BO_TRANSFER_FIELDS,
+                    context="bo.transfer",
+                )
+            }
             if raw_transfer is not None
             else {}
         )
@@ -311,9 +301,7 @@ def _bo_config_from_mapping(data: Mapping[str, Any] | None) -> BOConfig:
         payload,
         _BO_TOP_FIELDS,
         context="bo",
-        format_unknown=lambda key: _format_unknown_key(
-            key, _BO_TOP_FIELDS | {"transfer"}
-        ),
+        suggestion_keys=_BO_TOP_FIELDS | {"transfer"},
         **extra,
     )
 
@@ -336,9 +324,9 @@ def _validate_relaxation_settings(
             f"{prefix}optimizer", optimizer, allowed=SLAB_RELAXATION_OPTIMIZER_OPTIONS
         )
     if fmax is not None or require_fmax:
-        _check_positive(f"{prefix}fmax", fmax)
+        check_positive(f"{prefix}fmax", fmax)
     if steps is not None or require_mode_opt_steps:
-        _check_positive_int(f"{prefix}steps", steps)
+        check_positive_int(f"{prefix}steps", steps)
 
 
 def _reject_unknown_keys(
@@ -444,7 +432,7 @@ def _check_device(value: str) -> None:
         raise ValueError(
             f"device must be 'cpu', 'cuda', or 'cuda:<int>', got {value!r}"
         )
-    if value == "cpu" or value == "cuda":
+    if value in {"cpu", "cuda"}:
         return
     if value.startswith("cuda:"):
         suffix = value.removeprefix("cuda:")
@@ -460,11 +448,8 @@ def _check_range_tuple(name: str, value: tuple[float, float]) -> tuple[float, fl
         raise ValueError(
             f"{name} must be a 2-tuple (low, high), got length {len(value)}"
         )
-    _require_real(f"{name}[0]", value[0])
-    _require_real(f"{name}[1]", value[1])
-    low, high = float(value[0]), float(value[1])
-    if not isfinite(low) or not isfinite(high):
-        raise ValueError(f"{name} bounds must be finite numbers, got {value!r}")
+    low = require_finite_float(value[0], f"{name}[0]")
+    high = require_finite_float(value[1], f"{name}[1]")
     if low > high:
         raise ValueError(
             f"{name} lower bound ({low}) must be less than or equal to "
@@ -582,8 +567,8 @@ def validate_uma_setup(
 
 def _validate_saturation_reservoir(root: "AdsorptionConfig") -> None:
     """Validate reservoir T/p (bool rejected; positivity via ``_check_positive``)."""
-    _check_positive("saturation_temperature", root.saturation_temperature)
-    _check_positive("saturation_pressure", root.saturation_pressure)
+    check_positive("saturation_temperature", root.saturation_temperature)
+    check_positive("saturation_pressure", root.saturation_pressure)
     activities = _coerce_float_sequence(
         root.saturation_activities,
         name="saturation_activities",
@@ -633,7 +618,7 @@ def _validate_int_triple(
         )
     out: list[int] = []
     for i, item in enumerate(value):
-        ok_int = _is_exact_int(item) or (
+        ok_int = is_exact_int(item) or (
             allow_integral_float
             and isinstance(item, float)
             and isfinite(item)
@@ -652,7 +637,7 @@ def _validate_freeze_policy(
     prefix: str = "",
 ) -> None:
     """Validate ``relax_top_layer`` and ``freeze_symbols`` compatibility."""
-    _check_bool(f"{prefix}relax_top_layer", relax_top_layer)
+    check_bool(f"{prefix}relax_top_layer", relax_top_layer)
     if isinstance(freeze_symbols, (str, bytes)):
         raise ValueError(
             f"{prefix}freeze_symbols must be a sequence of element symbols, "
@@ -695,7 +680,7 @@ def _validate_substrate_prep_options(
         raise ValueError(
             f"{subject} must specify exactly one of bulk_id, slab_file, or slab"
         )
-    termination_index = _check_non_negative_int(
+    termination_index = check_non_negative_int(
         f"{prefix}termination_index", termination_index
     )
     if bulk_id is None:
@@ -712,11 +697,11 @@ def _validate_substrate_prep_options(
             raise ValueError(
                 f"{', '.join(bulk_only)} can only be used with {prefix}bulk_id"
             )
-    _check_in_range(f"{prefix}alloy_fraction", alloy_fraction, 0.0, 1.0)
-    _check_in_range(f"{prefix}adatom_coverage", adatom_coverage, 0.0, 1.0)
+    check_in_range(f"{prefix}alloy_fraction", alloy_fraction, 0.0, 1.0)
+    check_in_range(f"{prefix}adatom_coverage", adatom_coverage, 0.0, 1.0)
     if top_layer_tolerance is not None:
-        _check_positive(f"{prefix}top_layer_tolerance", top_layer_tolerance)
-    _check_bool(f"{prefix}enforce_top_layer_fraction", enforce_top_layer_fraction)
+        check_positive(f"{prefix}top_layer_tolerance", top_layer_tolerance)
+    check_bool(f"{prefix}enforce_top_layer_fraction", enforce_top_layer_fraction)
     _validate_freeze_policy(freeze_symbols, relax_top_layer, prefix=prefix)
     if float(alloy_fraction) > 0.0 and not alloy_guest:
         raise ValueError(
@@ -786,18 +771,18 @@ def _validate_miller_and_supercell(
 
 
 def _validate_placement(root: "AdsorptionConfig") -> None:
-    _check_positive("max_closest_approach", root.max_closest_approach)
-    _check_positive_int("min_contact_atoms", root.min_contact_atoms)
-    _check_in_range(
+    check_positive("max_closest_approach", root.max_closest_approach)
+    check_positive_int("min_contact_atoms", root.min_contact_atoms)
+    check_in_range(
         "contact_covalent_scale",
         root.contact_covalent_scale,
         *CONTACT_COVALENT_SCALE_BOUNDS,
     )
 
     if root.num_placements is not None:
-        _check_positive_int("num_placements", root.num_placements)
+        check_positive_int("num_placements", root.num_placements)
 
-    oversample = _require_real(
+    oversample = require_real(
         "placement_retry_oversample_max", root.placement_retry_oversample_max
     )
     if not isfinite(oversample) or oversample < 1.0:
@@ -814,7 +799,7 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
         _value = getattr(root, _parallel_field)
         if _value is None and _parallel_field == "placement_materialize_workers":
             continue
-        if not _is_exact_int(_value):
+        if not is_exact_int(_value):
             raise ValueError(
                 f"{_parallel_field} must be a nonzero integer (joblib-style "
                 f"n_jobs), got {_value!r}"
@@ -824,7 +809,7 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
                 f"{_parallel_field} must be != 0 "
                 "(positive count, or joblib-style negative: -1=all CPUs, -2=all but one)"
             )
-    _check_non_negative_int("seed", root.seed)
+    check_non_negative_int("seed", root.seed)
 
     for pos_name, pos_value in (
         ("min_initial_distance", root.min_initial_distance),
@@ -835,10 +820,10 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
         ("vdw_overlap_scale", root.vdw_overlap_scale),
         ("min_adsorbate_separation", root.min_adsorbate_separation),
     ):
-        _check_positive(pos_name, pos_value)
+        check_positive(pos_name, pos_value)
     if root.site_void_min_clearance is not None:
-        _check_positive("site_void_min_clearance", root.site_void_min_clearance)
-    _check_non_negative("site_contact_tolerance", root.site_contact_tolerance)
+        check_positive("site_void_min_clearance", root.site_void_min_clearance)
+    check_non_negative("site_contact_tolerance", root.site_contact_tolerance)
 
     if root.placement_x_range is not None:
         root.placement_x_range = _check_range_tuple(
@@ -849,11 +834,11 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
             "placement_y_range", root.placement_y_range
         )
 
-    _check_in_range(
+    check_in_range(
         "min_contact_ratio", root.min_contact_ratio, *MIN_CONTACT_RATIO_BOUNDS
     )
     if root.max_initial_distance is not None:
-        _check_positive("max_initial_distance", root.max_initial_distance)
+        check_positive("max_initial_distance", root.max_initial_distance)
     if (
         root.max_initial_distance is not None
         and root.min_initial_distance > root.max_initial_distance
@@ -864,7 +849,7 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
         )
     _validate_strict_contact_window(root)
     if root.flat_aromatic_parallel_fraction is not None:
-        _check_in_range(
+        check_in_range(
             "flat_aromatic_parallel_fraction",
             root.flat_aromatic_parallel_fraction,
             0.0,
@@ -882,8 +867,8 @@ def _validate_placement(root: "AdsorptionConfig") -> None:
         ("placement_retry_enabled", root.placement_retry_enabled),
         ("placement_fill_clamp_to_capacity", root.placement_fill_clamp_to_capacity),
     ):
-        _check_bool(bool_name, bool_val)
-    _check_in_range(
+        check_bool(bool_name, bool_val)
+    check_in_range(
         "occupancy_footprint_scale",
         root.occupancy_footprint_scale,
         0.0,
@@ -927,9 +912,9 @@ def _validate_relaxation(root: "AdsorptionConfig") -> None:
         ("reference_optimization_steps", root.reference_optimization_steps),
         ("steps_between_swaps", root.steps_between_swaps),
     ):
-        _check_positive_int(int_name, int_value)
+        check_positive_int(int_name, int_value)
 
-    _check_positive("fmax", root.fmax)
+    check_positive("fmax", root.fmax)
     _check_choice("ts_optimizer", root.ts_optimizer, allowed=TS_OPTIMIZER_OPTIONS)
     _validate_relaxation_settings(
         mode=root.slab_relaxation_mode,
@@ -939,39 +924,39 @@ def _validate_relaxation(root: "AdsorptionConfig") -> None:
         prefix="slab_relaxation_",
         require_mode_opt_steps=True,
     )
-    _check_in_range(
+    check_in_range(
         "autobatcher_max_memory_padding",
         root.autobatcher_max_memory_padding,
         *AUTOBATCHER_MEMORY_PADDING_BOUNDS,
     )
     if root.autobatcher_max_memory_scaler is not None:
-        _check_positive(
+        check_positive(
             "autobatcher_max_memory_scaler", root.autobatcher_max_memory_scaler
         )
     if root.autobatcher_max_atoms_to_try is not None:
-        _check_positive_int(
+        check_positive_int(
             "autobatcher_max_atoms_to_try", root.autobatcher_max_atoms_to_try
         )
 
 
 def _validate_bo_transfer(transfer: BOTransferConfig) -> None:
-    _check_bool("bo.transfer.enabled", transfer.enabled)
+    check_bool("bo.transfer.enabled", transfer.enabled)
     _check_choice("bo.transfer.mode", transfer.mode, allowed=BO_TRANSFER_MODE_OPTIONS)
     for name, int_val in (
         ("bo.transfer.min_step_observations", transfer.min_step_observations),
         ("bo.transfer.trust_patience", transfer.trust_patience),
     ):
-        _check_positive_int(name, int_val)
+        check_positive_int(name, int_val)
     if transfer.prior_step_window is not None:
-        _check_positive_int("bo.transfer.prior_step_window", transfer.prior_step_window)
+        check_positive_int("bo.transfer.prior_step_window", transfer.prior_step_window)
     for name, float_val in (
         ("bo.transfer.recency_lengthscale", transfer.recency_lengthscale),
         ("bo.transfer.similarity_lengthscale", transfer.similarity_lengthscale),
         ("bo.transfer.proximity_lengthscale", transfer.proximity_lengthscale),
     ):
-        _check_positive(name, float_val)
-    _check_non_negative("bo.transfer.mae_tolerance", transfer.mae_tolerance)
-    _check_in_range(
+        check_positive(name, float_val)
+    check_non_negative("bo.transfer.mae_tolerance", transfer.mae_tolerance)
+    check_in_range(
         "bo.transfer.weight_cap",
         transfer.weight_cap,
         *BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
@@ -982,7 +967,7 @@ def _validate_bo_transfer(transfer: BOTransferConfig) -> None:
         ("bo.transfer.exploration_fraction", transfer.exploration_fraction),
         ("bo.transfer.proximity_floor", transfer.proximity_floor),
     ):
-        _check_in_range(name, unit_val, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS)
+        check_in_range(name, unit_val, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS)
 
 
 def _validate_bo_fields(bo: BOConfig) -> None:
@@ -992,22 +977,22 @@ def _validate_bo_fields(bo: BOConfig) -> None:
         ("bo.candidate_pool_size", bo.candidate_pool_size),
     ):
         if opt_int is not None:
-            _check_positive_int(name, opt_int)
-    _check_positive_int("bo.total_batches", bo.total_batches)
-    _check_positive_int("bo.n_estimators", bo.n_estimators)
+            check_positive_int(name, opt_int)
+    check_positive_int("bo.total_batches", bo.total_batches)
+    check_positive_int("bo.n_estimators", bo.n_estimators)
     for name, nn_val in (
         ("bo.ucb_kappa", bo.ucb_kappa),
         ("bo.acquisition_xi", bo.acquisition_xi),
         ("bo.failure_penalty_default", bo.failure_penalty_default),
     ):
-        _check_non_negative(name, nn_val)
+        check_non_negative(name, nn_val)
     for name, choice, allowed in (
         ("bo.initial_sampling", bo.initial_sampling, BO_INITIAL_SAMPLING_OPTIONS),
         ("bo.acquisition", bo.acquisition, BO_ACQUISITION_OPTIONS),
         ("bo.surrogate", bo.surrogate, BO_SURROGATE_OPTIONS),
     ):
         _check_choice(name, choice, allowed=allowed)
-    _check_bool("bo.include_failure_negatives", bo.include_failure_negatives)
+    check_bool("bo.include_failure_negatives", bo.include_failure_negatives)
     if not isinstance(bo.transfer, BOTransferConfig):
         raise ValueError(
             f"bo.transfer must be a BOTransferConfig, got {type(bo.transfer).__name__}"
@@ -1026,7 +1011,7 @@ def _validate_bo_fields(bo: BOConfig) -> None:
             penalty_key,
             allowed=BO_FAILURE_PENALTY_KEYS,
         )
-        _check_non_negative(
+        check_non_negative(
             f"bo.failure_penalty_overrides[{penalty_key!r}]", penalty_value
         )
 
@@ -1066,24 +1051,18 @@ def validate_saturation_campaign_options(
         )
 
 
-def _validate_bo(root: "AdsorptionConfig") -> None:
-    if not isinstance(root.bo, BOConfig):
-        raise ValueError(f"bo must be a BOConfig, got {type(root.bo).__name__}")
-    _validate_bo_fields(root.bo)
-
-
 def _validate_io(root: "AdsorptionConfig") -> None:
-    _check_positive_int("vasp_nsw", root.vasp_nsw)
-    _check_positive_int("vasp_encut", root.vasp_encut)
-    _check_positive("vasp_ediff", root.vasp_ediff)
-    _require_real("vasp_ediffg", root.vasp_ediffg)
+    check_positive_int("vasp_nsw", root.vasp_nsw)
+    check_positive_int("vasp_encut", root.vasp_encut)
+    check_positive("vasp_ediff", root.vasp_ediff)
+    require_real("vasp_ediffg", root.vasp_ediffg)
     if not isfinite(root.vasp_ediffg) or root.vasp_ediffg == 0:
         raise ValueError(
             f"vasp_ediffg must be finite and nonzero, got {root.vasp_ediffg!r}"
         )
     kpoints = _validate_int_triple(root.vasp_kpoints, name="vasp_kpoints")
     for i, k in enumerate(kpoints):
-        _check_positive_int(f"vasp_kpoints[{i}]", k)
+        check_positive_int(f"vasp_kpoints[{i}]", k)
     root.vasp_kpoints = kpoints
 
 
@@ -1288,9 +1267,11 @@ class AdsorptionConfig:
         _validate_placement(self)
         _validate_relaxation(self)
         _validate_io(self)
-        _validate_bo(self)
+        if not isinstance(self.bo, BOConfig):
+            raise ValueError(f"bo must be a BOConfig, got {type(self.bo).__name__}")
+        _validate_bo_fields(self.bo)
 
-        _check_positive_int("num_conformers", self.num_conformers)
+        check_positive_int("num_conformers", self.num_conformers)
 
         positive_fields: list[tuple[str, float]] = [
             ("min_interatomic_distance", self.min_interatomic_distance),
@@ -1302,7 +1283,7 @@ class AdsorptionConfig:
             ("min_pbc_image_separation", self.min_pbc_image_separation),
         ]
         for pos_name, pos_value in positive_fields:
-            _check_positive(pos_name, pos_value)
+            check_positive(pos_name, pos_value)
 
         if float(self.fmax) > float(self.max_force_convergence):
             raise ValueError(
@@ -1318,7 +1299,7 @@ class AdsorptionConfig:
             ("rmsd_dedup_threshold", self.rmsd_dedup_threshold),
         ]
         for nn_name, nn_value in non_negative_fields:
-            _check_non_negative(nn_name, nn_value)
+            check_non_negative(nn_name, nn_value)
 
         _validate_saturation_reservoir(self)
 
@@ -1327,7 +1308,7 @@ class AdsorptionConfig:
             self.conformer_weighting,
             allowed=CONFORMER_WEIGHTING_OPTIONS,
         )
-        _check_positive("connectivity_multiplier", self.connectivity_multiplier)
+        check_positive("connectivity_multiplier", self.connectivity_multiplier)
 
         self.model_name = _check_non_empty_str("model_name", self.model_name)
         self.task_name = _check_non_empty_str("task_name", self.task_name)
@@ -1352,13 +1333,13 @@ class AdsorptionConfig:
             ("debug_write_initial_placements", self.debug_write_initial_placements),
             ("debug_write_sites", self.debug_write_sites),
         ):
-            _check_bool(bool_name, bool_val)
+            check_bool(bool_name, bool_val)
 
         _check_device(self.device)
 
         if self.saturation_max_steps is not None:
-            _check_positive_int("saturation_max_steps", self.saturation_max_steps)
-        _check_positive_int(
+            check_positive_int("saturation_max_steps", self.saturation_max_steps)
+        check_positive_int(
             "saturation_molecules_per_step", self.saturation_molecules_per_step
         )
 
@@ -1376,13 +1357,13 @@ class AdsorptionConfig:
     def from_dict(cls, data: Mapping[str, Any]) -> "AdsorptionConfig":
         """Reconstruct an :class:`AdsorptionConfig` from a serialized mapping."""
         mapping = _require_mapping(data, context="config")
+        payload = dict(mapping)
+        raw_bo = payload.pop("bo", None)
         allowed = frozenset(f.name for f in fields(cls))
-        _reject_unknown_keys(
-            mapping,
+        return _coerce_config_dataclass(
+            cls,
+            payload,
             allowed,
             context="config",
-            format_unknown=lambda key: _format_unknown_key(key, allowed),
+            bo=_bo_config_from_mapping(raw_bo),
         )
-        payload = dict(mapping)
-        payload["bo"] = _bo_config_from_mapping(payload.pop("bo", None))
-        return cls(**payload)

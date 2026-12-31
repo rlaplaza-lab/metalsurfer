@@ -127,6 +127,20 @@ class _PairMeta:
     is_ligand: Sequence[bool] | None = None
 
 
+def _stratified_orientation_draws(
+    n_lead: int,
+    count: int,
+    rng: random.Random,
+) -> list[int]:
+    """Return *count* stratified orientation indices across ``[0, n_lead)``, shuffled."""
+    draws = [
+        rng.randrange(i * n_lead // count, (i + 1) * n_lead // count)
+        for i in range(count)
+    ]
+    rng.shuffle(draws)
+    return draws
+
+
 def _spread_pair_orientation_flats(
     leading_size: int,
     n_pairs: int,
@@ -141,14 +155,13 @@ def _spread_pair_orientation_flats(
         return []
     pair_order = pair_order[:cap]
     per_pair = min(n_lead, math.ceil(cap / len(pair_order)))
-    queues: list[deque[int]] = []
-    for pair in pair_order:
-        draws = [
-            rng.randrange(i * n_lead // per_pair, (i + 1) * n_lead // per_pair)
-            for i in range(per_pair)
-        ]
-        rng.shuffle(draws)
-        queues.append(deque(int(lead) * int(n_pairs) + int(pair) for lead in draws))
+    queues = [
+        deque(
+            int(lead) * int(n_pairs) + int(pair)
+            for lead in _stratified_orientation_draws(n_lead, per_pair, rng)
+        )
+        for pair in pair_order
+    ]
     return _drain_round_robin(queues, limit=cap)
 
 
@@ -340,21 +353,15 @@ def _working_set_pair_round_robin(
     # Sample stratified orientations across [0, n_lead) per bundle using rng so
     # covered working sets span conformers, binders, face flips, and tilts.
     per_bundle = min(n_lead, math.ceil(remaining / len(all_bundles)) + 1)
-    queues: list[deque[int]] = []
-    for pairs in all_bundles:
-        draws = [
-            rng.randrange(i * n_lead // per_bundle, (i + 1) * n_lead // per_bundle)
-            for i in range(per_bundle)
-        ]
-        rng.shuffle(draws)
-        queues.append(
-            deque(
-                orient * n_last + pair
-                for orient in draws
-                for pair in pairs
-                if orient > 0 or pair not in emitted_o0
-            )
+    queues = [
+        deque(
+            orient * n_last + pair
+            for orient in _stratified_orientation_draws(n_lead, per_bundle, rng)
+            for pair in pairs
+            if orient > 0 or pair not in emitted_o0
         )
+        for pairs in all_bundles
+    ]
     flats.extend(_drain_round_robin(queues, limit=remaining))
     return flats
 
@@ -533,7 +540,7 @@ def _kept_z_total(
     site_is_void_for_index: Callable[[int], bool] | None = None,
 ) -> int:
     """Sum of kept ``z_fraction`` samples over *site_indices*."""
-    indices = site_indices if site_indices else [-1]
+    indices = site_indices or [-1]
     if site_type_for_index is None and site_is_void_for_index is None:
         return len(indices) * len(_Z_FRACTIONS)
     return sum(
@@ -1542,7 +1549,7 @@ def _build_flat_aromatic_specs(
     seed: int,
 ) -> list[PlacementSpec]:
     """Build combined parallel + EN-down specs for a flat aromatic molecule."""
-    n_par = max(0, min(int(round(n_desired * parallel_fraction)), n_desired))
+    n_par = max(0, min(round(n_desired * parallel_fraction), n_desired))
     n_en = n_desired - n_par
     shared_cap = _working_set_cap(n_desired)
     en_seed = seed + _POLICY_BRANCH_SEED_STEP
@@ -1652,7 +1659,7 @@ def build_batch_placement_specs(
         )
         site_z_pairs, pair_meta, site_order, ligand_sites, void_sites = (
             _build_pair_metadata(
-                site_indices if site_indices else [-1],
+                site_indices or [-1],
                 site_type_for_index,
                 site_is_void_for_index,
                 site_bin_for_index,

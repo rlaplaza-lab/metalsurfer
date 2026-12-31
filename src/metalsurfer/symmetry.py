@@ -579,7 +579,7 @@ class SymmetryAnalyzer:
         normals: np.ndarray | None = None,
     ) -> np.ndarray:
         """Return whether each target is an image of *source* under some symmetry op."""
-        n_ops = int(len(r_all))
+        n_ops = len(r_all)
         if not targets or n_ops == 0:
             return np.zeros(len(targets), dtype=bool)
         frac_source = np.asarray(frac_pts[source], dtype=float)
@@ -842,7 +842,7 @@ class SymmetryAnalyzer:
         self, frac_pts: np.ndarray, planar: bool
     ) -> _SymopKdtreeContext | None:
         """Build cartesian reference frames and a KDTree once per type-block."""
-        n = int(len(frac_pts))
+        n = len(frac_pts)
         n_hat = self._slab_normal() if planar else None
         cart_ref_full = frac_to_cart(frac_pts, self._lattice)
         basis_entry = self._reduced_basis
@@ -868,7 +868,7 @@ class SymmetryAnalyzer:
             offsets = corr_cart
         else:
             n_imgs = [
-                max(1, int(math.ceil(tol_3d / float(sp))))
+                max(1, math.ceil(tol_3d / float(sp)))
                 if np.isfinite(sp) and sp > 0.0
                 else 1
                 for sp in spacings
@@ -951,7 +951,7 @@ class SymmetryAnalyzer:
         normals: np.ndarray | None = None,
     ) -> list[tuple[int, int]]:
         """Row-chunked dense MIC matcher for small catalogs."""
-        n = int(len(frac_pts))
+        n = len(frac_pts)
         if n < 2:
             return []
         per_col = n * 3 * np.dtype(np.float64).itemsize

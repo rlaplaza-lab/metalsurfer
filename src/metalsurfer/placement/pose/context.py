@@ -21,7 +21,7 @@ from ..site_types import Site
 def default_slab_normal(positions: np.ndarray, cell: np.ndarray) -> np.ndarray:
     """Return vacuum-outward slab normal when *cell* has volume, else ``+z``."""
     return (
-        geom.unit_normal(slab_outward_normal(positions, cell))
+        slab_outward_normal(positions, cell)
         if cell_has_volume(cell)
         else np.array([0.0, 0.0, 1.0], dtype=float)
     )

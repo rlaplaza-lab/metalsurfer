@@ -175,8 +175,8 @@ def compile_reference_fingerprint(
     coord: dict[str, list[int]] = {}
     for atom in mol.GetAtoms():
         coord.setdefault(atom.GetSymbol(), []).append(atom.GetDegree())
-    for key in coord:
-        coord[key].sort()
+    for degrees in coord.values():
+        degrees.sort()
     return _ReferenceFingerprint(
         formula=Counter(atom.GetSymbol() for atom in mol.GetAtoms()),
         bonds=bonds,
@@ -193,8 +193,8 @@ def _coordination_fingerprint_from_bonded(
     fingerprint: dict[str, list[int]] = {}
     for i, s in enumerate(syms):
         fingerprint.setdefault(s, []).append(int(coord_counts[i]))
-    for key in fingerprint:
-        fingerprint[key].sort()
+    for degrees in fingerprint.values():
+        degrees.sort()
     return fingerprint
 
 
@@ -340,7 +340,7 @@ def check_decomposition(
     adsorbate_prefix_atoms: int = 0,
     *,
     material_type: str,
-    reference_fingerprint: _ReferenceFingerprint | None | object = (
+    reference_fingerprint: _ReferenceFingerprint | object | None = (
         _UNPARSED_REFERENCE
     ),
 ) -> tuple[bool, str]:
@@ -644,8 +644,7 @@ def _cached_pose_assignment_rmsd(
                 return float("inf")
             diff = d1 - d2
             el_rmsd = float(np.sqrt(np.mean(diff * diff)))
-            if el_rmsd > max_rmsd:
-                max_rmsd = el_rmsd
+            max_rmsd = max(max_rmsd, el_rmsd)
         return max_rmsd
     total = 0.0
     for element, left in pose1.element_coords.items():
@@ -854,7 +853,9 @@ def filter_results(
             ref_fp = compile_reference_fingerprint(effective_smiles)
             if ref_fp is None:
                 unparseable_reason = _unparseable_smiles_reason(effective_smiles)
-                decomp_pred = lambda _entry: (False, unparseable_reason)  # noqa: E731
+
+                def decomp_pred(_entry: ScreeningResult) -> tuple[bool, str]:
+                    return False, unparseable_reason
             else:
                 expected_suffix = sum(ref_fp.formula.values())
                 for entry in results:
@@ -869,14 +870,16 @@ def filter_results(
                             "slab + all previously accepted adsorbates) as `slab`."
                         )
         if effective_smiles is None or ref_fp is not None:
-            decomp_pred = lambda entry: check_decomposition(  # noqa: E731
-                entry.atoms,
-                reference_smiles=effective_smiles,
-                connectivity_multiplier=config.connectivity_multiplier,
-                adsorbate_prefix_atoms=prefix,
-                material_type=material_type,
-                reference_fingerprint=ref_fp,
-            )
+
+            def decomp_pred(entry: ScreeningResult) -> tuple[bool, str]:
+                return check_decomposition(
+                    entry.atoms,
+                    reference_smiles=effective_smiles,
+                    connectivity_multiplier=config.connectivity_multiplier,
+                    adsorbate_prefix_atoms=prefix,
+                    material_type=material_type,
+                    reference_fingerprint=ref_fp,
+                )
 
         results = _run_filter_phase(
             "Decomposition",

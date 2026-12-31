@@ -84,6 +84,7 @@ from ..result_paths import (
 )
 from ..surface_prep import Substrate
 from ..surface_prep._surfaces import (
+    _extract_cached_energy,
     accept_substrate_for_api,
     validate_substrate_conformer_sizing,
 )
@@ -408,7 +409,7 @@ def _compute_slab_energy(
     if (
         not had_stale_charge_spin
         and isinstance(prev_calc, TorchSimCalculator)
-        and "energy" in prev_calc.results
+        and (cached_e := _extract_cached_energy(prev_calc)) is not None
         and (
             calculator is None
             or (
@@ -419,7 +420,7 @@ def _compute_slab_energy(
         )
         and not prev_calc.check_state(slab_copy)
     ):
-        return float(prev_calc.results["energy"])
+        return cached_e
     slab_copy.calc = calculator
     return float(slab_copy.get_potential_energy())
 
@@ -442,7 +443,7 @@ def _propagate_charge_and_spin(
         charges = ([float(slab_q)] if slab_q is not None else [0.0]) + ads_charges
         total = sum(charges)
         target.info["charge"] = (
-            int(round(total)) if all(c.is_integer() for c in charges) else float(total)
+            round(total) if all(c.is_integer() for c in charges) else float(total)
         )
     slab_s = slab.info.get("spin")
     slab_has_spin = slab_s is not None and int(slab_s) > 0
@@ -633,20 +634,20 @@ def _validate_relaxed_structure_common(
     frozen_indices: list[int] | None = None,
 ) -> tuple[bool, str, str]:
     """Run shared frozen-drift and geometry checks; return ``(ok, kind, reason)``."""
-    ok, reason = check_frozen_substrate_displacement(
-        opt_atoms,
-        frozen_reference,
-        slab_size=len(frozen_reference),
-    )
-    if not ok:
-        logger.warning("frozen substrate drift: %s", reason)
-        return False, "frozen_drift", reason
-
     frozen_idx = (
         frozen_indices
         if frozen_indices is not None
         else frozen_indices_from_constraints(frozen_reference)
     )
+    ok, reason = check_frozen_substrate_displacement(
+        opt_atoms,
+        frozen_reference,
+        slab_size=len(frozen_reference),
+        frozen_indices=frozen_idx,
+    )
+    if not ok:
+        logger.warning("frozen substrate drift: %s", reason)
+        return False, "frozen_drift", reason
 
     ok, reason = _validate_geometry(
         opt_atoms,
@@ -844,25 +845,6 @@ def _optimize_and_evaluate_placements(
         return results, validation_failure_events, n_optimization_failed
 
 
-def _unique_relaxed_message(
-    *,
-    n_unique: int,
-    n_collapsed: int,
-    results: Sequence[ScreeningResult] | None = None,
-) -> str:
-    """Collapse line for structures that reached dedup, optionally with E_ads range."""
-    n_relaxed = n_unique + n_collapsed
-    msg = (
-        f"relaxed {n_relaxed} → {n_unique} unique structures "
-        f"(collapsed {n_collapsed} duplicates)"
-    )
-    if results:
-        e_min = min(r.energy_adsorption for r in results)
-        e_max = max(r.energy_adsorption for r in results)
-        msg += f", E_ads [{e_min:.4f}, {e_max:.4f}] eV"
-    return msg
-
-
 def _adsorbate_unit_count_ok(
     atoms: Atoms,
     *,
@@ -978,11 +960,16 @@ def _finalize_and_format_screen_results(
         if filtered
         else FilterFailure(n_before_filter=n_before_filter, n_after_filter=0)
     )
-    uniqueness = _unique_relaxed_message(
-        n_unique=len(filtered),
-        n_collapsed=len(duplicates),
-        results=filtered,
+    n_unique = len(filtered)
+    n_collapsed = len(duplicates)
+    uniqueness = (
+        f"relaxed {n_unique + n_collapsed} → {n_unique} unique structures "
+        f"(collapsed {n_collapsed} duplicates)"
     )
+    if filtered:
+        e_min = min(r.energy_adsorption for r in filtered)
+        e_max = max(r.energy_adsorption for r in filtered)
+        uniqueness += f", E_ads [{e_min:.4f}, {e_max:.4f}] eV"
     return filtered, t_filtering, filter_failure, uniqueness
 
 
@@ -1587,6 +1574,23 @@ def empty_worklist_early_exit(
     return True
 
 
+def _populate_empty_run_metadata(
+    run_metadata_out: dict[str, Any] | None, *, is_saturation: bool
+) -> None:
+    """Populate caller's ``run_metadata_out`` dict for an empty-worklist exit."""
+    if run_metadata_out is None:
+        return
+    meta: dict[str, Any] = {
+        "n_molecules": 0,
+        "total_configs": 0,
+        "t_ref_s": 0.0,
+        "t_total_s": 0.0,
+    }
+    if is_saturation:
+        meta["molecules"] = []
+    run_metadata_out.update(meta)
+
+
 def _normalize_molecules_input(
     molecules: Sequence[tuple[str, str]] | tuple[str, str] | str,
     *,
@@ -1603,9 +1607,6 @@ def _normalize_molecules_input(
     if isinstance(molecules, str):
         all_smiles, all_molecules = _read_molecules_csv(molecules)
         source = molecules
-    elif isinstance(molecules, (list, tuple)) and not molecules:
-        all_smiles, all_molecules = [], []
-        source = "<inline-molecules>"
     else:
         raw_pairs = _normalize_molecule_pairs(molecules)
         all_smiles = [smiles for smiles, _ in raw_pairs]
@@ -1663,9 +1664,7 @@ def _read_molecules_csv(csv_file: str) -> tuple[list[str], list[str]]:
     return [smi for smi, _ in normalized], [name for _, name in normalized]
 
 
-def _normalize_molecule_pairs(
-    molecule_pairs: Sequence[tuple[str, str]] | tuple[str, str],
-) -> list[tuple[str, str]]:
+def _normalize_molecule_pairs(molecule_pairs: Any) -> list[tuple[str, str]]:
     raw_pairs: Sequence[Any]
     if (
         isinstance(molecule_pairs, tuple)

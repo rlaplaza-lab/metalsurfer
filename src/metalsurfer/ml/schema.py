@@ -40,9 +40,7 @@ from ..placement._material import MATERIAL_PBC
 from ..placement.geometry import normalize_quaternions
 
 SCHEMA_VERSION = "4.0"
-_SCHEMA_VERSION_INT_ALIAS = (
-    SCHEMA_VERSION[:-2] if SCHEMA_VERSION.endswith(".0") else SCHEMA_VERSION
-)
+_SCHEMA_VERSION_INT_ALIAS = SCHEMA_VERSION.removesuffix(".0")
 _SETTINGS_HASH_HEX_LEN: int = 12
 
 
@@ -84,14 +82,6 @@ def require_unit_quaternion(w: Any, x: Any, y: Any, z: Any) -> np.ndarray:
         dtype=float,
     )
     return normalize_quaternions(arr.reshape(1, 4), require_nonzero=True)[0]
-
-
-def _require_conformer_index(value: Any) -> int:
-    """Validate that *value* is a non-negative integer conformer index."""
-    idx = _parse_int_strict(value)
-    if idx < 0:
-        raise ValueError(f"conformer_index must be >= 0, got {value!r}")
-    return idx
 
 
 @dataclass(frozen=True)
@@ -202,23 +192,6 @@ class ComputationContext:
         blob = json.dumps(payload, sort_keys=True).encode()
         return hashlib.sha256(blob).hexdigest()[:_SETTINGS_HASH_HEX_LEN]
 
-    def to_flat_row(
-        self,
-        *,
-        include_provenance: bool = False,
-        context_hash: str | None = None,
-    ) -> dict[str, Any]:
-        """Serialize schema version, settings hash, and optional ``ctx_*`` fields."""
-        row: dict[str, Any] = {
-            "schema_version": SCHEMA_VERSION,
-            "context_hash": (
-                context_hash if context_hash is not None else self.settings_hash()
-            ),
-        }
-        if include_provenance:
-            row.update({f"ctx_{k}": v for k, v in self.to_dict().items()})
-        return row
-
 
 def config_to_context_row(
     config: AdsorptionConfig,
@@ -234,4 +207,10 @@ def config_to_context_row(
     if include_provenance is None:
         include_provenance = bool(config.export_placement_provenance)
     ctx = ComputationContext.from_config(config, material_type=material_type)
-    return ctx.to_flat_row(include_provenance=include_provenance)
+    row: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "context_hash": ctx.settings_hash(),
+    }
+    if include_provenance:
+        row.update({f"ctx_{k}": v for k, v in ctx.to_dict().items()})
+    return row

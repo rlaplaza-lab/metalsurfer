@@ -12,11 +12,11 @@ from .._numeric_defaults import (
     DEFAULT_BULK_MILLER_INDICES,
     DEFAULT_BULK_SUPERCELL,
 )
+from .._utils import check_positive
 from ..config import (
     SLAB_RELAXATION_MODE,
     SLAB_RELAXATION_OPTIMIZER,
     AdsorptionConfig,
-    _check_positive,
     _validate_substrate_prep_options,
     validate_site_generator_for_material,
 )
@@ -206,7 +206,7 @@ def finalize_substrate(
         container.atoms = ensure_slab_z_alignment(container.atoms)
     container.atoms.set_pbc(material_aware_pbc(material_type))
     if top_layer_tolerance is not None:
-        _check_positive("top_layer_tolerance", top_layer_tolerance)
+        check_positive("top_layer_tolerance", top_layer_tolerance)
         tol = float(top_layer_tolerance)
     else:
         tol = float(config.top_layer_tolerance)
@@ -627,7 +627,7 @@ def resize_substrate_for_molecule(
         :attr:`~metalsurfer.AdsorptionConfig.top_layer_tolerance`.
     """
     source_atoms = substrate.atoms if isinstance(substrate, Substrate) else substrate
-    source_calc = source_atoms.calc
+    source_calc = source_atoms.calc if isinstance(source_atoms, Atoms) else None
     explicit_policy = (
         relax_top_layer or bool(freeze_symbols) or (top_layer_tolerance is not None)
     )

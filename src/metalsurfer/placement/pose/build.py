@@ -204,6 +204,14 @@ def _resolve_placement_frame(
     )
     frame_atoms = slab if is_ligand else reference
     cell_arr = pose_cache_cell(pose_cache, frame_atoms)
+    ref_matched = (
+        not is_ligand
+        and pose_cache is not None
+        and (
+            (not has_ligand_suffix and slab_matched)
+            or pose_cache_matches_slab(pose_cache, reference)
+        )
+    )
     if is_ligand:
         pos_arr = (
             pose_cache.full_positions
@@ -212,29 +220,14 @@ def _resolve_placement_frame(
             and pose_cache.full_positions is not None
             else np.asarray(slab.get_positions(), dtype=float)
         )
-    elif (
-        pose_cache is not None
-        and pose_cache.positions is not None
-        and (
-            (not has_ligand_suffix and slab_matched)
-            or pose_cache_matches_slab(pose_cache, reference)
-        )
-    ):
+    elif ref_matched and pose_cache is not None and pose_cache.positions is not None:
         pos_arr = pose_cache.positions
     else:
         pos_arr = np.asarray(reference.get_positions(), dtype=float)
     raw_n = np.asarray(site.normal, dtype=float) if site is not None else None
     if raw_n is not None and float(np.linalg.norm(raw_n)) > _VECTOR_NORM_EPS:
         normal = geom.unit_normal(raw_n)
-    elif (
-        not is_ligand
-        and pose_cache is not None
-        and pose_cache.n_hat is not None
-        and (
-            (not has_ligand_suffix and slab_matched)
-            or pose_cache_matches_slab(pose_cache, reference)
-        )
-    ):
+    elif ref_matched and pose_cache is not None and pose_cache.n_hat is not None:
         normal = geom.unit_normal(pose_cache.n_hat)
     else:
         normal = default_slab_normal(pos_arr, cell_arr)
@@ -380,56 +373,55 @@ def _pose_from_spec(
     )
     rotated_pos = oriented.rotated_pos
     quat = oriented.quat
-    height_cfg_key = (
-        mat_type,
-        config.min_initial_distance,
-        config.min_contact_ratio,
-        config.reject_vdw_overlaps,
-        config.vdw_overlap_scale,
-        config.connectivity_multiplier,
-        config.max_initial_distance,
-        config.strict_initial_placement,
-        config.require_multiple_contact,
-        config.max_closest_approach,
-        config.min_contact_atoms,
-        config.contact_covalent_scale,
-        config.placement_distance_recovery,
-        config.placement_x_range,
-        config.placement_y_range,
-    )
-    tb_key = (
-        None
-        if site.tangent_basis is None
-        else tuple(
-            round(float(v), XYZ_HASH_DECIMALS)
-            for v in np.asarray(site.tangent_basis, dtype=float).reshape(6)
-        )
-    )
-    site_geom_key = (
-        site.kind,
-        None
-        if site.clearance is None
-        else round(float(site.clearance), XYZ_HASH_DECIMALS),
-        tuple(int(i) for i in site.slab_indices),
-        *(round(float(v), XYZ_HASH_DECIMALS) for v in (*site.xyz, *place_normal)),
-        tb_key,
-    )
     n_substrate = len(reference) if has_ligand_suffix else None
-    spec_family = _height_interval_family_key(spec)
-    family_key = (
-        *spec_family,
-        slab_cache_tag,
-        n_substrate,
-        height_cfg_key,
-        tuple(marked),
-        bool(exclusive),
-        site_geom_key,
-    )
-    cached_iv: _HeightInterval | None | object = (
-        pose_cache.height_intervals.get(family_key, _CACHE_MISS)
-        if pose_cache is not None
-        else _CACHE_MISS
-    )
+    family_key: tuple | None = None
+    cached_iv: _HeightInterval | object | None = _CACHE_MISS
+    if pose_cache is not None:
+        height_cfg_key = (
+            mat_type,
+            config.min_initial_distance,
+            config.min_contact_ratio,
+            config.reject_vdw_overlaps,
+            config.vdw_overlap_scale,
+            config.connectivity_multiplier,
+            config.max_initial_distance,
+            config.strict_initial_placement,
+            config.require_multiple_contact,
+            config.max_closest_approach,
+            config.min_contact_atoms,
+            config.contact_covalent_scale,
+            config.placement_distance_recovery,
+            config.placement_x_range,
+            config.placement_y_range,
+        )
+        tb_key = (
+            None
+            if site.tangent_basis is None
+            else tuple(
+                round(float(v), XYZ_HASH_DECIMALS)
+                for v in np.asarray(site.tangent_basis, dtype=float).reshape(6)
+            )
+        )
+        site_geom_key = (
+            site.kind,
+            None
+            if site.clearance is None
+            else round(float(site.clearance), XYZ_HASH_DECIMALS),
+            tuple(int(i) for i in site.slab_indices),
+            *(round(float(v), XYZ_HASH_DECIMALS) for v in (*site.xyz, *place_normal)),
+            tb_key,
+        )
+        spec_family = _height_interval_family_key(spec)
+        family_key = (
+            *spec_family,
+            slab_cache_tag,
+            n_substrate,
+            height_cfg_key,
+            tuple(marked),
+            bool(exclusive),
+            site_geom_key,
+        )
+        cached_iv = pose_cache.height_intervals.get(family_key, _CACHE_MISS)
     if cached_iv is _CACHE_MISS:
         interval = _compute_height_interval(
             rotated_pos,
@@ -447,14 +439,19 @@ def _pose_from_spec(
             has_ligand_suffix=has_ligand_suffix,
             slab_matched=slab_matched,
         )
-        if pose_cache is not None:
+        if pose_cache is not None and family_key is not None:
             interval = pose_cache.height_intervals.store(family_key, interval)
     else:
         interval = cached_iv  # type: ignore[assignment]
     if interval is None:
         return None, "infeasible_pose"
-    if pose_cache is not None and (
-        interval.degenerate or interval.com_hi <= interval.com_lo + _DISTANCE_ZERO_EPS
+    if (
+        pose_cache is not None
+        and family_key is not None
+        and (
+            interval.degenerate
+            or interval.com_hi <= interval.com_lo + _DISTANCE_ZERO_EPS
+        )
     ):
         with pose_cache.lock:
             pose_cache.degenerate_families.add(spec_family)

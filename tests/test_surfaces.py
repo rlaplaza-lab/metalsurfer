@@ -719,7 +719,7 @@ class TestDepositAdatoms(_ModifierTestBase):
         # Plan item 10: adatoms must not be packed on top of each other.
         from ase.geometry import get_distances
 
-        from metalsurfer.placement.geometry import _get_covalent_radius
+        from metalsurfer.placement.cutoffs import radius_for_symbol
         from metalsurfer.placement.site_coords import _periodic_image_offsets
 
         slab = Substrate(fcc111("Cu", size=(4, 4, 4), vacuum=8.0), material_type="slab")
@@ -745,7 +745,7 @@ class TestDepositAdatoms(_ModifierTestBase):
             iu = np.triu_indices_from(dmat, k=1)
             if iu[0].size:
                 min_sep = min(min_sep, float(np.min(dmat[iu])))
-        assert min_sep >= 2.0 * float(_get_covalent_radius("Sn")) - 1e-6
+        assert min_sep >= 2.0 * float(radius_for_symbol("Sn", "covalent")) - 1e-6
 
     def test_relaxation_mode_requires_calculator(self):
         slab = self._make_substrate()

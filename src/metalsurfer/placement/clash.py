@@ -19,7 +19,6 @@ from .._geom_pbc import (
     project_out_normal,
     resolve_reduced_periodic_basis,
 )
-from .._utils import check_positive
 from ..config import AdsorptionConfig
 from . import geometry as geom
 from ._constants import (
@@ -138,47 +137,6 @@ def compose_quaternion_with_azimuth(
     return float(q_new[0]), float(q_new[1]), float(q_new[2]), float(q_new[3])
 
 
-def _normalize_pair_scales(
-    pair_scales: np.ndarray | Sequence[float] | float | None,
-    n_fixed: int,
-) -> np.ndarray | None:
-    """Broadcast a scalar / per-fixed scale array, or return ``None``."""
-    if pair_scales is None:
-        return None
-    if isinstance(pair_scales, (bool, np.bool_, str, bytes)):
-        raise ValueError(f"pair_scales must be numeric, got {pair_scales!r}")
-    arr = np.asarray(pair_scales, dtype=float)
-    if arr.ndim == 0:
-        return np.full(n_fixed, check_positive("pair_scales", float(arr.item())))
-    if arr.ndim != 1 or arr.shape[0] != n_fixed:
-        raise ValueError(
-            f"pair_scales length ({arr.size}) must match n_fixed ({n_fixed})"
-        )
-    if n_fixed > 0 and (not bool(np.all(np.isfinite(arr))) or bool(np.any(arr <= 0.0))):
-        raise ValueError("pair_scales entries must be positive and finite")
-    return arr
-
-
-def _acceptance_thresholds(
-    moving_radii: np.ndarray,
-    fixed_radii: np.ndarray,
-    pair_scales: np.ndarray | Sequence[float] | float | None,
-    thresholds: np.ndarray | None,
-) -> np.ndarray:
-    """Return acceptance thresholds. Explicit *thresholds* win over *pair_scales*."""
-    if thresholds is not None:
-        acc = np.asarray(thresholds, dtype=float)
-        expected = (int(moving_radii.shape[0]), int(fixed_radii.shape[0]))
-        if acc.shape != expected:
-            raise ValueError(
-                f"thresholds shape {acc.shape} must be {expected} (n_moving, n_fixed)"
-            )
-        return acc
-    scales = _normalize_pair_scales(pair_scales, int(fixed_radii.shape[0]))
-    thresh = pair_thresholds(moving_radii, fixed_radii, 1.0)
-    return thresh if scales is None else thresh * scales[None, :]
-
-
 def _pairwise_mic_vectors_with_basis(
     mov: np.ndarray,
     fix: np.ndarray,
@@ -251,15 +209,13 @@ def resolve_rigid_clash(
     cell: np.ndarray,
     pbc: list[bool],
     config: AdsorptionConfig,
-    rotate_azimuth: bool = True,
-    fixed_pair_scales: np.ndarray | Sequence[float] | float | None = None,
     thresholds: np.ndarray | None = None,
     bounds: (
         tuple[tuple[float, float], tuple[float, float], float | tuple[float, float]]
         | None
     ) = None,
     moving_radii: np.ndarray | None = None,
-) -> tuple[np.ndarray, float | None, bool]:
+) -> tuple[np.ndarray, float, bool]:
     """Bounded L-BFGS-B rigid-body descent to clear overlaps with *fixed* atoms.
 
     State is ``[dx, dy, dz, s_az]`` (arc length ``r_scale * theta_rad`` in Å)
@@ -267,10 +223,9 @@ def resolve_rigid_clash(
     or pass ``(x_range, y_range, dz_bound)`` where ``dz_bound`` may be a
     symmetric float or an asymmetric ``(lo, hi)`` tuple.
 
-    *thresholds* are the acceptance cutoffs ``(n_moving, n_fixed)``. When
-    omitted, *fixed_pair_scales* multiplies ``r_i + r_j`` per fixed atom.
-    Success requires every pair strictly outside those unpadded thresholds.
-    The merit itself targets the thresholds plus a 1e-4 Å pad.
+    *thresholds* are the acceptance cutoffs ``(n_moving, n_fixed)`` (defaulting
+    to ``r_i + r_j``). Success requires every pair strictly outside those
+    unpadded thresholds; the merit targets the thresholds plus a 1e-4 Å pad.
     """
     base_pos = np.asarray(adsorbate.get_positions(), dtype=float)
     origin_arr = np.asarray(origin, dtype=float).reshape(3)
@@ -304,9 +259,16 @@ def resolve_rigid_clash(
                 f"moving_radii ({moving_radii.shape[0]}) must match adsorbate "
                 f"atom count ({len(base_pos)})"
             )
-    acceptance = _acceptance_thresholds(
-        moving_radii, fix_r, fixed_pair_scales, thresholds
-    )
+    if thresholds is not None:
+        acceptance = np.asarray(thresholds, dtype=float)
+        expected = (int(moving_radii.shape[0]), int(fix_r.shape[0]))
+        if acceptance.shape != expected:
+            raise ValueError(
+                f"thresholds shape {acceptance.shape} must be {expected} "
+                "(n_moving, n_fixed)"
+            )
+    else:
+        acceptance = pair_thresholds(moving_radii, fix_r, 1.0)
     acceptance_sq = acceptance * acceptance
     periodic_basis = resolve_reduced_periodic_basis(cell, pbc)
 
@@ -317,7 +279,7 @@ def resolve_rigid_clash(
     init_vecs = _pairwise_mic_vectors_with_basis(base_pos, fix, periodic_basis)
     init_d_sq = np.einsum("ijk,ijk->ij", init_vecs, init_vecs)
     if bool(np.all(init_d_sq > acceptance_sq)):
-        return base_pos.copy(), 0.0 if rotate_azimuth else None, True
+        return base_pos.copy(), 0.0, True
     init_f, init_pos_grad = _merit_and_grad_from_vecs(
         init_vecs, init_d_sq, merit_sq, len(base_pos)
     )
@@ -337,7 +299,7 @@ def resolve_rigid_clash(
         if centered0.size > 0
         else 0.0
     )
-    can_rotate = bool(rotate_azimuth and r_gyr > _DISTANCE_ZERO_EPS)
+    can_rotate = bool(r_gyr > _DISTANCE_ZERO_EPS)
     r_scale = max(r_gyr, _CLASH_AZIMUTH_MIN_LEVER_ARM_ANGSTROM) if can_rotate else 1.0
     arc_b = (
         r_scale * float(np.radians(_CLASH_DESCENT_AZIMUTH_BOUND_DEG))
@@ -423,12 +385,11 @@ def resolve_rigid_clash(
         merit_sq,
         periodic_basis,
     )
-    az_delta = best_az_deg if rotate_azimuth else None
     if not ok:
         logger.debug(
             "clash descent failed: f=%.3e violation=%.4f A",
             f_best,
             viol,
         )
-        return best_pos, az_delta, False
-    return best_pos, az_delta, True
+        return best_pos, best_az_deg, False
+    return best_pos, best_az_deg, True

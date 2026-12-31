@@ -62,12 +62,11 @@ from ._constants import (
     _VECTOR_NORM_EPS,
 )
 from ._parallel import parallel_map
-from .geometry import _normalize_rows, framework_radii_from_symbols, unit_normal
+from .cutoffs import tabulated_radii
+from .geometry import _normalize_rows, unit_normal
 from .site_coords import (
     SidePolicy,
     _as_pts64,
-    _is_3d_pbc,
-    _periodic_axis_count,
     _reduced_basis_tree_for_cell,
     _reduced_cell_for_pbc,
     _require_side_policy,
@@ -156,7 +155,7 @@ class WallFrameworkSetup:
             object.__setattr__(self, "max_framework_radius", max_r)
         if (
             self.slab_n is None
-            and _periodic_axis_count(self.pbc) == 2
+            and int(np.count_nonzero(self.pbc)) == 2
             and cell_has_volume(self.cell)
         ):
             object.__setattr__(
@@ -200,7 +199,7 @@ def build_wall_framework_setup(
             )
         if len(symbols) != n_atoms:
             raise ValueError(f"symbols length {len(symbols)} != n_atoms {n_atoms}")
-        radii = framework_radii_from_symbols(symbols)
+        radii = tabulated_radii(symbols, kind="covalent")
     else:
         radii = np.asarray(framework_radii, dtype=float).reshape(-1)
         if len(radii) != n_atoms:
@@ -381,38 +380,28 @@ def _resolve_collinear_normals(
     return [u]
 
 
-def wall_exposure_mask(
+def _wall_exposure_mask(
     probe_positions: np.ndarray,
     normals: np.ndarray,
-    tree: KDTree,
-    framework_radii: np.ndarray,
-    n_atoms: int,
+    setup: WallFrameworkSetup,
     *,
-    cell: np.ndarray,
-    pbc: np.ndarray,
     step: float,
     n_steps: int,
-    side_policy: SidePolicy = "positive",
-    positions: np.ndarray | None = None,
 ) -> np.ndarray:
     """Ray-exposure check along *normals* plus PBC-aware face policy."""
-    _require_side_policy(side_policy)
     n = len(probe_positions)
     if n == 0:
         return np.ones(0, dtype=bool)
     unit_normals = _normalize_rows(np.asarray(normals, dtype=float).reshape(n, 3))
     valid_normals = np.linalg.norm(unit_normals, axis=1) > _VECTOR_NORM_EPS
-    pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
-    if _periodic_axis_count(pbc_arr) == 2 and cell_has_volume(cell):
-        if positions is None:
-            raise ValueError("slab side_policy requires framework positions")
+    if int(np.count_nonzero(setup.pbc)) == 2 and cell_has_volume(setup.cell):
         keep = _slab_side_policy_mask(
             unit_normals,
             valid_normals,
-            positions=positions,
-            cell=cell,
-            pbc=pbc_arr,
-            side_policy=side_policy,
+            positions=setup.positions,
+            cell=setup.cell,
+            pbc=setup.pbc,
+            side_policy=setup.side_policy,
         )
     else:
         keep = valid_normals
@@ -422,18 +411,18 @@ def wall_exposure_mask(
     n_steps_i = max(1, int(n_steps))
     steps = np.arange(0, n_steps_i + 1, dtype=float)
     pos_arr = np.asarray(probe_positions, dtype=float)[surviving]
-    norm_arr = np.asarray(normals, dtype=float)[surviving]
+    norm_arr = unit_normals[surviving]
     pts = wrap_if_periodic(
         (
             pos_arr[:, None, :]
             + steps[None, :, None] * float(step) * norm_arr[:, None, :]
         ).reshape(-1, 3),
-        cell,
-        pbc,
+        setup.cell,
+        setup.pbc,
     )
-    clear = batch_clearances(pts, tree, framework_radii, n_atoms).reshape(
-        len(surviving), n_steps_i + 1
-    )
+    clear = batch_clearances(
+        pts, setup.tree, setup.framework_radii, setup.n_atoms
+    ).reshape(len(surviving), n_steps_i + 1)
     keep[surviving] = clearance_monotonic_mask(clear)
     return keep
 
@@ -767,7 +756,7 @@ def _refine_atop_cap_direction(
         v1 = v_nbr @ e1
         v2 = v_nbr @ e2
         w = inv_s * inv_s
-        curv = (gu if gu > 0.0 else 0.0) + _GEOM_TOL_TINY
+        curv = max(0.0, gu) + _GEOM_TOL_TINY
         h11 = float(np.dot(w, v1 * v1)) + curv
         h12 = float(np.dot(w, v1 * v2))
         h22 = float(np.dot(w, v2 * v2)) + curv
@@ -1076,23 +1065,23 @@ def _order3_hollow_contacts(nb: _AtomNeighborhood, canon: list[int]) -> list[_Co
     contacts: list[_Contact] = []
     for a, b in zip(a_arr.tolist(), b_arr.tolist(), strict=True):
         idx_j, idx_k = canon[a], canon[b]
-        for sol in _three_sphere_intersections(
-            nb.pos_i,
-            nb.r_i,
-            canon_pos[a],
-            float(canon_r[a]),
-            canon_pos[b],
-            float(canon_r[b]),
-        ):
+        contacts.extend(
+            _Contact(
+                sol.copy(),
+                (nb.self_img, nb.nbr_img[idx_j], nb.nbr_img[idx_k]),
+            )
+            for sol in _three_sphere_intersections(
+                nb.pos_i,
+                nb.r_i,
+                canon_pos[a],
+                float(canon_r[a]),
+                canon_pos[b],
+                float(canon_r[b]),
+            )
             if _point_clash_free_local(
                 sol, nb.nbr_pos, nb.nbr_r_tol_sq, ignore_local=(idx_j, idx_k)
-            ):
-                contacts.append(
-                    _Contact(
-                        sol.copy(),
-                        (nb.self_img, nb.nbr_img[idx_j], nb.nbr_img[idx_k]),
-                    )
-                )
+            )
+        )
     return contacts
 
 
@@ -1589,20 +1578,14 @@ def generate_rolling_probe_sites(
         -1, 3
     )
     exp_steps = (
-        _EXPOSURE_STEPS_POROUS if _is_3d_pbc(setup.pbc) else _EXPOSURE_STEPS_OPEN
+        _EXPOSURE_STEPS_POROUS if bool(np.all(setup.pbc)) else _EXPOSURE_STEPS_OPEN
     )
-    keep = wall_exposure_mask(
+    keep = _wall_exposure_mask(
         probe_pos,
         cand_normals,
-        setup.tree,
-        setup.framework_radii,
-        setup.n_atoms,
-        cell=setup.cell,
-        pbc=setup.pbc,
+        setup,
         step=_EXPOSURE_STEP_SKIN_FRACTION * setup.probe_radius,
         n_steps=exp_steps,
-        side_policy=setup.side_policy,
-        positions=setup.positions,
     )
     candidates = [c for c, ok in zip(candidates, keep, strict=True) if ok]
     if not candidates:

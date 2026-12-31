@@ -15,7 +15,6 @@ from .._numeric_defaults import DEFAULT_ZERO_SLAB_ENERGY_EPS_EV
 from ..config import AdsorptionConfig
 from ..conformers import (
     create_conformers_from_smiles,
-    is_single_atom_pack,
     remove_duplicate_conformers,
 )
 from ..exceptions import OptimizationError
@@ -164,6 +163,106 @@ def _fail_or_warn_reference(
     logger.warning("%s%s", msg, warn_suffix)
 
 
+def _resolve_single_atom_reference(
+    mol_name: str,
+    atoms0: Atoms,
+    *,
+    atom_refs: Any,
+    has_fairchem_backbone: bool,
+    calculator: Any,
+    config: AdsorptionConfig,
+) -> tuple[float, str] | None:
+    """Resolve isolated single-atom reference energy via UMA ``atom_refs`` or calculator."""
+    z = int(atoms0.get_atomic_numbers()[0])
+    energy = _lookup_atom_ref(
+        atom_refs,
+        config.task_name,
+        z,
+        int(atoms0.info.get("charge") or 0),
+    )
+    source = "UMA atom_refs"
+    reason = f"No UMA isolated-atom energy for {mol_name} (Z={z})"
+    if (
+        energy is None
+        and atom_refs is None
+        and not has_fairchem_backbone
+        and calculator is not None
+    ):
+        try:
+            single_atom = atoms0.copy()
+            single_atom.calc = calculator
+            candidate = float(single_atom.get_potential_energy())
+            if math.isfinite(candidate):
+                energy, source = candidate, "calculator"
+            else:
+                reason = (
+                    f"Non-finite single-atom calculator energy for "
+                    f"{mol_name} (Z={z}): {candidate}"
+                )
+        except (
+            CalculatorError,
+            OptimizationError,
+            RuntimeError,
+            ValueError,
+            OSError,
+        ) as exc:
+            reason = (
+                f"Single-atom calculator evaluation failed for "
+                f"{mol_name} (Z={z}): {exc}"
+            )
+            logger.warning("%s", reason)
+    if energy is None:
+        _fail_or_warn_reference(reason, config, warn_suffix="; omitting molecule")
+        return None
+    return energy, source
+
+
+def _optimize_multi_atom_references(
+    multi_atom_mols_by_smiles: dict[str, list[str]],
+    raw_by_smiles: dict[str, tuple[list[Atoms], list[float]] | None],
+    calculator: Any,
+    resolved_ts_model: Any,
+    config: AdsorptionConfig,
+) -> dict[str, list[tuple[Atoms, float] | None]]:
+    """Optimize isolated multi-atom conformer packs via TorchSim batch or ASE."""
+    if not multi_atom_mols_by_smiles:
+        return {}
+    if resolved_ts_model is None:
+        return {
+            smi: _optimize_isolated_conformers_ase(
+                raw_pack[0],
+                calculator,
+                fmax=config.fmax,
+                steps=config.reference_optimization_steps,
+            )
+            for smi in multi_atom_mols_by_smiles
+            if (raw_pack := raw_by_smiles[smi]) is not None
+        }
+    batched_conformers: list[Atoms] = []
+    slices: list[tuple[str, int, int]] = []
+    for smi in multi_atom_mols_by_smiles:
+        if (raw_pack := raw_by_smiles[smi]) is not None:
+            start = len(batched_conformers)
+            batched_conformers.extend(raw_pack[0])
+            slices.append((smi, start, len(batched_conformers)))
+    batched_opt = optimize_isolated_molecules_batched(
+        batched_conformers,
+        resolved_ts_model,
+        fmax=config.fmax,
+        steps=config.reference_optimization_steps,
+        config=config,
+    )
+    if len(batched_opt) != len(batched_conformers):
+        logger.warning(
+            "Isolated molecule batch optimization returned %d results for %d "
+            "conformers; discarding mismatched batch",
+            len(batched_opt),
+            len(batched_conformers),
+        )
+        batched_opt = []
+    return {smi: batched_opt[start:end] for smi, start, end in slices}
+
+
 def calculate_reference_energies(
     slab: Substrate,
     calculator,
@@ -233,51 +332,18 @@ def calculate_reference_energies(
             )
             continue
         conformers, _ = result
-        if is_single_atom_pack(conformers):
-            atoms0 = conformers[0]
-            z = int(atoms0.get_atomic_numbers()[0])
-            energy = _lookup_atom_ref(
-                atom_refs,
-                config.task_name,
-                z,
-                int(atoms0.info.get("charge") or 0),
+        if conformers and len(conformers[0]) == 1:
+            resolved = _resolve_single_atom_reference(
+                mol_name,
+                conformers[0],
+                atom_refs=atom_refs,
+                has_fairchem_backbone=has_fairchem_backbone,
+                calculator=calculator,
+                config=config,
             )
-            source = "UMA atom_refs"
-            reason = f"No UMA isolated-atom energy for {mol_name} (Z={z})"
-            if (
-                energy is None
-                and atom_refs is None
-                and not has_fairchem_backbone
-                and calculator is not None
-            ):
-                try:
-                    single_atom = atoms0.copy()
-                    single_atom.calc = calculator
-                    candidate = float(single_atom.get_potential_energy())
-                    if math.isfinite(candidate):
-                        energy, source = candidate, "calculator"
-                    else:
-                        reason = (
-                            f"Non-finite single-atom calculator energy for "
-                            f"{mol_name} (Z={z}): {candidate}"
-                        )
-                except (
-                    CalculatorError,
-                    OptimizationError,
-                    RuntimeError,
-                    ValueError,
-                    OSError,
-                ) as exc:
-                    reason = (
-                        f"Single-atom calculator evaluation failed for "
-                        f"{mol_name} (Z={z}): {exc}"
-                    )
-                    logger.warning("%s", reason)
-            if energy is None:
-                _fail_or_warn_reference(
-                    reason, config, warn_suffix="; omitting molecule"
-                )
+            if resolved is None:
                 continue
+            energy, source = resolved
             conformer_packs[mol_name] = (
                 [conf.copy() for conf in conformers],
                 [energy] * len(conformers),
@@ -287,46 +353,13 @@ def calculate_reference_energies(
             continue
         multi_atom_mols_by_smiles.setdefault(smiles, []).append(mol_name)
 
-    opt_by_smiles: dict[str, list[tuple[Atoms, float] | None]] = {}
-    if multi_atom_mols_by_smiles:
-        if resolved_ts_model is None:
-            for smiles in multi_atom_mols_by_smiles:
-                raw_pack = raw_by_smiles[smiles]
-                assert raw_pack is not None
-                opt_by_smiles[smiles] = _optimize_isolated_conformers_ase(
-                    raw_pack[0],
-                    calculator,
-                    fmax=config.fmax,
-                    steps=config.reference_optimization_steps,
-                )
-        else:
-            batched_conformers: list[Atoms] = []
-            slices: list[tuple[str, int, int]] = []
-            for smiles in multi_atom_mols_by_smiles:
-                raw_pack = raw_by_smiles[smiles]
-                assert raw_pack is not None
-                start = len(batched_conformers)
-                batched_conformers.extend(raw_pack[0])
-                slices.append((smiles, start, len(batched_conformers)))
-
-            batched_opt = optimize_isolated_molecules_batched(
-                batched_conformers,
-                resolved_ts_model,
-                fmax=config.fmax,
-                steps=config.reference_optimization_steps,
-                config=config,
-            )
-            if len(batched_opt) != len(batched_conformers):
-                logger.warning(
-                    "Isolated molecule batch optimization returned %d results for %d "
-                    "conformers; discarding mismatched batch",
-                    len(batched_opt),
-                    len(batched_conformers),
-                )
-                batched_opt = []
-            opt_by_smiles = {
-                smiles: batched_opt[start:end] for smiles, start, end in slices
-            }
+    opt_by_smiles = _optimize_multi_atom_references(
+        multi_atom_mols_by_smiles,
+        raw_by_smiles,
+        calculator,
+        resolved_ts_model,
+        config,
+    )
 
     for smiles, mol_names in multi_atom_mols_by_smiles.items():
         finite_opt = [

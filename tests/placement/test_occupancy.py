@@ -25,7 +25,6 @@ from metalsurfer.placement.occupancy import (
     _footprint_clearances_from_mic,
     _sites_clearance_and_anchor_mask,
     bound_existing_adsorbate_cloud,
-    filter_sites_by_occupancy,
     incoming_inplane_radius,
 )
 from metalsurfer.placement.pose import _finalize_placement
@@ -194,6 +193,15 @@ def _atop_site_z(xyz, idx):
     )
 
 
+def _filter_sites(sites, existing, *, cell, pbc, min_separation):
+    if existing is None:
+        return list(sites)
+    mask, _, _ = _sites_clearance_and_anchor_mask(
+        sites, existing, cell=cell, pbc=pbc, min_separation=min_separation
+    )
+    return [s for s, keep in zip(sites, mask, strict=True) if keep]
+
+
 def test_footprint_ranks_without_pruning():
     """Vertex gate keeps both sites; footprint clearance ranks the far one higher."""
     near, far = _atop_site_z([0.0, 0.0, 0.0], 0), _atop_site_z([10.0, 0.0, 0.0], 1)
@@ -203,9 +211,7 @@ def test_footprint_ranks_without_pruning():
     pbc = [False, False, False]
     assert (
         len(
-            filter_sites_by_occupancy(
-                [near, far], existing, cell=cell, pbc=pbc, min_separation=1.5
-            )
+            _filter_sites([near, far], existing, cell=cell, pbc=pbc, min_separation=1.5)
         )
         == 2
     )
@@ -247,9 +253,7 @@ def test_occupancy_normal_depth_window(
     cell = np.eye(3) * 30.0
     pbc = [False, False, False]
     assert len(
-        filter_sites_by_occupancy(
-            [site], existing, cell=cell, pbc=pbc, min_separation=1.5
-        )
+        _filter_sites([site], existing, cell=cell, pbc=pbc, min_separation=1.5)
     ) == len(expected_avail)
     clearances = _site_footprint_clearances(
         [site], existing, existing_radii, cell=cell, pbc=pbc, incoming_radius=1.0
@@ -535,10 +539,8 @@ def test_packing_yield_improves_with_occupancy_prune():
     existing_pos, existing_radii = bound_existing_adsorbate_cloud(
         slab, full, cell=cell, pbc=pbc, connectivity_multiplier=1.3
     )
-    bare = filter_sites_by_occupancy(
-        ctx.sites, None, cell=cell, pbc=pbc, min_separation=1.5
-    )
-    covered_sites = filter_sites_by_occupancy(
+    bare = _filter_sites(ctx.sites, None, cell=cell, pbc=pbc, min_separation=1.5)
+    covered_sites = _filter_sites(
         ctx.sites, existing_pos, cell=cell, pbc=pbc, min_separation=1.5
     )
     covered = [
@@ -582,7 +584,7 @@ def test_inplane_occupancy_rejects_overhead_adsorbate(plugin):
     existing = np.asarray(site.xyz, dtype=float) + 2.0 * n_hat
     cell = np.asarray(slab.get_cell(), dtype=float)
     pbc = [True, True, False]
-    covered_sites = filter_sites_by_occupancy(
+    covered_sites = _filter_sites(
         sites, existing.reshape(1, 3), cell=cell, pbc=pbc, min_separation=1.5
     )
     assert not any(np.allclose(s.xyz, site.xyz) for s in covered_sites)
@@ -614,7 +616,7 @@ def test_filter_sites_by_occupancy_mic_wrap():
     near_hi = _make_site([cell[0, 0] - 0.3, 5.0, 6.0])
     far = _make_site([5.0, 5.0, 6.0])
     existing = np.array([[0.2, 5.0, 6.0]])
-    kept = filter_sites_by_occupancy(
+    kept = _filter_sites(
         [near_hi, far],
         existing,
         cell=cell,
@@ -622,12 +624,12 @@ def test_filter_sites_by_occupancy_mic_wrap():
         min_separation=1.0,
     )
     assert len(kept) == 1 and np.allclose(kept[0].xyz, far.xyz)
-    # None existing -> unchanged.
+    # Empty existing -> unchanged.
     assert (
         len(
-            filter_sites_by_occupancy(
+            _filter_sites(
                 [near_hi, far],
-                None,
+                np.empty((0, 3)),
                 cell=cell,
                 pbc=material_aware_pbc("slab"),
                 min_separation=1.0,
@@ -651,7 +653,7 @@ def test_occupancy_filter_excludes_near_adsorbate_each_material(material_type, f
     site = _make_site([2.0, 2.0, 5.0], material_type=material_type)
     far = _make_site([8.0, 8.0, 5.0], material_type=material_type)
     existing = np.array([[2.05, 2.05, 5.0]])
-    kept = filter_sites_by_occupancy(
+    kept = _filter_sites(
         [site, far],
         existing,
         cell=cell,
@@ -659,7 +661,7 @@ def test_occupancy_filter_excludes_near_adsorbate_each_material(material_type, f
         min_separation=2.0,
     )
     assert len(kept) == 1 and np.allclose(kept[0].xyz, far.xyz)
-    unchanged = filter_sites_by_occupancy(
+    unchanged = _filter_sites(
         [site, far],
         np.empty((0, 3)),
         cell=cell,

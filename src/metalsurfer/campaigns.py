@@ -38,45 +38,24 @@ from .workflow import (
 from .workflow.shared import (
     _bootstrap_screening_run,
     _normalize_molecules_input,
+    _populate_empty_run_metadata,
     empty_worklist_early_exit,
 )
 
 logger = logging.getLogger(__name__)
 
-_CAMPAIGN_PREFLIGHT_DONE: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "metalsurfer_campaign_preflight_done", default=False
+_CAMPAIGN_PREFLIGHT_SOURCE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "metalsurfer_campaign_preflight_source", default=None
 )
 
 
 @contextmanager
-def _preflight_completed():
-    token = _CAMPAIGN_PREFLIGHT_DONE.set(True)
+def _preflight_completed(source: str):
+    token = _CAMPAIGN_PREFLIGHT_SOURCE.set(source)
     try:
         yield
     finally:
-        _CAMPAIGN_PREFLIGHT_DONE.reset(token)
-
-
-def _timing_kwargs_from_run_metadata(
-    run_metadata: dict[str, Any],
-    molecules: list[tuple[str, str]] | str,
-) -> dict[str, Any]:
-    """Return timing kwargs for :func:`_write_campaign_run_settings`, or ``{}``."""
-    required_keys = ("total_configs", "t_ref_s", "t_total_s")
-    if not all(key in run_metadata for key in required_keys):
-        if run_metadata:
-            logger.warning(
-                "Skipping timing metadata: incomplete run_metadata keys %s",
-                sorted(run_metadata.keys()),
-            )
-        return {}
-    smiles_file = molecules if isinstance(molecules, str) else "<inline-molecules>"
-    return {
-        "smiles_file": smiles_file,
-        "total_configs": int(run_metadata["total_configs"]),
-        "t_ref_s": float(run_metadata["t_ref_s"]),
-        "t_total_s": float(run_metadata["t_total_s"]),
-    }
+        _CAMPAIGN_PREFLIGHT_SOURCE.reset(token)
 
 
 def _write_campaign_run_settings(
@@ -101,11 +80,12 @@ def _write_campaign_run_settings(
     }
     if n_configurations is not None:
         run_info["n_configurations"] = n_configurations
-    if smiles_file is not None:
-        if total_configs is None or t_ref_s is None or t_total_s is None:
-            raise ValueError(
-                "total_configs, t_ref_s, and t_total_s are required when smiles_file is set"
-            )
+    if (
+        smiles_file is not None
+        and total_configs is not None
+        and t_ref_s is not None
+        and t_total_s is not None
+    ):
         run_info.update(
             _timing_extra_fields(
                 smiles_file=smiles_file,
@@ -142,22 +122,6 @@ def _ensure_campaign_directories(
         )
 
 
-def _populate_empty_run_metadata(
-    run_metadata_out: dict[str, Any] | None, *, is_saturation: bool
-) -> None:
-    if run_metadata_out is None:
-        return
-    meta: dict[str, Any] = {
-        "n_molecules": 0,
-        "total_configs": 0,
-        "t_ref_s": 0.0,
-        "t_total_s": 0.0,
-    }
-    if is_saturation:
-        meta["molecules"] = []
-    run_metadata_out.update(meta)
-
-
 def _empty_campaign_result(
     *,
     is_saturation: bool,
@@ -190,9 +154,10 @@ def _preflight_worklist(
 ) -> tuple[
     list[tuple[str, str]] | str,
     bool,
+    str,
     BindingCampaignResult | SaturationCampaignResult | None,
 ]:
-    """Preflight molecules; return ``(forwarded_molecules, forwarded_skip, empty_result)``."""
+    """Validate/filter *molecules*; return ``(forwarded, skip, source, empty)``."""
     can_forward = (
         (not is_saturation)
         or (not skip_existing)
@@ -201,14 +166,7 @@ def _preflight_worklist(
             and not isinstance(config.saturation_omega_shift, tuple)
         )
     )
-    should_preflight = (
-        skip_existing
-        or (isinstance(molecules, (list, tuple)) and len(molecules) == 0)
-        or isinstance(molecules, str)
-    )
-    if not should_preflight:
-        return molecules, skip_existing, None
-    remaining, load_status, _ = _normalize_molecules_input(
+    remaining, load_status, source = _normalize_molecules_input(
         molecules,
         skip_existing=skip_existing,
         surface_type=surface_type,
@@ -231,13 +189,14 @@ def _preflight_worklist(
         return (
             remaining,
             False,
+            source,
             _empty_campaign_result(
                 is_saturation=is_saturation, mode=mode, surface_type=surface_type
             ),
         )
     if can_forward:
-        return remaining, False, None
-    return molecules, skip_existing, None
+        return remaining, False, source, None
+    return molecules, skip_existing, source, None
 
 
 def _run_binding_campaign(
@@ -256,33 +215,27 @@ def _run_binding_campaign(
     process_kwargs: dict[str, Any] | None = None,
 ) -> BindingCampaignResult:
     substrate = accept_substrate_for_api(substrate, config=config)
-    if _CAMPAIGN_PREFLIGHT_DONE.get() and isinstance(molecules, list):
+    preflight_source = _CAMPAIGN_PREFLIGHT_SOURCE.get()
+    if preflight_source is not None and isinstance(molecules, list):
         molecule_pairs = molecules
-        molecules_source = "<inline-molecules>"
+        molecules_source = preflight_source
     else:
-        molecule_pairs, load_status, molecules_source = _normalize_molecules_input(
+        forwarded, _, molecules_source, empty = _preflight_worklist(
             molecules,
-            skip_existing=skip_existing,
+            is_saturation=False,
+            mode=mode,
             surface_type=surface_type,
             config=config,
+            skip_existing=skip_existing,
             material_type=substrate.material_type,
         )
-        if empty_worklist_early_exit(
-            molecule_pairs,
-            load_status,
-            surface_type=surface_type,
-            listed_csv_name=ADSORPTION_ENERGIES_DETAILED_CSV,
-        ):
+        if empty is not None:
             _populate_empty_run_metadata(run_metadata_out, is_saturation=False)
-            return cast(
-                BindingCampaignResult,
-                _empty_campaign_result(
-                    is_saturation=False, mode=mode, surface_type=surface_type
-                ),
-            )
+            return cast(BindingCampaignResult, empty)
+        assert isinstance(forwarded, list)
+        molecule_pairs = forwarded
 
-    if process_kwargs is None:
-        process_kwargs = {}
+    extra_kwargs = process_kwargs or {}
     t_start = time.perf_counter()
     _ensure_campaign_directories(
         surface_type=surface_type,
@@ -296,7 +249,6 @@ def _run_binding_campaign(
     summaries = []
     failure_summary: dict[str, FailureSummary] = {}
     for smiles, molecule_name in molecule_pairs:
-        call_kwargs = {"reference_smiles": smiles, **process_kwargs}
         outcome = process_fn(
             smiles,
             molecule_name,
@@ -306,7 +258,7 @@ def _run_binding_campaign(
             ts_model=bootstrap.ts_model,
             config=config,
             surface_type=surface_type,
-            **call_kwargs,
+            **extra_kwargs,
         )
         results = outcome.results
         if outcome.failure_summary:
@@ -483,30 +435,6 @@ def run_adsorption_bo(
     )
 
 
-def _save_benchmark_dataset_if_requested(
-    results: list[SaturationRunResult | MultiMolSaturationRunResult],
-    *,
-    surface_type: str,
-    config: AdsorptionConfig,
-    material_type: str,
-) -> None:
-    if not config.save_benchmark_dataset:
-        return
-    flattened = [run for sr in results for run in sr.to_flattened_runs()]
-    if flattened:
-        save_summary_results(
-            flattened,
-            surface_type=surface_type,
-            config=config,
-            material_type=material_type,
-            include_structure_paths=False,
-        )
-    else:
-        logger.warning(
-            "save_benchmark_dataset=True but no flattened screening runs to write"
-        )
-
-
 def _run_saturation_campaign(
     *,
     substrate: Substrate,
@@ -522,17 +450,25 @@ def _run_saturation_campaign(
     system_name: str | None = None,
 ) -> SaturationCampaignResult:
     substrate = accept_substrate_for_api(substrate, config=config)
-    if _CAMPAIGN_PREFLIGHT_DONE.get():
-        forwarded_molecules, forwarded_skip, empty = molecules, skip_existing, None
-    else:
-        forwarded_molecules, forwarded_skip, empty = _preflight_worklist(
+    preflight_source = _CAMPAIGN_PREFLIGHT_SOURCE.get()
+    if preflight_source is not None:
+        forwarded_molecules, forwarded_skip, molecules_source, empty = (
             molecules,
-            is_saturation=True,
-            mode=mode,
-            surface_type=surface_type,
-            config=config,
-            skip_existing=skip_existing,
-            material_type=substrate.material_type,
+            skip_existing,
+            preflight_source,
+            None,
+        )
+    else:
+        forwarded_molecules, forwarded_skip, molecules_source, empty = (
+            _preflight_worklist(
+                molecules,
+                is_saturation=True,
+                mode=mode,
+                surface_type=surface_type,
+                config=config,
+                skip_existing=skip_existing,
+                material_type=substrate.material_type,
+            )
         )
     if empty is not None:
         _populate_empty_run_metadata(run_metadata_out, is_saturation=True)
@@ -573,12 +509,20 @@ def _run_saturation_campaign(
             write_settings=False,
             system_name=system_name,
         )
-        _save_benchmark_dataset_if_requested(
-            runs,
-            surface_type=surface_type,
-            config=config,
-            material_type=substrate.material_type,
-        )
+        if config.save_benchmark_dataset:
+            flattened = [run for sr in runs for run in sr.to_flattened_runs()]
+            if flattened:
+                save_summary_results(
+                    flattened,
+                    surface_type=surface_type,
+                    config=config,
+                    material_type=substrate.material_type,
+                    include_structure_paths=False,
+                )
+            else:
+                logger.warning(
+                    "save_benchmark_dataset=True but no flattened screening runs to write"
+                )
     if write_settings:
         screened_names = local_metadata.get("molecules")
         if isinstance(screened_names, list) and all(
@@ -595,6 +539,14 @@ def _run_saturation_campaign(
                     else [run.molecule]
                 )
             ]
+        has_timing = all(
+            k in local_metadata for k in ("total_configs", "t_ref_s", "t_total_s")
+        )
+        if not has_timing and local_metadata:
+            logger.warning(
+                "Skipping timing metadata: incomplete run_metadata keys %s",
+                sorted(local_metadata.keys()),
+            )
         _write_campaign_run_settings(
             surface_type,
             config,
@@ -603,7 +555,12 @@ def _run_saturation_campaign(
             resolved_configs=(
                 resolved_configs if isinstance(resolved_configs, dict) else None
             ),
-            **_timing_kwargs_from_run_metadata(local_metadata, molecules),
+            smiles_file=molecules_source if has_timing else None,
+            total_configs=(
+                int(local_metadata["total_configs"]) if has_timing else None
+            ),
+            t_ref_s=float(local_metadata["t_ref_s"]) if has_timing else None,
+            t_total_s=float(local_metadata["t_total_s"]) if has_timing else None,
         )
 
     return SaturationCampaignResult(
@@ -783,7 +740,7 @@ def run_campaign(
     mode: Literal["bo", "non_bo"] = (
         "bo" if document.campaign.endswith("_bo") else "non_bo"
     )
-    forwarded_molecules, forwarded_skip, empty = _preflight_worklist(
+    forwarded_molecules, forwarded_skip, source, empty = _preflight_worklist(
         document.molecules,
         is_saturation=is_sat,
         mode=mode,
@@ -800,7 +757,7 @@ def run_campaign(
         config=document.config,
         results_dir=document.results_dir,
     )
-    with _preflight_completed():
+    with _preflight_completed(source):
         return _RUNNERS[document.campaign](
             substrate=substrate,
             molecules=forwarded_molecules,

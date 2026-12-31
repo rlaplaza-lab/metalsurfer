@@ -3527,3 +3527,23 @@ def test_transfer_conformer_fill_group_overflow_gp_warning_and_oof_rounds(
     _, info = _pack_bo_outputs(acq_state, t_state)
     assert info.oof_failed_rounds == 1
     assert info.to_saturation_columns()["bo_oof_failed_rounds"] == 1
+
+
+def test_attach_residual_uncertainty_handles_extreme_weights_without_overflow():
+    """Large sample weights must be normalized before np.average to avoid float64 overflow."""
+    from metalsurfer.ml.bayesian.surrogate import train_surrogate
+
+    X, y = _make_synthetic_training_data(12)
+    huge_weights = np.full(len(y), 1e307, dtype=float)
+    model = train_surrogate(
+        X,
+        y,
+        surrogate="ridge",
+        random_state=0,
+        sample_weight=huge_weights,
+        attach_uncertainty=True,
+        precomputed_oof_residuals=np.linspace(-0.2, 0.2, len(y)),
+    )
+    rstd = getattr(model.named_steps["regressor"], "bo_residual_std_", float("nan"))
+    assert np.isfinite(rstd)
+    assert rstd > 0.0

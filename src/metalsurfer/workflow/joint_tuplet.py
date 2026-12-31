@@ -229,9 +229,15 @@ def _composition_budgets(
     compositions: Sequence[Mapping[str, int]],
     molecules: Sequence[str],
     n_configs: int,
+    *,
+    funding_order: Sequence[int] | None = None,
 ) -> list[int]:
     """Per-composition joint-config shares; pures funded before mixtures."""
-    order = _composition_funding_order(compositions, molecules)
+    order = (
+        funding_order
+        if funding_order is not None
+        else _composition_funding_order(compositions, molecules)
+    )
     shares_in_order = _equal_split_budget(int(n_configs), len(compositions))
     budgets = [0] * len(compositions)
     for share_i, comp_i in enumerate(order):
@@ -621,6 +627,119 @@ def _aggregate_empty_pool_failure(
     )
 
 
+def _assemble_composition_groups(
+    pools: Mapping[str, list[ScreeningResult]],
+    *,
+    compositions: Sequence[Mapping[str, int]],
+    funding_order: Sequence[int],
+    per_comp_budgets: Sequence[int],
+    current_slab: Substrate,
+    config: AdsorptionConfig,
+    site_ref: Atoms,
+    neighbor_table: SiteNeighborTable | None,
+    resolved_ctx: SiteContext,
+) -> list[list[ScreeningResult]]:
+    """Assemble quota packs across funded compositions, sharing caches and recycling pools."""
+    groups: list[list[ScreeningResult]] = []
+    working_pools: dict[str, list[ScreeningResult]] = {
+        mol: list(pool) for mol, pool in pools.items()
+    }
+    shared_frag_cache: _FragCache = {}
+    shared_frame_cache: _FrameCache = {}
+    shared_seen_motifs: _MotifHistory = {}
+    shared_count_phase: list[int] = [0]
+    shared_slab_cloud = _maybe_slab_rescue_cloud(current_slab.atoms, config)
+    for comp_i in funding_order:
+        n_share = per_comp_budgets[comp_i]
+        if n_share <= 0:
+            continue
+        active_quotas = {
+            mol: int(c) for mol, c in compositions[comp_i].items() if int(c) > 0
+        }
+        comp_pools: dict[str, list[ScreeningResult]] = {}
+        for mol, quota in active_quotas.items():
+            unused = working_pools[mol]
+            need = quota * n_share
+            if len(unused) < need and len(pools[mol]) > len(unused):
+                unused_ids = {int(p.placement_id) for p in unused}
+                comp_pools[mol] = [
+                    *unused,
+                    *(p for p in pools[mol] if int(p.placement_id) not in unused_ids),
+                ]
+            else:
+                comp_pools[mol] = unused
+        comp_groups = assemble_quota_joint_configs(
+            comp_pools,
+            quotas=active_quotas,
+            n_configs=n_share,
+            slab_atoms=current_slab.atoms,
+            config=config,
+            material_type=current_slab.material_type,
+            n_substrate=len(site_ref),
+            neighbor_table=neighbor_table,
+            site_context=resolved_ctx,
+            frag_cache=shared_frag_cache,
+            frame_cache=shared_frame_cache,
+            seen_motifs=shared_seen_motifs,
+            count_phase_state=shared_count_phase,
+            slab_cloud=shared_slab_cloud,
+        )
+        if comp_groups:
+            used_by_mol: dict[str, set[int]] = defaultdict(set)
+            for group in comp_groups:
+                for row in group:
+                    if row.molecule in active_quotas:
+                        used_by_mol[row.molecule].add(int(row.placement_id))
+            for mol, used_ids in used_by_mol.items():
+                working_pools[mol] = [
+                    pose
+                    for pose in working_pools[mol]
+                    if int(pose.placement_id) not in used_ids
+                ]
+        groups.extend(comp_groups)
+    return _reassign_unique_group_placement_ids(groups)
+
+
+def _rebalance_viable_compositions(
+    compositions: Sequence[Mapping[str, int]],
+    active_molecules: Sequence[str],
+    funding_order: Sequence[int],
+    per_comp_budgets: list[int],
+    slots_by_mol: dict[str, int],
+    n_configs: int,
+    pools: Mapping[str, list[ScreeningResult]],
+) -> tuple[list[int], dict[str, int], bool]:
+    """Redistribute unspent budget onto viable compositions; return ``(budgets, slots, has_viable)``."""
+
+    def _is_viable(quotas: Mapping[str, int]) -> bool:
+        return all(
+            len(pools.get(mol, ())) >= int(count)
+            for mol, count in quotas.items()
+            if int(count) > 0
+        )
+
+    if not any(
+        per_comp_budgets[i] > 0 and not _is_viable(compositions[i])
+        for i in range(len(compositions))
+    ):
+        return per_comp_budgets, slots_by_mol, True
+    viable_order = [i for i in funding_order if _is_viable(compositions[i])]
+    if not viable_order:
+        return per_comp_budgets, slots_by_mol, False
+    new_budgets = [0] * len(compositions)
+    for comp_i, share in zip(
+        viable_order,
+        _equal_split_budget(int(n_configs), len(viable_order)),
+        strict=True,
+    ):
+        new_budgets[comp_i] = share
+    return (
+        new_budgets,
+        _slots_by_molecule(compositions, new_budgets, active_molecules),
+        True,
+    )
+
+
 def screen_joint_tuplet_multi(
     *,
     active_molecules: Sequence[str],
@@ -683,7 +802,7 @@ def screen_joint_tuplet_multi(
 
     funding_order = _composition_funding_order(compositions, active_molecules)
     per_comp_budgets = _composition_budgets(
-        compositions, active_molecules, int(n_configs)
+        compositions, active_molecules, int(n_configs), funding_order=funding_order
     )
     oversample = float(config.placement_retry_oversample_max)
     slots_by_mol = _slots_by_molecule(compositions, per_comp_budgets, active_molecules)
@@ -699,7 +818,7 @@ def screen_joint_tuplet_multi(
 
     def _build_pool(
         mol: str, pool_size: int, e_mol: float
-    ) -> tuple[list[ScreeningResult], SiteContext, tuple[int, dict[str, int]]]:
+    ) -> tuple[list[ScreeningResult], SiteContext, tuple[int, dict[str, int]] | None]:
         built_pool_sizes[mol] = max(built_pool_sizes.get(mol, 0), int(pool_size))
         confs, conf_energies = conformer_cache[mol]
         return _materialize_pose_pool(
@@ -720,7 +839,7 @@ def screen_joint_tuplet_multi(
         mol: str,
         built: list[ScreeningResult],
         resolved_ctx: SiteContext,
-        gen_failure: tuple[int, dict[str, int]],
+        gen_failure: tuple[int, dict[str, int]] | None,
     ) -> None:
         pools[mol] = built
         ctx_by_mol[mol] = resolved_ctx
@@ -737,7 +856,7 @@ def screen_joint_tuplet_multi(
             pools[mol] = []
             return
         mol_energies[mol] = e_mol
-        pool_size = max(1, int(math.ceil(slots * oversample)))
+        pool_size = max(1, math.ceil(slots * oversample))
         _commit_pool(mol, *_build_pool(mol, pool_size, e_mol))
         if not pools[mol]:
             n_attempted, gen_failures = pool_gen_failures.get(mol, (pool_size, {}))
@@ -755,17 +874,15 @@ def screen_joint_tuplet_multi(
         else:
             _materialize_species(mol, slots)
 
-    def _is_viable(quotas: Mapping[str, int]) -> bool:
-        return all(
-            len(pools.get(mol, ())) >= int(count)
-            for mol, count in quotas.items()
-            if int(count) > 0
-        )
-
     # When n_configs < len(active_molecules), unfunded species stayed untried.
     # If funded budgets went unspent, try untried species before giving up.
     if untried_mols and any(
-        per_comp_budgets[i] > 0 and not _is_viable(compositions[i])
+        per_comp_budgets[i] > 0
+        and any(
+            len(pools.get(mol, ())) < int(count)
+            for mol, count in compositions[i].items()
+            if int(count) > 0
+        )
         for i in range(len(compositions))
     ):
         fallback_slots = max(1, int(n))
@@ -784,51 +901,43 @@ def screen_joint_tuplet_multi(
             per_molecule_failures=per_molecule_failures,
         )
 
-    unspent = sum(
-        per_comp_budgets[i]
-        for i in range(len(compositions))
-        if not _is_viable(compositions[i])
+    old_slots = dict(slots_by_mol)
+    per_comp_budgets, slots_by_mol, has_viable = _rebalance_viable_compositions(
+        compositions,
+        active_molecules,
+        funding_order,
+        per_comp_budgets,
+        slots_by_mol,
+        n_configs,
+        pools,
     )
-    if unspent > 0:
-        old_slots = dict(slots_by_mol)
-        viable_order = [i for i in funding_order if _is_viable(compositions[i])]
-        if not viable_order:
-            for mol, slots in old_slots.items():
-                if slots > 0 and mol not in per_molecule_failures:
-                    n_att, gen_counts = pool_gen_failures.get(mol, (slots, {}))
-                    per_molecule_failures[mol] = PlacementFailure(
-                        n_placements_attempted=max(n_att, slots),
-                        n_initial_placements=len(pools.get(mol, ())),
-                        generation_failures=gen_counts,
-                    )
-            return JointTupletScreenOutcome(
-                valid_configs=[],
-                flat_results=[],
-                failure_summary=_aggregate_empty_pool_failure(
-                    None, pool_gen_failures, n_configs
-                ),
-                slots_by_molecule=old_slots,
-                per_molecule_failures=per_molecule_failures,
-            )
-        per_comp_budgets = [0] * len(compositions)
-        for comp_i, share in zip(
-            viable_order,
-            _equal_split_budget(int(n_configs), len(viable_order)),
-            strict=True,
-        ):
-            per_comp_budgets[comp_i] = share
-        slots_by_mol = _slots_by_molecule(
-            compositions, per_comp_budgets, active_molecules
+    if not has_viable:
+        for mol, slots in old_slots.items():
+            if slots > 0 and mol not in per_molecule_failures:
+                n_att, gen_counts = pool_gen_failures.get(mol, (slots, {}))
+                per_molecule_failures[mol] = PlacementFailure(
+                    n_placements_attempted=max(n_att, slots),
+                    n_initial_placements=len(pools.get(mol, ())),
+                    generation_failures=gen_counts,
+                )
+        return JointTupletScreenOutcome(
+            valid_configs=[],
+            flat_results=[],
+            failure_summary=_aggregate_empty_pool_failure(
+                None, pool_gen_failures, n_configs
+            ),
+            slots_by_molecule=old_slots,
+            per_molecule_failures=per_molecule_failures,
         )
-        for mol in active_molecules:
-            new_slots = slots_by_mol[mol]
-            if new_slots <= old_slots.get(mol, 0) or not pools.get(mol):
-                continue
-            target_pool_size = max(1, int(math.ceil(new_slots * oversample)))
-            if len(
-                pools[mol]
-            ) >= target_pool_size or target_pool_size <= built_pool_sizes.get(mol, 0):
-                continue
+    for mol in active_molecules:
+        new_slots = slots_by_mol[mol]
+        target_pool_size = max(1, math.ceil(new_slots * oversample))
+        if (
+            new_slots > old_slots.get(mol, 0)
+            and pools.get(mol)
+            and len(pools[mol]) < target_pool_size
+            and target_pool_size > built_pool_sizes.get(mol, 0)
+        ):
             topped, topped_ctx, topped_fail = _build_pool(
                 mol, target_pool_size, mol_energies[mol]
             )
@@ -857,62 +966,17 @@ def screen_joint_tuplet_multi(
         if all_pooled
         else None
     )
-    groups: list[list[ScreeningResult]] = []
-    working_pools: dict[str, list[ScreeningResult]] = {
-        mol: list(pool) for mol, pool in pools.items()
-    }
-    shared_frag_cache: _FragCache = {}
-    shared_frame_cache: _FrameCache = {}
-    shared_seen_motifs: _MotifHistory = {}
-    shared_count_phase: list[int] = [0]
-    for comp_i in funding_order:
-        n_share = per_comp_budgets[comp_i]
-        if n_share <= 0:
-            continue
-        active_quotas = {
-            mol: int(c) for mol, c in compositions[comp_i].items() if int(c) > 0
-        }
-        comp_pools: dict[str, list[ScreeningResult]] = {}
-        for mol, quota in active_quotas.items():
-            unused = working_pools[mol]
-            need = quota * n_share
-            if len(unused) < need and len(pools[mol]) > len(unused):
-                unused_ids = {int(p.placement_id) for p in unused}
-                comp_pools[mol] = [
-                    *unused,
-                    *(p for p in pools[mol] if int(p.placement_id) not in unused_ids),
-                ]
-            else:
-                comp_pools[mol] = unused
-        comp_groups = assemble_quota_joint_configs(
-            comp_pools,
-            quotas=active_quotas,
-            n_configs=n_share,
-            slab_atoms=current_slab.atoms,
-            config=config,
-            material_type=current_slab.material_type,
-            n_substrate=len(site_ref),
-            neighbor_table=neighbor_table,
-            site_context=resolved_ctx,
-            frag_cache=shared_frag_cache,
-            frame_cache=shared_frame_cache,
-            seen_motifs=shared_seen_motifs,
-            count_phase_state=shared_count_phase,
-        )
-        if comp_groups:
-            used_by_mol: dict[str, set[int]] = defaultdict(set)
-            for group in comp_groups:
-                for row in group:
-                    if row.molecule in active_quotas:
-                        used_by_mol[row.molecule].add(int(row.placement_id))
-            for mol, used_ids in used_by_mol.items():
-                working_pools[mol] = [
-                    pose
-                    for pose in working_pools[mol]
-                    if int(pose.placement_id) not in used_ids
-                ]
-        groups.extend(comp_groups)
-    groups = _reassign_unique_group_placement_ids(groups)
+    groups = _assemble_composition_groups(
+        pools,
+        compositions=compositions,
+        funding_order=funding_order,
+        per_comp_budgets=per_comp_budgets,
+        current_slab=current_slab,
+        config=config,
+        site_ref=site_ref,
+        neighbor_table=neighbor_table,
+        resolved_ctx=resolved_ctx,
+    )
     return _relax_groups(
         groups,
         slab_atoms=current_slab.atoms,
@@ -947,11 +1011,7 @@ def _reassign_unique_group_placement_ids(
         for row in group:
             new_id = next_id_by_mol[row.molecule]
             next_id_by_mol[row.molecule] = new_id + 1
-            desc = (
-                replace(row.placement_descriptor, placement_index=new_id)
-                if row.placement_descriptor is not None
-                else None
-            )
+            desc = replace(row.placement_descriptor, placement_index=new_id)
             new_group.append(
                 replace(row, placement_id=new_id, placement_descriptor=desc)
             )
@@ -1270,7 +1330,7 @@ def process_joint_tuplet_bayesian(
         )
 
         # Hoist catalog neighbor table and materialized stubs across BO batches.
-        _, _, catalog_table = _resolve_catalog_neighbor_table(
+        catalog_table = _resolve_catalog_neighbor_table(
             ctx.site_context,
             [
                 pool.all_specs[pool.valid_spec_indices[pos]].site_index

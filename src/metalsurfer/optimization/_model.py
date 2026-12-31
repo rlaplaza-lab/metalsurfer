@@ -204,6 +204,23 @@ def _to_numpy(value: Any, *, dtype: Any = None) -> np.ndarray:
     return np.asarray(raw) if dtype is None else np.asarray(raw, dtype=dtype)
 
 
+def _stress_3x3_to_voigt(raw: Any) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Normalize a raw ``(3, 3)`` or ``(1, 3, 3)`` stress tensor to ``(stress_3x3, voigt_6_or_none)``.
+
+    Returns ``(None, None)`` when *raw* cannot be reshaped to ``(3, 3)``,
+    ``(arr_3x3, None)`` when *arr_3x3* contains non-finite values, and
+    ``(arr_3x3, voigt_6)`` when valid and finite.
+    """
+    arr = _to_numpy(raw, dtype=float)
+    if arr.shape == (1, 3, 3):
+        arr = arr[0]
+    if arr.shape != (3, 3):
+        return None, None
+    if not bool(np.all(np.isfinite(arr))):
+        return arr, None
+    return arr, full_3x3_to_voigt_6_stress(arr)
+
+
 def _unpack_static_energy_forces(
     res: Mapping[str, Any],
     *,
@@ -544,8 +561,6 @@ class TorchSimCalculator(Calculator):
     invalidate cached results while periodic <-> non-periodic switches do.
     """
 
-    implemented_properties = ["energy", "free_energy", "forces", "stress"]
-
     def __init__(
         self,
         ts_model: Any,
@@ -778,32 +793,26 @@ class TorchSimCalculator(Calculator):
                 is_periodic_boxed = bool(np.any(target.get_pbc())) and cell_has_volume(
                     target.get_cell()
                 )
-                try:
-                    stress_3x3: np.ndarray | None = _to_numpy(
-                        stress_t, dtype=float
-                    ).reshape(3, 3)
-                except ValueError as exc:
+                stress_3x3, voigt_6 = _stress_3x3_to_voigt(stress_t)
+                if stress_3x3 is None:
                     if stress_requested or is_periodic_boxed:
                         raise OptimizationError(
-                            f"ML model returned malformed stress tensor shape: {exc}"
-                        ) from exc
-                    logger.debug(
-                        "Ignoring malformed stress tensor on unrequested/non-periodic system: %s",
-                        exc,
-                    )
-                    stress_3x3 = None
-                if stress_3x3 is not None:
-                    if not bool(np.all(np.isfinite(stress_3x3))):
-                        if stress_requested or is_periodic_boxed:
-                            raise OptimizationError(
-                                "ML model returned non-finite stress. "
-                                "Check GPU stability and model output."
-                            )
-                        logger.debug(
-                            "Ignoring non-finite stress tensor on unrequested/non-periodic system"
+                            "ML model returned malformed stress tensor shape"
                         )
-                    else:
-                        new_results["stress"] = full_3x3_to_voigt_6_stress(stress_3x3)
+                    logger.debug(
+                        "Ignoring malformed stress tensor on unrequested/non-periodic system"
+                    )
+                elif voigt_6 is None:
+                    if stress_requested or is_periodic_boxed:
+                        raise OptimizationError(
+                            "ML model returned non-finite stress. "
+                            "Check GPU stability and model output."
+                        )
+                    logger.debug(
+                        "Ignoring non-finite stress tensor on unrequested/non-periodic system"
+                    )
+                else:
+                    new_results["stress"] = voigt_6
         except BaseException:
             self.atoms = None
             self.results = {}

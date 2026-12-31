@@ -57,7 +57,7 @@ _MINKOWSKI_REL_TOL: float = 1e-12
 
 def _reduce_periodic_basis(basis: np.ndarray) -> np.ndarray:
     """Return a Gauss/Minkowski-reduced basis for 1..3 periodic row vectors in R^3."""
-    b = np.asarray(basis, dtype=float).copy()
+    b = np.array(basis, dtype=float, copy=True)
     d = b.shape[0]
     if d <= 1:
         return b
@@ -241,7 +241,7 @@ def wrap_fractional(frac: np.ndarray, pbc: Sequence[bool] | np.ndarray) -> np.nd
     pbc
         Boolean periodic-boundary flags for each axis.
     """
-    wrapped = np.asarray(frac, dtype=float).copy()
+    wrapped = np.array(frac, dtype=float, copy=True)
     for dim in range(3):
         if bool(pbc[dim]):
             wrapped[..., dim] = _wrap_unit_interval(wrapped[..., dim])
@@ -289,19 +289,7 @@ def wrap_cartesian(
         if bool(np.all(in_cell_p)):
             return pts.copy()
         wrapped_p = _wrap_unit_interval(frac_p)
-        if len(periodic_rows) == 2:
-            n_vec = np.cross(periodic_rows[0], periodic_rows[1])
-            n_hat = n_vec / float(np.linalg.norm(n_vec))
-            pts_perp = (pts @ n_hat)[..., None] * n_hat
-        else:
-            a_hat = periodic_rows[0] / float(np.linalg.norm(periodic_rows[0]))
-            trial = np.zeros(3, dtype=float)
-            trial[int(np.argmin(np.abs(a_hat)))] = 1.0
-            u1 = trial - float(np.dot(trial, a_hat)) * a_hat
-            u1 /= float(np.linalg.norm(u1))
-            u2 = np.cross(a_hat, u1)
-            pts_perp = (pts @ u1)[..., None] * u1 + (pts @ u2)[..., None] * u2
-        wrapped = pts_perp + wrapped_p @ periodic_rows
+        wrapped = pts + (wrapped_p - frac_p) @ periodic_rows
         if bool(np.any(in_cell_p)):
             return np.where(in_cell_p[..., None], pts, wrapped)
         return wrapped
@@ -556,15 +544,22 @@ def _peel_sparse_height_clusters(
     return clusters, lo, hi
 
 
-def _slab_dense_height_bounds(
-    heights: np.ndarray, *, layer_tol: float = DEFAULT_TOP_LAYER_TOLERANCE
-) -> tuple[float, float]:
+def _slab_dense_height_bounds(heights: np.ndarray) -> tuple[float, float]:
     """Return ``(h_lo, h_hi)`` after peeling sparse outermost decoration clusters."""
     h = np.asarray(heights, dtype=float).ravel()
     if h.size == 0:
         return 0.0, 0.0
-    clusters, lo, hi = _peel_sparse_height_clusters(h, gap_tol=layer_tol)
+    clusters, lo, hi = _peel_sparse_height_clusters(
+        h, gap_tol=DEFAULT_TOP_LAYER_TOLERANCE
+    )
     return float(h[clusters[lo][0]]), float(h[clusters[hi][-1]])
+
+
+def _gaps_from_height_bounds(
+    h_lo: float, h_hi: float, cell_arr: np.ndarray, n_hat: np.ndarray
+) -> tuple[float, float]:
+    c = (_UNIT_CUBE_CORNERS @ cell_arr) @ n_hat
+    return h_lo - float(np.min(c)), float(np.max(c)) - h_hi
 
 
 def _vacuum_gaps_with_normal(
@@ -577,8 +572,7 @@ def _vacuum_gaps_with_normal(
     if pos.size == 0:
         return 0.0, 0.0
     h_lo, h_hi = _slab_dense_height_bounds(pos @ n_hat)
-    c = (_UNIT_CUBE_CORNERS @ cell_arr) @ n_hat
-    return h_lo - float(np.min(c)), float(np.max(c)) - h_hi
+    return _gaps_from_height_bounds(h_lo, h_hi, cell_arr, n_hat)
 
 
 def _face_sign_from_gaps(vac_minus: float, vac_plus: float) -> float:
@@ -588,8 +582,7 @@ def _face_sign_from_gaps(vac_minus: float, vac_plus: float) -> float:
 def _face_sign_for_height_bounds(
     h_lo: float, h_hi: float, cell_arr: np.ndarray, n_hat: np.ndarray
 ) -> float:
-    c = (_UNIT_CUBE_CORNERS @ cell_arr) @ n_hat
-    return _face_sign_from_gaps(h_lo - float(np.min(c)), float(np.max(c)) - h_hi)
+    return _face_sign_from_gaps(*_gaps_from_height_bounds(h_lo, h_hi, cell_arr, n_hat))
 
 
 def _vacuum_face_sign_with_normal(
@@ -644,17 +637,18 @@ def oriented_slab_heights(
         sign = float(face_sign) if face_sign is not None else 1.0
         return np.empty((0,), dtype=float), sign
     pos_2d = pos.reshape(-1, 3)
-    sign = (
-        float(face_sign)
-        if face_sign is not None
-        else _vacuum_face_sign_with_normal(pos_2d, cell_arr, n)
-    )
-    return pos_2d @ (n * sign), sign
+    heights = pos_2d @ n
+    if face_sign is not None:
+        sign = float(face_sign)
+    else:
+        h_lo, h_hi = _slab_dense_height_bounds(heights)
+        sign = _face_sign_for_height_bounds(h_lo, h_hi, cell_arr, n)
+    return heights * sign, sign
 
 
 def _canonicalize_right_handed_axes(eigvecs: np.ndarray) -> np.ndarray:
     """Canonicalize orthonormal column frame: ``z -> y -> x > 0`` on cols 0..1, ``det = +1``."""
-    vecs = np.asarray(eigvecs, dtype=float).copy()
+    vecs = np.array(eigvecs, dtype=float, copy=True)
     for col in (0, 1):
         v = vecs[:, col]
         for comp in (2, 1, 0):

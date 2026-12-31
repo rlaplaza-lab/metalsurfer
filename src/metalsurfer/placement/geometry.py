@@ -1,5 +1,6 @@
 """Rotation, inertia, and distance helpers for adsorbate placement."""
 
+import math
 import types
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from .._geom_pbc import (
     apply_reduced_basis_mic,
     inertia_principal_axes,
     mic_pairwise_deltas_and_distances,
+    minimum_image_cartesian_delta,
     project_out_normal,
     resolve_reduced_periodic_basis,
 )
@@ -55,9 +57,7 @@ from ._material import MATERIAL_PBC, material_aware_pbc
 from .cutoffs import (
     pair_thresholds,
     radii_or_cached,
-    radius_for_symbol,
     substrate_floor_thresholds,
-    tabulated_radii,
     within_cutoff,
 )
 
@@ -123,7 +123,30 @@ def normalize_quaternion(quat: np.ndarray) -> np.ndarray:
     quat
         Input quaternion array (4-element).
     """
-    return normalize_quaternions(np.asarray(quat, dtype=float).reshape(1, 4))[0]
+    q = np.asarray(quat, dtype=float).reshape(-1)
+    if q.size != 4:
+        raise ValueError(f"quat must have 4 elements, got {q.size}")
+    w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    if not (
+        math.isfinite(w) and math.isfinite(x) and math.isfinite(y) and math.isfinite(z)
+    ):
+        raise ValueError("Quaternion must contain only finite values")
+    max_abs = max(abs(w), abs(x), abs(y), abs(z))
+    if max_abs == 0.0:
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+    sw, sx, sy, sz = w / max_abs, x / max_abs, y / max_abs, z / max_abs
+    scaled_norm = math.sqrt(sw * sw + sx * sx + sy * sy + sz * sz)
+    if max_abs < _QUATERNION_NORM_EPS and max_abs * scaled_norm < _QUATERNION_NORM_EPS:
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+    w, x, y, z = sw / scaled_norm, sx / scaled_norm, sy / scaled_norm, sz / scaled_norm
+    if (
+        w < 0.0
+        or (w == 0.0 and x < 0.0)
+        or (w == 0.0 and x == 0.0 and y < 0.0)
+        or (w == 0.0 and x == 0.0 and y == 0.0 and z < 0.0)
+    ):
+        w, x, y, z = -w, -x, -y, -z
+    return np.array([w + 0.0, x + 0.0, y + 0.0, z + 0.0], dtype=float)
 
 
 def valid_quaternion_norms_mask(
@@ -383,19 +406,6 @@ def tangent_basis_from_normal(normal: np.ndarray) -> np.ndarray:
     return compute_surface_site_frame(normal)[:, :2].T
 
 
-def _get_covalent_radius(symbol: str) -> float | None:
-    """Covalent radius (Å), or ``None`` when *symbol* has no atomic number."""
-    try:
-        return float(radius_for_symbol(symbol, "covalent"))
-    except ValueError:
-        return None
-
-
-def framework_radii_from_symbols(symbols: Sequence[str]) -> np.ndarray:
-    """Per-atom covalent radii from the shared strict cutoff table."""
-    return tabulated_radii(symbols, kind="covalent")
-
-
 def _shell_tolerances(distances: np.ndarray) -> np.ndarray:
     """Vectorized absolute window around same-type neighbour shells."""
     return np.maximum(
@@ -550,7 +560,7 @@ _EMPTY_NEIGHBOR_IDS: frozenset[int] = frozenset()
 class SiteNeighborTable:
     """Precomputed same-type (<=max_distance hops) and cross-type neighbors."""
 
-    __slots__ = ("same_type", "cross_type")
+    __slots__ = ("cross_type", "same_type")
 
     def __init__(
         self,
@@ -1206,13 +1216,6 @@ def calculate_contact_quality(
     mol_cov_r
         Optional precomputed adsorbate covalent radii array.
     """
-    active_scratch = _validated_slab_scratch(
-        slab,
-        exclude_slab_atoms,
-        material_type,
-        slab_scratch,
-        scratch_verified=_scratch_verified,
-    )
     _mol_pos, _slab_pos, mol_syms, slab_syms, _cell, _pbc, dists = (
         _mol_slab_contact_arrays(
             molecule_atoms,
@@ -1220,8 +1223,19 @@ def calculate_contact_quality(
             material_type=material_type,
             exclude_slab_atoms=exclude_slab_atoms,
             pairwise_distances=pairwise_distances,
-            slab_scratch=active_scratch,
-            _scratch_verified=active_scratch is not None,
+            slab_scratch=slab_scratch,
+            _scratch_verified=_scratch_verified,
+        )
+    )
+    active_scratch = (
+        slab_scratch
+        if _scratch_verified
+        else _validated_slab_scratch(
+            slab,
+            exclude_slab_atoms,
+            material_type,
+            slab_scratch,
+            scratch_verified=False,
         )
     )
     mol_size, slab_size = dists.shape
@@ -1365,9 +1379,7 @@ def covalent_floor_contact_metrics(
         mol_pos[mi], dtype=float
     )
     if cell is not None and pbc is not None:
-        basis = resolve_reduced_periodic_basis(cell, pbc)
-        if basis is not None:
-            pair_vec = apply_reduced_basis_mic(pair_vec.reshape(1, 3), basis)[0]
+        pair_vec = minimum_image_cartesian_delta(pair_vec, cell, pbc)
     pair_hat = unit_normal(pair_vec, fallback=None)
     n_hat = unit_normal(normal, fallback=None)
     if (
@@ -1437,13 +1449,6 @@ def check_initial_placement_distance(
     mol_vdw_r
         Optional precomputed adsorbate van der Waals radii array.
     """
-    active_scratch = _validated_slab_scratch(
-        slab,
-        exclude_slab_atoms,
-        material_type,
-        slab_scratch,
-        scratch_verified=_scratch_verified,
-    )
     mol_pos, slab_pos, mol_syms, slab_syms, _cell, _pbc, dists = (
         _mol_slab_contact_arrays(
             molecule_atoms,
@@ -1451,12 +1456,24 @@ def check_initial_placement_distance(
             material_type=material_type,
             exclude_slab_atoms=exclude_slab_atoms,
             pairwise_distances=pairwise_distances,
-            slab_scratch=active_scratch,
-            _scratch_verified=active_scratch is not None,
+            slab_scratch=slab_scratch,
+            _scratch_verified=_scratch_verified,
         )
     )
     if dists.size == 0 or dists.shape[0] == 0 or dists.shape[1] == 0:
         return False, float("inf"), "empty_geometry"
+
+    active_scratch = (
+        slab_scratch
+        if _scratch_verified
+        else _validated_slab_scratch(
+            slab,
+            exclude_slab_atoms,
+            material_type,
+            slab_scratch,
+            scratch_verified=False,
+        )
+    )
 
     mol_r = radii_or_cached(mol_syms, mol_cov_r, kind="covalent")
     slab_r = radii_or_cached(
@@ -1492,6 +1509,13 @@ def check_initial_placement_distance(
             return False, actual_min, "vdw_overlap"
 
     return True, actual_min, None
+
+
+def required_contact_atom_count(
+    min_contact_atoms: int, require_multiple_contact: bool
+) -> int:
+    """Return effective minimum contacting adsorbate-atom count."""
+    return max(int(min_contact_atoms), 2 if require_multiple_contact else 0)
 
 
 def check_initial_contact_quality(
@@ -1555,9 +1579,9 @@ def check_initial_contact_quality(
         return False, "contact_distance_too_large"
 
     # 2. Enough molecule atoms inside the counting cutoff.
-    required_contacts = int(min_contact_atoms)
-    if require_multiple_contact:
-        required_contacts = max(2, required_contacts)
+    required_contacts = required_contact_atom_count(
+        min_contact_atoms, require_multiple_contact
+    )
     if num_contacting < required_contacts:
         return False, "insufficient_contact_atoms"
 

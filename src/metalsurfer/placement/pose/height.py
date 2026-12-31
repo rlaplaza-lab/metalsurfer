@@ -1026,8 +1026,8 @@ def _wall_nominal_cap_and_contact(
         return com_hi, (
             None if config.placement_distance_recovery else "contact_distance_too_large"
         )
-    min_contacts = max(
-        int(config.min_contact_atoms), 2 if config.require_multiple_contact else 0
+    min_contacts = geom.required_contact_atom_count(
+        config.min_contact_atoms, config.require_multiple_contact
     )
     n_contact = 0
     if dists_nom.size > 0:

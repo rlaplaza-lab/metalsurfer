@@ -37,6 +37,7 @@ from ._constants import (
 )
 from ._material import material_aware_pbc
 from ._parallel import parallel_map
+from .cutoffs import tabulated_radii
 from .dissociative import (
     _available_dissociative_pair_indices,
     _generate_dissociative_placement_from_spec,
@@ -166,6 +167,7 @@ def generate_placements_from_specs(
                 _saturation_exclude_count(slab, slab_for_sites),
                 material_type,
                 include_vdw=bool(config.reject_vdw_overlaps),
+                pose_cache=pose_cache,
             )
         else:
             shared_scratch = None
@@ -373,7 +375,7 @@ def _bare_porous_wall_openness(
     if not wall_ids or len(slab) == 0:
         return None
     pos = np.asarray(slab.get_positions(), dtype=float)
-    radii = geom.framework_radii_from_symbols(list(slab.get_chemical_symbols()))
+    radii = tabulated_radii(list(slab.get_chemical_symbols()), kind="covalent")
     pbc_arr = np.asarray(pbc, dtype=bool)
     tree = periodic_accessibility_tree(
         pos, cell, pbc_arr, max_distance=_WALL_OPENNESS_TREE_MAX_DISTANCE_ANGSTROM

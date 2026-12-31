@@ -17,6 +17,7 @@ from ..cutoffs import (
     within_cutoff,
 )
 from ..geometry import _slab_scratch_matches
+from .context import _PoseBatchCache, pose_cache_matches_slab
 
 
 def _config_mixed_thresholds(
@@ -44,41 +45,41 @@ def _config_mixed_thresholds(
     )
 
 
-def _scratch_all_fixed_syms_and_cov(
+def _scratch_all_fixed_arrays(
     slab_scratch: geom._SlabDistanceScratch,
-) -> tuple[list[str], np.ndarray | None]:
-    """Return combined ``(fixed_syms, fixed_cov_r_or_none)`` across substrate and pre-adsorbates."""
-    all_syms = list(slab_scratch.slab_syms)
-    all_cov_r: np.ndarray | None = slab_scratch.slab_cov_r
-    if (
+    *,
+    include_vdw: bool = False,
+) -> tuple[np.ndarray, list[str], np.ndarray | None, np.ndarray | None]:
+    """Return ``(pos, syms, cov_r, vdw_r)`` across substrate and pre-adsorbates."""
+    has_pre = (
         slab_scratch.pre_ads_pos is not None
         and slab_scratch.pre_ads_pos.size > 0
         and slab_scratch.pre_ads_syms is not None
-    ):
-        all_syms.extend(slab_scratch.pre_ads_syms)
-        if (
-            slab_scratch.slab_cov_r is not None
+    )
+    pos = (
+        np.vstack([slab_scratch.slab_pos, slab_scratch.pre_ads_pos])
+        if has_pre and slab_scratch.pre_ads_pos is not None
+        else slab_scratch.slab_pos
+    )
+    syms = list(slab_scratch.slab_syms)
+    cov_r: np.ndarray | None = slab_scratch.slab_cov_r
+    vdw_r: np.ndarray | None = slab_scratch.slab_vdw_r if include_vdw else None
+    if has_pre and slab_scratch.pre_ads_syms is not None:
+        syms.extend(slab_scratch.pre_ads_syms)
+        cov_r = (
+            np.concatenate([slab_scratch.slab_cov_r, slab_scratch.pre_ads_cov_r])
+            if slab_scratch.slab_cov_r is not None
             and slab_scratch.pre_ads_cov_r is not None
-        ):
-            all_cov_r = np.concatenate(
-                [slab_scratch.slab_cov_r, slab_scratch.pre_ads_cov_r]
+            else None
+        )
+        if include_vdw:
+            vdw_r = (
+                np.concatenate([slab_scratch.slab_vdw_r, slab_scratch.pre_ads_vdw_r])
+                if slab_scratch.slab_vdw_r is not None
+                and slab_scratch.pre_ads_vdw_r is not None
+                else None
             )
-        else:
-            all_cov_r = None
-    return all_syms, all_cov_r
-
-
-def _scratch_all_fixed_vdw(
-    slab_scratch: geom._SlabDistanceScratch,
-) -> np.ndarray | None:
-    """Return concatenated fixed-atom vdW radii across substrate and pre-adsorbates, or ``None``."""
-    if slab_scratch.slab_vdw_r is None:
-        return None
-    if slab_scratch.pre_ads_pos is not None and slab_scratch.pre_ads_pos.size > 0:
-        if slab_scratch.pre_ads_vdw_r is None:
-            return None
-        return np.concatenate([slab_scratch.slab_vdw_r, slab_scratch.pre_ads_vdw_r])
-    return slab_scratch.slab_vdw_r
+    return pos, syms, cov_r, vdw_r
 
 
 def _saturation_exclude_count(
@@ -100,35 +101,80 @@ def _build_slab_distance_scratch(
     mat_type: str,
     *,
     include_vdw: bool = False,
+    pose_cache: _PoseBatchCache | None = None,
 ) -> geom._SlabDistanceScratch:
     """Build the invariant slab-side slice used across candidate validations."""
-    all_syms = list(slab.get_chemical_symbols())
-    all_pos = np.asarray(slab.get_positions(), dtype=float)
-    if exclude_n is not None:
-        slab_pos = all_pos[:exclude_n]
-        slab_syms = all_syms[:exclude_n]
-        pre_ads_pos = all_pos[exclude_n:]
-        pre_syms_list = all_syms[exclude_n:]
-        pre_ads_syms: list[str] | None = pre_syms_list
-        pre_ads_cov_r = tabulated_radii(pre_syms_list, kind="covalent")
-        pre_ads_vdw_r = (
-            tabulated_radii(pre_syms_list, kind="vdw") if include_vdw else None
+    is_full = exclude_n is not None
+    cached_ok = pose_cache is not None and pose_cache_matches_slab(
+        pose_cache, slab, full=is_full
+    )
+    all_pos = (
+        (pose_cache.full_positions if is_full else pose_cache.positions)
+        if cached_ok and pose_cache is not None
+        else None
+    )
+    all_syms = (
+        (pose_cache.full_symbols if is_full else pose_cache.symbols)
+        if cached_ok and pose_cache is not None
+        else None
+    )
+    all_cov = (
+        (pose_cache.full_cov_r if is_full else pose_cache.slab_cov_r)
+        if cached_ok and pose_cache is not None
+        else None
+    )
+    if all_pos is None or all_syms is None or all_cov is None:
+        all_pos = np.asarray(slab.get_positions(), dtype=float)
+        all_syms = list(slab.get_chemical_symbols())
+        all_cov = tabulated_radii(all_syms, kind="covalent")
+    all_vdw: np.ndarray | None = None
+    if include_vdw:
+        cached_vdw = (
+            (pose_cache.full_vdw_r if is_full else pose_cache.slab_vdw_r)
+            if cached_ok and pose_cache is not None
+            else None
         )
+        all_vdw = (
+            cached_vdw
+            if cached_vdw is not None
+            else tabulated_radii(all_syms, kind="vdw")
+        )
+    cell = (
+        pose_cache.cell
+        if cached_ok and pose_cache is not None and pose_cache.cell is not None
+        else np.asarray(slab.get_cell(), dtype=float)
+    )
+    cached_nums = (
+        (pose_cache.full_numbers if is_full else pose_cache.slab_numbers)
+        if cached_ok and pose_cache is not None
+        else None
+    )
+    slab_numbers = (
+        cached_nums.copy()
+        if cached_nums is not None
+        else np.asarray(slab.numbers, dtype=int).copy()
+    )
+    pre_ads_pos: np.ndarray | None = None
+    pre_ads_syms: list[str] | None = None
+    pre_ads_cov_r: np.ndarray | None = None
+    pre_ads_vdw_r: np.ndarray | None = None
+    if exclude_n is not None:
+        slab_pos, pre_ads_pos = all_pos[:exclude_n], all_pos[exclude_n:]
+        slab_syms, pre_ads_syms = all_syms[:exclude_n], all_syms[exclude_n:]
+        slab_cov_r, pre_ads_cov_r = all_cov[:exclude_n], all_cov[exclude_n:]
+        slab_vdw_r = all_vdw[:exclude_n] if all_vdw is not None else None
+        pre_ads_vdw_r = all_vdw[exclude_n:] if all_vdw is not None else None
     else:
-        slab_pos = all_pos
-        slab_syms = all_syms
-        pre_ads_pos = None
-        pre_ads_syms = None
-        pre_ads_cov_r = None
-        pre_ads_vdw_r = None
-    cell = np.asarray(slab.get_cell(), dtype=float)
-    pbc = material_aware_pbc(mat_type)
-    slab_cov_r = tabulated_radii(slab_syms, kind="covalent")
-    slab_vdw_r = tabulated_radii(slab_syms, kind="vdw") if include_vdw else None
+        slab_pos, slab_syms, slab_cov_r, slab_vdw_r = (
+            all_pos,
+            all_syms,
+            all_cov,
+            all_vdw,
+        )
     return geom._SlabDistanceScratch(
         slab_pos=slab_pos,
         cell=cell,
-        pbc=pbc,
+        pbc=material_aware_pbc(mat_type),
         slab_syms=slab_syms,
         slab_cov_r=slab_cov_r,
         slab_vdw_r=slab_vdw_r,
@@ -136,7 +182,7 @@ def _build_slab_distance_scratch(
         pre_ads_syms=pre_ads_syms,
         pre_ads_cov_r=pre_ads_cov_r,
         pre_ads_vdw_r=pre_ads_vdw_r,
-        slab_numbers=np.asarray(slab.numbers, dtype=int).copy(),
+        slab_numbers=slab_numbers,
     )
 
 

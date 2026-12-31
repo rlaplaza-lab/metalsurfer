@@ -1218,3 +1218,15 @@ def test_prepare_substrate_termination_index_forwarding_and_validation(monkeypat
             material_type="slab",
             config=cfg,
         )
+
+
+def test_resize_substrate_for_molecule_rejects_invalid_type():
+    """Invalid non-Substrate/non-Atoms input raises TypeError instead of AttributeError."""
+    from metalsurfer.surface_prep.prep import resize_substrate_for_molecule
+
+    with pytest.raises(TypeError, match="Substrate"):
+        resize_substrate_for_molecule(
+            object(),  # type: ignore[arg-type]
+            "O",
+            config=AdsorptionConfig(),
+        )

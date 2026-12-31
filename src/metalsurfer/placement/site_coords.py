@@ -158,50 +158,38 @@ def _slab_side_policy_mask(
 __all__ = [
     "SidePolicy",
     "_as_pts64",
+    "_build_periodic_images",
+    "_deduplicate_points",
+    "_normals_distinct",
+    "_pbc_pair_min_distances",
+    "_periodic_image_offsets",
     "_ray_exposure_tree_margin",
+    "_reduced_basis_tree_for_cell",
+    "_reduced_cell_for_pbc",
     "_require_side_policy",
     "_slab_cell_for_2d_pbc",
     "_slab_side_policy_mask",
-    "_normals_distinct",
+    "_wrapped_slab_fractional",
     "anchor_wall_vertex",
+    "batch_clearances",
     "clearance_monotonic_mask",
     "dedup_normals_for_sites",
-    "exposed_lower_band_indices",
-    "project_anchor_to_support_plane",
-    "ray_exposure_mask",
-    "shadowed_by_higher_mask",
-    "wrap_anchors_with_supports",
-    "k_for_radii",
-    "batch_clearances",
     "deduplicate_points_hemisphere_aware",
-    "_build_periodic_images",
-    "_deduplicate_points",
-    "_pbc_pair_min_distances",
-    "_periodic_image_offsets",
-    "_reduced_basis_tree_for_cell",
-    "_reduced_cell_for_pbc",
-    "_wrapped_slab_fractional",
+    "exposed_lower_band_indices",
     "framework_median_nn",
+    "k_for_radii",
     "mic_nn_distances",
     "mic_support_positions",
     "periodic_accessibility_tree",
     "periodic_accessibility_tree_with_shifts",
     "periodic_image_shifts",
-    "wrap_if_periodic",
-    "_is_3d_pbc",
-    "_periodic_axis_count",
+    "project_anchor_to_support_plane",
+    "ray_exposure_mask",
+    "shadowed_by_higher_mask",
     "top_layer_mask_by_normal",
+    "wrap_anchors_with_supports",
+    "wrap_if_periodic",
 ]
-
-
-def _periodic_axis_count(pbc: np.ndarray) -> int:
-    """Count periodic axes in a length-3 PBC mask."""
-    return int(np.count_nonzero(np.asarray(pbc, dtype=bool).reshape(3)))
-
-
-def _is_3d_pbc(pbc: np.ndarray) -> bool:
-    """Return whether *pbc* is periodic on all three axes."""
-    return _periodic_axis_count(pbc) == 3
 
 
 def top_layer_mask_by_normal(
@@ -307,24 +295,44 @@ def _max_image_shells_for_dim(n_periodic: int) -> int:
     return _MAX_IMAGE_SHELLS_PER_AXIS_1D
 
 
+def _periodic_axis_ranges(
+    basis_rows: np.ndarray,
+    margins: Sequence[float],
+    *,
+    axis_labels: Sequence[int],
+    caller: str,
+) -> list[range]:
+    """Return per-axis symmetric integer image ranges for *basis_rows*."""
+    d = int(basis_rows.shape[0])
+    max_n = _max_image_shells_for_dim(d)
+    spacings = reciprocal_plane_spacings(basis_rows)
+    return [
+        range(-n_img, n_img + 1)
+        for sp, m, label in zip(spacings, margins, axis_labels, strict=True)
+        for n_img in (
+            _image_shell_count(
+                float(sp),
+                float(m),
+                max_n_img=max_n,
+                axis_label=int(label),
+                n_periodic=d,
+                caller=caller,
+            ),
+        )
+    ]
+
+
 def _basis_image_offsets(basis_rows: np.ndarray, margin: float) -> np.ndarray:
     """Return Cartesian image offsets ``(n_images, 3)`` for a ``(d, 3)`` periodic basis."""
     b_arr = np.asarray(basis_rows, dtype=float)
     d = int(b_arr.shape[0])
-    max_n = _max_image_shells_for_dim(d)
-    spacings = reciprocal_plane_spacings(b_arr)
-    n_imgs = [
-        _image_shell_count(
-            float(sp),
-            margin,
-            max_n_img=max_n,
-            axis_label=dim,
-            n_periodic=d,
-            caller="_basis_image_offsets",
-        )
-        for dim, sp in enumerate(spacings)
-    ]
-    shifts = np.asarray(list(product(*(range(-k, k + 1) for k in n_imgs))), dtype=float)
+    ranges = _periodic_axis_ranges(
+        b_arr,
+        [float(margin)] * d,
+        axis_labels=range(d),
+        caller="_basis_image_offsets",
+    )
+    shifts = np.asarray(list(product(*ranges)), dtype=float)
     return shifts @ b_arr
 
 
@@ -343,37 +351,21 @@ def periodic_image_shifts(
     if not np.any(pbc_arr) or not cell_has_volume(cell_arr):
         return np.zeros((1, 3), dtype=int)
 
-    n_periodic = int(np.count_nonzero(pbc_arr))
-    max_n_img = _max_image_shells_for_dim(n_periodic)
-    if n_periodic == 3:
-        spacings = reciprocal_plane_spacings(cell_arr)
-    else:
-        p_dims = np.flatnonzero(pbc_arr)
-        spacings = np.full(3, np.nan, dtype=float)
-        spacings[p_dims] = reciprocal_plane_spacings(cell_arr[p_dims])
+    p_dims = np.flatnonzero(pbc_arr)
     m_raw = np.asarray(margin, dtype=float)
     m_arr = (
         np.full(3, float(m_raw), dtype=float) if m_raw.ndim == 0 else m_raw.reshape(3)
     )
-    ranges: list[list[int]] = []
-    for dim in range(3):
-        if bool(pbc_arr[dim]):
-            n_img = _image_shell_count(
-                float(spacings[dim]),
-                float(m_arr[dim]),
-                max_n_img=max_n_img,
-                axis_label=dim,
-                n_periodic=n_periodic,
-                caller="periodic_image_shifts",
-            )
-            ranges.append(list(range(-n_img, n_img + 1)))
-        else:
-            ranges.append([0])
-
-    return np.asarray(
-        [[i, j, k] for i in ranges[0] for j in ranges[1] for k in ranges[2]],
-        dtype=int,
+    p_ranges = _periodic_axis_ranges(
+        cell_arr[p_dims],
+        [float(m_arr[dim]) for dim in p_dims],
+        axis_labels=[int(dim) for dim in p_dims],
+        caller="periodic_image_shifts",
     )
+    ranges: list[Sequence[int]] = [[0], [0], [0]]
+    for dim, axis_range in zip(p_dims, p_ranges, strict=True):
+        ranges[int(dim)] = axis_range
+    return np.asarray(list(product(*ranges)), dtype=int)
 
 
 def _periodic_image_offsets(
@@ -504,6 +496,103 @@ def _build_periodic_images(
     return (pos[None, :, :] + off_arr[:, None, :]).reshape(-1, 3)
 
 
+def _kdtree_min_valid_distances(
+    tree: KDTree,
+    query_pts: np.ndarray,
+    *,
+    k: int,
+    row_ids: np.ndarray,
+    n_base: int,
+    min_d: float,
+) -> np.ndarray:
+    """Query *tree* for *k* neighbours, excluding self (modulo *n_base*) and <= *min_d*."""
+    dists_raw, idxs_raw = tree.query(_as_pts64(query_pts), k=k)
+    dists = np.asarray(dists_raw, dtype=float).reshape(len(query_pts), -1)
+    idxs = np.asarray(idxs_raw, dtype=int).reshape(len(query_pts), -1)
+    valid = (idxs % n_base) != row_ids[:, None]
+    if min_d > 0.0:
+        valid &= dists > min_d
+    return np.where(valid, dists, np.inf).min(axis=1)
+
+
+def _mic_nn_nonperiodic(pts: np.ndarray, min_d: float) -> np.ndarray:
+    """Nearest-neighbour distances for non-periodic point sets."""
+    n = len(pts)
+    tree = KDTree(pts)
+    if min_d <= 0.0:
+        dists_raw, _ = tree.query(_as_pts64(pts), k=2)
+        return np.asarray(dists_raw, dtype=float).reshape(n, 2)[:, 1]
+    k = min(n, _MIC_NN_MIN_DIST_INIT_K)
+    out = _kdtree_min_valid_distances(
+        tree, pts, k=k, row_ids=np.arange(n, dtype=int), n_base=n, min_d=min_d
+    )
+    missing = np.flatnonzero(~np.isfinite(out))
+    if len(missing) > 0 and k < n:
+        deltas = pts[missing, None, :] - pts[None, :, :]
+        d_sq = np.einsum("ijk,ijk->ij", deltas, deltas)
+        d_sq[np.arange(len(missing)), missing] = np.inf
+        d_sq = np.where(d_sq > min_d * min_d, d_sq, np.inf)
+        out[missing] = np.sqrt(np.min(d_sq, axis=1))
+    return out
+
+
+def _mic_nn_periodic_kdtree(
+    pts: np.ndarray,
+    cell_arr: np.ndarray,
+    pbc_arr: np.ndarray,
+    min_d: float,
+) -> np.ndarray:
+    """KDTree-accelerated periodic MIC nearest-neighbour distances for large point sets."""
+    n = len(pts)
+    eff_cell, _ = _reduced_cell_for_pbc(cell_arr, pbc_arr)
+    pts = wrap_cartesian(pts, eff_cell, pbc_arr)
+    pbc_init_k = _MIC_NN_PBC_MIN_DIST_INIT_K if min_d > 0.0 else 2
+    intra_d, _ = KDTree(pts).query(_as_pts64(pts), k=min(n, pbc_init_k))
+    intra_arr = np.asarray(intra_d, dtype=float).reshape(n, -1)[:, 1:]
+    if min_d > 0.0:
+        finite_intra = intra_arr[intra_arr > min_d]
+        resolved_margin = (
+            float(np.max(finite_intra))
+            if finite_intra.size > 0
+            else float(np.max(intra_arr))
+        )
+    else:
+        resolved_margin = float(np.max(intra_arr[:, 0]))
+    offsets = _periodic_image_offsets(eff_cell, pbc_arr, resolved_margin)
+    short_self_images = int(
+        np.count_nonzero(
+            np.linalg.norm(offsets, axis=1) <= resolved_margin + _GEOM_TOL_TINY
+        )
+    )
+    ext = _build_periodic_images(pts, offsets)
+    tree = KDTree(ext)
+    k = min(len(ext), max(pbc_init_k, short_self_images + 1))
+    out = _kdtree_min_valid_distances(
+        tree, pts, k=k, row_ids=np.arange(n, dtype=int), n_base=n, min_d=min_d
+    )
+    # If an explicit small margin left self-images exhausting k, widen k on those rows.
+    missing = np.flatnonzero(~np.isfinite(out))
+    if len(missing) > 0 and k < len(ext):
+        k_full = min(len(ext), len(offsets) + 1)
+        if k_full > k:
+            out[missing] = _kdtree_min_valid_distances(
+                tree, pts[missing], k=k_full, row_ids=missing, n_base=n, min_d=min_d
+            )
+    still_missing = np.flatnonzero(
+        (~np.isfinite(out)) | (out > resolved_margin + _GEOM_TOL_TINY)
+    )
+    if len(still_missing) > 0:
+        deltas = minimum_image_cartesian_delta(
+            pts[still_missing, None, :] - pts[None, :, :], cell_arr, pbc_arr
+        )
+        d_sq = np.einsum("ijk,ijk->ij", deltas, deltas)
+        d_sq[np.arange(len(still_missing)), still_missing] = np.inf
+        if min_d > 0.0:
+            d_sq = np.where(d_sq > min_d * min_d, d_sq, np.inf)
+        out[still_missing] = np.sqrt(np.min(d_sq, axis=1))
+    return out
+
+
 def mic_nn_distances(
     points: np.ndarray,
     cell: np.ndarray | None = None,
@@ -533,27 +622,8 @@ def mic_nn_distances(
     )
     if n == 0 or (n < 2 and (not has_pbc or exclude_self_image)):
         return np.empty(0, dtype=float)
-
     if not has_pbc:
-        tree = KDTree(pts)
-        pts64 = _as_pts64(pts)
-        if min_d <= 0.0:
-            dists_raw, _ = tree.query(pts64, k=2)
-            return np.asarray(dists_raw, dtype=float).reshape(n, 2)[:, 1]
-        k = min(n, _MIC_NN_MIN_DIST_INIT_K)
-        dists_raw, idxs_raw = tree.query(pts64, k=k)
-        dists = np.asarray(dists_raw, dtype=float).reshape(n, -1)
-        idxs = np.asarray(idxs_raw, dtype=int).reshape(n, -1)
-        valid = (idxs != np.arange(n, dtype=int)[:, None]) & (dists > min_d)
-        out = np.where(valid, dists, np.inf).min(axis=1)
-        missing = np.flatnonzero(~np.isfinite(out))
-        if len(missing) > 0 and k < n:
-            deltas = pts[missing, None, :] - pts[None, :, :]
-            d_sq = np.einsum("ijk,ijk->ij", deltas, deltas)
-            d_sq[np.arange(len(missing)), missing] = np.inf
-            d_sq = np.where(d_sq > min_d * min_d, d_sq, np.inf)
-            out[missing] = np.sqrt(np.min(d_sq, axis=1))
-        return out
+        return _mic_nn_nonperiodic(pts, min_d)
 
     assert cell is not None
     cell_arr = np.asarray(cell, dtype=float)
@@ -579,65 +649,8 @@ def mic_nn_distances(
         if min_d > 0.0:
             d_sq = np.where(d_sq > min_d * min_d, d_sq, np.inf)
         out = np.sqrt(np.min(d_sq, axis=1))
-        if np.isfinite(min_self_img):
-            out = np.minimum(out, min_self_img)
-        return out
-
-    eff_cell, _ = _reduced_cell_for_pbc(cell_arr, pbc_arr)
-    pts = wrap_cartesian(pts, eff_cell, pbc_arr)
-    pbc_init_k = _MIC_NN_PBC_MIN_DIST_INIT_K if min_d > 0.0 else 2
-    pts64 = _as_pts64(pts)
-    intra_d, _ = KDTree(pts).query(pts64, k=min(n, pbc_init_k))
-    intra_arr = np.asarray(intra_d, dtype=float).reshape(n, -1)[:, 1:]
-    if min_d > 0.0:
-        finite_intra = intra_arr[intra_arr > min_d]
-        resolved_margin = (
-            float(np.max(finite_intra))
-            if finite_intra.size > 0
-            else float(np.max(intra_arr))
-        )
     else:
-        resolved_margin = float(np.max(intra_arr[:, 0]))
-    offsets = _periodic_image_offsets(eff_cell, pbc_arr, resolved_margin)
-    short_self_images = int(
-        np.count_nonzero(
-            np.linalg.norm(offsets, axis=1) <= resolved_margin + _GEOM_TOL_TINY
-        )
-    )
-    ext = _build_periodic_images(pts, offsets)
-    tree = KDTree(ext)
-    k = min(len(ext), max(pbc_init_k, short_self_images + 1))
-    dists_raw, idxs_raw = tree.query(pts64, k=k)
-    dists = np.asarray(dists_raw, dtype=float).reshape(n, -1)
-    idxs = np.asarray(idxs_raw, dtype=int).reshape(n, -1)
-    valid = (idxs % n) != np.arange(n, dtype=int)[:, None]
-    if min_d > 0.0:
-        valid &= dists > min_d
-    out = np.where(valid, dists, np.inf).min(axis=1)
-    # If an explicit small margin left self-images exhausting k, widen k on those rows.
-    missing = np.flatnonzero(~np.isfinite(out))
-    if len(missing) > 0 and k < len(ext):
-        k_full = min(len(ext), len(offsets) + 1)
-        if k_full > k:
-            d_m, i_m = tree.query(_as_pts64(pts[missing]), k=k_full)
-            d_m_arr = np.asarray(d_m, dtype=float).reshape(len(missing), -1)
-            i_m_arr = np.asarray(i_m, dtype=int).reshape(len(missing), -1)
-            valid_m = (i_m_arr % n) != missing[:, None]
-            if min_d > 0.0:
-                valid_m &= d_m_arr > min_d
-            out[missing] = np.where(valid_m, d_m_arr, np.inf).min(axis=1)
-    still_missing = np.flatnonzero(
-        (~np.isfinite(out)) | (out > resolved_margin + _GEOM_TOL_TINY)
-    )
-    if len(still_missing) > 0:
-        deltas = minimum_image_cartesian_delta(
-            pts[still_missing, None, :] - pts[None, :, :], cell_arr, pbc_arr
-        )
-        d_sq = np.einsum("ijk,ijk->ij", deltas, deltas)
-        d_sq[np.arange(len(still_missing)), still_missing] = np.inf
-        if min_d > 0.0:
-            d_sq = np.where(d_sq > min_d * min_d, d_sq, np.inf)
-        out[still_missing] = np.sqrt(np.min(d_sq, axis=1))
+        out = _mic_nn_periodic_kdtree(pts, cell_arr, pbc_arr, min_d)
     if np.isfinite(min_self_img):
         out = np.minimum(out, min_self_img)
     return out

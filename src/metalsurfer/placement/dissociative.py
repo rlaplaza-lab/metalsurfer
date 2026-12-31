@@ -48,11 +48,14 @@ from .occupancy import (
 from .pose.checks import (
     _ensure_slab_distance_scratch,
     _saturation_exclude_count,
-    _scratch_all_fixed_syms_and_cov,
-    _scratch_all_fixed_vdw,
+    _scratch_all_fixed_arrays,
     _validate_posed_adsorbate,
 )
-from .pose.context import _PoseBatchCache, default_slab_normal
+from .pose.context import (
+    _PoseBatchCache,
+    default_slab_normal,
+    resolve_pose_cache_mol_radii,
+)
 from .pose.finalize import _optional_slab_xy_frac
 from .pose.height import (
     _com_height_from_z_fraction,
@@ -366,7 +369,7 @@ def _mean_support_radius(
         return _SURFACE_COVALENT_RADIUS_FALLBACK
     return float(
         np.mean(
-            geom.framework_radii_from_symbols([symbols[int(i)] for i in radius_indices])
+            tabulated_radii([symbols[int(i)] for i in radius_indices], kind="covalent")
         )
     )
 
@@ -427,23 +430,6 @@ def _dissociative_separation_window(
     return min_fragment_sep, max_adjacent_sep
 
 
-def _dissociative_slab_normal(
-    ref_positions: np.ndarray, cell_arr: np.ndarray, material_type: str
-) -> np.ndarray:
-    if material_type == "slab":
-        return default_slab_normal(ref_positions, cell_arr)
-    if cell_has_volume(cell_arr):
-        return slab_normal(cell_arr)
-    return np.array([0.0, 0.0, 1.0], dtype=float)
-
-
-def _shared_pair_normal(n1: np.ndarray, n2: np.ndarray) -> np.ndarray:
-    return geom.unit_normal(
-        np.asarray(n1, dtype=float) + np.asarray(n2, dtype=float),
-        fallback=geom.unit_normal(n1),
-    )
-
-
 def _build_filtered_site_pairs(
     site_entries: Sequence[Site],
     site_3d: np.ndarray,
@@ -464,7 +450,15 @@ def _build_filtered_site_pairs(
         mic_deltas = np.asarray(
             minimum_image_cartesian_delta(raw_deltas, cell_arr, pbc), dtype=float
         )
-    slab_fallback = _dissociative_slab_normal(top_positions, cell_arr, material_type)
+    slab_fallback = (
+        default_slab_normal(top_positions, cell_arr)
+        if material_type == "slab"
+        else (
+            slab_normal(cell_arr)
+            if cell_has_volume(cell_arr)
+            else np.array([0.0, 0.0, 1.0], dtype=float)
+        )
+    )
     site_normals = [
         _site_outward_normal(
             site_3d[idx],
@@ -730,7 +724,10 @@ def _generate_dissociative_placement_from_spec(
             ),
         )
     )
-    n_hat = _shared_pair_normal(site_a.normal, site_b.normal)
+    n_hat = geom.unit_normal(
+        np.asarray(site_a.normal, dtype=float) + np.asarray(site_b.normal, dtype=float),
+        fallback=geom.unit_normal(site_a.normal),
+    )
     n_sub = _saturation_exclude_count(slab, slab_for_sites)
     scratch_verified = False
     if slab_scratch is not None:
@@ -742,12 +739,8 @@ def _generate_dissociative_placement_from_spec(
             include_vdw=bool(config.reject_vdw_overlaps),
         )
         scratch_verified = True
-        clear_syms, slab_cov_r = _scratch_all_fixed_syms_and_cov(slab_scratch)
-        slab_vdw_r = _scratch_all_fixed_vdw(slab_scratch)
-        clear_pos = (
-            np.vstack([slab_scratch.slab_pos, slab_scratch.pre_ads_pos])
-            if slab_scratch.pre_ads_pos is not None
-            else slab_scratch.slab_pos
+        clear_pos, clear_syms, slab_cov_r, slab_vdw_r = _scratch_all_fixed_arrays(
+            slab_scratch, include_vdw=True
         )
     else:
         clear_pos = np.asarray(slab.get_positions(), dtype=float)
@@ -755,8 +748,11 @@ def _generate_dissociative_placement_from_spec(
         slab_cov_r = None
         slab_vdw_r = None
 
-    mol_cov_pair = tabulated_radii(syms, kind="covalent")
-    mol_vdw_pair = tabulated_radii(syms, kind="vdw")
+    ci = int(spec.conformer_index)
+    mol_cov_pair = resolve_pose_cache_mol_radii(
+        syms, pose_cache, ci, "covalent", store=True
+    )
+    mol_vdw_pair = resolve_pose_cache_mol_radii(syms, pose_cache, ci, "vdw", store=True)
     mol_cov_r = mol_cov_pair[:1]
     mol_vdw_r = mol_vdw_pair[:1]
 
@@ -767,15 +763,14 @@ def _generate_dissociative_placement_from_spec(
     if pose_cache is not None:
         dissoc_cache_key = (
             "dissoc",
-            int(spec.conformer_index),
+            ci,
             int(spec.site_index),
             len(clear_pos),
             bool(config.reject_vdw_overlaps),
             float(config.min_initial_distance),
             float(config.min_contact_ratio),
         )
-        with pose_cache.lock:
-            cached_raw = pose_cache.dissociative_bounds.get(dissoc_cache_key)
+        cached_raw = pose_cache.dissociative_bounds.get(dissoc_cache_key)
         if cached_raw is _DISSOC_INFEASIBLE:
             return None, "infeasible_pose"
         if cached_raw is not None:
@@ -808,10 +803,9 @@ def _generate_dissociative_placement_from_spec(
             )
             if interval is None:
                 if pose_cache is not None and dissoc_cache_key is not None:
-                    with pose_cache.lock:
-                        pose_cache.dissociative_bounds.store(
-                            dissoc_cache_key, _DISSOC_INFEASIBLE
-                        )
+                    pose_cache.dissociative_bounds.store(
+                        dissoc_cache_key, _DISSOC_INFEASIBLE
+                    )
                 return None, "infeasible_pose"
             plane_h = _height_above_supports(
                 site,
@@ -835,10 +829,9 @@ def _generate_dissociative_placement_from_spec(
         max_allowed_gap = min(upper_gaps)
         if contact_gap > max_allowed_gap + _CONTACT_CLEARANCE_PAD_ANGSTROM:
             if pose_cache is not None and dissoc_cache_key is not None:
-                with pose_cache.lock:
-                    pose_cache.dissociative_bounds.store(
-                        dissoc_cache_key, _DISSOC_INFEASIBLE
-                    )
+                pose_cache.dissociative_bounds.store(
+                    dissoc_cache_key, _DISSOC_INFEASIBLE
+                )
             return None, "infeasible_pose"
         shared_standoff = max(contact_gap, min(*standoff_gaps, max_allowed_gap))
         com_hi = max(
@@ -847,10 +840,9 @@ def _generate_dissociative_placement_from_spec(
         )
         h1, h2 = site_plane_heights[0], site_plane_heights[1]
         if pose_cache is not None and dissoc_cache_key is not None:
-            with pose_cache.lock:
-                pose_cache.dissociative_bounds.store(
-                    dissoc_cache_key, (contact_gap, com_hi, max_allowed_gap, h1, h2)
-                )
+            pose_cache.dissociative_bounds.store(
+                dissoc_cache_key, (contact_gap, com_hi, max_allowed_gap, h1, h2)
+            )
     if pose_cache is not None and com_hi <= contact_gap + _DISTANCE_ZERO_EPS:
         with pose_cache.lock:
             pose_cache.degenerate_families.add(_height_interval_family_key(spec))

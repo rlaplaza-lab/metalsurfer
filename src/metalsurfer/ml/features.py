@@ -19,11 +19,13 @@ from .._csv_coerce import (
 from .._csv_coerce import (
     parse_bool_strict as _parse_bool_strict,
 )
+from .._csv_coerce import (
+    parse_int_strict as _parse_int_strict,
+)
 from .._utils import require_finite_float as _as_finite_float
 from ..models import PlacementDescriptor
 from ..placement.geometry import normalize_quaternions
 from .schema import (
-    _require_conformer_index,
     require_unit_quaternion,
     validate_schema_version,
 )
@@ -67,9 +69,12 @@ def extract_descriptor_features(descriptor: PlacementDescriptor) -> dict[str, fl
         name: _as_finite_float(getattr(descriptor, abs_name), abs_name)
         for name, abs_name in FEATURE_ABS_COLUMNS.items()
     }
-    features["conformer_index"] = float(
-        _require_conformer_index(descriptor.conformer_index)
-    )
+    conf_idx = _parse_int_strict(descriptor.conformer_index)
+    if conf_idx < 0:
+        raise ValueError(
+            f"conformer_index must be >= 0, got {descriptor.conformer_index!r}"
+        )
+    features["conformer_index"] = float(conf_idx)
     quat = require_unit_quaternion(
         descriptor.quat_w,
         descriptor.quat_x,

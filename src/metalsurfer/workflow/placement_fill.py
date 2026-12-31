@@ -113,6 +113,15 @@ class _RetryBans:
                 _same_height_key(spec, is_void=self._void_for(spec))
             )
 
+    def __bool__(self) -> bool:
+        return bool(
+            self.failed_keys
+            or self.accepted_keys
+            or self.crowded_conformer_sites
+            or self.contact_families
+            or self.same_height_keys
+        )
+
     def allows(self, spec: PlacementSpec) -> bool:
         key = placement_spec_key(spec)
         if key in self.failed_keys or key in self.accepted_keys:
@@ -211,7 +220,7 @@ def _pool_request_count(
     """Specs to enumerate: ``n_target * oversample``, optionally capped by capacity."""
     if n_target <= 0:
         return 0
-    requested = max(n_target, int(math.ceil(n_target * float(oversample_max))))
+    requested = max(n_target, math.ceil(n_target * float(oversample_max)))
     if capacity is None:
         return requested
     return max(0, min(requested, capacity))
@@ -311,29 +320,9 @@ def _materialize_pool_in_chunks(
             if accepted_spec is not None:
                 bans.record_accepted(accepted_spec)
 
-        if (
-            bans.failed_keys
-            or bans.accepted_keys
-            or bans.crowded_conformer_sites
-            or bans.contact_families
-            or bans.same_height_keys
-        ):
+        if bans:
             remaining = [s for s in remaining if bans.allows(s)]
     return n_attempted
-
-
-def _site_is_void_checker(grid_info: _SpecGridInfo | None) -> Callable[[int], bool]:
-    """Return a predicate testing whether a site index refers to a void site."""
-    sites = (
-        grid_info.unique_sites
-        if (grid_info is not None and grid_info.use_sites)
-        else ()
-    )
-
-    def _site_is_void(site_idx: int) -> bool:
-        return 0 <= site_idx < len(sites) and sites[site_idx].kind == "void"
-
-    return _site_is_void
 
 
 def fill_materialized_placements(
@@ -402,8 +391,12 @@ def fill_materialized_placements(
     descriptors: list[PlacementDescriptor] = []
     failures: list[PlacementFailureEvent] = []
 
-    _site_is_void = _site_is_void_checker(grid_info)
-    bans = _RetryBans(site_is_void=_site_is_void)
+    grid_sites = grid_info.unique_sites if grid_info.use_sites else ()
+    bans = _RetryBans(
+        site_is_void=lambda idx: (
+            0 <= idx < len(grid_sites) and grid_sites[idx].kind == "void"
+        )
+    )
     last_spec_by_index: dict[int, PlacementSpec] = {}
     next_placement_index = 0
     attempts_used = 0

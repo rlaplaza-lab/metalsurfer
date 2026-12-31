@@ -27,8 +27,8 @@ from .._numeric_defaults import (
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
     DEFAULT_TOP_LAYER_TOLERANCE,
 )
-from .._utils import cell_has_volume
-from ..config import _check_positive, _validate_freeze_policy
+from .._utils import cell_has_volume, check_positive
+from ..config import _validate_freeze_policy
 from ..exceptions import GeometryValidationError
 from ..placement._material import material_aware_pbc, validate_material_type
 from ..placement.site_coords import periodic_accessibility_tree
@@ -39,10 +39,10 @@ logger = logging.getLogger(__name__)
 _SURFACE_TIE_EPS_ANG: float = 1e-9
 
 __all__ = [
-    "identify_relaxable_surface_indices",
+    "check_frozen_substrate_displacement",
     "compute_frozen_indices",
     "frozen_indices_from_constraints",
-    "check_frozen_substrate_displacement",
+    "identify_relaxable_surface_indices",
     "log_substrate_freeze_policy",
 ]
 
@@ -64,133 +64,93 @@ def _clip_frozen_indices(indices: list[int], n_atoms: int, context: str) -> list
     return indices
 
 
-def identify_relaxable_surface_indices(
-    slab: Atoms,
-    *,
-    material_type: str,
-    tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE,
+def _identify_slab_top_layer_indices(
+    slab: Atoms, positions: np.ndarray, tol: float
 ) -> list[int]:
-    """Return atom indices left free when ``relax_top_layer=True``.
+    """Identify outermost slab layer plus any sparse or chemically distinct overlayers."""
+    cell = np.asarray(slab.get_cell(), dtype=float)
+    n_hat = slab_normal(cell)
+    raw_heights = positions @ n_hat
+    clusters, sparse_lo, sparse_hi = _peel_sparse_height_clusters(
+        raw_heights, gap_tol=tol
+    )
+    symbols = slab.get_chemical_symbols()
+    counts = [len(c) for c in clusters]
+    cluster_elems = [{symbols[int(i)] for i in c} for c in clusters]
+    sparse_max = 0.5 * float(np.median(counts))
 
-    - **slab:** outermost substrate layer band plus any sparse decorations or
-      chemically distinct adsorbate overlayers above it.
-    - **nanoparticle:** outermost shell (within *tolerance* of the maximum
-      distance from the geometric centroid).
-    - **porous:** framework atoms on pore walls — closest neighbour of each
-      pore-classified Voronoi void site (minimum-image query from the site
-      position when the catalog keeps empty pore supports).
+    def _peel_two_sided(lo: int, hi: int) -> tuple[int, int]:
+        while hi - lo >= 3:
+            interior = set().union(*cluster_elems[lo + 1 : hi])
+            if (
+                cluster_elems[lo].isdisjoint(interior)
+                and cluster_elems[hi].isdisjoint(interior)
+                and not cluster_elems[lo].isdisjoint(cluster_elems[hi])
+            ):
+                lo += 1
+                hi -= 1
+            else:
+                break
+        return lo, hi
 
-    Parameters
-    ----------
-    slab
-        ASE Atoms object.
-    material_type
-        Type of material: ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
-    tolerance
-        Distance tolerance in Å.
-    """
-    validate_material_type(material_type)
-    _check_positive("tolerance", tolerance)
-
-    positions = slab.get_positions()
-    n_atoms = len(positions)
-    if n_atoms == 0:
-        return []
-    if not np.all(np.isfinite(positions)):
-        raise GeometryValidationError("Substrate contains non-finite atomic positions")
-
-    if material_type == "slab":
-        cell = np.asarray(slab.get_cell(), dtype=float)
-        tol = float(tolerance)
-        n_hat = slab_normal(cell)
-        raw_heights = positions @ n_hat
-        clusters, sparse_lo, sparse_hi = _peel_sparse_height_clusters(
-            raw_heights, gap_tol=tol
-        )
-        symbols = slab.get_chemical_symbols()
-        counts = [len(c) for c in clusters]
-        cluster_elems = [{symbols[int(i)] for i in c} for c in clusters]
-        sparse_max = 0.5 * float(np.median(counts))
-
-        def _peel_two_sided(lo: int, hi: int) -> tuple[int, int]:
-            while hi - lo >= 3:
-                interior = set().union(*cluster_elems[lo + 1 : hi])
-                if (
-                    cluster_elems[lo].isdisjoint(interior)
-                    and cluster_elems[hi].isdisjoint(interior)
-                    and not cluster_elems[lo].isdisjoint(cluster_elems[hi])
+    def _peel(lo: int, hi: int, *, from_top: bool) -> tuple[int, int]:
+        while True:
+            prev = (lo, hi)
+            while hi - lo >= 2:
+                edge = hi if from_top else lo
+                other_elems = set().union(
+                    *(
+                        cluster_elems[lo:hi]
+                        if from_top
+                        else cluster_elems[lo + 1 : hi + 1]
+                    )
+                )
+                if counts[edge] <= sparse_max or cluster_elems[edge].isdisjoint(
+                    other_elems
                 ):
-                    lo += 1
-                    hi -= 1
+                    if from_top:
+                        hi -= 1
+                    else:
+                        lo += 1
                 else:
                     break
-            return lo, hi
+            lo, hi = _peel_two_sided(lo, hi)
+            if (lo, hi) == prev:
+                return lo, hi
 
-        def _peel(lo: int, hi: int, *, from_top: bool) -> tuple[int, int]:
-            while True:
-                prev = (lo, hi)
-                while hi - lo >= 2:
-                    edge = hi if from_top else lo
-                    other_elems = set().union(
-                        *(
-                            cluster_elems[lo:hi]
-                            if from_top
-                            else cluster_elems[lo + 1 : hi + 1]
-                        )
-                    )
-                    if counts[edge] <= sparse_max or cluster_elems[edge].isdisjoint(
-                        other_elems
-                    ):
-                        if from_top:
-                            hi -= 1
-                        else:
-                            lo += 1
-                    else:
-                        break
-                lo, hi = _peel_two_sided(lo, hi)
-                if (lo, hi) == prev:
-                    return lo, hi
+    lo, hi = _peel(sparse_lo, sparse_hi, from_top=True)
+    face_sign = _face_sign_for_height_bounds(
+        float(raw_heights[clusters[lo][0]]),
+        float(raw_heights[clusters[hi][-1]]),
+        cell,
+        n_hat,
+    )
+    if face_sign < 0.0:
+        lo, hi = _peel(sparse_lo, sparse_hi, from_top=False)
+    heights = raw_heights * face_sign
+    h_top_substrate = (
+        float(heights[clusters[hi][-1]])
+        if face_sign > 0.0
+        else float(heights[clusters[lo][0]])
+    )
+    return [
+        int(i)
+        for i in np.flatnonzero(heights >= h_top_substrate - tol - _SURFACE_TIE_EPS_ANG)
+    ]
 
-        lo, hi = _peel(sparse_lo, sparse_hi, from_top=True)
-        face_sign = _face_sign_for_height_bounds(
-            float(raw_heights[clusters[lo][0]]),
-            float(raw_heights[clusters[hi][-1]]),
-            cell,
-            n_hat,
-        )
-        if face_sign < 0.0:
-            lo, hi = _peel(sparse_lo, sparse_hi, from_top=False)
-        heights = raw_heights * face_sign
-        h_top_substrate = (
-            float(heights[clusters[hi][-1]])
-            if face_sign > 0.0
-            else float(heights[clusters[lo][0]])
-        )
-        return [
-            int(i)
-            for i in np.flatnonzero(
-                heights >= h_top_substrate - tol - _SURFACE_TIE_EPS_ANG
-            )
-        ]
 
-    if material_type == "nanoparticle":
-        com = np.mean(positions, axis=0)
-        dists = np.linalg.norm(positions - com, axis=1)
-        r_max = float(np.max(dists))
-        return [
-            int(i)
-            for i in np.flatnonzero(
-                dists >= r_max - float(tolerance) - _SURFACE_TIE_EPS_ANG
-            )
-        ]
-
+def _identify_porous_wall_indices(
+    slab: Atoms, positions: np.ndarray, tol: float
+) -> list[int]:
+    """Identify framework atoms on porous pore walls via Voronoi pore sites."""
+    n_atoms = len(positions)
     sites = get_unified_sites(
         slab,
         material_type="porous",
         site_generator="voronoi",
         void_min_clearance=float(DEFAULT_SITE_VOID_MIN_CLEARANCE),
         void_max_distance=None,
-        top_layer_tolerance=float(tolerance),
+        top_layer_tolerance=tol,
     )
     pore_sites = [site for site in sites if site.site_type == "pore"]
     if not pore_sites:
@@ -200,7 +160,6 @@ def identify_relaxable_surface_indices(
         )
         return []
 
-    tol = float(tolerance)
     pbc = np.asarray(material_aware_pbc("porous"), dtype=bool)
     cell = np.asarray(slab.get_cell(), dtype=float)
     raw_site_pts = np.asarray([site.xyz for site in pore_sites], dtype=float).reshape(
@@ -230,23 +189,19 @@ def identify_relaxable_surface_indices(
 
     d_raw_all, _ = neighbor_tree.query(site_pts, k=1)
     d_min_all = np.asarray(d_raw_all, dtype=float).reshape(-1)
-
-    boundary: set[int] = set()
-    for site in pore_sites:
-        for raw_idx in site.slab_indices:
-            idx = int(raw_idx)
-            if 0 <= idx < n_atoms:
-                boundary.add(idx)
-
+    boundary: set[int] = {
+        int(raw_idx)
+        for site in pore_sites
+        for raw_idx in site.slab_indices
+        if 0 <= int(raw_idx) < n_atoms
+    }
     query_mask = np.isfinite(d_min_all)
     if np.any(query_mask):
         hit_lists = neighbor_tree.query_ball_point(
             site_pts[query_mask],
             r=d_min_all[query_mask] + tol + _SURFACE_TIE_EPS_ANG,
         )
-        for hits in hit_lists:
-            for hit in hits:
-                boundary.add(int(hit) % n_atoms)
+        boundary.update(int(hit) % n_atoms for hits in hit_lists for hit in hits)
 
     if not boundary:
         logger.warning(
@@ -254,6 +209,53 @@ def identify_relaxable_surface_indices(
             "atoms; freezing entire substrate during placement relaxation"
         )
     return sorted(boundary)
+
+
+def identify_relaxable_surface_indices(
+    slab: Atoms,
+    *,
+    material_type: str,
+    tolerance: float = DEFAULT_TOP_LAYER_TOLERANCE,
+) -> list[int]:
+    """Return atom indices left free when ``relax_top_layer=True``.
+
+    - **slab:** outermost substrate layer band plus any sparse decorations or
+      chemically distinct adsorbate overlayers above it.
+    - **nanoparticle:** outermost shell (within *tolerance* of the maximum
+      distance from the geometric centroid).
+    - **porous:** framework atoms on pore walls — closest neighbour of each
+      pore-classified Voronoi void site (minimum-image query from the site
+      position when the catalog keeps empty pore supports).
+
+    Parameters
+    ----------
+    slab
+        ASE Atoms object.
+    material_type
+        Type of material: ``"slab"``, ``"nanoparticle"``, or ``"porous"``.
+    tolerance
+        Distance tolerance in Å.
+    """
+    validate_material_type(material_type)
+    check_positive("tolerance", tolerance)
+
+    positions = slab.get_positions()
+    if len(positions) == 0:
+        return []
+    if not np.all(np.isfinite(positions)):
+        raise GeometryValidationError("Substrate contains non-finite atomic positions")
+
+    tol = float(tolerance)
+    if material_type == "slab":
+        return _identify_slab_top_layer_indices(slab, positions, tol)
+    if material_type == "nanoparticle":
+        com = np.mean(positions, axis=0)
+        dists = np.linalg.norm(positions - com, axis=1)
+        r_max = float(np.max(dists))
+        return [
+            int(i) for i in np.flatnonzero(dists >= r_max - tol - _SURFACE_TIE_EPS_ANG)
+        ]
+    return _identify_porous_wall_indices(slab, positions, tol)
 
 
 def compute_frozen_indices(
@@ -291,7 +293,7 @@ def compute_frozen_indices(
         Type of material.
     """
     validate_material_type(material_type)
-    _check_positive("top_layer_tolerance", top_layer_tolerance)
+    check_positive("top_layer_tolerance", top_layer_tolerance)
     _validate_freeze_policy(freeze_symbols, relax_top_layer)
     n_slab = len(slab)
 
@@ -401,6 +403,7 @@ def check_frozen_substrate_displacement(
     *,
     slab_size: int | None = None,
     tolerance_ang: float = DEFAULT_FROZEN_SUBSTRATE_DISPLACEMENT_TOL_ANG,
+    frozen_indices: list[int] | None = None,
 ) -> tuple[bool, str]:
     """Return whether *optimized* kept FixAtoms substrate indices fixed.
 
@@ -414,8 +417,14 @@ def check_frozen_substrate_displacement(
         Number of atoms in the substrate. Defaults to length of *reference_slab*.
     tolerance_ang
         Displacement tolerance in Å.
+    frozen_indices
+        Optional precomputed frozen atom indices from *reference_slab*.
     """
-    frozen = frozen_indices_from_constraints(reference_slab)
+    frozen = (
+        frozen_indices
+        if frozen_indices is not None
+        else frozen_indices_from_constraints(reference_slab)
+    )
     if not frozen:
         return True, "no FixAtoms constraints on reference slab"
     max_disp = max_frozen_substrate_displacement(

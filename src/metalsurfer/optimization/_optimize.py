@@ -17,7 +17,6 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 from ase.constraints import FixAtoms
-from ase.stress import full_3x3_to_voigt_6_stress
 
 from .._logging import log_context, torchsim_output_capture
 from .._numeric_defaults import (
@@ -28,6 +27,7 @@ from .._numeric_defaults import (
     OOM_BACKOFF_FACTOR,
     OOM_BACKOFF_STEPS,
 )
+from .._utils import check_positive
 from ..config import (
     SLAB_RELAXATION_MODE,
     SLAB_RELAXATION_MODE_OPTIONS,
@@ -43,6 +43,7 @@ from ._model import (
     _device_is_cuda,
     _device_key,
     _resolve_model_device,
+    _stress_3x3_to_voigt,
     _to_numpy,
     _unpack_static_energy_forces,
     _validate_model_pbc,
@@ -415,20 +416,28 @@ def _validate_frozen_indices(
         )
     offset = 0
     global_frozen: list[int] = []
+    cached_key: tuple[int, int] | None = None
+    cached_sorted: list[int] = []
     for sys_i, (atoms_i, frozen_i) in enumerate(
         zip(items, frozen_indices_per_system, strict=True)
     ):
         n_atoms_i = len(atoms_i)
-        seen_i: set[int] = set()
-        for idx in frozen_i:
-            idx_int = int(idx)
-            if not (0 <= idx_int < n_atoms_i):
-                raise ValueError(
-                    f"Frozen index {idx_int} out of range [0, {n_atoms_i}) "
-                    f"for system {sys_i}"
-                )
-            seen_i.add(idx_int)
-        global_frozen.extend(offset + idx_int for idx_int in sorted(seen_i))
+        if cached_key == (id(frozen_i), n_atoms_i):
+            sorted_i = cached_sorted
+        else:
+            seen_i: set[int] = set()
+            for idx in frozen_i:
+                idx_int = int(idx)
+                if not (0 <= idx_int < n_atoms_i):
+                    raise ValueError(
+                        f"Frozen index {idx_int} out of range [0, {n_atoms_i}) "
+                        f"for system {sys_i}"
+                    )
+                seen_i.add(idx_int)
+            sorted_i = sorted(seen_i)
+            cached_key = (id(frozen_i), n_atoms_i)
+            cached_sorted = sorted_i
+        global_frozen.extend(offset + idx_int for idx_int in sorted_i)
         offset += n_atoms_i
     return global_frozen
 
@@ -630,13 +639,6 @@ def _invoke_with_autobatcher_backoff(
     try:
         initial_batcher = make_batcher(seeded_scaler)
         out = invoke_fn(initial_batcher)
-        if record_cache:
-            _record_scaler(
-                key,
-                getattr(initial_batcher, "max_memory_scaler", None),
-                ts_model=ts_model,
-            )
-        return out
     except (RuntimeError, ValueError, MemoryError) as exc:
         if not _is_autobatcher_oom_or_capacity(exc):
             raise
@@ -662,6 +664,14 @@ def _invoke_with_autobatcher_backoff(
         if not retry_targets:
             raise
         last_exc: Exception = exc.with_traceback(None)
+    else:
+        if record_cache:
+            _record_scaler(
+                key,
+                getattr(initial_batcher, "max_memory_scaler", None),
+                ts_model=ts_model,
+            )
+        return out
 
     for idx, attempt_scaler in enumerate(retry_targets):
         _drain_cuda()
@@ -793,13 +803,7 @@ def _run_batch_static_raw(
     if ts_model is None:
         raise ValueError("ts_model must not be None")
     if max_memory_padding is not None:
-        validated_padding = _valid_positive_scaler(max_memory_padding)
-        if validated_padding is None:
-            raise ValueError(
-                "max_memory_padding must be a positive finite number, "
-                f"got {max_memory_padding!r}"
-            )
-        padding = validated_padding
+        padding = check_positive("max_memory_padding", max_memory_padding)
     elif config is not None:
         padding = float(config.autobatcher_max_memory_padding)
     else:
@@ -1096,13 +1100,12 @@ def _unpack_per_system_stress(
         return None
     out: list[np.ndarray | None] = []
     for i, s_i in enumerate(tensors):
-        if bool(np.all(np.isfinite(s_i))):
-            out.append(full_3x3_to_voigt_6_stress(s_i))
-        else:
+        _, voigt = _stress_3x3_to_voigt(s_i)
+        if voigt is None:
             logger.debug(
                 "Omitting non-finite precomputed stress tensor for system %d", i
             )
-            out.append(None)
+        out.append(voigt)
     return out
 
 
@@ -1325,16 +1328,17 @@ def _run_batched_optimize(
                 static_stress_list.append(None)
                 static_cf_list.append(None)
                 continue
-            s_arr = _to_numpy(st, dtype=float)
-            if s_arr.shape == (1, 3, 3):
-                s_arr = s_arr[0]
-            if s_arr.shape == (3, 3) and bool(np.all(np.isfinite(s_arr))):
-                static_stress_list.append(full_3x3_to_voigt_6_stress(s_arr))
+            s_arr, voigt = _stress_3x3_to_voigt(st)
+            if voigt is not None:
+                static_stress_list.append(voigt)
                 static_cf_list.append(s_arr if include_cell_forces else None)
             else:
                 logger.debug("Omitting invalid static stress tensor for system %d", i)
                 static_stress_list.append(None)
-                static_cf_list.append(None)
+                # Preserve non-finite 3x3 stress in cell_forces_list so
+                # _finalize_batch_result drops the corrupt system when cell
+                # forces are active (matching max_steps > 0).
+                static_cf_list.append(s_arr if include_cell_forces else None)
         cell_forces_0 = static_cf_list if include_cell_forces else None
         stress_0 = (
             static_stress_list
@@ -1610,7 +1614,6 @@ def optimize_adsorbate_slab_batched(
             device=opt_res.model_device,
             task_name=config.task_name,
             dispersion=config.dispersion,
-            compute_stress=bool(getattr(ts_model, "compute_stress", False)),
         )
         out.append(atoms)
 

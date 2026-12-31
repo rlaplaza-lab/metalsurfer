@@ -141,24 +141,11 @@ def float_or_none(value: Any) -> float | None:
     return _parse_float_nonmissing(value)
 
 
-def require_key(row: Any, key: str) -> Any:
-    """Return a required CSV cell by key presence only (empty strings allowed).
-
-    Parameters
-    ----------
-    row
-        Mapping-like CSV/dict row.
-    key
-        Column name that must be present.
-    """
-    if key not in row:
-        raise ValueError(missing_required_column(key))
-    return row[key]
-
-
 def require_row_value(row: Any, key: str) -> Any:
     """Return a required, non-missing CSV cell from *row*."""
-    value = require_key(row, key)
+    if key not in row:
+        raise ValueError(missing_required_column(key))
+    value = row[key]
     if is_missing(value):
         raise ValueError(missing_required_column(key))
     return value

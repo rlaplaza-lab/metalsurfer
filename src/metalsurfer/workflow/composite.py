@@ -111,7 +111,7 @@ def _extract_adsorbate_for_composite(
     slab_q, frag_q = slab_atoms.info.get("charge"), frag.info.get("charge")
     if slab_q is not None and frag_q is not None:
         dq = float(frag_q) - float(slab_q)
-        frag.info["charge"] = int(round(dq)) if dq.is_integer() else dq
+        frag.info["charge"] = round(dq) if dq.is_integer() else dq
     slab_s, frag_s = slab_atoms.info.get("spin"), frag.info.get("spin")
     if (
         slab_s is not None
@@ -230,56 +230,6 @@ class _SlabRescueCloud:
     positions: np.ndarray
     covalent_radii: np.ndarray
     vdw_radii: np.ndarray | None = None
-
-
-def _fixed_cloud_from_coverage_and_results(
-    slab_atoms: Atoms,
-    results: Sequence[ScreeningResult],
-    suffixes: Sequence[np.ndarray],
-    *,
-    slab_cloud: _SlabRescueCloud,
-    include_vdw: bool = False,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Return positions, covalent radii, and optional vdW radii for *slab_cloud* plus packed *suffixes*."""
-    pos_chunks = [slab_cloud.positions]
-    rad_chunks = [slab_cloud.covalent_radii]
-    vdw_chunks = (
-        [
-            slab_cloud.vdw_radii
-            if slab_cloud.vdw_radii is not None
-            else tabulated_radii(list(slab_atoms.get_chemical_symbols()), kind="vdw")
-        ]
-        if include_vdw
-        else []
-    )
-    for other, prev in zip(suffixes, results, strict=True):
-        prev_syms = list(prev.atoms.get_chemical_symbols()[prev.slab_size :])
-        pos_chunks.append(other)
-        rad_chunks.append(tabulated_radii(prev_syms, kind="covalent"))
-        if include_vdw:
-            vdw_chunks.append(tabulated_radii(prev_syms, kind="vdw"))
-    return (
-        np.vstack(pos_chunks),
-        np.concatenate(rad_chunks),
-        np.concatenate(vdw_chunks) if include_vdw else None,
-    )
-
-
-def _min_dist_to_suffixes(
-    suffix: np.ndarray,
-    others: Sequence[np.ndarray],
-    *,
-    cell: np.ndarray,
-    pbc: list[bool],
-) -> float:
-    if not others:
-        return float("inf")
-    mins = [
-        float(np.min(_mol_slab_pairwise_distances(suffix, other, cell, pbc)))
-        for other in others
-        if np.asarray(other).size
-    ]
-    return min(mins) if mins else float("inf")
 
 
 def _apply_suffix_to_result(
@@ -556,6 +506,98 @@ def _make_packing_context(
     )
 
 
+def _fragments_pair_clear(
+    pos_a: np.ndarray,
+    cov_a: np.ndarray,
+    vdw_a: np.ndarray | None,
+    pos_b: np.ndarray,
+    cov_b: np.ndarray,
+    vdw_b: np.ndarray | None,
+    pack_ctx: _PackingContext,
+    *,
+    check_cov: bool,
+) -> bool:
+    """Return True when two adsorbate fragments satisfy covalent and optional vdW gates."""
+    enforce_vdw = bool(pack_ctx.config.reject_vdw_overlaps)
+    check_vdw = enforce_vdw and vdw_a is not None and vdw_b is not None
+    if not check_cov and not check_vdw:
+        return True
+    dists = _mol_slab_pairwise_distances(
+        pos_a, pos_b, pack_ctx.cell, pack_ctx.ratio_pbc
+    )
+    if check_cov and bool(
+        np.any(
+            within_cutoff(
+                dists,
+                pair_thresholds(
+                    cov_a, cov_b, float(pack_ctx.config.connectivity_multiplier)
+                ),
+            )
+        )
+    ):
+        return False
+    return not (
+        check_vdw
+        and vdw_a is not None
+        and vdw_b is not None
+        and bool(
+            np.any(
+                within_cutoff(
+                    dists,
+                    pair_thresholds(
+                        vdw_a, vdw_b, float(pack_ctx.config.vdw_overlap_scale)
+                    ),
+                )
+            )
+        )
+    )
+
+
+def _build_tuplet_rescue_cloud(
+    packed: Sequence[ScreeningResult],
+    fragments: Sequence[Atoms],
+    pack_ctx: _PackingContext,
+    *,
+    enforce_vdw: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Assemble combined fixed positions, covalent radii, and optional vdW radii for clash rescue."""
+    slab_cloud = (
+        pack_ctx.slab_cloud
+        if pack_ctx.slab_cloud is not None
+        else _maybe_slab_rescue_cloud(pack_ctx.slab_atoms, pack_ctx.config)
+    )
+    assert slab_cloud is not None
+    pos_chunks = [
+        slab_cloud.positions,
+        *(np.asarray(f.get_positions(), dtype=float) for f in fragments),
+    ]
+    rad_chunks = [slab_cloud.covalent_radii]
+    vdw_chunks = (
+        [slab_cloud.vdw_radii]
+        if enforce_vdw and slab_cloud.vdw_radii is not None
+        else []
+    )
+    for prev, frag_o in zip(packed, fragments, strict=True):
+        rad_chunks.append(
+            _pose_lateral_frame(
+                frag_o,
+                prev.placement_descriptor,
+                pack_ctx.frame_cache,
+                cell=pack_ctx.cell,
+                pbc=pack_ctx.pbc,
+            ).cov_radii
+        )
+        if enforce_vdw:
+            vdw_chunks.append(
+                tabulated_radii(list(frag_o.get_chemical_symbols()), kind="vdw")
+            )
+    return (
+        np.vstack(pos_chunks),
+        np.concatenate(rad_chunks),
+        np.concatenate(vdw_chunks) if enforce_vdw and vdw_chunks else None,
+    )
+
+
 def _append_to_packed_tuplet(
     packed: Sequence[ScreeningResult],
     winner: ScreeningResult,
@@ -568,115 +610,109 @@ def _append_to_packed_tuplet(
     if not packed:
         return winner
 
-    config = pack_ctx.config
-    cell = pack_ctx.cell
-    pbc = pack_ctx.ratio_pbc
-    adsorbate_scale = float(config.connectivity_multiplier)
+    config, cell, pbc = pack_ctx.config, pack_ctx.cell, pack_ctx.ratio_pbc
+    enforce_vdw = bool(config.reject_vdw_overlaps)
     fragments = [_fragment_of(prev, pack_ctx.frag_cache) for prev in packed]
     cand_frag = _fragment_of(winner, pack_ctx.frag_cache)
+    group_targets: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] | None = None
+
+    def _is_clear(
+        frag: Atoms,
+        desc: PlacementDescriptor,
+        *,
+        check_group: bool = True,
+    ) -> bool:
+        nonlocal group_targets
+        need_group = check_group or enforce_vdw
+        has_pre_ads = (
+            pack_ctx.pre_ads_pos is not None and pack_ctx.pre_ads_radii is not None
+        )
+        if not need_group and not has_pre_ads:
+            return True
+        frame_f = _pose_lateral_frame(
+            frag, desc, pack_ctx.frame_cache, cell=cell, pbc=pack_ctx.pbc
+        )
+        if frame_f.positions.size == 0:
+            return True
+        vdw_f = (
+            tabulated_radii(list(frag.get_chemical_symbols()), kind="vdw")
+            if enforce_vdw
+            else None
+        )
+        if need_group:
+            if group_targets is None:
+                group_targets = [
+                    (
+                        frame_o.positions,
+                        frame_o.cov_radii,
+                        tabulated_radii(list(other.get_chemical_symbols()), kind="vdw")
+                        if enforce_vdw
+                        else None,
+                    )
+                    for prev, other in zip(packed, fragments, strict=True)
+                    if (
+                        frame_o := _pose_lateral_frame(
+                            other,
+                            prev.placement_descriptor,
+                            pack_ctx.frame_cache,
+                            cell=cell,
+                            pbc=pack_ctx.pbc,
+                        )
+                    ).positions.size
+                    > 0
+                ]
+            for pos_o, cov_o, vdw_o in group_targets:
+                if not _fragments_pair_clear(
+                    frame_f.positions,
+                    frame_f.cov_radii,
+                    vdw_f,
+                    pos_o,
+                    cov_o,
+                    vdw_o,
+                    pack_ctx,
+                    check_cov=check_group,
+                ):
+                    return False
+        if not has_pre_ads:
+            return True
+        assert pack_ctx.pre_ads_pos is not None and pack_ctx.pre_ads_radii is not None
+        return _fragments_pair_clear(
+            frame_f.positions,
+            frame_f.cov_radii,
+            vdw_f,
+            pack_ctx.pre_ads_pos,
+            pack_ctx.pre_ads_radii,
+            pack_ctx.pre_ads_vdw_radii,
+            pack_ctx,
+            check_cov=True,
+        )
+
+    if not known_clash and _is_clear(
+        cand_frag, winner.placement_descriptor, check_group=not group_cleared
+    ):
+        return winner
+    if not config.placement_clash_descent:
+        return None
+
     clearance_frags = (
         [*fragments, pack_ctx.pre_ads_frag]
         if pack_ctx.pre_ads_frag is not None
         else fragments
     )
-
-    enforce_vdw = bool(config.reject_vdw_overlaps)
-    vdw_scale = float(config.vdw_overlap_scale)
-    group_targets: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] = []
-    for other in fragments:
-        pos_o = np.asarray(other.get_positions(), dtype=float)
-        if pos_o.size == 0:
-            continue
-        syms_o = list(other.get_chemical_symbols())
-        group_targets.append(
-            (
-                pos_o,
-                tabulated_radii(syms_o, kind="covalent"),
-                tabulated_radii(syms_o, kind="vdw") if enforce_vdw else None,
-            )
-        )
-
-    def _pair_clear(
-        pos_a: np.ndarray,
-        cov_a: np.ndarray,
-        vdw_a: np.ndarray | None,
-        pos_b: np.ndarray,
-        cov_b: np.ndarray,
-        vdw_b: np.ndarray | None,
-        *,
-        check_cov: bool,
-    ) -> bool:
-        check_vdw = enforce_vdw and vdw_a is not None and vdw_b is not None
-        if not check_cov and not check_vdw:
-            return True
-        dists = _mol_slab_pairwise_distances(pos_a, pos_b, cell, pbc)
-        if check_cov and bool(
-            np.any(within_cutoff(dists, pair_thresholds(cov_a, cov_b, adsorbate_scale)))
-        ):
-            return False
-        return not (
-            check_vdw
-            and vdw_a is not None
-            and vdw_b is not None
-            and bool(
-                np.any(within_cutoff(dists, pair_thresholds(vdw_a, vdw_b, vdw_scale)))
-            )
-        )
-
-    def _is_clear(frag: Atoms, *, check_group: bool = True) -> bool:
-        pos_f = np.asarray(frag.get_positions(), dtype=float)
-        if pos_f.size == 0:
-            return True
-        syms_f = list(frag.get_chemical_symbols())
-        cov_f = tabulated_radii(syms_f, kind="covalent")
-        vdw_f = tabulated_radii(syms_f, kind="vdw") if enforce_vdw else None
-        for pos_o, cov_o, vdw_o in group_targets:
-            if not _pair_clear(
-                pos_f, cov_f, vdw_f, pos_o, cov_o, vdw_o, check_cov=check_group
-            ):
-                return False
-        if pack_ctx.pre_ads_pos is None or pack_ctx.pre_ads_radii is None:
-            return True
-        return _pair_clear(
-            pos_f,
-            cov_f,
-            vdw_f,
-            pack_ctx.pre_ads_pos,
-            pack_ctx.pre_ads_radii,
-            pack_ctx.pre_ads_vdw_radii,
-            check_cov=True,
-        )
-
-    if not known_clash and _is_clear(cand_frag, check_group=not group_cleared):
-        return winner
-    if not config.placement_clash_descent:
-        return None
-
     suffix = np.asarray(cand_frag.get_positions(), dtype=float)
-    suffixes = [np.asarray(f.get_positions(), dtype=float) for f in fragments]
     fixed_syms = [s for f in clearance_frags for s in f.get_chemical_symbols()]
-    clearance_targets = [
-        pos
+    clearance_dists = [
+        float(np.min(_mol_slab_pairwise_distances(suffix, pos, cell, pbc)))
         for f in clearance_frags
         if (pos := np.asarray(f.get_positions(), dtype=float)).size
     ]
-    if _min_dist_to_suffixes(
-        suffix, clearance_targets, cell=cell, pbc=pbc
-    ) < tuplet_clash_rescue_floor(list(cand_frag.get_chemical_symbols()), fixed_syms):
+    if min(clearance_dists, default=float("inf")) < tuplet_clash_rescue_floor(
+        list(cand_frag.get_chemical_symbols()), fixed_syms
+    ):
         return None
 
-    slab_cloud = (
-        pack_ctx.slab_cloud
-        if pack_ctx.slab_cloud is not None
-        else _maybe_slab_rescue_cloud(pack_ctx.slab_atoms, config)
-    )
-    assert slab_cloud is not None
-    fixed_pos, fixed_radii, fixed_vdw = _fixed_cloud_from_coverage_and_results(
-        pack_ctx.slab_atoms,
-        packed,
-        suffixes,
-        slab_cloud=slab_cloud,
-        include_vdw=bool(config.reject_vdw_overlaps),
+    fixed_pos, fixed_radii, fixed_vdw = _build_tuplet_rescue_cloud(
+        packed, fragments, pack_ctx, enforce_vdw=enforce_vdw
     )
     rescued = _try_rescue_suffix(
         winner,
@@ -693,7 +729,11 @@ def _append_to_packed_tuplet(
     )
     if rescued is None:
         return None
-    return rescued if _is_clear(rescued.atoms[rescued.slab_size :]) else None
+    return (
+        rescued
+        if _is_clear(rescued.atoms[rescued.slab_size :], rescued.placement_descriptor)
+        else None
+    )
 
 
 def _pose_site(pose: ScreeningResult) -> int:
@@ -802,24 +842,17 @@ def _resolve_catalog_neighbor_table(
     site_ids: Sequence[int | None],
     slab_atoms: Atoms,
     material_type: str,
-) -> tuple[
-    dict[int, np.ndarray] | None,
-    dict[int, str] | None,
-    SiteNeighborTable | None,
-]:
+) -> SiteNeighborTable | None:
     """Resolve full catalog geometry and precompute its neighbor table once."""
     catalog, catalog_types = _catalog_site_geometry(site_context, site_ids)
-    catalog_table = (
-        build_site_neighbor_table(
-            catalog,
-            np.asarray(slab_atoms.get_cell(), dtype=float),
-            material_aware_pbc(material_type),
-            catalog_types,
-        )
-        if catalog is not None
-        else None
+    if catalog is None:
+        return None
+    return build_site_neighbor_table(
+        catalog,
+        np.asarray(slab_atoms.get_cell(), dtype=float),
+        material_aware_pbc(material_type),
+        catalog_types,
     )
-    return catalog, catalog_types, catalog_table
 
 
 def _accept_packed_pose(
@@ -1282,6 +1315,7 @@ def assemble_quota_joint_configs(
     frame_cache: _FrameCache | None = None,
     seen_motifs: _MotifHistory | None = None,
     count_phase_state: list[int] | None = None,
+    slab_cloud: _SlabRescueCloud | None = None,
 ) -> list[list[ScreeningResult]]:
     """Build joint configs with exact per-species slot counts from *quotas*.
 
@@ -1320,6 +1354,7 @@ def assemble_quota_joint_configs(
         frag_cache=frag_cache,
         frame_cache=frame_cache,
         seen_motifs=seen_motifs,
+        slab_cloud=slab_cloud,
     )
     accessors = {
         mol: _make_pool_accessors(mol_pool, pack_ctx.frag_cache)
@@ -1424,20 +1459,6 @@ def _per_unit_surface_distances(
     return distances
 
 
-def _composite_adsorption_energies(
-    winners: Sequence[ScreeningResult],
-    opt_atoms: Atoms,
-    *,
-    E_slab: float,
-) -> tuple[float, float, float, float]:
-    """Return ``(e_adslab, e_mol_sum, e_ads_total, e_ads_per_mol)`` for a composite."""
-    e_adslab = float(opt_atoms.get_potential_energy())
-    e_mol_sum = float(sum(w.energy_adsorbate for w in winners))
-    e_ads_total = e_adslab - E_slab - e_mol_sum
-    e_ads_per_mol = e_ads_total / len(winners)
-    return e_adslab, e_mol_sum, e_ads_total, e_ads_per_mol
-
-
 def _finalize_relaxed_composite(
     winners: Sequence[ScreeningResult],
     opt_atoms: Atoms | None,
@@ -1487,9 +1508,10 @@ def _finalize_relaxed_composite(
                 )
             return [], dist_reason
 
-    e_adslab, e_mol_sum, e_ads_total, e_ads_per_mol = _composite_adsorption_energies(
-        winners, opt_atoms, E_slab=E_slab
-    )
+    e_adslab = float(opt_atoms.get_potential_energy())
+    e_mol_sum = float(sum(w.energy_adsorbate for w in winners))
+    e_ads_total = e_adslab - E_slab - e_mol_sum
+    e_ads_per_mol = e_ads_total / len(winners)
     ok, stage, cap_reason = _check_adsorption_energy_cap(
         e_ads_per_mol, config, label="E_ads per molecule"
     )

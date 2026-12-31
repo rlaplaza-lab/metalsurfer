@@ -2,7 +2,6 @@
 
 import logging
 import math
-from numbers import Real
 
 import numpy as np
 from ase import Atoms
@@ -234,11 +233,8 @@ def generate_placement_from_pose(
             len(conformers),
         )
         return None
-    if not all(
-        isinstance(v, Real)
-        and not isinstance(v, (bool, np.bool_))
-        and math.isfinite(float(v))
-        for v in (pose.x_abs, pose.y_abs, pose.z_abs)
+    if pose.z_abs is None or not all(
+        math.isfinite(float(v)) for v in (pose.x_abs, pose.y_abs, pose.z_abs)
     ):
         logger.warning("Pose must provide finite x_abs, y_abs, and z_abs")
         return None

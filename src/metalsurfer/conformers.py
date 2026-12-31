@@ -9,7 +9,6 @@ import numpy as np
 from ase import Atoms
 from ase.data import atomic_numbers
 
-from . import _rdkit
 from ._logging import warn_once
 from ._numeric_defaults import (
     ENERGY_DEDUP_THRESHOLD_DEFAULT_EV,
@@ -18,11 +17,11 @@ from ._numeric_defaults import (
 )
 from ._rdkit import (
     parse_smiles_preserving_mapped_hs,
+    require_rdkit_allchem,
     require_rdkit_chem,
 )
 from ._utils import deduplicate_sorted_by_energy_window
 from .config import AdsorptionConfig
-from .exceptions import DependencyMissingError
 from .placement._parallel import resolve_materialize_workers
 
 logger = logging.getLogger(__name__)
@@ -32,11 +31,6 @@ logger = logging.getLogger(__name__)
 # oligomers (e.g. long alkyl chains or polyaromatics).
 _MAX_SYMMETRY_DEDUP_ATOMS = 80
 _MAX_SYMMETRY_AUTOMORPHISMS = 2048
-
-
-def is_single_atom_pack(conformers: list[Atoms]) -> bool:
-    """Return whether the pack is non-empty and the first conformer is a single atom."""
-    return bool(conformers) and len(conformers[0]) == 1
 
 
 # Ground-state Hund's-rule spin multiplicity (2S + 1) for isolated neutral atoms.
@@ -331,82 +325,14 @@ def _deduplicate_rdkit_conformers(
     )
 
 
-def create_conformers_from_smiles(
+def _embed_and_ff_optimize_conformers(
+    mol: Any,
     smiles: str,
-    calculator=None,
-    *,
     config: AdsorptionConfig,
-    ts_model=None,
-) -> tuple[list[Atoms], list[float]] | None:
-    """Generate 3-D conformers for *smiles* via RDKit, optionally score them.
-
-    When *ts_model* is provided (or ``calculator._model`` for a TorchSim
-    calculator), all conformers are scored in a single batched ``ts.static()``
-    call instead of one-by-one through the calculator. This is significantly
-    faster on GPU.
-
-    Returns ``(conformers, energies)`` or ``None`` on failure.
-
-    Parameters
-    ----------
-    smiles
-        SMILES string of the molecule.
-    calculator
-        Optional ASE calculator for energy evaluation.
-    config
-        Adsorption configuration.
-    ts_model
-        Optional TorchSim model for batched scoring.
-    """
-    Chem = require_rdkit_chem("create_conformers_from_smiles")
-    AllChem = _rdkit.AllChem
-    if AllChem is None:
-        raise DependencyMissingError(
-            "rdkit", "create_conformers_from_smiles", _rdkit._RDKIT_INSTALL_HINT
-        )
-
-    mol = parse_smiles_preserving_mapped_hs(
-        smiles, feature="create_conformers_from_smiles"
-    )
-    if mol is None:
-        logger.warning("Could not parse SMILES: %s", smiles)
-        return None
-    if mol.GetNumAtoms() == 0:
-        logger.warning("Empty SMILES contains no atoms: %s", smiles)
-        return None
-    if len(Chem.GetMolFrags(mol)) > 1:
-        logger.warning(
-            "Disconnected multi-fragment SMILES is not supported: %s", smiles
-        )
-        return None
-
-    mol = Chem.AddHs(mol)
-    mol_meta: tuple[list[str], int, int] | None = None
-
-    def _build_boxed_atoms(positions: np.ndarray) -> Atoms:
-        nonlocal mol_meta
-        if mol_meta is None:
-            mol_meta = (
-                [atom.GetSymbol() for atom in mol.GetAtoms()],
-                int(Chem.GetFormalCharge(mol)),
-                _estimate_spin_multiplicity(mol),
-            )
-        symbols, charge, spin = mol_meta
-        atoms = Atoms(symbols=symbols, positions=positions)
-        atoms.cell = [config.vacuum_box_size] * 3
-        atoms.set_pbc([False, False, False])
-        atoms.info["charge"] = charge
-        atoms.info["spin"] = spin
-        return atoms
-
-    if mol.GetNumAtoms() == 1:
-        # Lone atoms have a single trivial conformer and no GNN edges;
-        # reference.py uses UMA atom_refs for E_mol.
-        logger.info("Created 1 conformer for %s", smiles)
-        return [_build_boxed_atoms(np.zeros((1, 3), dtype=float))], [0.0]
-
+    AllChem: Any,
+) -> list[tuple[int, np.ndarray]] | None:
+    """Embed 3D conformers, run MMFF/UFF optimization, and keep finite coordinates."""
     rdkit_seed = int(config.seed) % INT32_SEED_MODULUS
-
     conf_ids: list[int] = []
     for use_random in (False, True):
         embed_kwargs: dict[str, Any] = {
@@ -418,7 +344,7 @@ def create_conformers_from_smiles(
         conf_ids = [int(cid) for cid in AllChem.EmbedMultipleConfs(mol, **embed_kwargs)]
         if conf_ids:
             break
-    if len(conf_ids) == 0:
+    if not conf_ids:
         logger.warning("Failed to generate any conformer for %s", smiles)
         return None
 
@@ -454,35 +380,41 @@ def create_conformers_from_smiles(
             smiles,
         )
         ff_results = [(-1, float("nan"))] * len(conf_ids)
-    for conf_id, (status, _ff_energy) in zip(conf_ids, ff_results, strict=True):
-        if status == 1:
-            logger.debug(
-                "%s did not converge for conformer %d of %s", ff_name, conf_id, smiles
-            )
 
     finite_coords: list[tuple[int, np.ndarray]] = []
     valid_ff_coords: list[tuple[int, np.ndarray]] = []
     for conf_id, (status, ff_energy) in zip(conf_ids, ff_results, strict=True):
-        conf = mol.GetConformer(conf_id)
-        positions = np.asarray(conf.GetPositions(), dtype=float)
+        if status == 1:
+            logger.debug(
+                "%s did not converge for conformer %d of %s", ff_name, conf_id, smiles
+            )
+        positions = np.asarray(mol.GetConformer(conf_id).GetPositions(), dtype=float)
         if not np.all(np.isfinite(positions)):
             continue
         finite_coords.append((conf_id, positions))
         if int(status) != -1 and math.isfinite(float(ff_energy)):
             valid_ff_coords.append((conf_id, positions))
 
-    selected_coords = valid_ff_coords if valid_ff_coords else finite_coords
+    selected_coords = valid_ff_coords or finite_coords
     if not selected_coords:
         logger.warning("No conformers with finite coordinates for %s", smiles)
         return None
+    return selected_coords
 
-    kept_conf_ids = [conf_id for conf_id, _ in selected_coords]
-    conformers = [_build_boxed_atoms(positions) for _, positions in selected_coords]
 
-    score_model = ts_model
-    if score_model is None and calculator is not None:
-        score_model = getattr(calculator, "_model", None)
-
+def _score_conformers(
+    conformers: list[Atoms],
+    *,
+    calculator: Any,
+    ts_model: Any,
+    config: AdsorptionConfig,
+) -> list[float]:
+    """Evaluate conformer energies via TorchSim batch, ASE calculator, or zero fallback."""
+    score_model = (
+        ts_model
+        if ts_model is not None
+        else (getattr(calculator, "_model", None) if calculator is not None else None)
+    )
     if score_model is not None:
         # Lazy: importing metalsurfer.optimization pulls torch via _deps.
         from .optimization import batch_static
@@ -490,17 +422,96 @@ def create_conformers_from_smiles(
         results = batch_static(
             conformers, score_model, config=config, require_finite_energy=False
         )
-        energies = [e for e, _f in results]
-    elif calculator is not None:
-        energies = []
+        return [e for e, _f in results]
+    if calculator is not None:
+        energies: list[float] = []
         for atoms in conformers:
             atoms.calc = calculator
             try:
                 energies.append(atoms.get_potential_energy())
             finally:
                 atoms.calc = None
-    else:
-        energies = [0.0] * len(conformers)
+        return energies
+    return [0.0] * len(conformers)
+
+
+def create_conformers_from_smiles(
+    smiles: str,
+    calculator=None,
+    *,
+    config: AdsorptionConfig,
+    ts_model=None,
+) -> tuple[list[Atoms], list[float]] | None:
+    """Generate 3-D conformers for *smiles* via RDKit, optionally score them.
+
+    When *ts_model* is provided (or ``calculator._model`` for a TorchSim
+    calculator), all conformers are scored in a single batched ``ts.static()``
+    call instead of one-by-one through the calculator. This is significantly
+    faster on GPU.
+
+    Returns ``(conformers, energies)`` or ``None`` on failure.
+
+    Parameters
+    ----------
+    smiles
+        SMILES string of the molecule.
+    calculator
+        Optional ASE calculator for energy evaluation.
+    config
+        Adsorption configuration.
+    ts_model
+        Optional TorchSim model for batched scoring.
+    """
+    Chem = require_rdkit_chem("create_conformers_from_smiles")
+    AllChem = require_rdkit_allchem("create_conformers_from_smiles")
+
+    mol = parse_smiles_preserving_mapped_hs(
+        smiles, feature="create_conformers_from_smiles"
+    )
+    if mol is None:
+        logger.warning("Could not parse SMILES: %s", smiles)
+        return None
+    if mol.GetNumAtoms() == 0:
+        logger.warning("Empty SMILES contains no atoms: %s", smiles)
+        return None
+    if len(Chem.GetMolFrags(mol)) > 1:
+        logger.warning(
+            "Disconnected multi-fragment SMILES is not supported: %s", smiles
+        )
+        return None
+
+    mol = Chem.AddHs(mol)
+
+    def _build_boxed_atoms(
+        positions_list: list[np.ndarray],
+    ) -> list[Atoms]:
+        symbols = [atom.GetSymbol() for atom in mol.GetAtoms()]
+        charge = int(Chem.GetFormalCharge(mol))
+        spin = _estimate_spin_multiplicity(mol)
+        box = [config.vacuum_box_size] * 3
+        built: list[Atoms] = []
+        for pos in positions_list:
+            atoms = Atoms(symbols=symbols, positions=pos, cell=box, pbc=False)
+            atoms.info["charge"] = charge
+            atoms.info["spin"] = spin
+            built.append(atoms)
+        return built
+
+    if mol.GetNumAtoms() == 1:
+        # Lone atoms have a single trivial conformer and no GNN edges;
+        # reference.py uses UMA atom_refs for E_mol.
+        logger.info("Created 1 conformer for %s", smiles)
+        return _build_boxed_atoms([np.zeros((1, 3), dtype=float)]), [0.0]
+
+    selected_coords = _embed_and_ff_optimize_conformers(mol, smiles, config, AllChem)
+    if selected_coords is None:
+        return None
+
+    kept_conf_ids = [conf_id for conf_id, _ in selected_coords]
+    conformers = _build_boxed_atoms([pos for _, pos in selected_coords])
+    energies = _score_conformers(
+        conformers, calculator=calculator, ts_model=ts_model, config=config
+    )
 
     conformers, energies = _deduplicate_rdkit_conformers(
         mol,
@@ -557,21 +568,15 @@ def remove_duplicate_conformers(
             tuple(conf.get_chemical_symbols()),
         ),
         is_duplicate_fn=lambda cand, kept: (
-            cand[1] == kept[1]
-            and _kabsch_rmsd(cand[0], kept[0], centered=True) < distance_threshold
+            cand[1] == kept[1] and _kabsch_rmsd(cand[0], kept[0]) < distance_threshold
         ),
     )
 
 
-def _kabsch_rmsd(
-    pos_a: np.ndarray, pos_b: np.ndarray, *, centered: bool = False
-) -> float:
-    """RMSD after optimal Kabsch rotation, so orientation-equivalent conformers match.
+def _kabsch_rmsd(pos_a: np.ndarray, pos_b: np.ndarray) -> float:
+    """RMSD between pre-centred point clouds after optimal Kabsch rotation.
 
-    Both point sets are centred on their centroids (unless *centered* is True),
-    then ``pos_a`` is rotated by the optimal rotation (SVD of the
-    cross-covariance) before measuring RMSD against ``pos_b``. Returns ``inf``
-    when the atom counts disagree.
+    Returns ``inf`` when the atom counts disagree.
     """
     a = np.asarray(pos_a, dtype=float)
     b = np.asarray(pos_b, dtype=float)
@@ -579,9 +584,6 @@ def _kabsch_rmsd(
         return float("inf")
     if len(a) == 0:
         return 0.0
-    if not centered:
-        a = a - np.mean(a, axis=0)
-        b = b - np.mean(b, axis=0)
     if len(a) == 1:
         return float(np.linalg.norm(a[0] - b[0]))
     H = a.T @ b

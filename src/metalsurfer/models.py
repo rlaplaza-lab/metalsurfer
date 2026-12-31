@@ -37,7 +37,7 @@ from ._csv_coerce import (
 from ._csv_coerce import (
     require_row_value as _require_row_value,
 )
-from ._utils import cell_has_volume, require_real
+from ._utils import cell_has_volume, require_finite_float
 from .reporting import (
     FailureSummary,
 )
@@ -145,12 +145,7 @@ class PlacementPose:
 
     def __post_init__(self) -> None:
         """Validate that ``z_abs`` is finite and pose is single-body molecular."""
-        val = require_real("PlacementPose.z_abs", self.z_abs)
-        if not math.isfinite(val):
-            raise ValueError(
-                f"PlacementPose.z_abs must be a finite float, got {self.z_abs!r}"
-            )
-        self.z_abs = val
+        self.z_abs = require_finite_float(self.z_abs, "PlacementPose.z_abs")
         if cast(str | None, self.orientation_type) == "dissociative":
             raise ValueError(
                 "PlacementPose represents a rigid single-body molecular pose and "
@@ -184,41 +179,9 @@ INITIAL_PROVENANCE_COLUMN_MAP: dict[str, str] = {
 }
 
 
-_INITIAL_PROVENANCE_COLUMN_SET: frozenset[str] = frozenset(
+_INITIAL_PROVENANCE_COLUMNS: frozenset[str] = frozenset(
     INITIAL_PROVENANCE_COLUMN_MAP.values()
 )
-
-
-def _provenance_export_fields(values: Mapping[str, Any]) -> dict[str, Any]:
-    """Map in-memory provenance attrs to ``initial_*`` CSV columns.
-
-    Parameters
-    ----------
-    values
-        In-memory provenance attribute mapping.
-    """
-    row: dict[str, Any] = {}
-    for attr, export_name in INITIAL_PROVENANCE_COLUMN_MAP.items():
-        val = values[attr]
-        if attr == "slab_indices":
-            if val is None:
-                row[export_name] = None
-            elif len(val) == 0:
-                row[export_name] = "[]"
-            else:
-                row[export_name] = ",".join(str(i) for i in val)
-        elif attr == "fragment_positions":
-            row[export_name] = json.dumps(list(val)) if val is not None else None
-        else:
-            row[export_name] = val
-    return row
-
-
-def _row_has_initial_columns(row: Mapping[str, Any]) -> bool:
-    return any(
-        key in _INITIAL_PROVENANCE_COLUMN_SET and not _row_is_missing(val)
-        for key, val in row.items()
-    )
 
 
 def _initial_cell(row: Mapping[str, Any], attr: str) -> Any:
@@ -242,10 +205,6 @@ def _coerce_slab_indices(value: Any) -> tuple[int, ...] | None:
     if text == "[]":
         return ()
     return tuple(_row_parse_int_strict(x) for x in text.split(","))
-
-
-def _coerce_site_type(value: Any) -> str | None:
-    return None if _row_is_missing(value) else str(value)
 
 
 _LEAN_POSE_COLUMNS: tuple[tuple[str, Callable[[Any], Any]], ...] = (
@@ -287,7 +246,9 @@ _RICH_FIELD_COERCERS: dict[str, Callable[[Mapping[str, Any]], Any]] = {
     "site_index": lambda row: _row_parse_int_strict(
         _require_initial(row, "site_index")
     ),
-    "site_type": lambda row: _coerce_site_type(_initial_cell(row, "site_type")),
+    "site_type": lambda row: (
+        None if _row_is_missing(v := _initial_cell(row, "site_type")) else str(v)
+    ),
     "tilt_deg": lambda row: _row_parse_float_strict(_require_initial(row, "tilt_deg")),
     "azimuth_deg": lambda row: _row_parse_float_strict(
         _require_initial(row, "azimuth_deg")
@@ -405,10 +366,21 @@ class PlacementDescriptor:
             "quat_z": float(self.quat_z),
         }
         if include_provenance:
-            prov_vals = {
-                attr: getattr(self, attr) for attr in INITIAL_PROVENANCE_COLUMN_MAP
-            }
-            row.update(_provenance_export_fields(prov_vals))
+            for attr, export_name in INITIAL_PROVENANCE_COLUMN_MAP.items():
+                val = getattr(self, attr)
+                if attr == "slab_indices":
+                    if val is None:
+                        row[export_name] = None
+                    elif len(val) == 0:
+                        row[export_name] = "[]"
+                    else:
+                        row[export_name] = ",".join(str(i) for i in val)
+                elif attr == "fragment_positions":
+                    row[export_name] = (
+                        json.dumps(list(val)) if val is not None else None
+                    )
+                else:
+                    row[export_name] = val
         return row
 
     @classmethod
@@ -444,7 +416,10 @@ class PlacementDescriptor:
                 "or a 'placement_id' column"
             )
 
-        if not _row_has_initial_columns(row):
+        if not any(
+            key in _INITIAL_PROVENANCE_COLUMNS and not _row_is_missing(val)
+            for key, val in row.items()
+        ):
             values = dict(_RESOLVED_LEAN_PLACEHOLDERS)
             values.update(pose)
             values["placement_index"] = pid
@@ -1317,9 +1292,7 @@ def saturation_molecule_label(molecules: Sequence[str]) -> str:
     digest = hashlib.sha256(encoded).hexdigest()[:16]
     suffix = f"~h{digest}"
     max_prefix = _MAX_SATURATION_LABEL_BYTES - len(suffix)
-    prefix = encoded[:max_prefix].decode("utf-8", errors="ignore")
-    if prefix.endswith("~"):
-        prefix = prefix[:-1]
+    prefix = encoded[:max_prefix].decode("utf-8", errors="ignore").removesuffix("~")
     return f"{prefix}{suffix}"
 
 

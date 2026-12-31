@@ -33,6 +33,11 @@ def _available_cpu_count() -> int:
     return os.cpu_count() or 1
 
 
+def _validate_n_jobs(n_jobs: int) -> None:
+    if isinstance(n_jobs, (bool, np.bool_)) or n_jobs == 0:
+        raise ValueError("n_jobs must be a non-zero integer")
+
+
 def resolve_materialize_workers(
     n_jobs: int = DEFAULT_N_JOBS,
     *,
@@ -55,8 +60,7 @@ def resolve_materialize_workers(
     cpu_count
         Optional CPU count override.
     """
-    if isinstance(n_jobs, (bool, np.bool_)) or n_jobs == 0:
-        raise ValueError("n_jobs must be a non-zero integer")
+    _validate_n_jobs(n_jobs)
     cpus = cpu_count if cpu_count is not None else _available_cpu_count()
     cpus = max(int(cpus), 1)
     workers = max(1, cpus + 1 + int(n_jobs)) if n_jobs < 0 else max(1, int(n_jobs))
@@ -73,8 +77,7 @@ def parallel_map[T, R](
     min_tasks: int = 2,
 ) -> list[R]:
     """Map *fn* in order. Serial when workers are 1 or ``len(items) < min_tasks``."""
-    if isinstance(n_jobs, (bool, np.bool_)) or n_jobs == 0:
-        raise ValueError("n_jobs must be a non-zero integer")
+    _validate_n_jobs(n_jobs)
     sequenced = list(items)
     count = len(sequenced)
     if count < min_tasks or n_jobs == 1:

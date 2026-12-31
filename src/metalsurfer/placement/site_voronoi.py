@@ -24,7 +24,8 @@ from ._constants import (
     _SITE_DEDUP_TOLERANCE_ANG,
     _SITE_NEIGHBOR_ABS_TOL_ANGSTROM,
 )
-from .geometry import _normalize_rows, framework_radii_from_symbols
+from .cutoffs import tabulated_radii
+from .geometry import _normalize_rows
 from .site_coords import (
     _build_periodic_images,
     _deduplicate_points,
@@ -97,8 +98,7 @@ def _subdivide_void_ridges(
         if edge_len <= target_spacing:
             continue
         n_sub = min(int(edge_len / target_spacing), _VOID_RIDGE_MAX_SUBDIVISIONS)
-        for s in range(1, n_sub + 1):
-            mid_pts.append(v0 + (s / (n_sub + 1)) * edge_vec)
+        mid_pts.extend(v0 + (s / (n_sub + 1)) * edge_vec for s in range(1, n_sub + 1))
     if not mid_pts:
         return None
     mid_arr, mid_clears, mid_nn, mid_ok = eval_void_gate(
@@ -176,7 +176,7 @@ def generate_voronoi_void_sites(
     radii = (
         np.asarray(framework_radii, dtype=float)
         if framework_radii is not None
-        else framework_radii_from_symbols(list(symbols))
+        else tabulated_radii(list(symbols), kind="covalent")
     )
     if len(radii) != len(pos):
         raise ValueError(

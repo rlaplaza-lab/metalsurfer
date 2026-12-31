@@ -17,30 +17,7 @@ from metalsurfer.surface_prep import create_slab_from_atoms
 from metalsurfer.symmetry import SymmetryAnalysisError, SymmetryAnalyzer
 
 from .conftest import make_nanoparticle, make_slab
-from .placement._helpers import _make_site as _base_make_site
-
-
-def _make_site(
-    xyz: np.ndarray | list[float],
-    *,
-    normal: np.ndarray | list[float] = (0.0, 0.0, 1.0),
-    site_type: str = "atop",
-    slab_indices: tuple[int, ...] = (0,),
-    material_type: str = "slab",
-    site_source: str = "test",
-    env_fingerprint: tuple = (("Cu",), (), 0),
-    kind: str = "wall",
-):
-    return _base_make_site(
-        xyz,
-        normal=normal,
-        site_type=site_type,
-        slab_indices=slab_indices,
-        material_type=material_type,
-        source=site_source,
-        env_fingerprint=env_fingerprint,
-        kind=kind,
-    )
+from .placement._helpers import _make_site
 
 
 def _cu4_slab() -> Atoms:
@@ -674,8 +651,8 @@ def test_skewed_cell_orbit_matches_cartesian_mic_not_fractional_fold():
     analyzer = SymmetryAnalyzer(atoms, symmetry_tolerance=tol, mode="periodic")
     orbits = analyzer.analyze_site_symmetry(
         [
-            _make_site(p0, site_source="topology", env_fingerprint=(("Cu",), (), 1)),
-            _make_site(p1, site_source="topology", env_fingerprint=(("Cu",), (), 1)),
+            _make_site(p0, source="topology", env_fingerprint=(("Cu",), (), 1)),
+            _make_site(p1, source="topology", env_fingerprint=(("Cu",), (), 1)),
         ],
         planar=False,
     )
@@ -916,7 +893,7 @@ def test_orbit_verification_accepts_order_two_merge_within_symtol():
     sites = [
         _make_site(
             [x, 0.0, 0.0],
-            site_source="rolling_probe",
+            source="rolling_probe",
             env_fingerprint=(("Cu",), (0.0,), 0),
         )
         for x in (0.0, 0.06, 2.53)
@@ -948,7 +925,7 @@ def test_cluster_symmetry_outside_padded_box_and_rotated_trimer():
             [x, 0.0, 0.0],
             normal=[np.sign(x), 0.0, 0.0],
             material_type="nanoparticle",
-            site_source="rolling_probe",
+            source="rolling_probe",
             env_fingerprint=(("Cu",), (0.0,), 0),
         )
         for x in (7.5, -7.5)
@@ -992,7 +969,7 @@ def test_analyze_site_symmetry_handles_normal_angle_chaining():
                 float(np.sin(np.deg2rad(ang))),
                 float(np.cos(np.deg2rad(ang))),
             ],
-            site_source="rolling_probe",
+            source="rolling_probe",
             env_fingerprint=(("Cu",), (0.0,), 0),
         )
         for xyz, ang in zip(coords, angles_deg, strict=True)
@@ -1010,7 +987,7 @@ def test_analyze_site_symmetry_handles_distance_chaining():
     sites = [
         _make_site(
             [x, 0.0, 2.0],
-            site_source="rolling_probe",
+            source="rolling_probe",
             env_fingerprint=(("Cu",), (0.0,), 0),
         )
         for x in (0.0, 2.57, 0.14)
@@ -1026,7 +1003,7 @@ def test_analyze_site_symmetry_runs_single_orbit_connectivity_pass(monkeypatch):
     sites = [
         _make_site(
             [x, y, 2.0],
-            site_source="rolling_probe",
+            source="rolling_probe",
             env_fingerprint=(("Cu",), (0.0,), 0),
         )
         for x in (0.0, 2.5)

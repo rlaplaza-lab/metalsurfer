@@ -64,21 +64,13 @@ def warn_once(
     logger.warning(message, *args, **kwargs)
 
 
-def _format_ctx_prefix(ctx: dict[str, Any]) -> str:
+def _ctx_prefix_from_context() -> str:
+    ctx = _LOG_CTX.get()
     if not ctx:
         return ""
-    parts = []
-    for k in CTX_KEY_ORDER:
-        if k in ctx:
-            parts.append(f"{k}={ctx[k]}")
-    for k, v in ctx.items():
-        if k not in CTX_KEY_ORDER:
-            parts.append(f"{k}={v}")
+    parts = [f"{k}={ctx[k]}" for k in CTX_KEY_ORDER if k in ctx]
+    parts.extend(f"{k}={v}" for k, v in ctx.items() if k not in CTX_KEY_ORDER)
     return "[" + " ".join(parts) + "] "
-
-
-def _ctx_prefix_from_context() -> str:
-    return _format_ctx_prefix(_LOG_CTX.get() or {})
 
 
 def ensure_log_record_defaults() -> None:
@@ -233,8 +225,6 @@ class _LogStreamToLogger(io.TextIOBase):
         """
         if not s:
             return 0
-        if not isinstance(s, str):
-            s = str(s)
         if getattr(_EMITTING_STATE, "active", False):
             self._call_fallback(s)
             return len(s)
