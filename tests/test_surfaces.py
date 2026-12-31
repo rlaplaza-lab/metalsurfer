@@ -50,7 +50,13 @@ from metalsurfer.surface_prep._surfaces import (
     accept_substrate_for_api,
 )
 
-from .conftest import StubCalculator, make_nanoparticle, make_slab, make_water
+from .conftest import (
+    StubCalculator,
+    make_nanoparticle,
+    make_slab,
+    make_substrate,
+    make_water,
+)
 
 
 @contextmanager
@@ -518,7 +524,7 @@ class TestSubstituteAlloy(_ModifierTestBase):
                 guest_fraction=0.5,
                 relaxation_mode="none",
                 calculator=calc,
-                n_variants=2,
+                n_variants=1,
                 results_dir=tmpdir,
                 config=AdsorptionConfig(),
             )
@@ -978,7 +984,8 @@ class TestValidateSubstrate:
         )
         mol = Atoms("C2", positions=[[0, 0, 0], [5, 0, 0]])
         with pytest.raises(
-            GeometryValidationError, match="resize_substrate_for_molecule"
+            GeometryValidationError,
+            match=r"In-plane periodic.*resize_substrate_for_molecule",
         ):
             validate_substrate(
                 atoms,
@@ -1775,22 +1782,11 @@ def test_variant_batch_relaxation_and_torchsim_gate(monkeypatch):
         _run_batch([v1, v2])
 
 
-def test_porous_deposit_adatoms_rank_alloy_and_null_results_guards(
-    monkeypatch, tmp_path
-):
-    """Porous void adatoms stay at pore center; _rank_alloy_variants & cache guards."""
+def _porous_void_site(xyz: np.ndarray | list[float]):
     from metalsurfer.placement.site_types import Site
 
-    # 1. Porous void/pore adatoms must not be offset +adsorption_height along +z.
-    cage = Atoms(
-        "Si2",
-        positions=[[0.0, 0.0, 0.0], [5.0, 5.0, 5.0]],
-        cell=[10.0, 10.0, 20.0],
-        pbc=True,
-    )
-    pore_xyz = np.array([2.5, 2.5, 2.5])
-    pore_site = Site(
-        xyz=pore_xyz,
+    return Site(
+        xyz=np.asarray(xyz, dtype=float),
         normal=np.zeros(3),
         site_type="pore",
         slab_indices=(0,),
@@ -1799,6 +1795,21 @@ def test_porous_deposit_adatoms_rank_alloy_and_null_results_guards(
         env_fingerprint=(("Si",), (), 0),
         kind="void",
     )
+
+
+def test_porous_deposit_adatoms_rank_alloy_and_null_results_guards(
+    monkeypatch, tmp_path
+):
+    """Porous void adatoms stay at pore center; _rank_alloy_variants & cache guards."""
+    # 1. Porous void/pore adatoms must not be offset +adsorption_height along +z.
+    cage = Atoms(
+        "Si2",
+        positions=[[0.0, 0.0, 0.0], [5.0, 5.0, 5.0]],
+        cell=[10.0, 10.0, 20.0],
+        pbc=True,
+    )
+    pore_xyz = np.array([2.5, 2.5, 2.5])
+    pore_site = _porous_void_site(pore_xyz)
     monkeypatch.setattr(
         surf_mod, "_get_hollow_sites_for_adatoms", lambda *_a, **_k: [pore_site]
     )
@@ -1818,9 +1829,6 @@ def test_porous_deposit_adatoms_rank_alloy_and_null_results_guards(
     # 2. _rank_alloy_variants re-raises OptimizationError instead of falling back.
     from metalsurfer import optimization as opt_mod
 
-    class _FakeTSCalc:
-        _model = object()
-
     monkeypatch.setattr(
         opt_mod,
         "batch_static",
@@ -1829,7 +1837,7 @@ def test_porous_deposit_adatoms_rank_alloy_and_null_results_guards(
     with pytest.raises(OptimizationError, match="boom"):
         surf_mod._rank_alloy_variants(
             [cage],
-            calculator=_FakeTSCalc(),
+            calculator=types.SimpleNamespace(_model=object()),
             config=AdsorptionConfig(),
             context="Alloy variant",
         )
@@ -1880,7 +1888,7 @@ def test_substitute_alloy_validation_pbc_propagation_and_nonfinite_post_energy(
         )
 
     np_sub = Substrate(make_nanoparticle(), material_type="nanoparticle")
-    with pytest.raises(ValueError, match="non-periodic") as exc_info:
+    with pytest.raises(ValueError, match="non-periodic"):
         substitute_alloy(
             np_sub,
             "Au",
@@ -1892,7 +1900,28 @@ def test_substitute_alloy_validation_pbc_propagation_and_nonfinite_post_energy(
             config=AdsorptionConfig(),
             results_dir=str(tmp_path),
         )
-    assert not isinstance(exc_info.value, OptimizationError)
+
+    # Ranking succeeds with finite energy, then post-ranking relaxation yields NaN energy.
+    class _NanOnRelaxCalc(StubCalculator):
+        def get_potential_energy(self, atoms=None, **_kwargs) -> float:
+            self.calls += 1
+            val = -1.0 if self.calls == 1 else float("nan")
+            self.results = {"energy": val}
+            return val
+
+    with pytest.raises(OptimizationError, match="non-finite energy"):
+        substitute_alloy(
+            slab,
+            "Ru",
+            "Cu",
+            guest_fraction=0.25,
+            calculator=_NanOnRelaxCalc(),
+            n_variants=1,
+            relaxation_mode="ionic_only",
+            relaxation_steps=1,
+            config=AdsorptionConfig(),
+            results_dir=str(tmp_path),
+        )
 
 
 def test_surface_prep_negative_c_all_frozen_tilted_2d_and_nonfinite_np(caplog):
@@ -2074,7 +2103,6 @@ def test_deposit_adatoms_full_mode_stress_upgrade_skips_redundant_batch_static(
     from types import SimpleNamespace
 
     from metalsurfer.optimization import TorchSimCalculator
-    from metalsurfer.placement.site_types import Site
 
     cage = Atoms(
         "Si4",
@@ -2088,26 +2116,8 @@ def test_deposit_adatoms_full_mode_stress_upgrade_skips_redundant_batch_static(
         pbc=[True, True, True],
     )
     pore_sites = [
-        Site(
-            xyz=np.array([3.7, 3.7, 3.7]),
-            normal=np.zeros(3),
-            site_type="pore",
-            slab_indices=(0,),
-            material_type="porous",
-            site_source="voronoi",
-            env_fingerprint=(("Si",), (), 0),
-            kind="void",
-        ),
-        Site(
-            xyz=np.array([11.1, 11.1, 11.1]),
-            normal=np.zeros(3),
-            site_type="pore",
-            slab_indices=(0,),
-            material_type="porous",
-            site_source="voronoi",
-            env_fingerprint=(("Si",), (), 0),
-            kind="void",
-        ),
+        _porous_void_site([3.7, 3.7, 3.7]),
+        _porous_void_site([11.1, 11.1, 11.1]),
     ]
     monkeypatch.setattr(
         surf_mod, "_get_hollow_sites_for_adatoms", lambda *_a, **_k: pore_sites
@@ -2374,21 +2384,11 @@ def test_substitute_alloy_top_layer_fraction_and_create_slab_from_bulk_relax(
     )
     assert alloy.atoms.get_chemical_symbols().count("Au") == 6
 
-    class _FakeBulk:
-        def __init__(self, bulk_src_id_from_db: str):
-            self.src_id = bulk_src_id_from_db
-
-    class _FakeSlabObj:
-        def __init__(self, atoms):
-            self.atoms = atoms
-
-    class _FakeSlab:
-        @staticmethod
-        def from_bulk_get_specific_millers(bulk, specific_millers):
-            return [_FakeSlabObj(make_slab(symbol="Cu", nx=2, ny=2, n_layers=2))]
-
-    monkeypatch.setattr(
-        surf_mod, "_import_fairchem_bulk_slab", lambda: (_FakeBulk, _FakeSlab)
+    _install_fake_fairchem_oc(
+        monkeypatch,
+        slab_factory=lambda _b, _m: [
+            types.SimpleNamespace(atoms=make_slab(symbol="Cu", nx=2, ny=2, n_layers=2))
+        ],
     )
     out = surf_mod.create_slab_from_bulk(
         bulk_id="mp-30",
@@ -2595,3 +2595,218 @@ def test_deposit_adatoms_shortfall_warns_at_most_once_across_variants(tmp_path, 
         if r.levelno == logging.WARNING and "min_adatom_separation" in r.getMessage()
     ]
     assert len(shortfall_warnings) == 1
+
+
+def _z_energy_calc(e_low: float, e_high: float) -> StubCalculator:
+    class _Calc(StubCalculator):
+        def get_potential_energy(self, atoms=None, **_kwargs) -> float:
+            self.calls += 1
+            z0 = float(atoms.positions[0, 2]) if atoms is not None else 0.0
+            val = e_low if z0 < 0.1 else e_high
+            self.results = {"energy": val}
+            return val
+
+    return _Calc()
+
+
+def test_multi_variant_ase_ranking_avoids_aliased_stale_calculators(monkeypatch):
+    """Multi-variant ASE relaxation detaches shared mutable calc; Branch 2 rejects aliased calcs."""
+    from metalsurfer.optimization import TorchSimCalculator
+
+    v0 = make_slab(symbol="Cu", nx=2, ny=2, n_layers=1)
+    v1 = v0.copy()
+    v1.positions[0, 2] += 0.25
+
+    # 1. _relax_variant_batch detaches shared plain ASE calculator across multiple variants,
+    #    and _rank_alloy_variants picks v0 (-5.0) without attaching stale v1 (-1.0) calc.
+    shared_calc = _z_energy_calc(-5.0, -1.0)
+    relaxed_vars, eff_calc, cached_e = surf_mod._relax_variant_batch(
+        [v0, v1],
+        calculator=shared_calc,
+        mode="ionic_only",
+        optimizer_name="fire",
+        fmax=0.05,
+        steps=1,
+        config=AdsorptionConfig(),
+        context="test_alias",
+        material_type="slab",
+    )
+    assert cached_e == pytest.approx([-5.0, -1.0])
+    assert all(rv.calc is None for rv in relaxed_vars)
+    best_e, best_atoms, err = surf_mod._rank_alloy_variants(
+        relaxed_vars,
+        calculator=eff_calc,
+        precomputed_energies=cached_e,
+        material_type="slab",
+    )
+    assert err is None and best_atoms is not None
+    assert best_e == pytest.approx(-5.0)
+    assert best_atoms.calc is None
+
+    # 2. Direct Branch 1 call with aliased calculator on best_idx=0 also detaches stale calc.
+    aliased_0, aliased_1 = v0.copy(), v1.copy()
+    aliased_0.calc = shared_calc
+    aliased_1.calc = shared_calc
+    _, best_direct, _ = surf_mod._rank_alloy_variants(
+        [aliased_0, aliased_1],
+        calculator=shared_calc,
+        precomputed_energies=[-5.0, -1.0],
+        material_type="slab",
+    )
+    assert best_direct is not None and best_direct.calc is None
+
+    # 3. Branch 2 must not blindly pick index 0 when variants alias one calculator.
+    branch2_calc = _z_energy_calc(-1.0, -8.0)
+    branch2_calc.results = {"energy": -1.0}
+    b0, b1 = v0.copy(), v1.copy()
+    b0.calc = branch2_calc
+    b1.calc = branch2_calc
+    best_e2, best_at2, err2 = surf_mod._rank_alloy_variants(
+        [b0, b1],
+        calculator=branch2_calc,
+        material_type="slab",
+    )
+    assert err2 is None and best_at2 is not None
+    assert best_e2 == pytest.approx(-8.0)
+    assert float(best_at2.positions[0, 2]) == pytest.approx(0.25)
+
+    # 4. _relax_slab_ase_single with TorchSimCalculator snapshots into a fresh precomputed calc.
+    ts_model = types.SimpleNamespace(device="cpu", compute_stress=False)
+    ts_calc = TorchSimCalculator(
+        ts_model, model_name="uma-s-1p1", device="cpu", task_name="oc20"
+    )
+
+    def _fake_ts_calculate(self, atoms=None, properties=None, system_changes=None):
+        _ = (properties, system_changes)
+        n = len(atoms) if atoms is not None else 0
+        self.results = {
+            "energy": -12.34,
+            "free_energy": -12.34,
+            "forces": np.zeros((n, 3), dtype=float),
+        }
+
+    monkeypatch.setattr(TorchSimCalculator, "calculate", _fake_ts_calculate)
+    relaxed_ts = surf_mod._relax_slab_ase_single(
+        v0,
+        ts_calc,
+        mode="ionic_only",
+        optimizer_name="fire",
+        fmax=0.05,
+        steps=1,
+        context="ts_ase_fallback",
+        material_type="slab",
+    )
+    assert isinstance(relaxed_ts.calc, TorchSimCalculator)
+    assert relaxed_ts.calc is not ts_calc
+    assert relaxed_ts.get_potential_energy() == pytest.approx(-12.34)
+
+
+@pytest.mark.parametrize("symbol", ["H", "O", "N"])
+def test_deposit_adatoms_default_separation_prevents_cu111_adjacent_hollow_clashes(
+    symbol, tmp_path, caplog
+):
+    """Default min_adatom_separation for H/O/N exceeds Cu(111) hollow-hollow spacing (~1.47 A)."""
+    from metalsurfer._geom_pbc import mic_pairwise_deltas_and_distances
+
+    slab = make_substrate(fcc111("Cu", size=(3, 3, 3), vacuum=8.0))
+    n_sub = len(slab.atoms)
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.surface_prep._surfaces"):
+        caplog.clear()
+        res = deposit_adatoms(
+            slab,
+            symbol,
+            coverage_fraction=1.0,
+            seed=0,
+            relaxation_mode="none",
+            results_dir=str(tmp_path / f"adatom_{symbol}"),
+            config=AdsorptionConfig(slab_relaxation_mode="none"),
+        )
+    ad_pos = res.atoms.get_positions()[n_sub:]
+    assert len(ad_pos) >= 2
+    _, dmat = mic_pairwise_deltas_and_distances(
+        ad_pos,
+        np.asarray(res.atoms.get_cell(), dtype=float),
+        np.asarray(res.atoms.get_pbc(), dtype=bool),
+    )
+    iu = np.triu_indices_from(dmat, k=1)
+    assert float(np.min(dmat[iu])) > 1.5
+    assert any(
+        r.levelno == logging.WARNING and "min_adatom_separation=" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_score_variants_batched_all_nan_serial_salvage_and_single_abort(monkeypatch):
+    """All-NaN batch_static falls back to serial on multi-variant and aborts on single variant."""
+    from metalsurfer import optimization as opt_mod
+
+    v0 = make_slab(symbol="Cu", nx=2, ny=2, n_layers=1)
+    v1 = v0.copy()
+    v1.positions[0, 2] += 0.25
+
+    def _make_ts_calc() -> StubCalculator:
+        calc = StubCalculator(
+            energy_fn=lambda at: (
+                float("nan")
+                if (float(at.positions[0, 2]) if at is not None else 0.0) < 0.1
+                else -7.5
+            )
+        )
+        calc._model = object()  # type: ignore[attr-defined]
+        return calc
+
+    monkeypatch.setattr(
+        opt_mod,
+        "batch_static",
+        lambda structures, *_a, **_k: [
+            (float("nan"), np.zeros((len(s), 3))) for s in structures
+        ],
+    )
+
+    # Multi-variant: falls back to serial _consider_variant and salvages v1 (-7.5).
+    calc_multi = _make_ts_calc()
+    best_e, best_at, err = surf_mod._rank_alloy_variants(
+        [v0, v1],
+        calculator=calc_multi,
+        config=AdsorptionConfig(),
+        material_type="slab",
+    )
+    assert err is None and best_at is not None
+    assert best_e == pytest.approx(-7.5)
+    assert calc_multi.calls == 2
+
+    # Single variant: short-circuits without invoking serial evaluation.
+    calc_single = _make_ts_calc()
+    best_e1, best_at1, err1 = surf_mod._rank_alloy_variants(
+        [v0],
+        calculator=calc_single,
+        config=AdsorptionConfig(),
+        material_type="slab",
+    )
+    assert best_at1 is None and not np.isfinite(best_e1)
+    assert isinstance(err1, ValueError)
+    assert calc_single.calls == 0
+
+
+@pytest.mark.parametrize(
+    ("forces_fn", "fmax", "steps", "expected"),
+    [
+        (None, 0.05, 5, True),
+        (lambda at: np.ones((len(at), 3), dtype=float), 0.01, 1, False),
+    ],
+)
+def test_relax_slab_ase_single_stamps_converged_info(forces_fn, fmax, steps, expected):
+    """_relax_slab_ase_single sets relaxed.info['converged'] accurately."""
+    slab = make_slab(symbol="Cu", nx=2, ny=2, n_layers=1)
+    slab.set_constraint()
+    relaxed = surf_mod._relax_slab_ase_single(
+        slab,
+        StubCalculator(energy=-5.0, forces_fn=forces_fn),
+        mode="ionic_only",
+        optimizer_name="fire",
+        fmax=fmax,
+        steps=steps,
+        context="conv_check",
+        material_type="slab",
+    )
+    assert relaxed.info["converged"] is expected

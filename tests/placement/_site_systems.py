@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -787,30 +787,21 @@ BASELINE_AUDIT_SYSTEMS: tuple[SiteSystem, ...] = (
 )
 
 
+_BASELINE_BY_NAME: dict[str, SiteSystem] = {
+    sys.name: sys for sys in BASELINE_AUDIT_SYSTEMS
+}
+
 SITE_SYSTEMS: tuple[SiteSystem, ...] = (
-    SiteSystem("slab_regular", "slab", "regular", make_regular_slab),
-    SiteSystem("slab_disordered", "slab", "disordered", make_disordered_slab),
+    replace(_BASELINE_BY_NAME["pt111_slab"], name="slab_regular"),
+    replace(_BASELINE_BY_NAME["pt_disordered_stepped_slab"], name="slab_disordered"),
     SiteSystem("np_regular", "nanoparticle", "regular", make_nanoparticle),
-    SiteSystem(
-        "np_disordered", "nanoparticle", "disordered", make_disordered_nanoparticle
+    replace(_BASELINE_BY_NAME["au13_dented_np"], name="np_disordered"),
+    replace(_BASELINE_BY_NAME["sio_channel_porous"], name="porous_channel"),
+    replace(
+        _BASELINE_BY_NAME["sio_channel_disordered_porous"],
+        name="porous_channel_disordered",
     ),
-    SiteSystem(
-        "porous_channel",
-        "porous",
-        "regular",
-        make_sio_channel,
-        channel_axis_xy=_CHANNEL_AXIS_XY,
-        free_radius=_CHANNEL_FREE_RADIUS,
-    ),
-    SiteSystem(
-        "porous_channel_disordered",
-        "porous",
-        "disordered",
-        make_disordered_sio_channel,
-        channel_axis_xy=_CHANNEL_AXIS_XY,
-        free_radius=_CHANNEL_FREE_RADIUS,
-    ),
-    SiteSystem("porous_sio2", "porous", "regular", make_porous_framework, slow=True),
+    replace(_BASELINE_BY_NAME["sio2_zeolite_porous"], name="porous_sio2"),
 )
 
 

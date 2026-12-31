@@ -219,7 +219,7 @@ def format_failure_summary_text(failure_summary: FailureSummary) -> str:
                 f"({failure_summary.n_optimization_failed} failed)"
             )
         _append_count_lines(
-            lines, "  Validation failures:", failure_summary.validation_failures
+            lines, "  Optimization failures:", failure_summary.validation_failures
         )
     elif isinstance(failure_summary, ValidationFailure):
         lines.append(f"  Initial placements: {failure_summary.n_initial_placements}")

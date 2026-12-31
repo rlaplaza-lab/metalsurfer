@@ -72,6 +72,7 @@ from ..conftest import (
     water_conformers,
 )
 from ._helpers import (
+    MIN_HEIGHT_LADDER_STEP,
     _assert_replay_matches,
     _first_successful_placement,
     _identity_round_pose,
@@ -845,7 +846,7 @@ def test_void_z_step_matches_wall_step_when_the_centre_is_clear():
         return h70 - h50
 
     wall_step = _step(wall_iv)
-    assert wall_step > 0.3
+    assert wall_step > MIN_HEIGHT_LADDER_STEP
     assert _step(void_iv) == pytest.approx(wall_step, abs=1e-6)
     h10 = _com_height_from_z_fraction(
         0.1, void_iv.com_lo, void_iv.com_nominal, void_iv.com_hi

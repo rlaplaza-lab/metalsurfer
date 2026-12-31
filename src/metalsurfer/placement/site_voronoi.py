@@ -9,7 +9,7 @@ from itertools import chain
 import numpy as np
 from scipy.spatial import KDTree, QhullError, Voronoi
 
-from .._geom_pbc import reciprocal_plane_spacings
+from .._geom_pbc import build_periodic_images, reciprocal_plane_spacings
 from .._numeric_defaults import (
     BINDING_DISTANCE_THRESHOLD_DEFAULT_ANGSTROM,
     DEFAULT_SITE_VOID_MIN_CLEARANCE,
@@ -27,7 +27,6 @@ from ._constants import (
 from .cutoffs import tabulated_radii
 from .geometry import _normalize_rows
 from .site_coords import (
-    _build_periodic_images,
     _deduplicate_points,
     _first_shell_outward_deltas,
     _periodic_image_offsets,
@@ -173,15 +172,19 @@ def generate_voronoi_void_sites(
 
     eff_cell, cell_changed = _reduced_cell_for_pbc(cell_arr, pbc_arr)
     pos = wrap_if_periodic(pos, eff_cell, pbc_arr)
-    radii = (
-        np.asarray(framework_radii, dtype=float)
-        if framework_radii is not None
-        else tabulated_radii(list(symbols), kind="covalent")
-    )
-    if len(radii) != len(pos):
-        raise ValueError(
-            f"framework_radii length ({len(radii)}) must match positions length ({len(pos)})"
-        )
+    if framework_radii is not None:
+        radii = np.asarray(framework_radii, dtype=float)
+        if radii.ndim != 1 or radii.shape[0] != len(pos):
+            raise ValueError(
+                f"framework_radii must be 1D with length {len(pos)}, "
+                f"got shape {radii.shape}"
+            )
+    else:
+        if len(symbols) != len(pos):
+            raise ValueError(
+                f"symbols length ({len(symbols)}) must match positions length ({len(pos)})"
+            )
+        radii = tabulated_radii(list(symbols), kind="covalent")
     max_r = float(np.max(radii))
     spacings = reciprocal_plane_spacings(eff_cell)
     # Per-axis margins avoid quadratic/cubic replica blow-up on anisotropic MOFs,
@@ -195,7 +198,7 @@ def generate_voronoi_void_sites(
     # Guaranteed isotropic coverage across all 3 axes (smallest per-axis margin).
     extension_margin = float(np.min(per_axis_margin))
     image_offsets = _periodic_image_offsets(eff_cell, pbc_arr, per_axis_margin)
-    extended = _build_periodic_images(pos, image_offsets)
+    extended = build_periodic_images(pos, image_offsets)
     if len(extended) < 4:
         return empty
 

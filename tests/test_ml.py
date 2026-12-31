@@ -35,6 +35,8 @@ from metalsurfer.ml.schema import (
 from tests.conftest import make_placement_descriptor
 from tests.factories import make_random_dataset_df
 
+_DEFAULT_SLAB_SETTINGS_HASH = "847460d02151"
+
 
 def test_schema_version_is_4_0():
     assert SCHEMA_VERSION == "4.0"
@@ -82,7 +84,7 @@ class TestComputationContext:
 
     def test_default_settings_hash_pinned(self):
         actual = ComputationContext(material_type="slab").settings_hash()
-        assert actual == "847460d02151", (
+        assert actual == _DEFAULT_SLAB_SETTINGS_HASH, (
             f"Default ComputationContext.settings_hash() drifted to {actual!r}; "
             "changing default context serialization requires bumping SCHEMA_VERSION."
         )
@@ -559,6 +561,8 @@ def test_extract_features_and_pose_scaler_strict_error_guards():
 
     with pytest.raises(ValueError, match="duplicate column"):
         extract_features_from_dataset(pd.concat([base, base[["x_abs"]]], axis=1))
+    with pytest.raises(ValueError, match="not in dataset"):
+        extract_features_from_dataset(base.drop(columns=["energy_adsorption"]))
     with pytest.raises(ValueError, match="quaternion feature columns"):
         extract_features_from_dataset(base.drop(columns=["quat_z"]))
     with pytest.raises(ValueError, match="must not contain boolean"):
@@ -567,7 +571,7 @@ def test_extract_features_and_pose_scaler_strict_error_guards():
         extract_features_from_dataset(
             base.assign(x_abs=pd.Series([1.0, True], dtype=object))
         )
-    with pytest.raises(ValueError, match="Target column"):
+    with pytest.raises(ValueError, match="Target column.*must not contain boolean"):
         extract_features_from_dataset(base.assign(energy_adsorption=[True, False]))
     with pytest.raises(ValueError, match="non-negative integer"):
         extract_features_from_dataset(base.assign(conformer_index=[-1, 0]))
@@ -774,8 +778,8 @@ def test_computation_context_cuda_device_hash():
         == ctx_cuda0.settings_hash()
         == ctx_cuda1.settings_hash()
         == ctx_cuda_ws.settings_hash()
-        == "847460d02151"
+        == _DEFAULT_SLAB_SETTINGS_HASH
     )
     assert ctx_cuda0.device == "cuda:0"
     assert ctx_cuda1.device == "cuda:1"
-    assert ctx_cpu.settings_hash() != "847460d02151"
+    assert ctx_cpu.settings_hash() != _DEFAULT_SLAB_SETTINGS_HASH

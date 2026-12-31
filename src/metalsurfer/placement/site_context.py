@@ -20,7 +20,7 @@ from ..config import AdsorptionConfig
 from ..symmetry import SymmetryAnalysisError
 from ._cache_key import (
     BoundedFifoCache,
-    _pack_f64_bytes,
+    digest_site_list,
     pack_atoms_geometry_bytes,
     pack_site_config_bytes,
 )
@@ -251,50 +251,11 @@ def skip_symmetry_for_sampling(
     return broken or (full_slab is not None and len(full_slab) > len(slab_for_sites))
 
 
-def _digest_site_list(site_list: Sequence[Site] | None) -> bytes:
-    hasher = hashlib.sha256()
-    if site_list is None:
-        hasher.update(b"\x00")
-        return hasher.digest()
-    hasher.update(b"\x01" + struct.pack("<i", len(site_list)))
-    for s in site_list:
-        for vec in (s.xyz, s.normal):
-            hasher.update(_pack_f64_bytes(vec))
-        if s.tangent_basis is not None:
-            hasher.update(b"\x01" + _pack_f64_bytes(s.tangent_basis))
-        else:
-            hasher.update(b"\x00")
-        hasher.update(
-            f"{s.site_type}\x00{s.material_type}\x00"
-            f"{s.site_source}\x00{s.kind}\x00".encode()
-        )
-        hasher.update(
-            struct.pack(
-                f"<i{len(s.slab_indices)}i",
-                len(s.slab_indices),
-                *s.slab_indices,
-            )
-        )
-        hasher.update(repr(s.env_fingerprint).encode("utf-8") + b"\x00")
-        hasher.update(
-            struct.pack(
-                "<i?d?di",
-                -1 if s.hollow_order is None else int(s.hollow_order),
-                s.clearance is not None,
-                0.0 if s.clearance is None else float(s.clearance) + 0.0,
-                s.nn_distance is not None,
-                0.0 if s.nn_distance is None else float(s.nn_distance) + 0.0,
-                -1 if s.symmetry_multiplicity is None else int(s.symmetry_multiplicity),
-            )
-        )
-    return hasher.digest()
-
-
 def _base_context_digest(ctx: SiteContext) -> bytes:
     hasher = hashlib.sha256()
     hasher.update(struct.pack("<??", bool(ctx.use_sites), bool(ctx.symmetry_broken)))
     hasher.update(ctx.source.encode("utf-8") + b"\x00")
-    sites_digest = _digest_site_list(ctx.sites)
+    sites_digest = digest_site_list(ctx.sites)
     hasher.update(sites_digest)
     same_clustered = ctx.clustered_sites is not None and (
         ctx.clustered_sites is ctx.sites
@@ -304,7 +265,7 @@ def _base_context_digest(ctx: SiteContext) -> bytes:
         )
     )
     hasher.update(
-        sites_digest if same_clustered else _digest_site_list(ctx.clustered_sites)
+        sites_digest if same_clustered else digest_site_list(ctx.clustered_sites)
     )
     return hasher.digest()
 
@@ -345,7 +306,7 @@ def attach_ligand_sites(
     full_slab: Atoms | None,
     *,
     material_type: str,
-    side_policy: SidePolicy = "all",
+    side_policy: SidePolicy = "positive",
 ) -> SiteContext:
     """Append exposed-ligand atop and ligand–metal bridge sites.
 

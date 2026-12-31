@@ -22,16 +22,42 @@ def torch_is_installed() -> bool:
     return importlib.util.find_spec("torch") is not None
 
 
-def _skip_without_mlip() -> pytest.MarkDecorator:
-    from .optional_deps import has_mlip_stack
+def _check_importable(name: str) -> bool:
+    try:
+        __import__(name)
+        return True
+    except ImportError:
+        return False
 
-    return pytest.mark.skipif(not has_mlip_stack, reason=_MLIP_REASON)
+
+@functools.lru_cache(maxsize=1)
+def _has_mlip_stack() -> bool:
+    """Whether the full MLIP stack (torch/fairchem/torch-sim/fairchem-data-oc) imports."""
+    return all(
+        _check_importable(pkg)
+        for pkg in ("torch", "fairchem", "torch_sim", "fairchem.data.oc")
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _cuda_available() -> bool:
+    """Whether torch is importable and reports an available CUDA device."""
+    if not _check_importable("torch"):
+        return False
+    try:
+        import torch as _t
+
+        return bool(_t.cuda.is_available())
+    except (ImportError, RuntimeError, AttributeError):
+        return False
+
+
+def _skip_without_mlip() -> pytest.MarkDecorator:
+    return pytest.mark.skipif(not _has_mlip_stack(), reason=_MLIP_REASON)
 
 
 def _skip_without_cuda() -> pytest.MarkDecorator:
-    from .optional_deps import cuda_available
-
-    return pytest.mark.skipif(not cuda_available, reason=_CUDA_REASON)
+    return pytest.mark.skipif(not _cuda_available(), reason=_CUDA_REASON)
 
 
 def _cpu_marks() -> list[pytest.MarkDecorator]:

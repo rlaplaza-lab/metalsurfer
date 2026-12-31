@@ -329,6 +329,15 @@ def test_local_surface_normal_3d_tetrahedron_is_so3_equivariant_and_symbols_vali
             symbols=["Cu", "Cu"],
         )
 
+    with pytest.raises(ValueError, match="framework_radii length"):
+        build_wall_framework_setup(
+            tet,
+            np.diag([20.0, 20.0, 20.0]),
+            np.array([False, False, False]),
+            probe_radius=1.0,
+            framework_radii=np.array([1.2, 1.2]),
+        )
+
 
 def test_unblocked_atop_contacts_0d_dimer_so3_equivariant():
     """Unblocked atop contacts on a wide 0D dimer rotate equivariantly under SO(3)."""

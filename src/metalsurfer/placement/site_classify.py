@@ -75,6 +75,24 @@ def _side_label_from_normal(
     return 0
 
 
+def cached_tangent_basis(
+    normal: np.ndarray,
+    cache: dict[bytes, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Return a read-only ``(2, 3)`` tangent basis for *normal*, caching when given."""
+    n_key: bytes | None = None
+    if cache is not None:
+        n_key = _pack_f64_bytes(normal)
+        cached = cache.get(n_key)
+        if cached is not None:
+            return cached
+    tb = np.asarray(tangent_basis_from_normal(normal), dtype=float).reshape(2, 3)
+    tb.flags.writeable = False
+    if cache is not None and n_key is not None:
+        cache[n_key] = tb
+    return tb
+
+
 def _site_type_from_support_count(n_support: int) -> str:
     if n_support <= 0:
         return "pore"
@@ -226,14 +244,7 @@ def build_site_records(
         )
         env_fp = site_env_fingerprint(support, symbols, dists, side_label=side)
         clearance = None if clearances is None else float(clearances[i])
-        n_key = _pack_f64_bytes(normal)
-        tb = tangent_cache.get(n_key)
-        if tb is None:
-            tb = np.asarray(tangent_basis_from_normal(normal), dtype=float).reshape(
-                2, 3
-            )
-            tb.flags.writeable = False
-            tangent_cache[n_key] = tb
+        tb = cached_tangent_basis(normal, tangent_cache)
         sites.append(
             Site(
                 xyz=final_xyz[row_idx],

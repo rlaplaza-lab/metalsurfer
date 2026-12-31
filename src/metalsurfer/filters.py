@@ -669,6 +669,12 @@ def _deduplicate_by_energy_and_rmsd(
 ) -> tuple[list[ScreeningResult], list[ScreeningResult]]:
     """Keep the lowest-energy copy of each local adsorbate pose within the energy/RMSD window."""
     finite_results = [r for r in results if math.isfinite(float(r.energy_adsorption))]
+    n_dropped = len(results) - len(finite_results)
+    if n_dropped > 0:
+        logger.warning(
+            "Dropped %d candidate(s) with non-finite adsorption energy before deduplication",
+            n_dropped,
+        )
     if not finite_results:
         return [], []
 

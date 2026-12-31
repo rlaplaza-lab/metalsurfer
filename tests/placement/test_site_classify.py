@@ -621,13 +621,16 @@ def test_site_candidate_batch_validates_shapes_and_lengths():
         vertices=[[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]],
         normals=[[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
         clearances=[1.5, 2.5],
+        nn_distances=[1.2, 2.3],
     )
     for arr, shape in (
         (list_batch.vertices, (2, 3)),
         (list_batch.normals, (2, 3)),
         (list_batch.clearances, (2,)),
+        (list_batch.nn_distances, (2,)),
     ):
         assert isinstance(arr, np.ndarray) and arr.dtype == float and arr.shape == shape
+    np.testing.assert_allclose(list_batch.nn_distances, [1.2, 2.3])
 
     invalid_cases: list[tuple[dict[str, object], str | None]] = [
         ({"vertices": np.zeros((2, 2))}, "vertices"),
@@ -640,6 +643,9 @@ def test_site_candidate_batch_validates_shapes_and_lengths():
         ({"vertices": [[0.0, 0.0], [1.0, 2.0]]}, "vertices"),
         ({"normals": [[0.0, 0.0, 1.0], [0.0, 1.0]]}, None),
         ({"clearances": [[1.0], [2.0, 3.0]]}, None),
+        ({"nn_distances": np.ones(1)}, "nn_distances"),
+        ({"nn_distances": np.ones((2, 1))}, "nn_distances"),
+        ({"nn_distances": np.ones((2, 2))}, "nn_distances"),
     ]
     for overrides, match in invalid_cases:
         with pytest.raises(ValueError, match=match):
@@ -672,3 +678,76 @@ def test_site_candidate_batch_empty_lists_and_mutation_isolation():
     assert batch.vertices.shape == (1, 3)
     assert batch.normals.shape == (1, 3)
     assert batch.clearances.shape == (1,)
+
+
+def test_site_rejects_non_finite_xyz():
+    """Site.__post_init__ rejects NaN and infinite xyz coordinates."""
+    for bad_xyz in ([np.nan, 0.0, 1.0], [np.inf, 0.0, 1.0], [0.0, -np.inf, 1.0]):
+        with pytest.raises(ValueError, match="Site.xyz must be finite"):
+            _make_site(bad_xyz, "atop")
+
+
+def test_build_site_records_requires_accessibility_tree_when_nn_missing_or_nonfinite():
+    """accessibility_tree=None raises when nn_distances is None or contains non-finite values."""
+    positions = np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]], dtype=float)
+    cell = np.diag([10.0, 10.0, 20.0])
+    pbc = np.array([True, True, False], dtype=bool)
+    common = dict(
+        vertices=np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]], dtype=float),
+        positions=positions,
+        symbols=["Pt", "Pt"],
+        accessibility_tree=None,
+        material_type="slab",
+        cell=cell,
+        pbc=pbc,
+        source_hints=["rolling_probe", "rolling_probe"],
+        atom_indices=[(0,), (1,)],
+        normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=float),
+        clearances=np.array([1.0, 1.0], dtype=float),
+    )
+    for bad_nn in (None, np.array([0.0, float("nan")]), np.array([0.0, float("inf")])):
+        with pytest.raises(ValueError, match="accessibility_tree is required"):
+            build_site_records(**common, nn_distances=bad_nn)
+
+    # Precomputed finite nn_distances succeed without a tree.
+    sites = build_site_records(**common, nn_distances=np.array([0.0, 0.0]))
+    assert len(sites) == 2
+
+
+def test_concat_candidate_batches_ranks_none_margin_below_zero_and_preserves_none():
+    """concat_candidate_batches ranks None margin as -inf and never coerces None to 0.0."""
+    from metalsurfer.placement.site_types import concat_candidate_batches
+
+    t1 = KDTree(np.array([[0.0, 0.0, 0.0]]))
+    t2 = KDTree(np.array([[1.0, 0.0, 0.0]]))
+
+    def _one_batch(x: float, tree: KDTree, margin: float | None) -> SiteCandidateBatch:
+        return SiteCandidateBatch(
+            vertices=np.array([[x, 0.0, 0.0]], dtype=float),
+            source_hints=["rolling_probe"],
+            atom_indices=[(0,)],
+            normals=np.array([[0.0, 0.0, 1.0]], dtype=float),
+            clearances=np.array([1.0], dtype=float),
+            accessibility_tree=tree,
+            accessibility_tree_margin=margin,
+        )
+
+    # None-only batches preserve accessibility_tree_margin=None (not 0.0).
+    merged_none = concat_candidate_batches(
+        [_one_batch(0.0, t1, None), _one_batch(1.0, t2, None)]
+    )
+    assert merged_none.accessibility_tree is t1
+    assert merged_none.accessibility_tree_margin is None
+
+    # Explicit 0.0 margin outranks None regardless of batch order.
+    merged_zero_second = concat_candidate_batches(
+        [_one_batch(0.0, t1, None), _one_batch(1.0, t2, 0.0)]
+    )
+    assert merged_zero_second.accessibility_tree is t2
+    assert merged_zero_second.accessibility_tree_margin == 0.0
+
+    merged_zero_first = concat_candidate_batches(
+        [_one_batch(0.0, t1, 0.0), _one_batch(1.0, t2, None)]
+    )
+    assert merged_zero_first.accessibility_tree is t1
+    assert merged_zero_first.accessibility_tree_margin == 0.0

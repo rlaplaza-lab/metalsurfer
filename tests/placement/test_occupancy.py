@@ -1033,3 +1033,16 @@ def test_bound_existing_adsorbate_cloud_keeps_flat_chemisorbed_aromatic_ring():
     assert kept_pos is not None and len(kept_pos) == 3
     assert kept_r is not None and len(kept_r) == 3
     np.testing.assert_allclose(kept_pos, np.vstack([o_head, c_ring1, c_ring2]))
+
+
+def test_normalize_existing_positions_shape_guards():
+    """_normalize_existing_positions rejects bad shapes including 1D length != 3."""
+    from metalsurfer.placement.occupancy import _normalize_existing_positions
+
+    single = _normalize_existing_positions(np.array([1.0, 2.0, 3.0]))
+    assert single.shape == (1, 3)
+    np.testing.assert_allclose(single, [[1.0, 2.0, 3.0]])
+
+    for bad in (np.zeros((2, 2)), np.zeros((1, 2, 3)), np.zeros((2,))):
+        with pytest.raises(ValueError, match=r"shape \(n, 3\)"):
+            _normalize_existing_positions(bad)

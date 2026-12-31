@@ -1,6 +1,7 @@
 """Aromatic heuristics, parallel fraction, and adsorbate orientation."""
 
 import logging
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -24,6 +25,26 @@ from ._constants import (
 logger = logging.getLogger(__name__)
 
 
+def _smiles_matches_heavy_composition(
+    symbols: Sequence[str],
+    smiles: str,
+    smiles_symbols: tuple[str, ...],
+) -> bool:
+    """Return True when non-H element counts agree; warn on mismatch."""
+    sym_heavy = Counter(s for s in symbols if s != "H")
+    smi_heavy = Counter(s for s in smiles_symbols if s != "H")
+    if sym_heavy == smi_heavy:
+        return True
+    logger.warning(
+        "SMILES %r heavy-atom composition %s does not match conformer symbols %s; "
+        "falling back to SMILES-less orientation heuristic",
+        smiles,
+        dict(smi_heavy),
+        dict(sym_heavy),
+    )
+    return False
+
+
 def _is_flat_aromatic(
     shape: str,
     smiles: str | None,
@@ -35,18 +56,20 @@ def _is_flat_aromatic(
     conformer *symbols* (electronegative elements, formal charges, or exclusive
     ``[atom:map]`` tags) so substituted aromatics (phenol, hydroxybenzyl,
     tagged ethylbenzene) still mix parallel π-stacking with binder-down poses.
-    Without SMILES, any flat molecule with binder candidates qualifies.
+    Without SMILES (or on heavy-atom composition mismatch), any flat molecule
+    with binder candidates qualifies.
     """
     if smiles is not None:
-        if shape in ("atomic", "linear"):
-            return False
         meta = _parse_smiles_metadata(smiles)
-        if meta is None or meta[1] <= 0:
+        if meta is None:
             return False
-        return bool(_adsorbate_binder_indices(symbols, smiles))
-    if shape != "flat":
-        return False
-    return bool(geom._binding_atom_candidates(symbols))
+        if _smiles_matches_heavy_composition(symbols, smiles, meta[0]):
+            return (
+                shape not in ("atomic", "linear")
+                and meta[1] > 0
+                and bool(_adsorbate_binder_indices(symbols, smiles))
+            )
+    return shape == "flat" and bool(geom._binding_atom_candidates(symbols))
 
 
 @lru_cache(maxsize=512)
@@ -148,18 +171,19 @@ def _estimate_parallel_fraction(
     molecule can score differently than with SMILES binders (formal charges
     and exclusive ``[atom:map]`` tags).
     """
-    binders = _adsorbate_binder_indices(symbols, smiles)
-    n_binders = len(binders)
+    meta = None
+    if smiles is not None and (parsed := _parse_smiles_metadata(smiles)) is not None:
+        if _smiles_matches_heavy_composition(symbols, smiles, parsed[0]):
+            meta = parsed
+        else:
+            smiles = None
+    n_binders = len(_adsorbate_binder_indices(symbols, smiles))
     if n_binders == 0:
         return _PARALLEL_FRACTION_NO_BINDERS
     if n_binders == 1:
         return _PARALLEL_FRACTION_SINGLE_BINDER
 
-    n_ring = 0
-    if smiles is not None:
-        meta = _parse_smiles_metadata(smiles)
-        if meta is not None:
-            n_ring = meta[1]
+    n_ring = meta[1] if meta is not None else 0
     if n_ring == 0:
         n_ring = sum(1 for s in symbols if s == "C")
 

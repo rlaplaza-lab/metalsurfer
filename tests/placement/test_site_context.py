@@ -32,6 +32,7 @@ from ..conftest import (
 )
 from ._helpers import (
     _first_successful_placement,
+    _make_site,
     _site_ordering_key,
     _tilted_make_slab,
     assert_placements_clash_free,
@@ -965,3 +966,49 @@ def test_auto_void_relax_preserves_symmetry_from_no_sites_context():
     ) != _base_context_digest(
         SiteContext(sites=[s_b], use_sites=True, source="symmetry_aware")
     )
+
+
+def test_pack_site_config_bytes_top_layer_tolerance_flag_and_digest_framing():
+    """include_top_layer_tolerance is independent of append_min_adsorbate_separation; digest_site_list frames slab_indices."""
+    from metalsurfer.placement._cache_key import (
+        digest_site_list,
+        pack_site_config_bytes,
+    )
+
+    cfg_a = AdsorptionConfig(site_generator="auto", top_layer_tolerance=0.5)
+    cfg_b = AdsorptionConfig(site_generator="auto", top_layer_tolerance=0.9)
+    # Without include_top_layer_tolerance, append_min_adsorbate_separation alone does NOT include top_layer_tolerance.
+    assert pack_site_config_bytes(
+        cfg_a, "slab", append_min_adsorbate_separation=True
+    ) == pack_site_config_bytes(cfg_b, "slab", append_min_adsorbate_separation=True)
+    # Explicit include_top_layer_tolerance=True distinguishes them.
+    assert pack_site_config_bytes(
+        cfg_a,
+        "slab",
+        append_min_adsorbate_separation=True,
+        include_top_layer_tolerance=True,
+    ) != pack_site_config_bytes(
+        cfg_b,
+        "slab",
+        append_min_adsorbate_separation=True,
+        include_top_layer_tolerance=True,
+    )
+
+    s1 = _make_site(
+        [0.0, 0.0, 1.0],
+        "bridge",
+        "test",
+        slab_indices=(1, 2),
+        env_fingerprint=(("Cu", "Cu"), (0,), 1),
+    )
+    s2 = _make_site(
+        [0.0, 0.0, 1.0],
+        "atop",
+        "test",
+        slab_indices=(1,),
+        env_fingerprint=(("Cu",), (0,), 1),
+    )
+    assert digest_site_list([s1], full_metadata=False, decimals=6) != digest_site_list(
+        [s2], full_metadata=False, decimals=6
+    )
+    assert digest_site_list(None) != digest_site_list([])

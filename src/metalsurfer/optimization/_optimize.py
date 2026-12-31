@@ -238,6 +238,8 @@ def _pop_scaler(key: _ScalerKey | None) -> float | None:
     if key is None:
         return None
     with _CACHE_LOCK:
+        # _BACKOFF_SCALER_CAPS intentionally persists across _pop_scaler to
+        # prevent OOM retry loops until clear_autobatcher_cache() or model GC.
         return _SCALER_CACHE.pop(key, None)
 
 
@@ -402,13 +404,13 @@ def _warn_dropped_systems(reason: str, idxs: list[int]) -> None:
     )
 
 
-def _validate_frozen_indices(
+def _normalize_frozen_indices(
     items: Sequence[Atoms],
     frozen_indices_per_system: Sequence[Sequence[int]] | None,
-) -> list[int]:
-    """Validate per-system freeze lists and return merged global atom indices."""
-    if not frozen_indices_per_system:
-        return []
+) -> tuple[list[int], list[tuple[int, ...]] | None]:
+    """Validate per-system freeze lists and return ``(global_frozen, per_system)``."""
+    if frozen_indices_per_system is None or len(frozen_indices_per_system) == 0:
+        return [], None
     if len(frozen_indices_per_system) != len(items):
         raise ValueError(
             f"frozen_indices_per_system length ({len(frozen_indices_per_system)}) "
@@ -416,8 +418,9 @@ def _validate_frozen_indices(
         )
     offset = 0
     global_frozen: list[int] = []
+    per_system: list[tuple[int, ...]] = []
     cached_key: tuple[int, int] | None = None
-    cached_sorted: list[int] = []
+    cached_sorted: tuple[int, ...] = ()
     for sys_i, (atoms_i, frozen_i) in enumerate(
         zip(items, frozen_indices_per_system, strict=True)
     ):
@@ -434,12 +437,13 @@ def _validate_frozen_indices(
                         f"for system {sys_i}"
                     )
                 seen_i.add(idx_int)
-            sorted_i = sorted(seen_i)
+            sorted_i = tuple(sorted(seen_i))
             cached_key = (id(frozen_i), n_atoms_i)
             cached_sorted = sorted_i
+        per_system.append(sorted_i)
         global_frozen.extend(offset + idx_int for idx_int in sorted_i)
         offset += n_atoms_i
-    return global_frozen
+    return global_frozen, per_system
 
 
 def _build_constrained_sim_state(
@@ -460,13 +464,16 @@ def _build_constrained_sim_state(
     )
     if not hasattr(state, "positions"):
         return state
+    has_frozen_spec = (
+        frozen_indices_per_system is not None and len(frozen_indices_per_system) > 0
+    )
     if global_frozen is None:
-        if not frozen_indices_per_system:
+        if not has_frozen_spec:
             return state
-        resolved_frozen = _validate_frozen_indices(items, frozen_indices_per_system)
+        resolved_frozen, _ = _normalize_frozen_indices(items, frozen_indices_per_system)
     else:
         resolved_frozen = list(global_frozen)
-        if not resolved_frozen and not frozen_indices_per_system:
+        if not resolved_frozen and not has_frozen_spec:
             return state
     if not resolved_frozen:
         state.constraints = []
@@ -511,7 +518,11 @@ def estimate_parallel_relaxation_capacity(
     if (
         _deps.ts is None
         or _deps.ts_constraints is None
-        or (frozen_indices and _deps.torch is None)
+        or (
+            frozen_indices is not None
+            and len(frozen_indices) > 0
+            and _deps.torch is None
+        )
         or ts_model is None
     ):
         logger.warning(
@@ -729,6 +740,7 @@ def _prepare_autobatcher(
             raise _deps.missing_torch_sim(context)
         return None, None, None, max_n_atoms
 
+    # Conservatively segregate mixed 0D/3D batches into the 3D scaler bucket.
     periodic_3d = any(bool(np.any(a.get_pbc())) for a in items)
     if config is not None:
         max_atoms_to_try, cap_source = _resolve_autobatcher_max_atoms_to_try(
@@ -1133,7 +1145,7 @@ def _max_force_norm(
     arr = np.asarray(forces, dtype=float)
     if not bool(np.all(np.isfinite(arr))):
         return float("nan")
-    if frozen:
+    if frozen is not None and len(frozen) > 0:
         mask = np.ones(len(arr), dtype=bool)
         mask[list(frozen)] = False
         arr = arr[mask]
@@ -1292,7 +1304,9 @@ def _run_batched_optimize(
     resolved_opt_name = _validate_ts_optimizer(
         str(optimizer_name or config.ts_optimizer)
     )
-    global_frozen = _validate_frozen_indices(items, frozen_indices_per_system)
+    global_frozen, normalized_frozen = _normalize_frozen_indices(
+        items, frozen_indices_per_system
+    )
     ts = _deps.ts
     if ts is None or (
         (require_constraints or bool(global_frozen))
@@ -1329,9 +1343,21 @@ def _run_batched_optimize(
                 static_cf_list.append(None)
                 continue
             s_arr, voigt = _stress_3x3_to_voigt(st)
-            if voigt is not None:
+            if voigt is not None and s_arr is not None:
                 static_stress_list.append(voigt)
-                static_cf_list.append(s_arr if include_cell_forces else None)
+                if include_cell_forces:
+                    vol = abs(
+                        float(
+                            np.linalg.det(np.asarray(items[i].get_cell(), dtype=float))
+                        )
+                    )
+                    n_atoms = len(items[i])
+                    cf_arr = (
+                        -(vol / n_atoms) * s_arr if vol > 0.0 and n_atoms > 0 else None
+                    )
+                    static_cf_list.append(cf_arr)
+                else:
+                    static_cf_list.append(None)
             else:
                 logger.debug("Omitting invalid static stress tensor for system %d", i)
                 static_stress_list.append(None)
@@ -1349,7 +1375,7 @@ def _run_batched_optimize(
             e_arr,
             f_list,
             fmax=fmax,
-            frozen_indices_per_system=frozen_indices_per_system,
+            frozen_indices_per_system=normalized_frozen,
             cell_forces_list=cell_forces_0,
             check_ionic_forces=check_ionic_forces,
             include_cell_forces=include_cell_forces,
@@ -1390,7 +1416,7 @@ def _run_batched_optimize(
             items,
             ts_model=ts_model,
             device=model_device,
-            frozen_indices_per_system=frozen_indices_per_system,
+            frozen_indices_per_system=normalized_frozen,
             global_frozen=global_frozen,
         )
         opt_kwargs: dict[str, Any] = {
@@ -1452,7 +1478,7 @@ def _run_batched_optimize(
         energy_arr,
         forces_list,
         fmax=fmax,
-        frozen_indices_per_system=frozen_indices_per_system,
+        frozen_indices_per_system=normalized_frozen,
         cell_forces_list=cell_forces_list,
         check_ionic_forces=check_ionic_forces,
         include_cell_forces=include_cell_forces,

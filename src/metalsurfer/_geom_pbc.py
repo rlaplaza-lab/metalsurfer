@@ -315,6 +315,26 @@ def wrap_cartesian(
     return wrapped
 
 
+def build_periodic_images(
+    positions: np.ndarray,
+    offsets: Sequence[np.ndarray] | np.ndarray,
+) -> np.ndarray:
+    """Return image-major ``(n_offsets * n_atoms, 3)`` positions shifted by *offsets*.
+
+    Parameters
+    ----------
+    positions
+        Cartesian positions, shape ``(n_atoms, 3)``.
+    offsets
+        Cartesian lattice offsets, shape ``(n_offsets, 3)``.
+    """
+    pos = np.asarray(positions, dtype=float).reshape(-1, 3)
+    off_arr = np.asarray(offsets, dtype=float).reshape(-1, 3)
+    if len(pos) == 0 or len(off_arr) == 0:
+        return np.empty((0, 3), dtype=float)
+    return (pos[None, :, :] + off_arr[:, None, :]).reshape(-1, 3)
+
+
 def fold_to_reduced_basis(
     points: np.ndarray,
     basis: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
@@ -608,7 +628,10 @@ def slab_vacuum_face_sign(positions: np.ndarray, cell: np.ndarray) -> float:
     """Return ``+1`` if more vacuum lies toward ``+slab_normal``, else ``-1``.
 
     Gaps are atomic height vs cell extent along ``a×b``. The lower face wins
-    only when its vacuum exceeds the upper by ``SLAB_VACUUM_FACE_MARGIN_ANG``.
+    only when its vacuum exceeds the upper by ``SLAB_VACUUM_FACE_MARGIN_ANG``;
+    ties therefore favor ``+a × b`` (coinciding with ``+c`` on right-handed
+    cells), whereas :func:`~metalsurfer.surface_prep.ensure_slab_z_alignment`
+    favors ``+c`` before enforcing right-handedness.
     """
     cell_arr = np.asarray(cell, dtype=float)
     n_hat = slab_normal(cell_arr)

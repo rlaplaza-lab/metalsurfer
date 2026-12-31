@@ -5,8 +5,10 @@ import json
 import logging
 import os
 import warnings
+from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 import pytest
 from ase import Atoms
@@ -22,10 +24,19 @@ from metalsurfer.io_results import (
     _write_saturation_step_xyz,
     _write_site_overlay_xyz,
     save_molecule_results,
+    save_saturation_results,
+    save_summary_results,
+)
+from metalsurfer.models import (
+    SaturationStepResult,
+    ScreeningRunResult,
+    build_molecule_summary,
 )
 from metalsurfer.result_paths import SATURATION_SUMMARY_CSV
 
 from .conftest import (
+    assert_paths_exist,
+    make_placement_descriptor,
     make_screening_result,
     make_slab,
     make_water,
@@ -519,7 +530,8 @@ def test_ntuplet_detail_rows_populate_row0_from_committed_unit_and_dedup_atoms(
     assert p4.stat().st_ino == p7.stat().st_ino
 
     meta = json.loads((out_dir / "run_metadata.json").read_text(encoding="utf-8"))
-    assert meta["n_molecules"] == 3
+    assert meta["n_molecules"] == 2
+    assert meta["n_saturation_runs"] == 2
     assert meta["total_steps"] == 2
     assert meta["n_molecules_at_saturation"] == 3
 
@@ -1343,3 +1355,323 @@ def test_merge_run_metadata_resolved_configs_shallow_merge_and_clear(workdir):
     )
     meta_cleared = json.loads(meta_path.read_text(encoding="utf-8"))
     assert "resolved_configs" not in meta_cleared
+
+
+def _run_result(molecule: str, results: list) -> ScreeningRunResult:
+    return ScreeningRunResult(
+        molecule=molecule,
+        results=results,
+        summary=build_molecule_summary(molecule, results),
+    )
+
+
+class TestSaveSummaryResults:
+    def test_writes_detailed_and_summary_csv(self, workdir):
+        results = [
+            make_screening_result(
+                molecule="water", placement_id=0, energy_adsorption=-1.5
+            ),
+            make_screening_result(
+                molecule="water", placement_id=1, energy_adsorption=-2.0
+            ),
+        ]
+        rr = _run_result("water", results)
+        save_summary_results(
+            [rr],
+            surface_type="test",
+            config=AdsorptionConfig(),
+            material_type="slab",
+        )
+        detailed = workdir / "results_test" / "adsorption_energies_detailed.csv"
+        summary_path = workdir / "results_test" / "adsorption_energy_summary.csv"
+        assert detailed.exists() and summary_path.exists()
+        df = pd.read_csv(summary_path)
+        assert list(df["molecule"]) == ["water"]
+        detail_df = pd.read_csv(detailed)
+        assert (
+            "xyz_path" in detail_df.columns and "poscar_path" not in detail_df.columns
+        )
+        assert "conformer_000.xyz" in detail_df.iloc[0]["xyz_path"]
+
+    def test_empty_results_no_crash(self, workdir):
+        cfg = AdsorptionConfig()
+        save_summary_results([], surface_type="empty", config=cfg, material_type="slab")
+        assert not (
+            workdir / "results_empty" / "adsorption_energies_detailed.csv"
+        ).exists()
+
+    def test_detailed_csv_includes_placement_descriptor_columns(self, workdir):
+        """Lean detailed CSV keeps pose features; provenance needs the knob."""
+        descriptor = make_placement_descriptor(
+            orientation_type="vertical",
+            x=1.0,
+            y=2.0,
+            shape="linear",
+        )
+        results = [
+            make_screening_result(
+                energy_adsorption=-1.5,
+                placement_descriptor=descriptor,
+            ),
+        ]
+        rr = _run_result("water", results)
+        save_summary_results(
+            [rr],
+            surface_type="test",
+            config=AdsorptionConfig(),
+            material_type="slab",
+        )
+        detail_df = pd.read_csv(
+            workdir / "results_test" / "adsorption_energies_detailed.csv"
+        )
+        assert "conformer_index" in detail_df.columns
+        assert "x_abs" in detail_df.columns
+        assert "quat_w" in detail_df.columns
+        assert "orientation_type" not in detail_df.columns
+        assert "site_type" not in detail_df.columns
+        assert "shape" not in detail_df.columns
+        assert "initial_orientation_type" not in detail_df.columns
+
+        save_summary_results(
+            [rr],
+            surface_type="test_rich",
+            config=AdsorptionConfig(export_placement_provenance=True),
+            material_type="slab",
+        )
+        rich_df = pd.read_csv(
+            workdir / "results_test_rich" / "adsorption_energies_detailed.csv"
+        )
+        assert "initial_orientation_type" in rich_df.columns
+        assert "initial_site_type" in rich_df.columns
+        assert "initial_shape" in rich_df.columns
+        assert rich_df.iloc[0]["initial_orientation_type"] == "vertical"
+        assert rich_df.iloc[0]["initial_shape"] == "linear"
+
+    def test_prune_keys_removes_stale_rows_even_when_run_results_empty(self, workdir):
+        cfg = AdsorptionConfig()
+        r_water = [make_screening_result(molecule="water", energy_adsorption=-1.5)]
+        r_other = [make_screening_result(molecule="other", energy_adsorption=-1.0)]
+        save_summary_results(
+            [_run_result("water", r_water), _run_result("other", r_other)],
+            surface_type="prune_empty",
+            config=cfg,
+            material_type="slab",
+        )
+        save_summary_results(
+            [],
+            surface_type="prune_empty",
+            config=cfg,
+            material_type="slab",
+            prune_keys=["water"],
+        )
+        base = workdir / "results_prune_empty"
+        assert list(
+            pd.read_csv(base / "adsorption_energies_detailed.csv")["molecule"]
+        ) == ["other"]
+        assert list(
+            pd.read_csv(base / "adsorption_energy_summary.csv")["molecule"]
+        ) == ["other"]
+
+
+class TestSaveMoleculeResults:
+    @pytest.mark.parametrize(
+        ("surface_type", "write_vasp"),
+        [("test", False), ("vasp_test", True)],
+    )
+    def test_writes_xyz_and_optional_vasp(self, workdir, surface_type, write_vasp):
+        entry = make_screening_result(energy_adsorption=-1.5)
+        save_molecule_results(
+            "water",
+            [entry],
+            surface_type=surface_type,
+            config=AdsorptionConfig(write_vasp_inputs=write_vasp),
+        )
+        base = workdir / f"results_{surface_type}"
+        assert (base / "xyz_structures/water_all/conformer_000.xyz").exists()
+        vasp_dir = base / "vasp_inputs/water_all/conformer_000"
+        if write_vasp:
+            assert (vasp_dir / "POSCAR").exists()
+            assert (vasp_dir / "INCAR").exists()
+            assert (vasp_dir / "KPOINTS").exists()
+        else:
+            assert not vasp_dir.exists()
+
+    def test_campaign_two_molecules_combined_csv(self, workdir):
+        water_results = [make_screening_result(energy_adsorption=-1.5)]
+        other_results = [
+            make_screening_result(
+                molecule="other", energy_adsorption=-1.0, distance=2.6
+            )
+        ]
+        st = "campaign_test"
+        config = AdsorptionConfig()
+        save_molecule_results("water", water_results, surface_type=st, config=config)
+        save_molecule_results("other", other_results, surface_type=st, config=config)
+        combined = [
+            _run_result("water", water_results),
+            _run_result("other", other_results),
+        ]
+        save_summary_results(
+            combined, surface_type=st, config=config, material_type="slab"
+        )
+        base = workdir / f"results_{st}"
+        assert (base / "xyz_structures/water_all/conformer_000.xyz").exists()
+        assert (base / "xyz_structures/other_all/conformer_000.xyz").exists()
+        df = pd.read_csv(base / "adsorption_energies_detailed.csv")
+        sdf = pd.read_csv(base / "adsorption_energy_summary.csv")
+        assert set(df["molecule"].unique()) == {"water", "other"}
+        assert len(sdf) == 2
+        assert set(sdf["molecule"]) == {"water", "other"}
+
+
+def test_merge_and_write_csv_empty_prune_preserves_untouched_rows_byte_for_byte(
+    tmp_path,
+):
+    """rows=[] prune filters via stdlib csv without pandas NA or numeric coercion."""
+    csv_path = tmp_path / "detailed.csv"
+    header = "molecule,xyz_path,bo_transfer_disabled_reason,initial_site_type,score\n"
+    kept_row = "keep_mol,NA,None,N/A,00123\n"
+    pruned_row = "drop_mol,foo.xyz,null,atop,1.500\n"
+    csv_path.write_text(header + kept_row + pruned_row, encoding="utf-8")
+
+    _merge_and_write_csv(csv_path, [], key_col="molecule", prune_keys={"drop_mol"})
+
+    assert csv_path.read_text(encoding="utf-8") == header + kept_row
+
+
+def test_run_metadata_rejects_nan_and_non_json_types(tmp_path):
+    """_write_run_metadata_file enforces strict JSON (no NaN, no silent str() coercion)."""
+    # PathLike is serialized cleanly.
+    meta_path = _write_run_metadata_file(
+        tmp_path,
+        {"path": Path("/tmp/demo"), "n": np.int64(4)},
+    )
+    loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert loaded == {"path": "/tmp/demo", "n": 4}
+
+    for bad_val in (float("nan"), np.float64("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            _write_run_metadata_file(tmp_path, {"bad": bad_val})
+
+    for bad_obj in ({1, 2}, np.array([1, 2]), object()):
+        with pytest.raises(TypeError, match="not JSON serializable"):
+            _write_run_metadata_file(tmp_path, {"bad": bad_obj})
+
+
+def test_stale_conformer_and_saturation_artifact_pruning_preserves_user_files(workdir):
+    """Stale generated conformer/step files are pruned while user files and OUTCAR survive."""
+    slab = _tiny_cu_slab()
+    st_mol = "prune_mol_artifacts"
+    cfg_vasp = AdsorptionConfig(write_vasp_inputs=True)
+    save_molecule_results(
+        "water",
+        [
+            make_screening_result(atoms=slab, placement_id=i, slab_size=len(slab))
+            for i in range(3)
+        ],
+        surface_type=st_mol,
+        config=cfg_vasp,
+    )
+    base = workdir / f"results_{st_mol}"
+    # Add user files: a custom xyz and an OUTCAR inside stale conformer_002 VASP dir.
+    (base / "xyz_structures/water_all/user_ref.xyz").write_text(
+        "user xyz\n", encoding="utf-8"
+    )
+    (base / "vasp_inputs/water_all/conformer_002/OUTCAR").write_text(
+        "dft output\n", encoding="utf-8"
+    )
+
+    # Resave with only placement_id=0.
+    save_molecule_results(
+        "water",
+        [make_screening_result(atoms=slab, placement_id=0, slab_size=len(slab))],
+        surface_type=st_mol,
+        config=cfg_vasp,
+    )
+    assert_paths_exist(
+        base,
+        [
+            "xyz_structures/water_all/conformer_000.xyz",
+            "xyz_structures/water_all/user_ref.xyz",
+            "vasp_inputs/water_all/conformer_002/OUTCAR",
+        ],
+    )
+    # conformer_001 VASP dir had only generated files -> removed; conformer_002 keeps OUTCAR.
+    for pruned in (
+        "xyz_structures/water_all/conformer_001.xyz",
+        "xyz_structures/water_all/conformer_002.xyz",
+        "xyz_structures/water_adsorbate_only/conformer_001_adsorbate.xyz",
+        "vasp_inputs/water_all/conformer_001",
+        "vasp_inputs/water_all/conformer_002/POSCAR",
+        "vasp_inputs/water_all/conformer_002/INCAR",
+        "vasp_inputs/water_all/conformer_002/KPOINTS",
+    ):
+        assert not (base / pruned).exists(), pruned
+
+    # Saturation stale step & disabled placements pruning.
+    st_sat = "prune_sat_artifacts"
+    run_two_steps = make_saturation_run(
+        molecule="water",
+        steps=[
+            SaturationStepResult(
+                step=step,
+                molecule="water",
+                n_molecules_on_slab=step - 1,
+                best_result=(
+                    sr := make_screening_result(
+                        atoms=slab,
+                        placement_id=step - 1,
+                        energy_adsorption=energy,
+                        slab_size=len(slab),
+                    )
+                ),
+                all_results=[sr],
+            )
+            for step, energy in ((1, -1.2), (2, -0.9))
+        ],
+    )
+    save_saturation_results(
+        [run_two_steps],
+        surface_type=st_sat,
+        config=AdsorptionConfig(
+            write_vasp_inputs=True, saturation_save_all_placements=True
+        ),
+        material_type="slab",
+        write_settings=False,
+    )
+    sat_base = workdir / f"results_{st_sat}"
+    (sat_base / "xyz_structures/water_saturation/step_002_Eads_dft_ref.xyz").write_text(
+        "dft ref\n", encoding="utf-8"
+    )
+    (sat_base / "vasp_inputs/water_saturation/step_002/OUTCAR").write_text(
+        "step2 outcar\n", encoding="utf-8"
+    )
+
+    # Resave with only step 1 and saturation_save_all_placements=False.
+    save_saturation_results(
+        [make_saturation_run(molecule="water", steps=[run_two_steps.steps[0]])],
+        surface_type=st_sat,
+        config=AdsorptionConfig(
+            write_vasp_inputs=True, saturation_save_all_placements=False
+        ),
+        material_type="slab",
+        write_settings=False,
+    )
+    assert_paths_exist(
+        sat_base,
+        [
+            "xyz_structures/water_saturation/step_001_best_slab.xyz",
+            "xyz_structures/water_saturation/step_002_Eads_dft_ref.xyz",
+            "vasp_inputs/water_saturation/step_002/OUTCAR",
+        ],
+    )
+    for pruned in (
+        "xyz_structures/water_saturation/step_002_best_slab.xyz",
+        "xyz_structures/water_saturation/step_002_adsorbate.xyz",
+        "xyz_structures/water_saturation/step_002_Eads_-0.9000.xyz",
+        "xyz_structures/water_saturation/step_001_placements",
+        "xyz_structures/water_saturation/step_002_placements",
+        "vasp_inputs/water_saturation/step_002/POSCAR",
+        "vasp_inputs/water_saturation/step_001_placements",
+    ):
+        assert not (sat_base / pruned).exists(), pruned

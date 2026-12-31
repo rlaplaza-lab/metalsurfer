@@ -729,3 +729,51 @@ def _porous_framework_template() -> Atoms:
 def make_porous_framework() -> Atoms:
     """Load SiO₂ porous framework from bundled CIF (mp-1195265, Pnma)."""
     return _porous_framework_template().copy()
+
+
+# ---------------------------------------------------------------------------
+# Shared test registries & campaign monkeypatch helpers
+# ---------------------------------------------------------------------------
+
+STALE_CONFIG_KEYS: tuple[str, ...] = (
+    "total_budget",
+    "contact_distance_threshold",
+    "optimize_isolated_sequentially",
+    "saturation_autobatcher_reuse",
+    "saturation_autobatcher_reuse_growth_atoms",
+    "saturation_autobatcher_reuse_growth_fraction",
+    "placement_z_range",
+    "placement_z_scale_by_covalent_radius",
+    "stage1_steps",
+    "stage2_steps",
+    "voronoi_probe_radius",
+    "voronoi_max_site_distance",
+    "voronoi_site_enrichment",
+    "voronoi_auto_widen",
+    "site_classification_method",
+    "planar_z_variance_threshold",
+    "adaptive_grid_spacing",
+    "adaptive_grid_refine_levels",
+    "adaptive_grid_nms_framework_scale",
+)
+
+
+def patch_saturation_campaign(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    screening_fn,
+    save_fn=None,
+) -> None:
+    """Monkeypatch saturation campaign screening, directory setup, and saving."""
+    monkeypatch.setattr(
+        "metalsurfer.campaigns.run_saturation_screening",
+        screening_fn,
+    )
+    monkeypatch.setattr(
+        "metalsurfer.campaigns.setup_directories",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        "metalsurfer.campaigns.save_saturation_results",
+        save_fn if save_fn is not None else (lambda *_a, **_k: None),
+    )

@@ -38,7 +38,7 @@ from ..conftest import (
     make_slab,
     make_water,
 )
-from ._helpers import _make_site, dissoc_placement_spec
+from ._helpers import _make_site, assert_evenly_spaced_heights, dissoc_placement_spec
 
 
 def test_dissociative_heights_are_evenly_spaced_contact_to_vdw():
@@ -59,9 +59,29 @@ def test_dissociative_heights_are_evenly_spaced_contact_to_vdw():
         assert result is not None, f"dissociative H2 failed at z={zf}: {reason}"
         offsets.append(float(result[1].z_offset))
 
-    step = offsets[1] - offsets[0]
-    assert step == pytest.approx(offsets[2] - offsets[1], abs=1e-6)
-    assert step > 0.3
+    assert_evenly_spaced_heights(offsets)
+
+
+def test_dissociative_site_pair_identity_eq_and_hash():
+    """_DissociativeSitePair uses identity eq/hash so array fields never crash == or sets."""
+    a = _DissociativeSitePair(
+        xyz1=np.array([0.0, 0.0, 1.0]),
+        normal1=np.array([0.0, 0.0, 1.0]),
+        xyz2=np.array([2.0, 0.0, 1.0]),
+        normal2=np.array([0.0, 0.0, 1.0]),
+    )
+    b = _DissociativeSitePair(
+        xyz1=np.array([0.0, 0.0, 1.0]),
+        normal1=np.array([0.0, 0.0, 1.0]),
+        xyz2=np.array([2.0, 0.0, 1.0]),
+        normal2=np.array([0.0, 0.0, 1.0]),
+    )
+    assert a == a
+    assert a != b
+    assert isinstance(hash(a), int)
+    assert a not in [b]
+    assert a in {a}
+    assert len({a, b}) == 2
 
 
 def test_hollow_site_pairs_found_for_slab():

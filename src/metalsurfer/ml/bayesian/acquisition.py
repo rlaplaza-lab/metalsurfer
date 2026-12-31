@@ -230,14 +230,19 @@ def _improvement_scores(
     f_best_val = require_finite_float(f_best, "f_best")
     xi_val = check_non_negative("xi", xi)
     mu, sigma, valid = _validate_mu_sigma(mu, sigma)
-    pos_sigma = valid & (sigma > ACQUISITION_SIGMA_FLOOR)
-    zero_sigma = valid & ~pos_sigma
     if mu.size == 0:
         return np.array([], dtype=float), False
-    if not np.any(pos_sigma):
+    # All-negligible-sigma fallback (e.g. unfitted linear surrogate): rank by -mu.
+    if not np.any(valid & (sigma > ACQUISITION_SIGMA_FLOOR)):
         return np.where(valid, -mu, np.nan), False
+    # Evaluate z = imp / sigma for every strictly positive sigma so neither PI
+    # nor EI has an artificial jump at ACQUISITION_SIGMA_FLOOR; only exact
+    # sigma == 0 uses the degenerate Dirac branch.
+    pos_sigma = valid & (sigma > 0.0)
+    zero_sigma = valid & ~pos_sigma
     imp = f_best_val - mu - xi_val
-    z = np.divide(imp, sigma, out=np.zeros_like(imp, dtype=float), where=pos_sigma)
+    with np.errstate(over="ignore"):
+        z = np.divide(imp, sigma, out=np.zeros_like(imp, dtype=float), where=pos_sigma)
     if kind == "ei":
         linear = np.zeros_like(mu)
         deep_tail = pos_sigma & (z < _EI_MILLS_TAIL_Z)
@@ -259,7 +264,9 @@ def _improvement_scores(
         deg = np.maximum(imp, 0.0)
     else:
         linear = special.ndtr(z)
-        deg = np.where(mu < f_best_val - xi_val, 1.0, 0.0)
+        # Use imp > 0 for ULP consistency with z/EI; Dirac strict-improvement
+        # semantics keep PI == 0.0 at imp == 0 when sigma == 0.
+        deg = np.where(imp > 0.0, 1.0, 0.0)
     scores = np.where(pos_sigma, linear, np.where(zero_sigma, deg, np.nan))
     underflow = pos_sigma & (scores == 0.0)
     if not np.any(underflow):
@@ -269,12 +276,13 @@ def _improvement_scores(
         neg_z = np.maximum(-zu, 1.0)
         inv_nz = 1.0 / neg_z
         inv_nz2 = inv_nz * inv_nz
-        log_u = (
-            np.log(sigma[underflow])
-            + special.log_ndtr(zu)
-            - np.log(neg_z)
-            + np.log1p(-2.0 * inv_nz2 / (1.0 + 3.0 * inv_nz2))
-        )
+        with np.errstate(divide="ignore", invalid="ignore"):
+            log_u = (
+                np.log(sigma[underflow])
+                + special.log_ndtr(zu)
+                - np.log(neg_z)
+                + np.log1p(-2.0 * inv_nz2 / (1.0 + 3.0 * inv_nz2))
+            )
     else:
         log_u = special.log_ndtr(zu)
     return (
@@ -452,13 +460,13 @@ def _safe_penalty_strength(
     max_abs = float(np.max(np.abs(values)))
     if not math.isfinite(max_abs) or max_abs == 0.0:
         return 1.0
+    normed = values / max_abs
     if values.size > 1:
-        normed = values / max_abs
         std_val = float(np.std(normed)) * max_abs
         if math.isfinite(std_val) and std_val > 0.0:
             return std_val
     if positive_fallback:
-        mean_val = float(np.mean(values))
+        mean_val = float(np.mean(normed)) * max_abs
         if math.isfinite(mean_val) and mean_val > 0.0:
             return _PENALTY_POSITIVE_FALLBACK_FRACTION * mean_val
     return 1.0

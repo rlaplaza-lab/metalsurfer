@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import struct
 import threading
-from collections.abc import Hashable
-from typing import Any, overload
+from collections.abc import Hashable, Sequence
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 from ase import Atoms
@@ -13,12 +14,16 @@ from ase import Atoms
 from .._numeric_defaults import DEFAULT_SITE_VOID_MIN_CLEARANCE
 from ..config import AdsorptionConfig
 
+if TYPE_CHECKING:
+    from .site_types import Site
+
 
 def pack_site_config_bytes(
     config: AdsorptionConfig,
     material_type: str,
     *,
     append_min_adsorbate_separation: bool = False,
+    include_top_layer_tolerance: bool = False,
 ) -> bytes:
     """Pack site-enumeration knobs shared across placement cache keys."""
     void_min = (
@@ -28,7 +33,7 @@ def pack_site_config_bytes(
     )
     top_layer_tol = (
         float(config.top_layer_tolerance)
-        if (config.site_generator == "topology" or append_min_adsorbate_separation)
+        if (config.site_generator == "topology" or include_top_layer_tolerance)
         else 0.0
     )
     head = struct.pack(
@@ -82,6 +87,59 @@ def pack_atoms_geometry_bytes(atoms: Atoms, *, include_pbc: bool = False) -> byt
         parts.append(pbc.tobytes())
     parts.append(numbers.tobytes())
     return b"".join(parts)
+
+
+def digest_site_list(
+    sites: Sequence[Site] | None,
+    *,
+    full_metadata: bool = True,
+    decimals: int | None = None,
+) -> bytes:
+    """Return a SHA-256 digest of *sites* with length-prefixed framing.
+
+    When *full_metadata* is True, hashes every site geometry and metadata
+    field. When False, hashes ``xyz``, ``normal``, ``site_type``, and
+    length-prefixed ``slab_indices`` (optionally rounded to *decimals*).
+    """
+    hasher = hashlib.sha256()
+    if sites is None:
+        hasher.update(b"\x00")
+        return hasher.digest()
+    hasher.update(b"\x01" + struct.pack("<i", len(sites)))
+    for s in sites:
+        for vec in (s.xyz, s.normal):
+            hasher.update(_pack_f64_bytes(vec, decimals=decimals))
+        hasher.update(
+            struct.pack(
+                f"<i{len(s.slab_indices)}i",
+                len(s.slab_indices),
+                *s.slab_indices,
+            )
+        )
+        if not full_metadata:
+            hasher.update(str(s.site_type).encode("utf-8") + b"\x00")
+            continue
+        if s.tangent_basis is not None:
+            hasher.update(b"\x01" + _pack_f64_bytes(s.tangent_basis, decimals=decimals))
+        else:
+            hasher.update(b"\x00")
+        hasher.update(
+            f"{s.site_type}\x00{s.material_type}\x00"
+            f"{s.site_source}\x00{s.kind}\x00".encode()
+        )
+        hasher.update(repr(s.env_fingerprint).encode("utf-8") + b"\x00")
+        hasher.update(
+            struct.pack(
+                "<i?d?di",
+                -1 if s.hollow_order is None else int(s.hollow_order),
+                s.clearance is not None,
+                0.0 if s.clearance is None else float(s.clearance) + 0.0,
+                s.nn_distance is not None,
+                0.0 if s.nn_distance is None else float(s.nn_distance) + 0.0,
+                -1 if s.symmetry_multiplicity is None else int(s.symmetry_multiplicity),
+            )
+        )
+    return hasher.digest()
 
 
 class BoundedFifoCache[T]:

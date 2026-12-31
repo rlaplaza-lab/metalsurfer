@@ -18,6 +18,7 @@ from metalsurfer.workflow.composite import (
 )
 
 from .conftest import (
+    assert_energy_identity,
     make_placement_descriptor,
     make_screening_result,
     make_slab,
@@ -302,8 +303,8 @@ def _evaluate_two_clear_winners(
     """
     slab = make_slab()
     winners = [
-        _winner(slab, pid=0, e_ads=-1.0, x_shift=3.5),
-        _winner(slab, pid=1, e_ads=-0.8, x_shift=7.0),
+        _winner(slab, pid=0, e_ads=-1.0, x_shift=3.5, z_offset=3.0),
+        _winner(slab, pid=1, e_ads=-0.8, x_shift=7.0, z_offset=3.5),
     ]
     if energy is not None:
         _identity_relaxation(monkeypatch, energy=energy)
@@ -335,17 +336,17 @@ class TestEvaluateCompositeBatch:
         for row in (first, second):
             assert row.pack_size == 2
             assert row.to_row()["pack_size"] == 2
-            assert row.energy_adslab == pytest.approx(-230.0)
-            assert row.energy_slab == pytest.approx(E_SLAB)
-            assert row.energy_adsorbate == pytest.approx(-20.0)
-            assert row.energy_adsorption == pytest.approx(-5.0)
-            assert row.energy_adslab - row.energy_slab - row.energy_adsorbate == (
-                pytest.approx(row.energy_adsorption * 2)
+            assert row.energy_adslab == pytest.approx(-230.0, abs=1e-9)
+            assert row.energy_adsorption == pytest.approx(-5.0, abs=1e-9)
+            assert_energy_identity(
+                row,
+                expected_n=2,
+                expected_slab=E_SLAB,
+                expected_adsorbate=-20.0,
             )
             assert row.slab_size == len(slab)
             assert len(row.atoms) == len(slab) + 2 * len(make_water())
             assert list(row.atoms.get_pbc()) == [True, True, False]
-            assert row.atoms.get_potential_energy() == pytest.approx(-230.0)
 
         # Per-unit identity survives the rewrite.
         assert (first.molecule, first.placement_id) == (
@@ -353,7 +354,16 @@ class TestEvaluateCompositeBatch:
             winners[0].placement_id,
         )
         assert first.placement_descriptor is winners[0].placement_descriptor
-        assert first.distance > 0 and second.distance > 0
+        expected_dists = _per_unit_surface_distances(
+            first.atoms,
+            n_substrate=len(slab),
+            unit_sizes=[len(make_water()), len(make_water())],
+            material_type="slab",
+        )
+        assert first.distance == pytest.approx(expected_dists[0], abs=1e-9)
+        assert second.distance == pytest.approx(expected_dists[1], abs=1e-9)
+        assert first.distance != pytest.approx(2.5, abs=1e-3)
+        assert second.distance != pytest.approx(first.distance, abs=1e-3)
 
         # Composite atoms are shared (same positions) across committed rows.
         np.testing.assert_allclose(
@@ -1069,8 +1079,8 @@ def test_evaluate_composite_batch_debug_batch_prefix_avoids_overwrites(
     """Successive BO composite batches with debug_batch_index write distinct files."""
     slab = make_slab()
     winners = [
-        _winner(slab, pid=0, e_ads=-1.0, x_shift=3.5),
-        _winner(slab, pid=1, e_ads=-0.8, x_shift=7.0),
+        _winner(slab, pid=0, e_ads=-1.0, x_shift=3.5, z_offset=3.0),
+        _winner(slab, pid=1, e_ads=-0.8, x_shift=7.0, z_offset=3.5),
     ]
     _identity_relaxation(monkeypatch, energy=-230.0)
     cfg = AdsorptionConfig(debug_write_initial_placements=True)
@@ -1266,3 +1276,33 @@ def test_cull_fixed_cloud_within_radius_updates_n_substrate():
     np.testing.assert_allclose(c_cov, [1.0, 1.1, 0.7])
     assert c_vdw is not None
     np.testing.assert_allclose(c_vdw, [2.0, 2.1, 1.5])
+
+
+def test_packing_context_and_per_unit_distance_validation_guards():
+    from metalsurfer.workflow.composite import _make_packing_context
+
+    slab = make_slab()
+    cfg = AdsorptionConfig()
+
+    for bad_nsub in (-1, len(slab) + 1):
+        with pytest.raises(ValueError, match="n_substrate"):
+            _make_packing_context(
+                slab,
+                cfg,
+                material_type="slab",
+                n_substrate=bad_nsub,
+            )
+
+    combined = place_molecule_on_slab(slab, make_water(), z_offset=3.0)
+    for n_substrate, unit_sizes, match in (
+        (0, [3], "n_substrate"),
+        (len(slab), [0], "unit_sizes must all be positive"),
+        (len(slab), [len(make_water()) + 5], "fewer than"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            _per_unit_surface_distances(
+                combined,
+                n_substrate=n_substrate,
+                unit_sizes=unit_sizes,
+                material_type="slab",
+            )

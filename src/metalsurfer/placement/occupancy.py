@@ -159,7 +159,7 @@ def _normalize_existing_positions(existing: np.ndarray) -> np.ndarray:
     arr = np.asarray(existing, dtype=float)
     if arr.size == 0:
         return np.zeros((0, 3), dtype=float)
-    if arr.ndim == 1:
+    if arr.ndim == 1 and arr.shape[0] == 3:
         arr = arr.reshape(1, 3)
     if arr.ndim != 2 or arr.shape[1] != 3:
         raise ValueError(

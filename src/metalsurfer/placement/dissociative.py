@@ -16,6 +16,7 @@ from . import geometry as geom
 from ._cache_key import (
     BoundedFifoCache,
     _pack_f64_bytes,
+    digest_site_list,
     pack_atoms_geometry_bytes,
     pack_site_config_bytes,
 )
@@ -77,7 +78,7 @@ from .site_enumeration import (
 from .site_types import Site
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class _DissociativeSitePair:
     xyz1: np.ndarray
     normal1: np.ndarray
@@ -147,22 +148,6 @@ def _site_outward_normal(
     return np.asarray(slab_normal, dtype=float)
 
 
-def _sites_signature_hash(sites: Sequence[Site]) -> str:
-    """Hash site xyz, normals, types, and support indices for pair-cache keying."""
-    hasher = hashlib.sha256()
-    for site in sites:
-        for vec in (site.xyz, site.normal):
-            hasher.update(
-                _pack_f64_bytes(
-                    np.asarray(vec, dtype=float).reshape(3),
-                    decimals=XYZ_HASH_DECIMALS,
-                )
-            )
-        hasher.update(str(site.site_type).encode("utf-8") + b"\x00")
-        hasher.update(np.asarray(site.slab_indices, dtype="<i4").tobytes() + b"\x01")
-    return hasher.hexdigest()[:32]
-
-
 def _dissociative_pair_cache_key(
     slab_for_sites: Atoms,
     config: AdsorptionConfig,
@@ -176,6 +161,7 @@ def _dissociative_pair_cache_key(
         config,
         material_type,
         append_min_adsorbate_separation=True,
+        include_top_layer_tolerance=True,
     )
     return hashlib.sha256(geometry_bytes + cell_bytes + cfg_bytes).hexdigest()
 
@@ -271,7 +257,9 @@ def _get_dissociative_site_pairs(
         )
         if len(pre_resolved) < 2:
             return []
-        sites_tag = _sites_signature_hash(pre_resolved)
+        sites_tag = digest_site_list(
+            pre_resolved, full_metadata=False, decimals=XYZ_HASH_DECIMALS
+        ).hex()[:32]
     else:
         sites_tag = "default"
 

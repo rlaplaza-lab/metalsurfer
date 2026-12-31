@@ -17,7 +17,7 @@ from metalsurfer.surface_prep.freeze import frozen_indices_from_constraints
 from metalsurfer.workflow.saturation import resolve_saturation_slab_refs
 from metalsurfer.workflow.shared import _build_surface_reference_slab
 
-from .conftest import make_slab
+from .conftest import make_slab, patch_saturation_campaign
 from .factories import make_multi_mol_saturation_run, make_saturation_run
 
 
@@ -178,18 +178,7 @@ def test_run_saturation_forwards_process_kwargs(
         captured.update(kwargs)
         return [run_result()]
 
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.run_saturation_screening",
-        _fake_screening,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.setup_directories",
-        lambda *_a, **_k: None,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.save_saturation_results",
-        lambda *_a, **_k: None,
-    )
+    patch_saturation_campaign(monkeypatch, screening_fn=_fake_screening)
 
     process_kwargs = pk()
     runner(
@@ -263,3 +252,10 @@ def test_resolve_validates_freeze_override_numpy_int_and_fixatoms_bounds():
     short_ref.set_constraint(FixAtoms(indices=[0, 1, 5]))
     with pytest.raises(ValueError, match=r"len\(base_slab_for_frozen\)"):
         resolve_saturation_slab_refs(slab, {"base_slab_for_frozen": short_ref})
+
+    with pytest.raises(ValueError, match="must be ASE Atoms"):
+        resolve_saturation_slab_refs(slab, {"base_slab_for_sites": "not_atoms"})
+    with pytest.raises(ValueError, match="base_slab_for_sites_n must be an int"):
+        resolve_saturation_slab_refs(slab, {"base_slab_for_sites_n": True})
+    with pytest.raises(ValueError, match="base_slab_for_sites_n must be an int"):
+        resolve_saturation_slab_refs(slab, {"base_slab_for_sites_n": "4"})

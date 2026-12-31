@@ -38,7 +38,6 @@ from .._numeric_defaults import (
     MIN_CALCULATOR_CELL_C_ANG,
     MIN_PBC_IMAGE_SEPARATION_DEFAULT_ANGSTROM,
     MIN_VALIDATED_SLAB_VACUUM_FRACTION,
-    SLAB_VACUUM_FACE_MARGIN_ANG,
     SURFACE_CELL_GEOM_DET_EPS,
 )
 from .._utils import (
@@ -264,8 +263,8 @@ def ensure_slab_z_alignment(
     h_min = float(np.min(heights))
     h_max = float(np.max(heights))
 
-    vac_minus = 0.0
-    vac_plus = 0.0
+    vacuum_below = 0.0
+    vacuum_above = 0.0
     if c_perp > 0.0:
         vac_minus, vac_plus = _vacuum_gaps_with_normal(pos, cell, n_hat)
         vacuum_below, vacuum_above = (
@@ -282,7 +281,7 @@ def ensure_slab_z_alignment(
 
     cell_changed = False
     if c_proj < -CELL_DET_EPS:
-        if vac_minus >= vac_plus - SLAB_VACUUM_FACE_MARGIN_ANG:
+        if _face_sign_from_gaps(vacuum_below, vacuum_above) >= 0.0:
             # +cell[2] (along -n_hat) already faces the vacuum-rich side; swap
             # cell[0] and cell[1] to restore right-handedness without inverting
             # which slab face is exposed.
@@ -668,7 +667,7 @@ def create_slab_from_bulk(
     bulk_id: str,
     miller_indices: Sequence[int] = DEFAULT_BULK_MILLER_INDICES,
     supercell: Sequence[int] = DEFAULT_BULK_SUPERCELL,
-    results_dir: str = "results",
+    results_dir: str | None = "results",
     calculator=None,
     *,
     material_type: str,
@@ -692,7 +691,8 @@ def create_slab_from_bulk(
     supercell:
         Repeat factors applied after slab generation.
     results_dir:
-        Directory where reference POSCAR / XYZ files are saved.
+        Directory where reference POSCAR / XYZ files are saved, or ``None`` to
+        skip writing reference files.
     calculator:
         Optional calculator used when slab relaxation is requested.
     material_type:
@@ -822,13 +822,14 @@ def create_slab_from_bulk(
         if material_type == "slab":
             slab.atoms = ensure_slab_z_alignment(slab.atoms)
 
-    _save_reference_slab_artifacts(
-        slab.atoms,
-        results_dir=results_dir,
-        stem=_reference_slab_stem("clean"),
-        write_vasp=config.write_vasp_inputs,
-    )
-    logger.info("Saved clean slab reference files to %s", results_dir)
+    if results_dir is not None:
+        _save_reference_slab_artifacts(
+            slab.atoms,
+            results_dir=results_dir,
+            stem=_reference_slab_stem("clean"),
+            write_vasp=config.write_vasp_inputs,
+        )
+        logger.info("Saved clean slab reference files to %s", results_dir)
 
     return Substrate(slab.atoms, material_type=material_type)
 
@@ -1111,6 +1112,31 @@ def _ensure_stress_calculator(
     return calculator
 
 
+def _clone_ts_precomputed(
+    calculator: Any,
+    atoms: Atoms,
+    *,
+    energy: float,
+    forces: np.ndarray | None = None,
+    stress: np.ndarray | None = None,
+) -> Any:
+    """Build a precomputed ``TorchSimCalculator`` carrying *calculator*'s metadata."""
+    from ..optimization import TorchSimCalculator
+
+    return TorchSimCalculator.from_precomputed(
+        calculator._model,
+        atoms,
+        energy=energy,
+        forces=forces,
+        stress=stress,
+        model_name=calculator._model_name,
+        device=calculator._device,
+        task_name=calculator._task_name,
+        dispersion=calculator._dispersion,
+        compute_stress=calculator._compute_stress,
+    )
+
+
 def _relax_structures_with_torchsim(
     atoms_list: Sequence[Atoms],
     calculator: object,
@@ -1177,17 +1203,12 @@ def _relax_structures_with_torchsim(
         # calculator state so ``calc.check_state(relaxed_at)`` stays clean on slabs.
         relaxed_at.set_constraint(copy.deepcopy(orig_constraints))
         relaxed_at.set_pbc(orig_pbc)
-        relaxed_at.calc = TorchSimCalculator.from_precomputed(
-            calculator._model,
+        relaxed_at.calc = _clone_ts_precomputed(
+            calculator,
             relaxed_at,
             energy=e_val,
             forces=forces_i,
             stress=stress_i,
-            model_name=calculator._model_name,
-            device=calculator._device,
-            task_name=calculator._task_name,
-            dispersion=calculator._dispersion,
-            compute_stress=calculator._compute_stress,
         )
         out.append(relaxed_at)
     return out
@@ -1237,6 +1258,7 @@ def _relax_slab_ase_single(
 
     try:
         converged = dyn.run(fmax=fmax, steps=steps)
+        relaxed.info["converged"] = bool(converged)
         if not converged:
             logger.warning(
                 "%s ASE relaxation did not converge within %d steps (fmax=%.4f eV/A)",
@@ -1262,15 +1284,33 @@ def _relax_slab_ase_single(
             f"{context} relaxation produced non-finite positions or cell in mode={mode!r}"
         )
     cached_results = getattr(calculator, "results", None)
+    cached_energy = _extract_cached_energy(calculator)
     if (
         isinstance(cached_results, dict)
         and "energy" in cached_results
-        and _extract_cached_energy(calculator) is None
+        and cached_energy is None
     ):
         raise OptimizationError(
             f"{context} relaxation produced non-finite energy {cached_results['energy']!r} "
             f"in mode={mode!r}"
         )
+    if hasattr(calculator, "_model"):
+        from ..optimization import TorchSimCalculator
+
+        if isinstance(calculator, TorchSimCalculator):
+            if cached_energy is not None:
+                results_dict = (
+                    cached_results if isinstance(cached_results, dict) else {}
+                )
+                relaxed.calc = _clone_ts_precomputed(
+                    calculator,
+                    relaxed,
+                    energy=cached_energy,
+                    forces=results_dict.get("forces"),
+                    stress=results_dict.get("stress"),
+                )
+            else:
+                relaxed.calc = None
     return relaxed
 
 
@@ -1359,7 +1399,7 @@ def _score_variants_batched(
             best_energy,
             None,
             ValueError(f"all {len(variants)} variants returned non-finite energy"),
-            True,
+            len(variants) == 1,
         )
     return best_energy, best_atoms, None, True
 
@@ -1378,19 +1418,28 @@ def _rank_alloy_variants(
         precomputed_energies is not None
         and len(precomputed_energies) == len(variants)
         and variants
-        and all(e is not None and math.isfinite(e) for e in precomputed_energies)
     ):
-        best_idx = min(
-            range(len(variants)), key=lambda i: float(precomputed_energies[i] or 0.0)
-        )
-        best_var = variants[best_idx]
-        copied = best_var.copy()
-        copied.calc = best_var.calc
-        return float(precomputed_energies[best_idx] or 0.0), copied, None
+        finite_energies = [
+            float(e) for e in precomputed_energies if e is not None and math.isfinite(e)
+        ]
+        if len(finite_energies) == len(variants):
+            best_idx = min(range(len(variants)), key=finite_energies.__getitem__)
+            best_var = variants[best_idx]
+            copied = best_var.copy()
+            if (
+                best_var.calc is calculator
+                and len(variants) > 1
+                and best_idx != len(variants) - 1
+            ):
+                copied.calc = None
+            else:
+                copied.calc = best_var.calc
+            return finite_energies[best_idx], copied, None
 
     if (
         calculator is not None
         and variants
+        and (len(variants) == 1 or len({id(v.calc) for v in variants}) == len(variants))
         and all(
             _has_valid_cached_energy(v, allow_slab_pbc_flip=True, calculator=calculator)
             for v in variants
@@ -1448,7 +1497,7 @@ def substitute_alloy(
     *,
     material_type: str | None = None,
     config: AdsorptionConfig,
-    results_dir: str = "results",
+    results_dir: str | None = "results",
     relaxation_mode: SLAB_RELAXATION_MODE | None = None,
     relaxation_optimizer: SLAB_RELAXATION_OPTIMIZER | None = None,
     relaxation_fmax: float | None = None,
@@ -1492,7 +1541,7 @@ def substitute_alloy(
     config
         Adsorption configuration.
     results_dir
-        Directory for output files.
+        Directory for output files, or ``None`` to skip writing reference files.
     relaxation_mode
         Optional override for slab relaxation mode (pass ``"none"`` to skip).
     relaxation_optimizer
@@ -1627,16 +1676,17 @@ def substitute_alloy(
                 float(best_atoms.calc.results["energy"]),
             )
 
-    stem = _reference_slab_stem(
-        "alloy", host=host_symbol, guest=guest_symbol, fraction=guest_fraction
-    )
-    _save_reference_slab_artifacts(
-        best_atoms,
-        results_dir=results_dir,
-        stem=stem,
-        write_vasp=config.write_vasp_inputs,
-    )
-    logger.info("Saved alloy slab (%s) to %s", stem, results_dir)
+    if results_dir is not None:
+        stem = _reference_slab_stem(
+            "alloy", host=host_symbol, guest=guest_symbol, fraction=guest_fraction
+        )
+        _save_reference_slab_artifacts(
+            best_atoms,
+            results_dir=results_dir,
+            stem=stem,
+            write_vasp=config.write_vasp_inputs,
+        )
+        logger.info("Saved alloy slab (%s) to %s", stem, results_dir)
 
     return Substrate(best_atoms, material_type=slab.material_type)
 
@@ -1759,8 +1809,10 @@ def _relax_variant_batch(
             )
             last_opt_err = exc
             continue
-        relaxed_variants.append(relaxed)
         cached_energies.append(_extract_cached_energy(calculator))
+        if len(candidate_variants) > 1 and relaxed.calc is calculator:
+            relaxed.calc = None
+        relaxed_variants.append(relaxed)
     if not relaxed_variants:
         raise OptimizationError(
             f"{context} relaxation failed for all "
@@ -1862,7 +1914,7 @@ def deposit_adatoms(
     adsorption_height: float = DEFAULT_ADATOM_ADSORPTION_HEIGHT_ANG,
     min_adatom_separation: float | None = None,
     seed: int | None = None,
-    results_dir: str = "results",
+    results_dir: str | None = "results",
     *,
     material_type: str | None = None,
     config: AdsorptionConfig,
@@ -1899,11 +1951,12 @@ def deposit_adatoms(
     adsorption_height
         Height above wall-near surface sites in Å (ignored for porous void sites).
     min_adatom_separation
-        Minimum distance between adatoms in Å.
+        Minimum distance between adatoms in Å. When ``None``, defaults to
+        ``max(2.0 * r_cov, 1.5 * r_vdw)`` for *adatom_symbol*.
     seed
         Random seed.
     results_dir
-        Directory for output files.
+        Directory for output files, or ``None`` to skip writing reference files.
     material_type
         Material type string; required for bare ``Atoms``.
     config
@@ -1980,13 +2033,14 @@ def deposit_adatoms(
         )
     if min_adatom_separation is None:
         try:
-            sym_r = radius_for_symbol(adatom_symbol, "covalent")
+            r_cov = radius_for_symbol(adatom_symbol, "covalent")
         except ValueError as exc:
             raise GeometryValidationError(
                 f"Unknown covalent radius for adatom symbol {adatom_symbol!r}; "
                 "pass min_adatom_separation explicitly"
             ) from exc
-        min_sep = 2.0 * float(sym_r)
+        r_vdw = radius_for_symbol(adatom_symbol, "vdw")
+        min_sep = max(2.0 * float(r_cov), 1.5 * float(r_vdw))
     else:
         min_sep = float(min_adatom_separation)
 
@@ -2054,14 +2108,15 @@ def deposit_adatoms(
             best_atoms,
             material_type=slab.material_type,
         )
-    _save_reference_slab_artifacts(
-        best_atoms,
-        results_dir=results_dir,
-        stem=_reference_slab_stem(
-            "adatom", symbol=adatom_symbol, fraction=coverage_fraction
-        ),
-        write_vasp=config.write_vasp_inputs,
-    )
+    if results_dir is not None:
+        _save_reference_slab_artifacts(
+            best_atoms,
+            results_dir=results_dir,
+            stem=_reference_slab_stem(
+                "adatom", symbol=adatom_symbol, fraction=coverage_fraction
+            ),
+            write_vasp=config.write_vasp_inputs,
+        )
     n_placed = len(best_atoms) - len(base)
     detail = (
         f": E={best_energy:.4f} eV"

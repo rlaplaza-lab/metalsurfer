@@ -21,7 +21,6 @@ from .._numeric_defaults import (
     SURFACE_NORMAL_FALLBACK_NORM_EPS,
 )
 from .._utils import cell_has_volume
-from ._cache_key import _pack_f64_bytes
 from ._constants import (
     _DISTANCE_ZERO_EPS,
     _MIC_NN_DIRECT_MAX_POINTS,
@@ -37,7 +36,11 @@ from .geometry import (
     tangent_basis_from_normal,
     unit_normal,
 )
-from .site_classify import _side_label_from_normal, site_env_fingerprint
+from .site_classify import (
+    _side_label_from_normal,
+    cached_tangent_basis,
+    site_env_fingerprint,
+)
 from .site_coords import (
     SidePolicy,
     _as_pts64,
@@ -205,7 +208,7 @@ def ligand_local_sites(
     full_slab: Atoms,
     *,
     material_type: str,
-    side_policy: SidePolicy = "all",
+    side_policy: SidePolicy = "positive",
 ) -> list[Site]:
     """Atop sites on exposed ligand atoms and bridges to nearby substrate atoms."""
     _require_side_policy(side_policy)
@@ -378,15 +381,7 @@ def _make_ligand_site(
     side = _side_label_from_normal(
         n_hat, material_type=material_type, cell=cell, slab_n=slab_n
     )
-    if tangent_cache is not None:
-        n_key = _pack_f64_bytes(n_hat)
-        tb = tangent_cache.get(n_key)
-        if tb is None:
-            tb = np.asarray(tangent_basis_from_normal(n_hat), dtype=float).reshape(2, 3)
-            tb.flags.writeable = False
-            tangent_cache[n_key] = tb
-    else:
-        tb = tangent_basis_from_normal(n_hat)
+    tb = cached_tangent_basis(n_hat, tangent_cache)
     return Site(
         xyz=np.asarray(xyz, dtype=float),
         normal=n_hat,

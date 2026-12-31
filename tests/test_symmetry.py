@@ -113,14 +113,29 @@ def _spglib_cell_tuple(
     )
 
 
-def _assert_op_count_matches_spglib(analyzer: SymmetryAnalyzer, symprec: float) -> None:
-    cell, frac, numbers = _spglib_cell_tuple(analyzer)
-    ds = spglib.get_symmetry_dataset(
-        (cell.tolist(), frac.tolist(), numbers.tolist()),
-        symprec=symprec,
-    )
-    assert ds is not None
-    assert len(analyzer._frac_ops_from_dataset()) == len(ds.rotations)
+def _assert_site_orbit_partition(
+    slab: Atoms,
+    *,
+    symmetry_tolerance: float | None = None,
+    strict_reduction: bool = True,
+    material_type: str = "slab",
+) -> tuple[list, list]:
+    """Assert raw sites partition cleanly into symmetry orbits and return ``(raw, sym)``."""
+    raw = get_unified_sites(slab, material_type=material_type)
+    assert raw is not None and len(raw) >= 1
+    sym_kwargs: dict = {"material_type": material_type}
+    if symmetry_tolerance is not None:
+        sym_kwargs["symmetry_tolerance"] = symmetry_tolerance
+    sym = get_symmetry_aware_sites(slab, **sym_kwargs)
+    assert len(sym) >= 1
+    multiplicities = [int(s.symmetry_multiplicity or 0) for s in sym]
+    if strict_reduction:
+        assert len(sym) < len(raw)
+        assert max(multiplicities) >= 2
+    else:
+        assert len(sym) <= len(raw)
+    assert sum(multiplicities) == len(raw)
+    return raw, sym
 
 
 @pytest.mark.parametrize(
@@ -176,13 +191,7 @@ def test_equivalent_atoms_bulk_cu():
 
 def test_get_symmetry_aware_sites_multiplicity_partition():
     """Every raw site lies in exactly one orbit; multiplicities sum to raw count."""
-    slab = make_slab(nx=2, ny=2)
-    raw = get_unified_sites(slab, material_type="slab")
-    assert raw is not None and len(raw) >= 1
-    sym = get_symmetry_aware_sites(slab, material_type="slab")
-    assert len(sym) >= 1
-    assert sum((s.symmetry_multiplicity or 0) for s in sym) == len(raw)
-    assert len(sym) <= len(raw)
+    _assert_site_orbit_partition(make_slab(nx=2, ny=2))
 
 
 def _make_ch4_cluster(*, box: float | None = 20.0) -> Atoms:
@@ -211,13 +220,27 @@ def _make_ni6_cluster() -> Atoms:
     return atoms
 
 
+def _make_cu4_square_cluster() -> Atoms:
+    d = 2.0
+    return Atoms(
+        "Cu4",
+        positions=[[0, 0, 0], [d, 0, 0], [d, d, 0], [0, d, 0]],
+        cell=[22, 22, 22],
+        pbc=[False, False, False],
+    )
+
+
 @pytest.mark.parametrize(
     ("atoms_fn", "tol", "expected_ops"),
-    [(_make_ch4_cluster, 0.15, 24), (_make_ni6_cluster, 0.2, 48)],
-    ids=["ch4_td", "ni6_oh"],
+    [
+        (_make_ch4_cluster, 0.15, 24),
+        (_make_ni6_cluster, 0.2, 48),
+        (_make_cu4_square_cluster, 0.12, 16),
+    ],
+    ids=["ch4_td", "ni6_oh", "cu4_d4h"],
 )
 def test_cluster_point_group_operation_counts(atoms_fn, tol, expected_ops):
-    """Canonical clusters (Td CH4, Oh Ni6) recover exact point-group order."""
+    """Canonical clusters (Td CH4, Oh Ni6, D4h Cu4) recover exact point-group order."""
     an = SymmetryAnalyzer(atoms_fn(), symmetry_tolerance=tol, mode="cluster")
     assert an._mode == "cluster"
     assert len(an._frac_ops_from_dataset()) == expected_ops
@@ -290,24 +313,25 @@ def test_cluster_symop_roundtrip_ni6_and_ch4():
         _symop_roundtrip_preserves_structure(cell, frac, z, symprec=tol)
 
 
-def test_cluster_op_count_matches_spglib_reference():
-    """Operation count matches ``spglib`` on the same tuple (Ni6, CH4, square Cu4)."""
-    d = 2.0
-    square = Atoms(
-        "Cu4",
-        positions=[[0, 0, 0], [d, 0, 0], [d, d, 0], [0, d, 0]],
-        cell=[22, 22, 22],
-        pbc=[False, False, False],
-    )
+def test_cluster_frac_ops_unwrap_translations_to_fix_center():
+    """Cluster symmetry translations unwrap to fix the COM at fractional (0.5, 0.5, 0.5)."""
+    center = np.full(3, 0.5, dtype=float)
     for atoms, tol in (
         (_make_ni6_cluster(), 0.2),
         (_make_ch4_cluster(), 0.15),
-        (square, 0.12),
+        (_make_cu4_square_cluster(), 0.12),
     ):
-        _assert_op_count_matches_spglib(
-            SymmetryAnalyzer(atoms, symmetry_tolerance=tol, mode="cluster"),
-            symprec=tol,
-        )
+        an = SymmetryAnalyzer(atoms, symmetry_tolerance=tol, mode="cluster")
+        ops = an._frac_ops_from_dataset()
+        assert len(ops) > 1
+        for r_i, t_i in ops:
+            np.testing.assert_allclose(center @ r_i.T + t_i, center, atol=1e-6)
+
+
+def test_invalid_symmetry_mode_raises():
+    """SymmetryAnalyzer rejects unknown mode strings with a clear ValueError."""
+    with pytest.raises(ValueError, match="mode must be 'periodic' or 'cluster'"):
+        SymmetryAnalyzer(_cu4_slab(), mode="invalid")  # type: ignore[arg-type]
 
 
 def test_fcc111_pt_slab_symmetry_reduces_sites_and_verifies_orbits():
@@ -316,12 +340,9 @@ def test_fcc111_pt_slab_symmetry_reduces_sites_and_verifies_orbits():
         fcc111("Pt", size=(2, 2, 3), vacuum=7.0, orthogonal=True),
         material_type="slab",
     ).atoms
-    raw = get_unified_sites(slab, material_type="slab")
-    assert raw is not None and len(raw) >= 1
-    sym = get_symmetry_aware_sites(slab, symmetry_tolerance=0.15, material_type="slab")
-    assert len(sym) >= 1
-    assert len(sym) < len(raw)
-    assert sum((s.symmetry_multiplicity or 0) for s in sym) == len(raw)
+    raw, _ = _assert_site_orbit_partition(
+        slab, symmetry_tolerance=0.15, strict_reduction=True
+    )
 
     an = SymmetryAnalyzer(slab, symmetry_tolerance=0.15)
     _assert_orbit_pairwise_symops(an, raw, planar=True)
@@ -493,13 +514,7 @@ def test_tilted_slab_symmetry_multiplicities_partition_raw():
     from tests.placement._helpers import _tilted_make_slab
 
     slab = _tilted_make_slab(nx=2, ny=2)
-
-    raw = get_unified_sites(slab, material_type="slab")
-    assert raw is not None and len(raw) >= 1
-    sym = get_symmetry_aware_sites(slab, symmetry_tolerance=0.15, material_type="slab")
-    assert len(sym) >= 1
-    assert len(sym) <= len(raw)
-    assert sum(int(s.symmetry_multiplicity or 0) for s in sym) == len(raw)
+    raw, _ = _assert_site_orbit_partition(slab, symmetry_tolerance=0.15)
     # analyze_site_symmetry re-verifies orbit connectivity (raises on failure).
     an = SymmetryAnalyzer(slab, symmetry_tolerance=0.15)
     regrouped = an.analyze_site_symmetry(raw, planar=True)

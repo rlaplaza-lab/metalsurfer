@@ -10,16 +10,10 @@ from ase import Atoms
 from scipy.spatial.distance import pdist
 
 from metalsurfer.config import AdsorptionConfig, BOConfig
-from metalsurfer.io_results import (
-    save_molecule_results,
-    save_summary_results,
-)
 from metalsurfer.models import (
     BindingCampaignResult,
     PlacementSpec,
     ReferenceEnergies,
-    ScreeningRunResult,
-    build_molecule_summary,
 )
 from metalsurfer.reporting import (
     BOValidationFailure,
@@ -50,6 +44,7 @@ from .conftest import (
     make_placement_spec,
     make_screening_result,
     make_slab,
+    make_substrate,
     make_water,
     mic_delta,
     mock_calculator,
@@ -730,166 +725,6 @@ class TestNormalizeMoleculesInput:
             _normalize_molecules_input(
                 str(csv_path), skip_existing=False, surface_type="manual"
             )
-
-
-# ---------------------------------------------------------------------------
-# save_summary_results
-# ---------------------------------------------------------------------------
-
-
-class TestSaveSummaryResults:
-    def test_writes_detailed_and_summary_csv(self, workdir):
-        results = [
-            make_screening_result(
-                molecule="water", placement_id=0, energy_adsorption=-1.5
-            ),
-            make_screening_result(
-                molecule="water", placement_id=1, energy_adsorption=-2.0
-            ),
-        ]
-        rr = ScreeningRunResult(
-            molecule="water",
-            results=results,
-            summary=build_molecule_summary("water", results),
-        )
-        save_summary_results(
-            [rr],
-            surface_type="test",
-            config=AdsorptionConfig(),
-            material_type="slab",
-        )
-        detailed = workdir / "results_test" / "adsorption_energies_detailed.csv"
-        summary_path = workdir / "results_test" / "adsorption_energy_summary.csv"
-        assert detailed.exists() and summary_path.exists()
-        df = pd.read_csv(summary_path)
-        assert list(df["molecule"]) == ["water"]
-        detail_df = pd.read_csv(detailed)
-        assert (
-            "xyz_path" in detail_df.columns and "poscar_path" not in detail_df.columns
-        )
-        assert "conformer_000.xyz" in detail_df.iloc[0]["xyz_path"]
-
-    def test_empty_results_no_crash(self, workdir):
-        cfg = AdsorptionConfig()
-        save_summary_results([], surface_type="empty", config=cfg, material_type="slab")
-        assert not (
-            workdir / "results_empty" / "adsorption_energies_detailed.csv"
-        ).exists()
-
-    def test_detailed_csv_includes_placement_descriptor_columns(self, workdir):
-        """Lean detailed CSV keeps pose features; provenance needs the knob."""
-        descriptor = make_placement_descriptor(
-            orientation_type="vertical",
-            x=1.0,
-            y=2.0,
-            shape="linear",
-        )
-        results = [
-            make_screening_result(
-                energy_adsorption=-1.5,
-                placement_descriptor=descriptor,
-            ),
-        ]
-        rr = ScreeningRunResult(
-            molecule="water",
-            results=results,
-            summary=build_molecule_summary("water", results),
-        )
-        save_summary_results(
-            [rr],
-            surface_type="test",
-            config=AdsorptionConfig(),
-            material_type="slab",
-        )
-        detail_df = pd.read_csv(
-            workdir / "results_test" / "adsorption_energies_detailed.csv"
-        )
-        assert "conformer_index" in detail_df.columns
-        assert "x_abs" in detail_df.columns
-        assert "quat_w" in detail_df.columns
-        assert "orientation_type" not in detail_df.columns
-        assert "site_type" not in detail_df.columns
-        assert "shape" not in detail_df.columns
-        assert "initial_orientation_type" not in detail_df.columns
-
-        save_summary_results(
-            [rr],
-            surface_type="test_rich",
-            config=AdsorptionConfig(export_placement_provenance=True),
-            material_type="slab",
-        )
-        rich_df = pd.read_csv(
-            workdir / "results_test_rich" / "adsorption_energies_detailed.csv"
-        )
-        assert "initial_orientation_type" in rich_df.columns
-        assert "initial_site_type" in rich_df.columns
-        assert "initial_shape" in rich_df.columns
-        assert rich_df.iloc[0]["initial_orientation_type"] == "vertical"
-        assert rich_df.iloc[0]["initial_shape"] == "linear"
-
-
-# ---------------------------------------------------------------------------
-# save_molecule_results
-# ---------------------------------------------------------------------------
-
-
-class TestSaveMoleculeResults:
-    @pytest.mark.parametrize(
-        ("surface_type", "write_vasp"),
-        [("test", False), ("vasp_test", True)],
-    )
-    def test_writes_xyz_and_optional_vasp(self, workdir, surface_type, write_vasp):
-        entry = make_screening_result(energy_adsorption=-1.5)
-        save_molecule_results(
-            "water",
-            [entry],
-            surface_type=surface_type,
-            config=AdsorptionConfig(write_vasp_inputs=write_vasp),
-        )
-        base = workdir / f"results_{surface_type}"
-        assert (base / "xyz_structures/water_all/conformer_000.xyz").exists()
-        vasp_dir = base / "vasp_inputs/water_all/conformer_000"
-        if write_vasp:
-            assert (vasp_dir / "POSCAR").exists()
-            assert (vasp_dir / "INCAR").exists()
-            assert (vasp_dir / "KPOINTS").exists()
-        else:
-            assert not vasp_dir.exists()
-
-    def test_campaign_two_molecules_combined_csv(self, workdir):
-        water_results = [make_screening_result(energy_adsorption=-1.5)]
-        other_results = [
-            make_screening_result(
-                molecule="other", energy_adsorption=-1.0, distance=2.6
-            )
-        ]
-        st = "campaign_test"
-        config = AdsorptionConfig()
-        save_molecule_results("water", water_results, surface_type=st, config=config)
-        save_molecule_results("other", other_results, surface_type=st, config=config)
-        combined = [
-            ScreeningRunResult(
-                molecule="water",
-                results=water_results,
-                summary=build_molecule_summary("water", water_results),
-            ),
-            ScreeningRunResult(
-                molecule="other",
-                results=other_results,
-                summary=build_molecule_summary("other", other_results),
-            ),
-        ]
-        save_summary_results(
-            combined, surface_type=st, config=config, material_type="slab"
-        )
-        base = workdir / f"results_{st}"
-        assert (base / "xyz_structures/water_all/conformer_000.xyz").exists()
-        assert (base / "xyz_structures/other_all/conformer_000.xyz").exists()
-        df = pd.read_csv(base / "adsorption_energies_detailed.csv")
-        sdf = pd.read_csv(base / "adsorption_energy_summary.csv")
-        assert set(df["molecule"].unique()) == {"water", "other"}
-        assert len(sdf) == 2
-        assert set(sdf["molecule"]) == {"water", "other"}
 
 
 # ---------------------------------------------------------------------------
@@ -1633,3 +1468,95 @@ def test_screening_entry_points_preserve_prepare_request_parameter_parity():
         assert not missing, (
             f"{fn.__name__} missing ScreeningPrepareRequest params: {missing}"
         )
+
+
+def test_process_molecule_excludes_optimization_stage_from_validation_failures(
+    monkeypatch,
+):
+    """optimizer_returned_none is excluded from validation_failures; OptimizationFailure header updated."""
+    import metalsurfer.workflow.core as core_mod
+    from metalsurfer.workflow.placement_fill import MaterializeFillResult
+
+    slab = make_substrate()
+    refs = ReferenceEnergies(slab_energy=-200.0, molecule_energies={"water": -10.0})
+    combined_pair = [
+        place_molecule_on_slab(slab.atoms, make_water()),
+        place_molecule_on_slab(slab.atoms, make_water()),
+    ]
+    descs = [make_placement_descriptor(0), make_placement_descriptor(1)]
+
+    monkeypatch.setattr(
+        "metalsurfer.workflow.shared.create_conformers_from_smiles",
+        lambda *_a, **_k: ([make_water()], [0.0]),
+    )
+    monkeypatch.setattr(
+        core_mod,
+        "fill_materialized_placements",
+        lambda **_k: MaterializeFillResult(
+            combined=combined_pair,
+            placement_ids=[0, 1],
+            descriptors=descs,
+            failures=[],
+            n_attempts=1,
+            n_specs_attempted=2,
+            site_context=None,
+        ),
+    )
+
+    def _run_with_failures(events: list[PlacementFailureEvent], n_opt_failed: int):
+        monkeypatch.setattr(
+            core_mod,
+            "_optimize_and_evaluate_placements",
+            lambda *_a, **_k: ([], events, n_opt_failed),
+        )
+        return process_molecule(
+            "O",
+            "water",
+            slab,
+            calculator=None,
+            reference_energies=refs,
+            config=AdsorptionConfig(num_placements=2),
+        )
+
+    # All optimizer failures -> OptimizationFailure with empty validation_failures.
+    out_opt = _run_with_failures(
+        [
+            PlacementFailureEvent(0, "optimization", "optimizer_returned_none"),
+            PlacementFailureEvent(1, "optimization", "optimizer_returned_none"),
+        ],
+        n_opt_failed=2,
+    )
+    assert isinstance(out_opt.failure_summary, OptimizationFailure)
+    assert out_opt.failure_summary.validation_failures == {}
+    opt_text = format_failure_summary_text(
+        OptimizationFailure(
+            n_placements_attempted=2,
+            n_initial_placements=2,
+            n_optimized=0,
+            n_optimization_failed=2,
+            validation_failures={"gpu_oom": 2},
+        )
+    )
+    assert "  Optimization failures:" in opt_text
+    assert "  Validation failures:" not in opt_text
+
+    # Mixed optimizer + validation failure -> ValidationFailure without optimizer_returned_none.
+    out_val = _run_with_failures(
+        [
+            PlacementFailureEvent(0, "optimization", "optimizer_returned_none"),
+            PlacementFailureEvent(1, "validation", "adsorbate too far"),
+        ],
+        n_opt_failed=1,
+    )
+    assert isinstance(out_val.failure_summary, ValidationFailure)
+    assert out_val.failure_summary.validation_failures == {"adsorbate too far": 1}
+    assert "  Validation failures:" in format_failure_summary_text(
+        out_val.failure_summary
+    )
+
+
+def test_build_surface_reference_slab_rejects_shorter_covered_slab():
+    slab = make_slab(nx=2, ny=2)
+    short = slab[:2].copy()
+    with pytest.raises(ValueError, match="shorter than base_slab_for_frozen"):
+        _build_surface_reference_slab(short, slab, material_type="slab")

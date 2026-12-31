@@ -941,6 +941,8 @@ def _phased_axis_order(
         groups[key[0]].append((spec, rank, key[1:]))
     next_ligand = ligand_sites if depth == 0 else frozenset()
     if len(groups) < 2:
+        # Omit type_phase on recursive calls: it applies only to the depth-0
+        # site_type axis; forwarding it would corrupt depth-1 site_index ordering.
         return _phased_axis_order(
             next(iter(groups.values())),
             phase,
@@ -949,12 +951,13 @@ def _phased_axis_order(
         )
 
     keys = sorted(groups)
+    offset = int(type_phase) if depth == 0 else 0
 
     def _rotate(part: list[_AxisKey]) -> list[_AxisKey]:
         n_part = len(part)
         if n_part < 2:
             return part
-        start_p = (phase + int(type_phase)) % n_part
+        start_p = (phase + offset) % n_part
         step_p = _coprime_stride(n_part)
         return [part[(start_p + off * step_p) % n_part] for off in range(n_part)]
 
@@ -1549,7 +1552,7 @@ def _build_flat_aromatic_specs(
     seed: int,
 ) -> list[PlacementSpec]:
     """Build combined parallel + EN-down specs for a flat aromatic molecule."""
-    n_par = max(0, min(round(n_desired * parallel_fraction), n_desired))
+    n_par = max(0, min(math.floor(n_desired * parallel_fraction + 0.5), n_desired))
     n_en = n_desired - n_par
     shared_cap = _working_set_cap(n_desired)
     en_seed = seed + _POLICY_BRANCH_SEED_STEP

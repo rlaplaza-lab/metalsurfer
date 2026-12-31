@@ -225,18 +225,24 @@ def test_mixed_catalog_keeps_each_sites_height_axis():
 
 
 @pytest.mark.parametrize(
-    "parallel_fraction,n_desired,expect_only",
+    ("parallel_fraction", "n_desired", "expected_par"),
     [
-        (0.0, 8, "EN-down"),
-        (1.0, 8, "parallel"),
-        (0.0, 1, "EN-down"),
-        (1.0, 1, "parallel"),
+        (0.0, 8, 0),
+        (1.0, 8, 8),
+        (0.0, 1, 0),
+        (1.0, 1, 1),
+        (0.5, 1, 1),
+        (0.5, 3, 2),
+        (0.5, 5, 3),
+        (0.5, 9, 5),
     ],
 )
 def test_build_batch_specs_flat_aromatic_honors_parallel_fraction(
-    parallel_fraction, n_desired, expect_only
+    parallel_fraction: float, n_desired: int, expected_par: int
 ):
+    """Flat-aromatic parallel_fraction splits orientations and rounds half-up for odd n_desired."""
     specs = _build_specs(
+        site_indices=[0, 1, 2],
         shape="flat",
         n_binders=2,
         flat_aromatic=True,
@@ -244,7 +250,10 @@ def test_build_batch_specs_flat_aromatic_honors_parallel_fraction(
         n_desired=n_desired,
     )
     assert len(specs) == n_desired
-    assert {s.orientation_type for s in specs} == {expect_only}
+    assert sum(s.orientation_type == "parallel" for s in specs) == expected_par
+    assert (
+        sum(s.orientation_type == "EN-down" for s in specs) == n_desired - expected_par
+    )
 
 
 def test_occupancy_counts_are_equal_and_keep_site_type():

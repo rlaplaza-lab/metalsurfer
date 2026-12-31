@@ -401,7 +401,9 @@ def _classify_composite_failure(
         n_attempted=n_configs if n_attempted is None else int(n_attempted),
         n_initial=n_configs,
         n_opt_failed=n_opt_failed,
-        validation_failures=dict(Counter(failures)),
+        validation_failures=dict(
+            Counter(f for f in failures if f != "optimizer_returned_none")
+        ),
         all_topology=(n_topology > 0 and n_topology == n_non_opt),
         n_topology_failures=n_topology,
     )
@@ -1122,6 +1124,12 @@ def _assemble_bo_joint_groups_from_specs(
             continue
         anchor = _pose_at(anchor_pos)
         if anchor is None:
+            logger.warning(
+                "Joint BO anchor pool position %d (spec %d) missing from "
+                "materialization cache; skipping anchor",
+                anchor_pos,
+                valid_spec_indices[anchor_pos],
+            )
             continue
         group: list[ScreeningResult] = [anchor]
         tentative: set[int] = {anchor_pos}
@@ -1365,8 +1373,27 @@ def process_joint_tuplet_bayesian(
                 stubs=stubs_cache,
                 packing_state=packing_state,
             )
+            packed_positions: set[int] = set().union(*pool_sets) if pool_sets else set()
+            unpacked_anchors = [p for p in fresh if p not in packed_positions]
             acq_state.evaluated.update(fresh, *pool_sets)
             acq_state.total_evaluated += len(groups)
+            if config.bo.include_failure_negatives and unpacked_anchors:
+                raw_penalty = _bo_failure_penalty(
+                    config, "generation", "packing_infeasible"
+                )
+                penalty = adsorption_ranking_energy(
+                    raw_penalty,
+                    activity,
+                    temperature,
+                    pressure,
+                    omega_shift=omega_shift,
+                )
+                for pos in unpacked_anchors:
+                    feat_row = {
+                        str(col): float(val)
+                        for col, val in pool.candidate_features.iloc[pos].items()
+                    }
+                    acq_state.record_trial([feat_row], penalty, is_penalty=True)
             if not groups:
                 return
             batch_idx = eval_batch_idx

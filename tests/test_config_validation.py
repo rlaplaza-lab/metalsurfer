@@ -25,7 +25,30 @@ from metalsurfer.placement import geometry as placement_geometry
 from metalsurfer.surface_prep import Substrate
 from metalsurfer.symmetry import SymmetryAnalyzer
 
-from .conftest import make_slab
+from .conftest import STALE_CONFIG_KEYS, make_slab
+
+
+def _campaign_payload(
+    *,
+    campaign: str = "adsorption",
+    surface_type: str = "test",
+    substrate: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "campaign": campaign,
+        "surface_type": surface_type,
+        "substrate": (
+            substrate
+            if substrate is not None
+            else {"slab": make_slab(), "material_type": "slab"}
+        ),
+        "molecules": [{"smiles": "O", "name": "water"}],
+    }
+    if config is not None:
+        payload["config"] = config
+    return payload
+
 
 # ---------------------------------------------------------------------------
 # valid construction
@@ -98,6 +121,15 @@ def test_default_config():
         ({"device": "CUDA"}, "device"),
         ({"device": "cuda:abc"}, "device"),
         ({"device": "cuda:-1"}, "device"),
+        ({"device": "cuda:00"}, "device must be"),
+        ({"device": "cuda:007"}, "device must be"),
+        ({"device": "cuda:01"}, "device must be"),
+        ({"device": "cuda:\u0661"}, "device"),
+        ({"placement_filter": "not_callable"}, "placement_filter must be callable"),
+        ({"vasp_kpoints": [2, True, 1]}, "vasp_kpoints"),
+        ({"fmax": 0.1}, "fmax must be <= max_force_convergence"),
+        ({"site_generator": "invalid"}, "site_generator"),
+        ({"site_generator": "adaptive_grid"}, "site_generator"),
         ({"num_conformers": True}, "positive integer"),
         (
             {"min_initial_distance": 5.0, "max_initial_distance": 2.0},
@@ -324,46 +356,25 @@ def test_bool_config_default_and_override(field, default, override):
 
 def test_site_generator_auto_default_and_invalid():
     assert AdsorptionConfig().site_generator == "auto"
-    cfg = AdsorptionConfig(site_generator="topology")
-    assert cfg.site_generator == "topology"
-    cfg_rp = AdsorptionConfig(site_generator="rolling_probe")
-    assert cfg_rp.site_generator == "rolling_probe"
-    with pytest.raises(ValueError, match="site_generator"):
-        AdsorptionConfig(site_generator="invalid")
-    with pytest.raises(ValueError, match="site_generator"):
-        AdsorptionConfig(site_generator="adaptive_grid")
-    with pytest.raises(ValueError, match="incompatible"):
-        validate_site_generator_for_material("topology", "porous")
-    with pytest.raises(ValueError, match="incompatible"):
-        validate_site_generator_for_material("voronoi", "slab")
-    with pytest.raises(ValueError, match="incompatible"):
-        validate_site_generator_for_material("voronoi", "nanoparticle")
+    assert AdsorptionConfig(site_generator="topology").site_generator == "topology"
+    assert (
+        AdsorptionConfig(site_generator="rolling_probe").site_generator
+        == "rolling_probe"
+    )
+    for generator, mat in (
+        ("topology", "porous"),
+        ("voronoi", "slab"),
+        ("voronoi", "nanoparticle"),
+    ):
+        with pytest.raises(ValueError, match="incompatible"):
+            validate_site_generator_for_material(generator, mat)
 
 
-@pytest.mark.parametrize(
-    "removed_key",
-    [
-        "voronoi_probe_radius",
-        "voronoi_max_site_distance",
-        "voronoi_site_enrichment",
-        "voronoi_auto_widen",
-        "site_classification_method",
-        "planar_z_variance_threshold",
-        "adaptive_grid_spacing",
-        "adaptive_grid_refine_levels",
-        "adaptive_grid_nms_framework_scale",
-    ],
-)
+@pytest.mark.parametrize("removed_key", STALE_CONFIG_KEYS)
 def test_removed_site_config_keys_rejected_as_unknown(removed_key):
     from metalsurfer.campaign_schema import parse_campaign_dict
 
-    payload = {
-        "campaign": "adsorption",
-        "surface_type": "test",
-        "substrate": {"slab": make_slab(), "material_type": "slab"},
-        "molecules": [{"smiles": "O", "name": "water"}],
-        "config": {removed_key: 1.0},
-    }
+    payload = _campaign_payload(config={removed_key: 1.0})
     with pytest.raises(ValueError, match=rf"unknown keys:.*{removed_key}"):
         parse_campaign_dict(payload)
 
@@ -750,6 +761,10 @@ def test_bo_eval_helpers_require_resolved_batch_fields(fn):
             "bo.failure_penalty_overrides",
         ),
         (
+            lambda: BOConfig(failure_penalty_overrides={"optimisation": 99.0}),
+            "bo.failure_penalty_overrides",
+        ),
+        (
             lambda: BOConfig(transfer=BOTransferConfig(mode=cast(Any, "invalid"))),
             "bo.transfer.mode",
         ),
@@ -935,13 +950,11 @@ def test_bo_transfer_requires_weighted_surrogate():
     from metalsurfer.campaign_schema import parse_campaign_dict
 
     doc = parse_campaign_dict(
-        {
-            "campaign": "adsorption_bo",
-            "surface_type": "gp_yaml",
-            "substrate": {"slab": make_slab(), "material_type": "slab"},
-            "molecules": [{"smiles": "O", "name": "water"}],
-            "config": {"bo": {"surrogate": "gaussian_process"}},
-        }
+        _campaign_payload(
+            campaign="adsorption_bo",
+            surface_type="gp_yaml",
+            config={"bo": {"surrogate": "gaussian_process"}},
+        )
     )
     assert doc.config.bo.surrogate == "gaussian_process"
     assert doc.config.bo.transfer.enabled is False
@@ -949,18 +962,16 @@ def test_bo_transfer_requires_weighted_surrogate():
     # Explicit transfer enabled in YAML still fails loud.
     with pytest.raises(ValueError, match="bo.transfer.enabled requires"):
         parse_campaign_dict(
-            {
-                "campaign": "adsorption_bo",
-                "surface_type": "gp_yaml_bad",
-                "substrate": {"slab": make_slab(), "material_type": "slab"},
-                "molecules": [{"smiles": "O", "name": "water"}],
-                "config": {
+            _campaign_payload(
+                campaign="adsorption_bo",
+                surface_type="gp_yaml_bad",
+                config={
                     "bo": {
                         "surrogate": "gaussian_process",
                         "transfer": {"enabled": True},
                     }
                 },
-            }
+            )
         )
 
 
@@ -982,60 +993,54 @@ def test_numeric_fields_reject_bool(field):
         AdsorptionConfig(**{field: False})
 
 
-def test_placement_filter_kpoints_device_and_failure_penalty_overrides():
-    with pytest.raises(ValueError, match="placement_filter must be callable"):
-        AdsorptionConfig(placement_filter="not_callable")
+def test_config_coercions_and_boundary_fmax_equality():
+    import numpy as np
+
     cfg = AdsorptionConfig(
         vasp_kpoints=[2, 3, 1],
         placement_x_range=[-1.5, 1.5],
         model_name=" uma-s-1p2 ",
         task_name=" omat ",
+        num_conformers=np.int64(20),
+        skip_topology_check=np.bool_(True),
+        fmax=0.1,
+        max_force_convergence=0.1,
     )
     assert cfg.vasp_kpoints == (2, 3, 1)
     assert cfg.placement_x_range == (-1.5, 1.5)
     assert cfg.model_name == "uma-s-1p2" and cfg.task_name == "omat"
-    with pytest.raises(ValueError, match="vasp_kpoints"):
-        AdsorptionConfig(vasp_kpoints=[2, True, 1])
-    with pytest.raises(ValueError, match="device"):
-        AdsorptionConfig(device="cuda:\u0661")
-    with pytest.raises(ValueError, match="bo.failure_penalty_overrides"):
-        AdsorptionConfig(bo=BOConfig(failure_penalty_overrides={"optimisation": 99.0}))
-
-
-def test_numpy_scalars_accepted_and_yaml_nanoparticle_full_relax_rejected():
-    """AdsorptionConfig accepts numpy int/bool scalars; nanoparticle rejects full cell relax."""
-    import numpy as np
-
-    from metalsurfer.campaign_schema import parse_campaign_dict
-
-    cfg = AdsorptionConfig(
-        num_conformers=np.int64(20),
-        skip_topology_check=np.bool_(True),
-    )
     assert cfg.num_conformers == 20
     assert bool(cfg.skip_topology_check) is True
-
-    with pytest.raises(ValueError, match="not supported on non-periodic"):
-        parse_campaign_dict(
-            {
-                "campaign": "adsorption",
-                "surface_type": "np_bad",
-                "substrate": {
-                    "slab": make_slab(),
-                    "material_type": "nanoparticle",
-                    "slab_relaxation_mode": "full",
-                },
-                "molecules": [{"smiles": "O", "name": "water"}],
-            }
-        )
+    assert cfg.fmax == pytest.approx(0.1)
+    assert cfg.max_force_convergence == pytest.approx(0.1)
 
 
-def test_bo_penalty_reason_tokens_default_transfer_and_unhashable_campaign_doc():
+def test_yaml_nanoparticle_full_relax_rejected_and_campaign_doc_unhashable():
     from collections.abc import Hashable
 
     from metalsurfer.campaign_schema import parse_campaign_dict
 
-    # Documented reason tokens are accepted while typos remain rejected.
+    with pytest.raises(ValueError, match="not supported on non-periodic"):
+        parse_campaign_dict(
+            _campaign_payload(
+                surface_type="np_bad",
+                substrate={
+                    "slab": make_slab(),
+                    "material_type": "nanoparticle",
+                    "slab_relaxation_mode": "full",
+                },
+            )
+        )
+
+    doc = parse_campaign_dict(_campaign_payload(surface_type="hash_check"))
+    assert not isinstance(doc, Hashable)
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(doc)
+
+
+def test_bo_penalty_reason_tokens_and_default_transfer_auto_disable():
+    from metalsurfer.reporting import BO_FAILURE_PENALTY_REASONS
+
     cfg = AdsorptionConfig(
         bo=BOConfig(
             failure_penalty_overrides={
@@ -1051,8 +1056,6 @@ def test_bo_penalty_reason_tokens_default_transfer_and_unhashable_campaign_doc()
     assert cfg.bo.failure_penalty_overrides["too_close"] == 19.0
     assert cfg.bo.failure_penalty_overrides["empty_adsorbate"] == 16.0
     assert cfg.bo.failure_penalty_overrides["insufficient_contact_atoms"] == 15.0
-    from metalsurfer.reporting import BO_FAILURE_PENALTY_REASONS
-
     assert "distance_check_failed" not in BO_FAILURE_PENALTY_REASONS
     for expected_reason in (
         "empty_adsorbate",
@@ -1079,37 +1082,8 @@ def test_bo_penalty_reason_tokens_default_transfer_and_unhashable_campaign_doc()
     gb_none = BOConfig(surrogate="gradient_boost", transfer=cast(Any, None))
     assert gb_none.transfer.enabled is True
 
-    # CampaignDocument is unhashable rather than exposing a broken frozen __hash__.
-    doc = parse_campaign_dict(
-        {
-            "campaign": "adsorption",
-            "surface_type": "hash_check",
-            "substrate": {"slab": make_slab(), "material_type": "slab"},
-            "molecules": [{"smiles": "O", "name": "water"}],
-        }
-    )
-    assert not isinstance(doc, Hashable)
-    with pytest.raises(TypeError, match="unhashable"):
-        hash(doc)
-
-
-def test_fmax_must_not_exceed_max_force_convergence():
-    """AdsorptionConfig rejects fmax > max_force_convergence."""
-    with pytest.raises(ValueError, match="fmax must be <= max_force_convergence"):
-        AdsorptionConfig(fmax=0.1)
-    cfg = AdsorptionConfig(fmax=0.1, max_force_convergence=0.1)
-    assert cfg.fmax == pytest.approx(0.1)
-    assert cfg.max_force_convergence == pytest.approx(0.1)
-
 
 def test_from_dict_rejects_non_string_unknown_keys_cleanly():
     """Non-string unknown keys raise ValueError instead of TypeError."""
     with pytest.raises(ValueError, match="unknown keys"):
         AdsorptionConfig.from_dict(cast(Any, {1: "bad", "z_unknown": 2}))
-
-
-@pytest.mark.parametrize("bad_device", ["cuda:00", "cuda:007", "cuda:01"])
-def test_cuda_device_rejects_leading_zeros(bad_device: str):
-    """Non-canonical leading-zero CUDA device indices are rejected."""
-    with pytest.raises(ValueError, match="device must be"):
-        AdsorptionConfig(device=bad_device)

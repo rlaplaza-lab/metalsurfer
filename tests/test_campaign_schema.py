@@ -341,13 +341,11 @@ def test_parse_campaign_accepts_nested_bo_config():
 def test_run_campaign_dispatches_with_mocks(monkeypatch):
     doc = load_campaign_yaml(FIXTURES / "smoke_saturation.yaml")
     calls: dict[str, object] = {}
-
-    class _FakeSlab:
-        pass
+    fake_slab = object()
 
     def fake_prepare_substrate(**kwargs):
         calls["substrate"] = kwargs
-        return _FakeSlab()
+        return fake_slab
 
     def fake_run_saturation(**kwargs):
         calls["run"] = kwargs

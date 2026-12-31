@@ -22,6 +22,7 @@ from threadpoolctl import threadpool_limits
 
 from ._geom_pbc import (
     apply_reduced_basis_mic,
+    build_periodic_images,
     fold_to_reduced_basis,
     frac_to_cart,
     inertia_principal_axes,
@@ -410,7 +411,7 @@ class SymmetryAnalyzer:
     def _build_folded_tree(cart_pts: np.ndarray, offsets: np.ndarray | None) -> KDTree:
         if offsets is None:
             return KDTree(cart_pts)
-        return KDTree((cart_pts[None, :, :] + offsets[:, None, :]).reshape(-1, 3))
+        return KDTree(build_periodic_images(cart_pts, offsets))
 
     def _frac_ops_from_dataset(self) -> list[tuple[np.ndarray, np.ndarray]]:
         if self._operations_frac is not None:

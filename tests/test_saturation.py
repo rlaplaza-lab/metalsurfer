@@ -68,6 +68,7 @@ from metalsurfer.workflow.shared import (
 
 from .conftest import (
     DummyReferenceEnergies,
+    assert_energy_identity,
     assert_paths_exist,
     make_h2,
     make_screening_result,
@@ -1891,11 +1892,18 @@ def _make_joint_config(
     e_ads_per_mol: float = -5.0,
     energy_slab: float = -100.0,
     e_mol_ref: float = -10.0,
+    z_offsets: list[float] | None = None,
 ):
     """Build one relaxed joint config (``members``: molecule, pid, x_shift)."""
+    from metalsurfer.workflow.composite import _per_unit_surface_distances
+
     atoms = slab.copy()
-    for _mol, _pid, x_shift in members:
-        placed = place_molecule_on_slab(slab, make_water(), x_shift=x_shift)
+    unit_sizes: list[int] = []
+    for idx, (_mol, _pid, x_shift) in enumerate(members):
+        z_off = 3.0 if z_offsets is None else z_offsets[idx]
+        water = make_water()
+        placed = place_molecule_on_slab(slab, water, x_shift=x_shift, z_offset=z_off)
+        unit_sizes.append(len(water))
         if len(atoms) == len(slab):
             atoms = placed
         else:
@@ -1903,6 +1911,12 @@ def _make_joint_config(
     n = len(members)
     e_mol_sum = e_mol_ref * n
     e_adslab = energy_slab + e_mol_sum + e_ads_per_mol * n
+    dists = _per_unit_surface_distances(
+        atoms,
+        n_substrate=len(slab),
+        unit_sizes=unit_sizes,
+        material_type="slab",
+    )
     return [
         make_screening_result(
             molecule=mol,
@@ -1913,9 +1927,9 @@ def _make_joint_config(
             energy_adslab=e_adslab,
             atoms=atoms.copy(),
             slab_size=len(slab),
-            distance=2.5,
+            distance=dist,
         )
-        for mol, pid, _x in members
+        for (mol, pid, _x), dist in zip(members, dists, strict=True)
     ]
 
 
@@ -1998,9 +2012,13 @@ def test_run_saturation_screening_n_tuplet_commits_two_winners_per_step(
     monkeypatch, workdir
 ):
     """n=2 multi-molecule saturation commits one joint config per step."""
+    from metalsurfer.workflow.composite import _per_unit_surface_distances
+
     slab = make_slab()
     base_n = len(slab)
-    group = _make_joint_config(slab, [("A", 0, 2.5), ("B", 0, 7.0)])
+    group = _make_joint_config(
+        slab, [("A", 0, 2.5), ("B", 0, 7.0)], z_offsets=[3.0, 3.6]
+    )
     out = _run_mocked_tuplet(
         monkeypatch,
         slab,
@@ -2023,11 +2041,23 @@ def test_run_saturation_screening_n_tuplet_commits_two_winners_per_step(
     assert len(run.final_slab_atoms) == base_n + 2 * len(make_water())
     first, second = step.committed_results
     for row in (first, second):
-        assert row.energy_adsorption == pytest.approx(-5.0)
-        assert row.energy_adslab - row.energy_slab - row.energy_adsorbate == (
-            pytest.approx(row.energy_adsorption * 2)
+        assert row.energy_adsorption == pytest.approx(-5.0, abs=1e-9)
+        assert_energy_identity(
+            row,
+            expected_n=2,
+            expected_slab=-100.0,
+            expected_adsorbate=-20.0,
         )
-    assert first.distance > 0 and second.distance > 0
+    expected_dists = _per_unit_surface_distances(
+        first.atoms,
+        n_substrate=base_n,
+        unit_sizes=[len(make_water()), len(make_water())],
+        material_type="slab",
+    )
+    assert first.distance == pytest.approx(expected_dists[0], abs=1e-9)
+    assert second.distance == pytest.approx(expected_dists[1], abs=1e-9)
+    assert first.distance != pytest.approx(2.5, abs=1e-3)
+    assert second.distance != pytest.approx(first.distance, abs=1e-3)
 
 
 def test_run_saturation_screening_n_tuplet_rejects_clashing_second_winner():
@@ -3194,3 +3224,33 @@ def test_multi_mol_saturation_debug_write_sites_uses_combo_label(workdir, monkey
     xyz_dir = workdir / "results_multimol_dbg_combo" / "xyz_structures"
     assert (xyz_dir / f"sites_plugin_{combo_label}_step001.xyz").exists()
     assert (xyz_dir / f"sites_final_{combo_label}_step001.xyz").exists()
+
+
+def test_saturation_and_budget_validation_guards():
+    from metalsurfer.placement.site_context import SiteContext
+    from metalsurfer.workflow.saturation import (
+        _require_bo_transfer_info,
+        _resolve_step_workload_config,
+    )
+
+    with pytest.raises(ValueError, match="returned no transfer_info"):
+        _require_bo_transfer_info(None, "water")
+
+    slab = make_slab()
+    with pytest.raises(ValueError, match="conformers required"):
+        _resolve_step_workload_config(
+            AdsorptionConfig(num_placements=None),
+            bo_enabled=False,
+            ts_model=None,
+            conformers=None,
+            slab_atoms=slab,
+            slab_for_sites=slab,
+            smiles="O",
+            base_slab_for_frozen=slab,
+            material_type="slab",
+            site_context=SiteContext(sites=[], use_sites=False, source="test"),
+        )
+
+    for bad_budget in (0, -1):
+        with pytest.raises(ValueError, match="total_budget must be positive"):
+            distribute_placement_budget({"A": 1.0}, total_budget=bad_budget)

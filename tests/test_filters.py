@@ -13,6 +13,7 @@ The filter must NOT reject:
 - Intact molecules with multiple surface element types
 """
 
+import logging
 from collections import Counter
 from typing import Any
 
@@ -1779,3 +1780,48 @@ def test_filters_accept_numpy_integral_and_reject_bool_prefix_args():
         count_adsorbate_connected_components(
             combined, len(slab), connectivity_multiplier=0.0
         )
+
+
+def test_filter_guards_bad_reference_fingerprint_and_empty_slab():
+    slab = _slab()
+    combined = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
+    with pytest.raises(TypeError, match="reference_fingerprint"):
+        check_decomposition(
+            combined,
+            reference_smiles="O",
+            connectivity_multiplier=1.3,
+            adsorbate_prefix_atoms=len(slab),
+            material_type="slab",
+            reference_fingerprint="bad",  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="at least 1 surface atom"):
+        check_desorption(
+            combined,
+            Atoms(),
+            material_type="slab",
+        )
+
+
+def test_deduplicate_warns_when_dropping_non_finite_adsorption_energies(caplog):
+    slab = _slab()
+    combined = place_molecule_on_slab(slab, make_water(), z_offset=2.5)
+    results = [
+        _sr(combined, float("nan"), 0),
+        _sr(combined, float("inf"), 1),
+        _sr(combined, -1.2, 2),
+    ]
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.filters"):
+        kept, dups = _deduplicate_by_energy_and_rmsd(
+            results,
+            prefix_atoms=len(slab),
+            material_type="slab",
+            energy_dedup_threshold=0.05,
+            rmsd_dedup_threshold=0.1,
+        )
+    assert [r.placement_id for r in kept] == [2]
+    assert dups == []
+    assert any(
+        "Dropped 2 candidate(s) with non-finite adsorption energy before deduplication"
+        in rec.getMessage()
+        for rec in caplog.records
+    )

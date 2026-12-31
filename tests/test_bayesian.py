@@ -3547,3 +3547,106 @@ def test_attach_residual_uncertainty_handles_extreme_weights_without_overflow():
     rstd = getattr(model.named_steps["regressor"], "bo_residual_std_", float("nan"))
     assert np.isfinite(rstd)
     assert rstd > 0.0
+
+
+def test_pi_degenerate_zero_sigma_boundary_uses_imp_strict_inequality():
+    """At sigma==0, PI matches imp > 0.0: 0.0 at exact imp==0 and ULP-consistent with EI."""
+    # Exact dyadic boundary: f_best - mu - xi == 0.0 -> Dirac strict-improvement PI == 0.0.
+    f_best = -1.5
+    xi = 0.25
+    boundary = f_best - xi  # -1.75 (exact in binary float64)
+    mu = np.array([boundary, boundary - 1e-6, boundary + 1e-6, f_best], dtype=float)
+    sigma = np.array([0.0, 0.0, 0.0, 0.5], dtype=float)
+    pi_scores, log_tail = _improvement_scores("pi", mu, sigma, f_best=f_best, xi=xi)
+    ei_scores, _ = _improvement_scores("ei", mu, sigma, f_best=f_best, xi=xi)
+    assert log_tail is False
+    assert pi_scores[0] == 0.0 and ei_scores[0] == 0.0
+    assert pi_scores[1] == 1.0 and ei_scores[1] > 0.0
+    assert pi_scores[2] == 0.0 and ei_scores[2] == 0.0
+    assert 0.0 < pi_scores[3] < 1.0
+
+    # Non-dyadic ULP case where (f_best - (f_best - xi) - xi) > 0: PI agrees with EI > 0.
+    xi_ulp = 0.05
+    mu_ulp = np.array([f_best - xi_ulp, f_best], dtype=float)
+    sig_ulp = np.array([0.0, 0.5], dtype=float)
+    imp_ulp = f_best - mu_ulp[0] - xi_ulp
+    assert imp_ulp > 0.0
+    pi_ulp, _ = _improvement_scores("pi", mu_ulp, sig_ulp, f_best=f_best, xi=xi_ulp)
+    ei_ulp, _ = _improvement_scores("ei", mu_ulp, sig_ulp, f_best=f_best, xi=xi_ulp)
+    assert ei_ulp[0] > 0.0 and pi_ulp[0] == 1.0
+
+
+def test_pi_and_ei_continuous_across_acquisition_sigma_floor():
+    """PI and EI have no artificial jump at ACQUISITION_SIGMA_FLOOR when sigma > 0."""
+    f_best = -1.0
+    xi = 0.0
+    # Tiny positive improvement (imp = 1e-12) straddling ACQUISITION_SIGMA_FLOOR (1e-9).
+    mu = np.array([-1.0 - 1e-12, -1.0 - 1e-12, -1.5], dtype=float)
+    sigma = np.array(
+        [1.1 * ACQUISITION_SIGMA_FLOOR, 0.9 * ACQUISITION_SIGMA_FLOOR, 0.3], dtype=float
+    )
+    pi_scores, _ = _improvement_scores("pi", mu, sigma, f_best=f_best, xi=xi)
+    ei_scores, _ = _improvement_scores("ei", mu, sigma, f_best=f_best, xi=xi)
+    assert abs(pi_scores[0] - pi_scores[1]) < 1e-3
+    assert pi_scores[0] < 0.51 and pi_scores[1] < 0.51
+    # Strongly improving candidate (-1.5, sigma=0.3) must still outrank tiny-imp candidates.
+    assert pi_scores[2] > pi_scores[0] and pi_scores[2] > pi_scores[1]
+    assert abs(ei_scores[0] - ei_scores[1]) < 1e-9
+
+    # At exact imp == 0, both sigma > 0 values straddling the floor give 0.5; only sigma==0 gives 0.0.
+    mu_eq = np.array([f_best, f_best, f_best, -1.2], dtype=float)
+    sig_eq = np.array(
+        [0.0, 1.1 * ACQUISITION_SIGMA_FLOOR, 0.9 * ACQUISITION_SIGMA_FLOOR, 0.5],
+        dtype=float,
+    )
+    pi_eq, _ = _improvement_scores("pi", mu_eq, sig_eq, f_best=f_best, xi=xi)
+    assert pi_eq[0] == 0.0
+    assert pi_eq[1] == pytest.approx(0.5)
+    assert pi_eq[2] == pytest.approx(0.5)
+
+    # Subnormal positive sigma with negative improvement produces finite log-tail score without NaN.
+    mu_sub = np.array([-0.5, -1.2], dtype=float)
+    sig_sub = np.array([1e-320, 0.5], dtype=float)
+    pi_sub, used_log_pi = _improvement_scores(
+        "pi", mu_sub, sig_sub, f_best=f_best, xi=xi
+    )
+    ei_sub, used_log_ei = _improvement_scores(
+        "ei", mu_sub, sig_sub, f_best=f_best, xi=xi
+    )
+    assert used_log_pi is True and np.all(np.isfinite(pi_sub)) and pi_sub[1] > pi_sub[0]
+    assert used_log_ei is True and np.all(np.isfinite(ei_sub)) and ei_sub[1] > ei_sub[0]
+
+
+def test_safe_penalty_strength_constant_extreme_values_no_overflow():
+    """Constant huge positive arrays do not overflow np.mean in _safe_penalty_strength."""
+    from metalsurfer.ml.bayesian.acquisition import _safe_penalty_strength
+
+    pair = np.array([1e308, 1e308], dtype=float)
+    assert _safe_penalty_strength(pair, positive_fallback=True) == pytest.approx(
+        0.5e308
+    )
+    single = np.array([1e308], dtype=float)
+    assert _safe_penalty_strength(single, positive_fallback=True) == pytest.approx(
+        0.5e308
+    )
+
+
+@pytest.mark.parametrize("bad_ls", [0.0, -1.0, float("nan"), float("inf"), True, False])
+def test_prior_recency_weights_rejects_invalid_lengthscale(bad_ls: Any):
+    """_prior_recency_weights validates lengthscale before empty-array early return."""
+    with pytest.raises(ValueError, match="lengthscale"):
+        _prior_recency_weights([], lengthscale=bad_ls)
+    with pytest.raises(ValueError, match="lengthscale"):
+        _prior_recency_weights([0, 1], lengthscale=bad_ls)
+
+
+@pytest.mark.parametrize(
+    "bad_floor", [-0.1, 1.1, float("nan"), float("inf"), True, False]
+)
+def test_prior_proximity_weights_rejects_invalid_floor(bad_floor: Any):
+    """_prior_proximity_weights validates floor is in [0, 1] and non-bool."""
+    df = _feature_frame([_feature_row(x=0.0)])
+    with pytest.raises(ValueError, match="floor"):
+        _prior_proximity_weights(df, df, lengthscale=1.0, floor=bad_floor)
+    with pytest.raises(ValueError, match="floor"):
+        _prior_proximity_weights(df.iloc[:0], df, lengthscale=1.0, floor=bad_floor)

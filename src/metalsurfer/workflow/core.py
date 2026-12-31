@@ -223,7 +223,9 @@ def process_molecule(
         )
         t_optimization = time.perf_counter() - t0
 
-        validation_failures = _failure_reason_counts(validation_failure_events)
+        validation_failures = _failure_reason_counts(
+            [e for e in validation_failure_events if e.stage != "optimization"]
+        )
         for result in results:
             logger.debug(
                 "E_ads = %.4f eV, distance = %.2f A",

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import ase.io
 from ase import Atoms
+from ase.constraints import FixAtoms
 
 from .._numeric_defaults import (
     DEFAULT_BULK_MILLER_INDICES,
@@ -28,6 +29,7 @@ from ._surfaces import (
     _reference_slab_stem,
     _relax_slab_structure,
     _resolve_slab_relaxation_settings,
+    _round_half_up,
     _save_reference_slab_artifacts,
     apply_surface_constraints,
     coerce_substrate,
@@ -162,7 +164,10 @@ def finalize_substrate(
 
     Freeze policy is written to ASE ``FixAtoms`` via
     :func:`~metalsurfer.surface_prep.apply_surface_constraints`. Campaign APIs
-    read those constraints only.
+    read those constraints only. Pre-existing ``FixAtoms`` constraints are
+    preserved unless an explicit freeze-policy argument (``relax_top_layer``,
+    ``freeze_symbols``, or ``top_layer_tolerance``) is passed, while
+    non-``FixAtoms`` constraints are always preserved.
 
     When ``relax_top_layer=True``, *material_type* chooses which atoms stay free.
 
@@ -213,7 +218,8 @@ def finalize_substrate(
     explicit_policy = (
         relax_top_layer or bool(freeze_symbols) or (top_layer_tolerance is not None)
     )
-    if explicit_policy or not container.atoms.constraints:
+    has_fixatoms = any(isinstance(c, FixAtoms) for c in container.atoms.constraints)
+    if explicit_policy or not has_fixatoms:
         container.atoms = apply_surface_constraints(
             container.atoms,
             relax_top_layer=relax_top_layer,
@@ -491,7 +497,7 @@ def prepare_substrate(
                 else miller_indices
             ),
             supercell=DEFAULT_BULK_SUPERCELL if supercell is None else supercell,
-            results_dir=results_dir,
+            results_dir=None,
             calculator=calculator,
             material_type=material_type,
             config=config,
@@ -511,6 +517,7 @@ def prepare_substrate(
         geometry_modified = True
 
     ref_stem: str | None = None if from_loaded else _reference_slab_stem("clean")
+    alloy_stem: str | None = None
     if has_alloy:
         assert alloy_guest is not None
         host = alloy_host
@@ -530,14 +537,15 @@ def prepare_substrate(
             calculator=calculator,
             enforce_top_layer_fraction=enforce_top_layer_fraction,
             config=config,
-            results_dir=results_dir,
+            results_dir=None,
             top_layer_tolerance=top_layer_tolerance,
             **slab_relax,
         )
         geometry_modified = True
-        ref_stem = _reference_slab_stem(
+        alloy_stem = _reference_slab_stem(
             "alloy", host=host, guest=alloy_guest, fraction=alloy_fraction
         )
+        ref_stem = alloy_stem
 
     if has_adatoms:
         assert adatom_symbol is not None
@@ -547,14 +555,18 @@ def prepare_substrate(
             coverage_fraction=adatom_coverage,
             calculator=calculator,
             config=config,
-            results_dir=results_dir,
+            results_dir=None,
             top_layer_tolerance=top_layer_tolerance,
             **adatom_relax,
         )
         geometry_modified = True
-        ref_stem = _reference_slab_stem(
-            "adatom", symbol=adatom_symbol, fraction=adatom_coverage
-        )
+        if alloy_stem is not None:
+            adatom_pct = _round_half_up(adatom_coverage * 100)
+            ref_stem = f"{alloy_stem}_{adatom_symbol}{adatom_pct}"
+        else:
+            ref_stem = _reference_slab_stem(
+                "adatom", symbol=adatom_symbol, fraction=adatom_coverage
+            )
 
     if material_type == "slab" and should_align and geometry_modified:
         slab_container.atoms = ensure_slab_z_alignment(slab_container.atoms)
@@ -570,16 +582,7 @@ def prepare_substrate(
         freeze_symbols=freeze_symbols,
         top_layer_tolerance=top_layer_tolerance,
     )
-    if (
-        ref_stem is not None
-        and (
-            geometry_modified
-            or relax_top_layer
-            or bool(freeze_symbols)
-            or top_layer_tolerance is not None
-        )
-        and (Path(results_dir) / f"{ref_stem}.xyz").is_file()
-    ):
+    if ref_stem is not None:
         _save_reference_slab_artifacts(
             finalized.atoms,
             results_dir=results_dir,

@@ -255,11 +255,13 @@ def _optimize_multi_atom_references(
     if len(batched_opt) != len(batched_conformers):
         logger.warning(
             "Isolated molecule batch optimization returned %d results for %d "
-            "conformers; discarding mismatched batch",
+            "conformers; mismatched batch, falling back per SMILES",
             len(batched_opt),
             len(batched_conformers),
         )
-        batched_opt = []
+        return _optimize_multi_atom_references(
+            multi_atom_mols_by_smiles, raw_by_smiles, calculator, None, config
+        )
     return {smi: batched_opt[start:end] for smi, start, end in slices}
 
 

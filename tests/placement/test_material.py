@@ -7,6 +7,7 @@ import pytest
 from ase import Atoms
 
 from metalsurfer.config import AdsorptionConfig
+from metalsurfer.exceptions import GeometryValidationError
 from metalsurfer.placement import (
     calculate_min_distance,
     check_initial_placement_distance,
@@ -16,8 +17,8 @@ from metalsurfer.placement import (
     material_aware_pbc,
 )
 from metalsurfer.placement._material import (
-    MATERIAL_PBC,
     calculator_pbc_for_atoms,
+    prepare_atoms_for_calculator,
 )
 from metalsurfer.placement.pose import (
     _finalize_placement,
@@ -66,7 +67,9 @@ def test_material_aware_pbc(material_type, expected):
         with pytest.raises(ValueError, match="material_type"):
             material_aware_pbc(material_type)
     else:
-        assert isinstance(MATERIAL_PBC[material_type], tuple)
+        pbc = material_aware_pbc(material_type)
+        assert pbc == expected
+        pbc[0] = not pbc[0]
         assert material_aware_pbc(material_type) == expected
 
 
@@ -615,24 +618,41 @@ def test_material_aware_distance_checks_pbc(material_type, factory):
         assert d == pytest.approx(float(np.sqrt(2.0)), abs=1e-9)
 
 
-def test_prepare_atoms_for_calculator_no_copy_does_not_mutate_pbc_on_failure():
-    """prepare_atoms_for_calculator(..., copy=False) must leave PBC untouched when validation fails."""
-    from metalsurfer.exceptions import GeometryValidationError
-    from metalsurfer.placement._material import prepare_atoms_for_calculator
-
-    tight_slab = Atoms(
-        "Cu", positions=[[0.0, 0.0, 0.0]], cell=[4.0, 4.0, 5.0], pbc=[True, True, False]
-    )
-    with pytest.raises(GeometryValidationError, match="perpendicular c-spacing"):
-        prepare_atoms_for_calculator(tight_slab, context="test", copy=False)
-    assert list(tight_slab.get_pbc()) == [True, True, False]
+@pytest.mark.parametrize(
+    ("cell", "pbc", "material_type", "match"),
+    [
+        ([4.0, 4.0, 5.0], [True, True, False], None, "perpendicular c-spacing"),
+        (np.zeros((3, 3), dtype=float), [True, True, False], None, "degenerate"),
+        (
+            [10.0, 10.0, 20.0],
+            [True, True, True],
+            "nanoparticle",
+            "is inconsistent with",
+        ),
+        (
+            [10.0, 10.0, 20.0],
+            [True, True, False],
+            "nanoparticle",
+            "is inconsistent with",
+        ),
+        ([10.0, 10.0, 20.0], [False, False, False], "slab", "is inconsistent with"),
+        ([10.0, 10.0, 20.0], [False, False, False], "porous", "is inconsistent with"),
+    ],
+)
+def test_prepare_atoms_for_calculator_no_copy_does_not_mutate_pbc_on_failure(
+    cell, pbc: list[bool], material_type: str | None, match: str
+):
+    """prepare_atoms_for_calculator(..., copy=False) rejects invalid inputs without mutating PBC."""
+    atoms = Atoms("Cu", positions=[[0.0, 0.0, 0.0]], cell=cell, pbc=pbc)
+    with pytest.raises(GeometryValidationError, match=match):
+        prepare_atoms_for_calculator(
+            atoms, context="test", copy=False, material_type=material_type
+        )
+    assert list(atoms.get_pbc()) == pbc
 
 
 def test_prepare_atoms_for_calculator_allows_porous_under_18a_and_rejects_short_slab():
     """3D porous frameworks (<18 A cubic) pass; slabs (<18 A) still fail."""
-    from metalsurfer.exceptions import GeometryValidationError
-    from metalsurfer.placement._material import prepare_atoms_for_calculator
-
     porous = Atoms(
         "Si",
         positions=[[0.0, 0.0, 0.0]],

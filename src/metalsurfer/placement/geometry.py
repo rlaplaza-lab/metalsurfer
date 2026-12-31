@@ -10,12 +10,10 @@ import numpy as np
 from ase import Atoms
 
 from .._geom_pbc import (
-    apply_reduced_basis_mic,
     inertia_principal_axes,
     mic_pairwise_deltas_and_distances,
     minimum_image_cartesian_delta,
     project_out_normal,
-    resolve_reduced_periodic_basis,
 )
 from .._numeric_defaults import (
     AXIS_ALIGNMENT_SWITCH_DOT,
@@ -718,10 +716,7 @@ def _mol_slab_pairwise_mic_vectors(
         np.asarray(mol_pos, dtype=float)[:, None, :]
         - np.asarray(slab_pos, dtype=float)[None, :, :]
     )
-    basis = resolve_reduced_periodic_basis(cell, pbc)
-    if basis is not None:
-        return apply_reduced_basis_mic(diffs.reshape(-1, 3), basis).reshape(diffs.shape)
-    return diffs
+    return minimum_image_cartesian_delta(diffs, cell, pbc)
 
 
 def _mol_slab_pairwise_mic(

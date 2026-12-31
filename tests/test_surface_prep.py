@@ -1,12 +1,14 @@
 """Tests for prepare_substrate relaxation option forwarding."""
 
+import ase.io
+import numpy as np
 import pytest
 
 from metalsurfer.config import AdsorptionConfig
 from metalsurfer.optimization import TorchSimCalculator
 from metalsurfer.surface_prep import Substrate, prepare_substrate
 
-from .conftest import make_slab
+from .conftest import StubCalculator, make_slab, make_substrate
 
 
 def _patch_prepare_substrate(
@@ -71,6 +73,12 @@ def _patch_prepare_substrate(
             "metalsurfer.surface_prep.prep.relax_substrate",
             relax,
         )
+    monkeypatch.setattr(
+        "metalsurfer.surface_prep.prep._save_reference_slab_artifacts",
+        lambda atoms, **kw: captured.setdefault("saved_artifacts", []).append(
+            (atoms.copy(), kw)
+        ),
+    )
     return captured, fake_calc
 
 
@@ -468,8 +476,6 @@ def test_prepare_substrate_preserves_calc_when_relaxation_none(monkeypatch):
 
 
 def test_prepare_substrate_slab_file_validation_and_at_sign(tmp_path):
-    import ase.io
-
     missing = tmp_path / "does_not_exist.xyz"
     with pytest.raises(FileNotFoundError, match="slab_file"):
         prepare_substrate(
@@ -531,7 +537,7 @@ def test_resize_substrate_for_molecule_preserves_calc_constraints_and_finalizes_
         resize_substrate_for_molecule,
     )
 
-    from .conftest import StubCalculator, make_water
+    from .conftest import make_water
 
     # 1) Bare Atoms when was_resized=False: finalized, and TorchSimCalculator
     # whose check_state matches (ignoring slab [T,T,T] -> [T,T,F]) is preserved.
@@ -824,7 +830,7 @@ def test_step_by_step_apis_normalize_pbc_and_guard_cell_relax(monkeypatch, tmp_p
         _relax_slab_structure,
     )
 
-    from .conftest import StubCalculator, make_nanoparticle
+    from .conftest import make_nanoparticle
 
     # [T, T, T] slab from POSCAR/CIF must normalize to [T, T, F] in step-by-step APIs.
     ttt_slab = make_slab(nx=3, ny=3, n_layers=2, symbol="Ru")
@@ -908,8 +914,6 @@ def test_step_by_step_apis_normalize_pbc_and_guard_cell_relax(monkeypatch, tmp_p
 
 def test_prepare_substrate_preserves_precomputed_torchsim_energy(monkeypatch):
     """Precomputed TorchSim slab energy survives align (no-op) + finalize_substrate."""
-    import numpy as np
-
     from metalsurfer.surface_prep import (
         apply_surface_constraints,
         ensure_slab_z_alignment,
@@ -983,8 +987,6 @@ def test_ensure_stress_calculator_warning_and_rank_variants_guards(
 
     from metalsurfer.surface_prep import _surfaces as surf_mod
 
-    from .conftest import StubCalculator
-
     non_stress_calc = TorchSimCalculator(
         object(),
         model_name="uma-s-1p1",
@@ -1034,7 +1036,6 @@ def test_ensure_stress_calculator_warning_and_rank_variants_guards(
 def test_pbc_unwrap_frozen_mic_warn_fixatoms_and_minimum_repeats_degeneracy(caplog):
     import logging
 
-    import numpy as np
     from ase import Atoms
     from ase.constraints import FixAtoms
 
@@ -1150,7 +1151,6 @@ def test_ensure_slab_z_alignment_does_not_scramble_thin_vacuum_slabs(
     vac: float, pbc_z: bool
 ):
     """Thin-vacuum slabs must not wrap across bulk interlayer spacing."""
-    import numpy as np
     from ase.build import fcc111
 
     from metalsurfer.surface_prep import _surfaces as surf_mod
@@ -1230,3 +1230,116 @@ def test_resize_substrate_for_molecule_rejects_invalid_type():
             "O",
             config=AdsorptionConfig(),
         )
+
+
+def test_finalize_substrate_adds_fixatoms_while_preserving_non_fixatoms_constraint():
+    """A substrate with only a non-FixAtoms constraint receives default FixAtoms and keeps it."""
+    from ase.constraints import FixAtoms, FixedLine
+
+    from metalsurfer.surface_prep import (
+        finalize_substrate,
+        frozen_indices_from_constraints,
+    )
+
+    slab = make_slab(symbol="Cu", nx=2, ny=2, n_layers=3)
+    line_constraint = FixedLine(0, direction=[0.0, 0.0, 1.0])
+    slab.set_constraint(line_constraint)
+
+    finalized = finalize_substrate(
+        slab,
+        AdsorptionConfig(slab_relaxation_mode="none"),
+        material_type="slab",
+        align=False,
+    )
+    assert any(isinstance(c, FixedLine) for c in finalized.atoms.constraints)
+    assert any(isinstance(c, FixAtoms) for c in finalized.atoms.constraints)
+    assert frozen_indices_from_constraints(finalized.atoms) == list(
+        range(len(finalized.atoms))
+    )
+
+
+def test_prepare_substrate_alloy_and_adatoms_writes_single_combined_artifact(
+    monkeypatch, tmp_path
+):
+    """Combining alloy + adatoms writes one combined finalized artifact and no stale files."""
+    from ase.build import fcc111
+
+    monkeypatch.setattr(
+        "metalsurfer.optimization.setup_single_model",
+        lambda *_a, **_k: (StubCalculator(energy=-10.0), None),
+    )
+
+    cfg = AdsorptionConfig(
+        device="cpu",
+        slab_relaxation_mode="none",
+        write_vasp_inputs=True,
+        seed=0,
+    )
+
+    # 1. Loaded slab without alloy/adatoms writes no reference artifacts.
+    clean_dir = tmp_path / "clean_loaded"
+    base = fcc111("Cu", size=(2, 2, 3), vacuum=8.0)
+    prepare_substrate(
+        slab=base,
+        material_type="slab",
+        results_dir=str(clean_dir),
+        config=cfg,
+    )
+    assert not clean_dir.exists()
+
+    # 2. Combined alloy + adatoms writes a single combined finalized artifact.
+    combo_dir = tmp_path / "combo"
+    finalized = prepare_substrate(
+        slab=base,
+        alloy_host="Cu",
+        alloy_guest="Ru",
+        alloy_fraction=0.25,
+        adatom_symbol="O",
+        adatom_coverage=0.25,
+        material_type="slab",
+        results_dir=str(combo_dir),
+        config=cfg,
+    )
+
+    expected_stem = "clean_Cu_Ru_25_slab_O25"
+    xyz_files = sorted(p.name for p in combo_dir.glob("*.xyz"))
+    poscar_files = sorted(p.name for p in combo_dir.glob("*_POSCAR"))
+    assert xyz_files == [f"{expected_stem}.xyz"]
+    assert poscar_files == [f"{expected_stem}_POSCAR"]
+
+    saved_atoms = ase.io.read(str(combo_dir / f"{expected_stem}.xyz"))
+    assert saved_atoms.get_chemical_symbols() == finalized.atoms.get_chemical_symbols()
+    np.testing.assert_allclose(
+        saved_atoms.get_positions(), finalized.atoms.get_positions(), atol=1e-6
+    )
+
+
+def test_prepare_substrate_slab_file_edge_errors_and_coerce_substrate(
+    monkeypatch, tmp_path
+):
+    """Cover empty slab_file, non-Atoms ase.io.read return, and coerce_substrate errors."""
+    from metalsurfer.surface_prep._surfaces import coerce_substrate
+
+    cfg = AdsorptionConfig(device="cpu", slab_relaxation_mode="none")
+    dummy_file = tmp_path / "dummy.xyz"
+    ase.io.write(str(dummy_file), make_slab())
+
+    for read_result, exc_cls, match in (
+        ([], ValueError, "empty file"),
+        ("not-an-atoms-object", TypeError, "did not yield ASE Atoms"),
+    ):
+        monkeypatch.setattr(ase.io, "read", lambda *_a, _r=read_result, **_k: _r)
+        with pytest.raises(exc_cls, match=match):
+            prepare_substrate(
+                slab_file=str(dummy_file),
+                material_type="slab",
+                config=cfg,
+            )
+
+    sub = make_substrate()
+    with pytest.raises(ValueError, match="does not match"):
+        coerce_substrate(sub, material_type="porous")
+    with pytest.raises(ValueError, match="material_type is required"):
+        coerce_substrate(make_slab(), material_type=None)
+    with pytest.raises(TypeError, match="substrate must be a Substrate or ase.Atoms"):
+        coerce_substrate("invalid", material_type="slab")  # type: ignore[arg-type]

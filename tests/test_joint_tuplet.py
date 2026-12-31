@@ -1,5 +1,6 @@
 """Unit tests for joint n-tuplet screening helpers."""
 
+import logging
 import math
 from collections.abc import Sequence
 from unittest.mock import MagicMock
@@ -628,7 +629,7 @@ def test_process_joint_tuplet_bayesian_uses_ctx_conformer_energies(monkeypatch):
     out = process_joint_tuplet_bayesian(
         "O",
         "water",
-        Substrate(slab, material_type="slab"),
+        make_substrate(slab),
         calculator=None,
         reference_energies=ReferenceEnergies(
             slab_energy=0.0, molecule_energies={"water": -14.0}
@@ -2153,3 +2154,108 @@ def test_joint_tuplet_winning_label_empty_compositions_and_exact_ids(monkeypatch
     ok, reason = check_fn(broken, ["water"], [(0, len(broken))])
     assert ok is False
     assert "unit 0 (water)" in reason
+
+
+def test_joint_tuplet_validation_guards_and_optimizer_failure_exclusion():
+    from metalsurfer.reporting import OptimizationFailure, ValidationFailure
+    from metalsurfer.workflow.joint_tuplet import (
+        _classify_composite_failure,
+        _equal_split_budget,
+        joint_winning_molecule_label,
+    )
+
+    with pytest.raises(ValueError, match="non-empty group"):
+        joint_winning_molecule_label([])
+    with pytest.raises(ValueError, match="non-negative"):
+        enumerate_tuplet_compositions(["A"], -1)
+    with pytest.raises(ValueError, match="n_parts must be positive"):
+        _equal_split_budget(4, 0)
+    with pytest.raises(ValueError, match="total must be non-negative"):
+        _equal_split_budget(-1, 2)
+
+    all_opt = _classify_composite_failure(
+        ["optimizer_returned_none", "optimizer_returned_none"], n_configs=2
+    )
+    assert isinstance(all_opt, OptimizationFailure)
+    assert all_opt.n_optimization_failed == 2
+    assert all_opt.validation_failures == {}
+
+    mixed = _classify_composite_failure(
+        ["optimizer_returned_none", "desorbed: unit 0"], n_configs=2
+    )
+    assert isinstance(mixed, ValidationFailure)
+    assert mixed.n_optimization_failed == 1
+    assert mixed.validation_failures == {"desorbed: unit 0": 1}
+
+
+def test_joint_bo_warns_on_missing_cache_entry_and_penalizes_unpacked_anchors(
+    monkeypatch, caplog
+):
+    """Missing cached anchor logs warning; unpacked fresh anchors record BO failure penalties."""
+    from metalsurfer.placement.site_context import SiteContext
+    from metalsurfer.reporting import BOPlacementFailure
+
+    slab = make_slab(nx=6)
+    specs = [MagicMock(placement_index=0, site_index=0)]
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.workflow.joint_tuplet"):
+        groups, pool_sets = _assemble_bo_joint_groups_from_specs(
+            [0],
+            all_specs=specs,
+            valid_spec_indices=[0],
+            materialization_cache={},
+            slab=make_substrate(slab),
+            config=AdsorptionConfig(seed=0),
+            molecule_name="water",
+            site_context=SiteContext(sites=[], use_sites=False, source="test"),
+            E_slab=-10.0,
+            E_mol=-1.0,
+            n_per_config=2,
+            n_substrate=len(slab),
+        )
+    assert groups == [] and pool_sets == []
+    assert any(
+        "missing from materialization cache" in r.message for r in caplog.records
+    )
+
+    # When fresh anchors fail to pack, include_failure_negatives records a penalty
+    # without incrementing total_evaluated.
+    config = AdsorptionConfig(
+        num_placements=2,
+        saturation_molecules_per_step=2,
+        bo=BOConfig(
+            initial_random=1,
+            batch_size=1,
+            total_batches=1,
+            include_failure_negatives=True,
+        ),
+    )
+    _setup_joint_bo_failure_pool(
+        monkeypatch, slab_atoms=slab, slab_for_sites=slab, config=config
+    )
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "_assemble_bo_joint_groups_from_specs",
+        lambda *_a, **_k: ([], []),
+    )
+    eval_calls: list[int] = []
+    monkeypatch.setattr(
+        joint_tuplet_mod,
+        "evaluate_composite_batch",
+        lambda *_a, **_k: eval_calls.append(1),
+    )
+
+    out = process_joint_tuplet_bayesian(
+        "O",
+        "water",
+        make_substrate(slab),
+        calculator=None,
+        reference_energies=ReferenceEnergies(
+            slab_energy=-100.0, molecule_energies={"water": -14.0}
+        ),
+        config=config,
+    )
+    assert eval_calls == []
+    assert isinstance(out.failure_summary, BOPlacementFailure)
+    assert out.bo_memory is not None
+    assert len(out.bo_memory.observed_y) == 2
+    assert out.bo_memory.observed_is_penalty == [True, True]

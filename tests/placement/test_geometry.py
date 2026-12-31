@@ -442,7 +442,13 @@ def test_normalize_quaternion_canonical_and_edge_cases(raw, expected):
 
 
 def test_normalize_quaternions_batch_and_validation():
-    from metalsurfer.placement.geometry import normalize_quaternions
+    from metalsurfer.placement.geometry import (
+        normalize_quaternion,
+        normalize_quaternions,
+    )
+
+    with pytest.raises(ValueError, match="4 elements"):
+        normalize_quaternion(np.array([1.0, 0.0, 0.0]))
 
     quats = np.array([[3.0, 0.0, 0.0, 0.0], [-1.0, -1.0, 0.0, 0.0]])
     out = normalize_quaternions(quats)

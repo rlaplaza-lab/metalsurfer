@@ -891,8 +891,9 @@ def test_site_topology_hex_ring_and_planar_quad_primitives():
     assert set(merged_quads[0]) == {0, 1, 2, 3}
 
 
-def test_site_enumeration_rebuilds_narrow_margin_periodic_tree(monkeypatch):
-    """Periodic batch with accessibility_tree_margin < req_margin triggers tree rebuild."""
+@pytest.mark.parametrize("margin", [0.1, None])
+def test_site_enumeration_rebuilds_narrow_margin_periodic_tree(monkeypatch, margin):
+    """Periodic batch with accessibility_tree_margin < req_margin or None triggers tree rebuild."""
     from scipy.spatial import KDTree
 
     import metalsurfer.placement.site_enumeration as enum_mod
@@ -903,8 +904,8 @@ def test_site_enumeration_rebuilds_narrow_margin_periodic_tree(monkeypatch):
     # Primary-only tree has no periodic images; candidate sits at x=9.8 (0.4 Å from x=10.2 image).
     narrow_tree = KDTree(np.asarray(atoms.get_positions(), dtype=float))
 
-    class _NarrowMarginPlugin:
-        name = "narrow_stub"
+    class _MarginPlugin:
+        name = "margin_stub"
 
         def generate(self, ctx):
             return SiteCandidateBatch(
@@ -914,7 +915,7 @@ def test_site_enumeration_rebuilds_narrow_margin_periodic_tree(monkeypatch):
                 normals=np.array([[1.0, 0.0, 0.0]], dtype=float),
                 clearances=np.array([0.4], dtype=float),
                 accessibility_tree=narrow_tree,
-                accessibility_tree_margin=0.1,
+                accessibility_tree_margin=margin,
             )
 
     rebuild_calls: list[float] = []
@@ -925,7 +926,7 @@ def test_site_enumeration_rebuilds_narrow_margin_periodic_tree(monkeypatch):
         return real_tree_fn(positions, cell_arg, pbc_arg, max_distance)
 
     monkeypatch.setattr(
-        enum_mod, "resolve_site_generators", lambda *a, **kw: (_NarrowMarginPlugin(),)
+        enum_mod, "resolve_site_generators", lambda *a, **kw: (_MarginPlugin(),)
     )
     monkeypatch.setattr(enum_mod, "periodic_accessibility_tree", _spy_tree)
 
@@ -940,3 +941,23 @@ def test_site_enumeration_rebuilds_narrow_margin_periodic_tree(monkeypatch):
     assert rebuild_calls == [pytest.approx(5.5)]
     # Rebuilt periodic tree sees the periodic image at x=10.2 -> distance 0.4 Å (not 9.6 Å).
     assert sites[0].nn_distance == pytest.approx(0.4, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("material_type", "pbc"),
+    [("slab", [True, True, False]), ("porous", [True, True, True])],
+)
+def test_get_unified_sites_rejects_degenerate_zero_volume_periodic_cell(
+    material_type, pbc
+):
+    """Degenerate zero-volume periodic cell raises GeometryValidationError."""
+    from metalsurfer.exceptions import GeometryValidationError
+
+    atoms = Atoms(
+        "Pt",
+        positions=[[0.0, 0.0, 0.0]],
+        cell=np.zeros((3, 3), dtype=float),
+        pbc=pbc,
+    )
+    with pytest.raises(GeometryValidationError, match="degenerate"):
+        get_unified_sites(atoms, material_type=material_type)

@@ -476,7 +476,11 @@ def fill_materialized_placements(
     if (
         remaining > 0
         and config.placement_retry_enabled
-        and (bans.failed_keys or (pool and len(pool) < effective_target))
+        and (
+            bans.failed_keys
+            or bans.contact_families
+            or (pool and len(pool) < effective_target)
+        )
     ):
         retry_capacity = (
             max(0, capacity_int - len(combined) - len(bans.failed_keys))

@@ -44,6 +44,8 @@ from .workflow.shared import (
 
 logger = logging.getLogger(__name__)
 
+_UNSET: Any = object()
+
 _CAMPAIGN_PREFLIGHT_SOURCE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "metalsurfer_campaign_preflight_source", default=None
 )
@@ -69,15 +71,23 @@ def _write_campaign_run_settings(
     total_configs: int | None = None,
     t_ref_s: float | None = None,
     t_total_s: float | None = None,
-    resolved_configs: dict[str, Any] | None = None,
+    resolved_configs: dict[str, Any] | None = _UNSET,
 ) -> None:
-    """Write campaign settings (and optional timing) in one metadata RMW."""
+    """Write campaign settings (and optional timing) in one metadata RMW.
+
+    ``n_configurations`` / ``total_configs`` (persisted as
+    ``results.total_configurations``) count post-filter surviving
+    configurations. ``resolved_configs`` is omitted when left unset (preserving
+    prior metadata), written verbatim when passed a dict (including ``{}``),
+    and deleted when explicitly ``None``.
+    """
     run_info: dict[str, Any] = {
         "campaign": campaign,
         "n_molecules": len(molecule_names),
         "molecules": molecule_names,
-        "resolved_configs": resolved_configs or None,
     }
+    if resolved_configs is not _UNSET:
+        run_info["resolved_configs"] = resolved_configs
     if n_configurations is not None:
         run_info["n_configurations"] = n_configurations
     if (
@@ -276,12 +286,13 @@ def _run_binding_campaign(
             )
         run_results.append(ScreeningRunResult.from_results(molecule_name, results))
 
-    if save_results and run_results:
+    if save_results and molecule_pairs:
         save_summary_results(
             run_results,
             surface_type=surface_type,
             config=config,
             material_type=slab.material_type,
+            prune_keys=[name for _, name in molecule_pairs],
         )
     total_configurations = sum(len(rr.results) for rr in run_results)
     t_total_s = time.perf_counter() - t_start
@@ -553,7 +564,7 @@ def _run_saturation_campaign(
             campaign="saturation_bo" if mode == "bo" else "saturation",
             molecule_names=molecule_names,
             resolved_configs=(
-                resolved_configs if isinstance(resolved_configs, dict) else None
+                resolved_configs or None if isinstance(resolved_configs, dict) else None
             ),
             smiles_file=molecules_source if has_timing else None,
             total_configs=(

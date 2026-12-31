@@ -1,6 +1,9 @@
 """Shared helpers and golden constants for the placement test package."""
 
+from collections.abc import Sequence
+
 import numpy as np
+import pytest
 from ase import Atoms
 
 from metalsurfer.config import AdsorptionConfig
@@ -25,6 +28,7 @@ from ..conftest import (
 )
 
 TEST_SEED = 0
+MIN_HEIGHT_LADDER_STEP = 0.3
 
 _LOCAL_SITE_MATERIAL_PARAMS = [
     ("nanoparticle", make_nanoparticle, 20, 20),
@@ -268,6 +272,23 @@ def dissoc_placement_spec(**overrides) -> PlacementSpec:
         site_type="hollow",
         **overrides,
     )
+
+
+def assert_evenly_spaced_heights(
+    heights: Sequence[float],
+    *,
+    min_step: float = MIN_HEIGHT_LADDER_STEP,
+    abs_tol: float = 1e-6,
+) -> float:
+    """Assert *heights* form a strictly increasing evenly-spaced ladder; return step."""
+    vals = [float(h) for h in heights]
+    assert len(vals) >= 3, f"expected >= 3 heights, got {len(vals)}"
+    steps = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
+    step = steps[0]
+    for other in steps[1:]:
+        assert other == pytest.approx(step, abs=abs_tol)
+    assert step > min_step
+    return step
 
 
 def _tilted_make_slab(nx: int = 3, ny: int = 3):

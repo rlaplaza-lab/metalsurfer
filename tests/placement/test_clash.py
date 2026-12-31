@@ -84,6 +84,24 @@ def _penalty_val(
     )[0]
 
 
+_DEFAULT_SITE_FRAME = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
+_DEFAULT_CELL = np.eye(3) * 20.0
+
+
+def _call_resolve_rigid_clash(
+    adsorbate: Atoms,
+    fixed_pos: np.ndarray,
+    fixed_radii: np.ndarray,
+    **kwargs,
+) -> tuple[np.ndarray, float, bool]:
+    kwargs.setdefault("origin", np.zeros(3))
+    kwargs.setdefault("site_frame", _DEFAULT_SITE_FRAME)
+    kwargs.setdefault("cell", _DEFAULT_CELL)
+    kwargs.setdefault("pbc", [False, False, False])
+    kwargs.setdefault("config", AdsorptionConfig())
+    return resolve_rigid_clash(adsorbate, fixed_pos, fixed_radii, **kwargs)
+
+
 def _water_clash_setup(
     dx: float = 1.2, *, placement_clash_descent: bool = False
 ) -> tuple[
@@ -173,11 +191,10 @@ def test_resolve_rigid_clash_separates_near_overlap():
     scale = float(config.connectivity_multiplier)
     mov_r = tabulated_radii(list(moving.get_chemical_symbols()), kind="covalent")
 
-    new_pos, az, ok = resolve_rigid_clash(
+    new_pos, az, ok = _call_resolve_rigid_clash(
         moving,
         fixed_pos,
         fixed_radii,
-        origin=np.zeros(3),
         site_frame=frame,
         cell=cell,
         pbc=pbc,
@@ -206,18 +223,11 @@ def test_resolve_rigid_clash_fails_when_stacked():
     a = Atoms("O", positions=[[0.0, 0.0, 0.0]])
     fixed = np.array([[0.1, 0.0, 0.0]], dtype=float)
     fixed_radii = np.array([0.66], dtype=float)
-    frame = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
-    cell = np.eye(3) * 20.0
-    pbc = [False, False, False]
     mov_r = tabulated_radii(["O"], kind="covalent")
-    pos_out, az_out, ok = resolve_rigid_clash(
+    pos_out, az_out, ok = _call_resolve_rigid_clash(
         a,
         fixed,
         fixed_radii,
-        origin=np.zeros(3),
-        site_frame=frame,
-        cell=cell,
-        pbc=pbc,
         config=config,
         thresholds=pair_thresholds(
             mov_r, fixed_radii, float(config.connectivity_multiplier)
@@ -237,7 +247,6 @@ def test_resolve_rigid_clash_deterministic():
     kwargs = dict(
         fixed_pos=fixed,
         fixed_radii=fixed_radii,
-        origin=np.zeros(3),
         site_frame=frame,
         cell=cell,
         pbc=pbc,
@@ -247,8 +256,8 @@ def test_resolve_rigid_clash_deterministic():
         ),
         moving_radii=mov_r,
     )
-    p1, a1, ok1 = resolve_rigid_clash(moving, **kwargs)
-    p2, a2, ok2 = resolve_rigid_clash(moving, **kwargs)
+    p1, a1, ok1 = _call_resolve_rigid_clash(moving, **kwargs)
+    p2, a2, ok2 = _call_resolve_rigid_clash(moving, **kwargs)
     assert ok1 == ok2
     assert a1 == a2
     np.testing.assert_allclose(p1, p2, atol=0.0)
@@ -356,15 +365,10 @@ def test_equality_on_cutoff_is_not_a_successful_descent():
     gap = scale * (r + r)
     moving = Atoms("H", positions=[[0.0, 0.0, 0.0]])
     fixed = np.array([[gap, 0.0, 0.0]], dtype=float)
-    frame = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
-    pos_out, az_out, ok = resolve_rigid_clash(
+    pos_out, az_out, ok = _call_resolve_rigid_clash(
         moving,
         fixed,
         np.array([r]),
-        origin=np.zeros(3),
-        site_frame=frame,
-        cell=np.eye(3) * 20.0,
-        pbc=[False, False, False],
         config=config,
         thresholds=pair_thresholds(np.array([r]), np.array([r]), scale),
         moving_radii=np.array([r]),
@@ -415,11 +419,10 @@ def test_resolve_rigid_clash_final_coords_use_one_mic(monkeypatch):
     monkeypatch.setattr(clash_mod, "_overlap_f_and_max_violation", counting_combo)
 
     mov_r = tabulated_radii(list(moving.get_chemical_symbols()), kind="covalent")
-    resolve_rigid_clash(
+    _call_resolve_rigid_clash(
         moving,
         fixed,
         fixed_radii,
-        origin=np.zeros(3),
         site_frame=frame,
         cell=cell,
         pbc=pbc,
@@ -438,16 +441,10 @@ def test_clash_zero_width_bounds() -> None:
     # Zero lateral travel + zero z window resolves cleanly without crash.
     moving = Atoms("H", positions=[[0.0, 0.0, 0.0]])
     fixed = np.array([[5.0, 0.0, 0.0]], dtype=float)
-    frame = compute_surface_site_frame(np.array([0.0, 0.0, 1.0]))
-    _pos, _d_az, resolved = resolve_rigid_clash(
+    _pos, _d_az, resolved = _call_resolve_rigid_clash(
         moving,
         fixed,
         np.array([0.7]),
-        origin=np.zeros(3),
-        site_frame=frame,
-        cell=np.eye(3) * 20.0,
-        pbc=[False, False, False],
-        config=AdsorptionConfig(),
         bounds=((0.0, 0.0), (0.0, 0.0), 0.0),
     )
     assert resolved
@@ -515,7 +512,7 @@ def test_resolve_rigid_clash_azimuth_only_and_pose_replay():
     cfg = AdsorptionConfig(seed=0, connectivity_multiplier=1.3)
     mov_r = tabulated_radii(list(moving.get_chemical_symbols()), kind="covalent")
     fix_r = tabulated_radii(["O"], kind="covalent")
-    new_pos, az_delta, ok = resolve_rigid_clash(
+    new_pos, az_delta, ok = _call_resolve_rigid_clash(
         moving,
         obstacle_pos.reshape(1, 3),
         fix_r,
@@ -578,12 +575,11 @@ def test_resolve_rigid_clash_across_periodic_boundary():
         moving.get_positions(), fixed, cell, use_pbc=True, pbc=pbc
     ) == pytest.approx(0.7, abs=1e-9)
 
-    new_pos, _az, ok = resolve_rigid_clash(
+    new_pos, _az, ok = _call_resolve_rigid_clash(
         moving,
         fixed,
         r_o,
         origin=np.array([0.2, 5.0, 5.0]),
-        site_frame=compute_surface_site_frame(np.array([0.0, 0.0, 1.0])),
         cell=cell,
         pbc=pbc,
         config=AdsorptionConfig(
@@ -814,15 +810,12 @@ def test_resolve_rigid_clash_smooth_at_small_azimuth():
     fixed_pos = np.array([[1.0, 1.48, 2.0]], dtype=float)
     fixed_r = np.array([0.75], dtype=float)
     mov_r = np.array([0.75, 0.75], dtype=float)
-    new_pos, az_deg, ok = resolve_rigid_clash(
+    new_pos, az_deg, ok = _call_resolve_rigid_clash(
         ads,
         fixed_pos,
         fixed_r,
         origin=np.array([0.0, 0.0, 2.0]),
         site_frame=np.eye(3),
-        cell=np.eye(3) * 20.0,
-        pbc=[False, False, False],
-        config=AdsorptionConfig(),
         bounds=((0.0, 0.0), (0.0, 0.0), (0.0, 0.0)),
         moving_radii=mov_r,
     )
@@ -830,15 +823,12 @@ def test_resolve_rigid_clash_smooth_at_small_azimuth():
     assert az_deg is not None and abs(az_deg) > 0.0
 
     with pytest.raises(ValueError, match="fixed_radii"):
-        resolve_rigid_clash(
+        _call_resolve_rigid_clash(
             ads,
             fixed_pos,
             np.array([0.75, 0.75]),
             origin=np.array([0.0, 0.0, 2.0]),
             site_frame=np.eye(3),
-            cell=np.eye(3) * 20.0,
-            pbc=[False, False, False],
-            config=AdsorptionConfig(),
             moving_radii=mov_r,
         )
     assert float(np.linalg.norm(new_pos[1] - fixed_pos[0])) > 1.5
@@ -948,3 +938,70 @@ def test_max_pair_gate_accepts_none_symbols_with_precomputed_radii():
             moving_vdw_radii=None,
             fixed_vdw_radii=fix_vdw,
         )
+
+    # Mismatched precomputed vdw radii lengths with symbols=None.
+    for bad_mov_vdw, bad_fix_vdw in (
+        (np.array([1.52]), fix_vdw),
+        (mov_vdw, np.array([1.40])),
+    ):
+        with pytest.raises(ValueError, match="vdw radii lengths"):
+            max_pair_gate(
+                None,
+                None,
+                min_distance=1.5,
+                min_contact_ratio=0.8,
+                connectivity_multiplier=1.3,
+                include_vdw=True,
+                moving_cov_radii=mov_cov,
+                fixed_cov_radii=fix_cov,
+                moving_vdw_radii=bad_mov_vdw,
+                fixed_vdw_radii=bad_fix_vdw,
+            )
+
+
+def test_clash_and_cutoffs_input_validation_guards(monkeypatch):
+    """Guard tests for clash_bounds_for_adsorbate, tuplet_clash_rescue_floor, resolve_rigid_clash, and radius_for_symbol."""
+    from metalsurfer.placement import cutoffs as cutoffs_mod
+    from metalsurfer.placement.clash import clash_bounds_for_adsorbate
+
+    with pytest.raises(ValueError, match="non-empty adsorbate"):
+        clash_bounds_for_adsorbate(Atoms(), AdsorptionConfig())
+
+    with pytest.raises(ValueError, match="non-empty"):
+        tuplet_clash_rescue_floor([], ["O"])
+    with pytest.raises(ValueError, match="non-empty"):
+        tuplet_clash_rescue_floor(["O"], [])
+
+    dimer = Atoms("C2", positions=[[-0.7, 0.0, 0.0], [0.7, 0.0, 0.0]])
+    fixed_pos = np.array([[0.0, 2.0, 0.0], [1.0, 2.0, 0.0]], dtype=float)
+    fixed_r = np.array([0.7, 0.7], dtype=float)
+    mov_r = np.array([0.75, 0.75], dtype=float)
+
+    for bad_fixed_pos in (np.zeros((2, 2)), np.zeros((3,))):
+        with pytest.raises(ValueError, match="fixed_pos must have shape"):
+            _call_resolve_rigid_clash(dimer, bad_fixed_pos, fixed_r, moving_radii=mov_r)
+
+    with pytest.raises(ValueError, match="moving_radii"):
+        _call_resolve_rigid_clash(
+            dimer, fixed_pos, fixed_r, moving_radii=np.array([0.75])
+        )
+
+    for bad_thresholds in (np.full((2,), 1.5), np.full((1, 2), 1.5)):
+        with pytest.raises(ValueError, match="thresholds shape"):
+            _call_resolve_rigid_clash(
+                dimer,
+                fixed_pos,
+                fixed_r,
+                thresholds=bad_thresholds,
+                moving_radii=mov_r,
+            )
+
+    # All-NaN period table raises ValueError in radius_for_symbol.
+    nan_table = np.full(119, np.nan, dtype=float)
+    monkeypatch.setattr(cutoffs_mod, "ase_vdw_radii", nan_table)
+    radius_for_symbol.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="no in-period"):
+            radius_for_symbol("Fe", "vdw")
+    finally:
+        radius_for_symbol.cache_clear()

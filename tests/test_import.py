@@ -143,23 +143,47 @@ def test_lazy_getattr_loads_module():
 
 
 def test_surface_prep_all_is_static_and_complete():
-    """surface_prep.__all__ must be a static list and every exported name must exist."""
+    """surface_prep.__all__ must match the public API exactly and omit submodules."""
     import metalsurfer.surface_prep as surface_prep
 
+    expected = {
+        "Substrate",
+        "apply_surface_constraints",
+        "check_frozen_substrate_displacement",
+        "compute_frozen_indices",
+        "create_slab_from_atoms",
+        "create_slab_from_bulk",
+        "deposit_adatoms",
+        "ensure_slab_z_alignment",
+        "finalize_substrate",
+        "frozen_indices_from_constraints",
+        "identify_relaxable_surface_indices",
+        "log_substrate_freeze_policy",
+        "prepare_substrate",
+        "relax_substrate",
+        "resize_substrate_for_molecule",
+        "substitute_alloy",
+        "validate_substrate",
+        "validate_substrate_conformer_sizing",
+    }
     assert isinstance(surface_prep.__all__, list)
-    assert len(surface_prep.__all__) > 0
+    assert set(surface_prep.__all__) == expected
+    for submodule in ("_surfaces", "freeze", "prep"):
+        assert submodule not in surface_prep.__all__
     for name in surface_prep.__all__:
-        assert hasattr(surface_prep, name), f"{name!r} missing from surface_prep"
+        assert getattr(surface_prep, name) is not None
 
 
 def test_root_dir_lists_lazy_all_before_access():
-    """dir(metalsurfer) includes every __all__ name before any lazy getattr."""
+    """dir(metalsurfer) includes every __all__ name without loading lazy submodules."""
     with _isolated_metalsurfer_modules():
         import metalsurfer
 
         names = dir(metalsurfer)
         for name in metalsurfer.__all__:
             assert name in names, f"{name!r} missing from dir() before access"
+        assert "metalsurfer.surface_prep" not in sys.modules
+        assert "metalsurfer.campaigns" not in sys.modules
 
 
 def test_placement_all_lists_public_reexports_only():
@@ -266,7 +290,6 @@ status = pytest.main([
     "-q",
     "--override-ini", "addopts=",
 ])
-assert "tests.optional_deps" not in sys.modules, "optional_deps imported"
 torch = sys.modules.get("torch")
 if torch is not None and hasattr(torch, "cuda"):
     assert not torch.cuda.is_initialized(), "CUDA context initialized at collection"

@@ -14,7 +14,7 @@ from metalsurfer.placement.site_context import site_context_for_sampling
 from metalsurfer.placement.site_coords import exposed_lower_band_indices
 
 from ..conftest import make_placement_spec, make_slab, make_water
-from ._helpers import MATERIAL_CASES, make_hex_ring
+from ._helpers import MATERIAL_CASES, assert_evenly_spaced_heights, make_hex_ring
 
 
 def _square_layer(n: int, z: float, spacing: float = 2.7) -> list[list[float]]:
@@ -123,6 +123,38 @@ def test_exposed_lower_band_empty_on_flat_stack():
     assert len(extra) == 0
 
 
+def _pose_com_heights(
+    mol: Atoms,
+    atoms: Atoms,
+    config: AdsorptionConfig,
+    smiles: str,
+    ctx,
+    *,
+    full: Atoms | None = None,
+    material: str = "slab",
+    z_fractions: tuple[float, ...] = (0.5, 0.7, 0.9),
+    **spec_kw,
+) -> list[float]:
+    heights: list[float] = []
+    for zf in z_fractions:
+        posed, fail = _pose_from_spec(
+            mol,
+            make_placement_spec(0, z_fraction=zf, **spec_kw),
+            full if full is not None else atoms,
+            config,
+            smiles,
+            site_context=ctx,
+            slab_for_sites=atoms if full is not None else None,
+            material_type=material,
+        )
+        assert fail is None and posed is not None
+        com = np.array(
+            [posed.pose.x_abs, posed.pose.y_abs, posed.pose.z_abs], dtype=float
+        )
+        heights.append(float(np.dot(com, np.asarray(posed.normal, dtype=float))))
+    return heights
+
+
 def _com_heights(atoms, material: str, *, full=None):
     mol = make_water()
     config = AdsorptionConfig(seed=0, num_conformers=1)
@@ -161,41 +193,25 @@ def _com_heights(atoms, material: str, *, full=None):
             break
     assert wall is not None
     site = ctx.sites[wall]
-    heights = []
-    for zf in (0.5, 0.7, 0.9):
-        spec = make_placement_spec(
-            0,
-            orientation_type="EN-down",
-            en_atom_index=o_idx,
-            site_index=wall,
-            site_type=str(site.site_type),
-            z_fraction=zf,
-        )
-        posed, fail = _pose_from_spec(
-            mol,
-            spec,
-            full if full is not None else atoms,
-            config,
-            "O",
-            site_context=ctx,
-            slab_for_sites=atoms if full is not None else None,
-            material_type=material,
-        )
-        assert fail is None and posed is not None
-        n_hat = np.asarray(posed.normal, dtype=float)
-        com = np.array(
-            [posed.pose.x_abs, posed.pose.y_abs, posed.pose.z_abs], dtype=float
-        )
-        heights.append(float(np.dot(com, n_hat)))
-    return heights
+    return _pose_com_heights(
+        mol,
+        atoms,
+        config,
+        "O",
+        ctx,
+        site_index=wall,
+        site_type=str(site.site_type),
+        orientation_type="EN-down",
+        en_atom_index=o_idx,
+        full=full,
+        material=material,
+    )
 
 
 @pytest.mark.parametrize(("material", "factory"), MATERIAL_CASES)
 def test_wall_z_fractions_are_evenly_spaced(material, factory):
     heights = _com_heights(factory(), material)
-    step = heights[1] - heights[0]
-    assert step == pytest.approx(heights[2] - heights[1], abs=1e-6)
-    assert step > 0.3
+    assert_evenly_spaced_heights(heights)
 
 
 def test_wall_ends_match_covalent_and_vdw_gates():
@@ -284,8 +300,14 @@ def test_ligand_sites_and_occupancy_and_clearance():
     for spec in specs:
         site = ctx.sites[spec.site_index]
         kinds.append(any(int(i) >= len(slab) for i in site.slab_indices))
-    assert any(kinds)
-    assert any(not flag for flag in kinds)
+    assert not any(kinds[:4])
+    assert all(
+        info.occupied_neighbor_counts[spec.site_index] == 0 for spec in specs[:4]
+    )
+    first_ligand = kinds.index(True)
+    assert first_ligand >= 4
+    assert sum(kinds) >= 5
+    assert sum(not flag for flag in kinds) > sum(kinds)
     # Metal column under the ligand is occupancy-pruned: no substrate atop at xy ~ 0.
     substrate_atops = [
         site
@@ -356,25 +378,17 @@ def test_flat_ring_parallel_heights_are_evenly_spaced():
     site_index = next(
         i for i, site in enumerate(ctx.sites) if site.site_type == "hollow"
     )
-    heights = []
-    for zf in (0.5, 0.7, 0.9):
-        spec = make_placement_spec(
-            0,
-            orientation_type="parallel",
-            site_index=site_index,
-            site_type="hollow",
-            z_fraction=zf,
-        )
-        posed, fail = _pose_from_spec(
-            ring, spec, slab, config, "c1ccccc1", site_context=ctx, material_type="slab"
-        )
-        assert fail is None and posed is not None
-        n_hat = np.asarray(posed.normal, dtype=float)
-        com = np.array([posed.pose.x_abs, posed.pose.y_abs, posed.pose.z_abs])
-        heights.append(float(np.dot(com, n_hat)))
-    step = heights[1] - heights[0]
-    assert step == pytest.approx(heights[2] - heights[1], abs=1e-6)
-    assert step > 0.3
+    heights = _pose_com_heights(
+        ring,
+        slab,
+        config,
+        "c1ccccc1",
+        ctx,
+        site_index=site_index,
+        site_type="hollow",
+        orientation_type="parallel",
+    )
+    assert_evenly_spaced_heights(heights)
 
 
 def test_nanoparticle_dent_is_meshed_and_a_buried_centre_is_not():

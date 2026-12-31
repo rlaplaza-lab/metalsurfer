@@ -10,7 +10,7 @@ from metalsurfer.config import AdsorptionConfig
 from metalsurfer.exceptions import OptimizationError
 from metalsurfer.models import ReferenceEnergies
 from metalsurfer.workflow import reference
-from tests.conftest import make_substrate, make_water, mock_calculator
+from tests.conftest import StubCalculator, make_substrate, make_water, mock_calculator
 
 
 def _single_o() -> Atoms:
@@ -145,8 +145,8 @@ class TestCalculateReferenceEnergies:
         [
             (None, None, True, "Could not create water from SMILES"),
             (None, None, False, "Could not create water from SMILES"),
-            ("valid", [], True, "any conformers"),
-            ("valid", [], False, "Failed to optimise any conformers for water"),
+            ("valid", [None], True, "any conformers"),
+            ("valid", [None], False, "Failed to optimise any conformers for water"),
         ],
         ids=["conformer_strict", "conformer_lenient", "opt_strict", "opt_lenient"],
     )
@@ -202,6 +202,19 @@ def test_lookup_atom_ref_list_nested_alias_and_miss():
     assert reference._lookup_atom_ref(None, "oc20", 1) is None
     assert reference._lookup_atom_ref(oc20, "oc20", 8) is None
     assert reference._lookup_atom_ref({}, "omat", 1) is None
+
+    bad_refs = {
+        "oc20": {
+            8: "not_a_number",
+            6: float("nan"),
+            1: float("inf"),
+            7: -3.25,
+        }
+    }
+    assert reference._lookup_atom_ref(bad_refs, "oc20", 8) is None
+    assert reference._lookup_atom_ref(bad_refs, "oc20", 6) is None
+    assert reference._lookup_atom_ref(bad_refs, "oc20", 1) is None
+    assert reference._lookup_atom_ref(bad_refs, "oc20", 7) == pytest.approx(-3.25)
 
 
 def test_predictor_atom_refs_follow_sum_model_child():
@@ -307,9 +320,9 @@ class TestSingleAtomUmaRefs:
 
 def test_batched_opt_length_mismatch_logs_warning(monkeypatch, caplog):
     slab = make_substrate()
-    calc = mock_calculator(energy=-100.0, n_atoms=len(slab.atoms))
+    calc = StubCalculator(energy_fn=lambda a: -5.5 if len(a) == 3 else -100.0)
     confs = [make_water(), make_water()]
-    # Return 1 item for 2 conformers -> length mismatch warning.
+    # Return 1 item for 2 conformers -> length mismatch triggers ASE fallback.
     _patch_reference_helpers(
         monkeypatch,
         conformers=(confs, [0.0, 0.0]),
@@ -324,8 +337,33 @@ def test_batched_opt_length_mismatch_logs_warning(monkeypatch, caplog):
             ts_model=object(),
             config=AdsorptionConfig(fail_on_conformer_failure=False),
         )
-    assert "water" not in ref.molecule_energies
+    assert ref.molecule_energies["water"] == pytest.approx(-5.5)
     assert any("mismatched batch" in rec.getMessage() for rec in caplog.records)
+
+
+def test_shared_smiles_molecules_get_independent_conformer_atoms_copies(monkeypatch):
+    slab = make_substrate()
+    calc = mock_calculator(energy=-100.0, n_atoms=len(slab.atoms))
+    water = make_water()
+    _patch_reference_helpers(
+        monkeypatch,
+        conformers=([water], [0.0]),
+        opt_results=[(water.copy(), -7.5)],
+    )
+    ref = reference.calculate_reference_energies(
+        slab,
+        calc,
+        ["water_a", "water_b"],
+        ["O", "O"],
+        ts_model=object(),
+        config=AdsorptionConfig(),
+    )
+    atoms_a = ref.conformer_packs["water_a"][0][0]
+    atoms_b = ref.conformer_packs["water_b"][0][0]
+    assert atoms_a is not atoms_b
+    orig_b = atoms_b.get_positions().copy()
+    atoms_a.positions[0, 0] += 10.0
+    np.testing.assert_allclose(atoms_b.get_positions(), orig_b)
 
 
 def test_reference_filters_non_finite_coords_and_reports_single_atom_calc_error(

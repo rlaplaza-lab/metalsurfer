@@ -18,7 +18,12 @@ from metalsurfer.models import (
     SaturationRunResult,
 )
 from metalsurfer.workflow.shared import MoleculeScreenOutcome
-from tests.conftest import make_screening_result, make_slab, make_substrate
+from tests.conftest import (
+    make_screening_result,
+    make_slab,
+    make_substrate,
+    patch_saturation_campaign,
+)
 from tests.factories import make_multi_mol_saturation_run, make_saturation_run
 
 
@@ -70,26 +75,6 @@ def _patch_saturation_screening(monkeypatch, processed):
     )
 
 
-def _patch_saturation_campaign(
-    monkeypatch,
-    *,
-    screening_fn,
-    save_fn=None,
-) -> None:
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.run_saturation_screening",
-        screening_fn,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.setup_directories",
-        lambda surface_types, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "metalsurfer.campaigns.save_saturation_results",
-        save_fn if save_fn is not None else (lambda *args, **kwargs: None),
-    )
-
-
 def test_run_saturation_bo_passes_bo_enabled_and_preserves_multi_molecule(monkeypatch):
     captured: dict[str, object] = {}
 
@@ -98,7 +83,7 @@ def test_run_saturation_bo_passes_bo_enabled_and_preserves_multi_molecule(monkey
         captured["kwargs"] = kwargs
         return [make_multi_mol_saturation_run(molecules=["demo"], steps=[])]
 
-    _patch_saturation_campaign(monkeypatch, screening_fn=_fake_run_saturation_screening)
+    patch_saturation_campaign(monkeypatch, screening_fn=_fake_run_saturation_screening)
 
     campaign = run_saturation_bo(
         substrate=make_substrate(),
@@ -139,7 +124,7 @@ def test_run_saturation_passes_config_to_save_saturation_results(monkeypatch):
         captured["n_results"] = len(results)
         captured["system_name"] = system_name
 
-    _patch_saturation_campaign(
+    patch_saturation_campaign(
         monkeypatch,
         screening_fn=lambda **_kwargs: [make_saturation_run(molecule="demo", steps=[])],
         save_fn=fake_save,
@@ -174,8 +159,9 @@ def test_run_saturation_save_benchmark_dataset(monkeypatch, multi_mol, expected_
         *,
         material_type="slab",
         include_structure_paths=True,
+        **kwargs,
     ):
-        del material_type
+        del material_type, kwargs
         captured["summary_runs"] = run_results
         captured["surface_type"] = surface_type
         captured["include_structure_paths"] = include_structure_paths
@@ -186,7 +172,7 @@ def test_run_saturation_save_benchmark_dataset(monkeypatch, multi_mol, expected_
         return [make_saturation_run(molecule="demo")]
 
     monkeypatch.setattr("metalsurfer.campaigns.save_summary_results", fake_save_summary)
-    _patch_saturation_campaign(monkeypatch, screening_fn=fake_screening)
+    patch_saturation_campaign(monkeypatch, screening_fn=fake_screening)
 
     cfg = AdsorptionConfig(save_benchmark_dataset=True)
     run_saturation(
@@ -221,7 +207,7 @@ def test_run_saturation_write_settings_persists_json(workdir, monkeypatch):
             )
         return [make_multi_mol_saturation_run(molecules=["demo", "other"])]
 
-    _patch_saturation_campaign(monkeypatch, screening_fn=fake_screening)
+    patch_saturation_campaign(monkeypatch, screening_fn=fake_screening)
 
     campaign = run_saturation(
         substrate=make_substrate(),
@@ -280,9 +266,14 @@ def test_run_adsorption_csv_path_unified_with_inline(workdir, monkeypatch):
     slab_container = make_substrate()
 
     def fake_save_summary(
-        run_results, surface_type="default", config=None, *, material_type="slab"
+        run_results,
+        surface_type="default",
+        config=None,
+        *,
+        material_type="slab",
+        **kwargs,
     ):
-        del material_type
+        del material_type, kwargs
         saved_summary["run_results"] = run_results
         saved_summary["surface_type"] = surface_type
 
@@ -618,8 +609,13 @@ def test_write_settings_alone_writes_timing_metadata(workdir, monkeypatch):
     assert meta["campaign"] == "adsorption"
     assert "mode" not in meta
     assert "campaign_kind" not in meta
-    assert "timing" in meta
-    assert "config" in meta
+    assert meta["config"]["seed"] == 1
+    assert meta["results"]["total_molecules"] == 1
+    assert meta["results"]["total_configurations"] == 1
+    assert meta["timing"]["reference_energies_s"] == pytest.approx(0.0, abs=1e-6)
+    assert meta["timing"]["total_wall_clock_s"] >= 0.0
+    assert meta["timing"]["molecules_per_second"] >= 0.0
+    assert meta["timing"]["configs_per_second"] >= 0.0
 
 
 def test_run_saturation_all_skipped_preserves_existing_run_metadata(workdir):
@@ -749,7 +745,7 @@ def test_run_campaign_saturation_no_double_preflight_when_can_forward_false(
     monkeypatch.setattr(
         campaigns_mod, "prepare_substrate", lambda **_kw: make_substrate()
     )
-    _patch_saturation_campaign(monkeypatch, screening_fn=lambda **_kw: [])
+    patch_saturation_campaign(monkeypatch, screening_fn=lambda **_kw: [])
 
     result = run_campaign(doc, skip_existing=True)
     assert isinstance(result, SaturationCampaignResult)
@@ -855,7 +851,7 @@ def test_run_saturation_campaign_preserves_authored_config_and_json_metadata(
             make_saturation_run(molecule="methane", steps=[]),
         ]
 
-    _patch_saturation_campaign(
+    patch_saturation_campaign(
         monkeypatch,
         screening_fn=_fake_screening,
         save_fn=lambda *_a, **_k: None,
@@ -908,7 +904,7 @@ def test_run_saturation_campaign_preserves_authored_config_and_json_metadata(
                 meta["resolved_configs"] = _rmap
             return [make_saturation_run(molecule=name, steps=[]) for _, name in _mols]
 
-        _patch_saturation_campaign(
+        patch_saturation_campaign(
             monkeypatch, screening_fn=_fake_rerun, save_fn=lambda *_a, **_k: None
         )
         run_saturation(
@@ -975,7 +971,7 @@ def test_campaign_metadata_writes_canonical_campaign_for_all_runners(
         assert "mode" not in written
         assert "campaign_kind" not in written
 
-    _patch_saturation_campaign(
+    patch_saturation_campaign(
         monkeypatch,
         screening_fn=lambda **_k: [make_saturation_run(molecule="water", steps=[])],
         save_fn=lambda *_a, **_k: None,
@@ -1049,7 +1045,7 @@ def test_run_saturation_skip_existing_preserves_prior_resolved_configs(
             )
             return [make_saturation_run(molecule=name, steps=[]) for _, name in mols]
 
-        _patch_saturation_campaign(
+        patch_saturation_campaign(
             monkeypatch,
             screening_fn=_fake_screening,
             save_fn=lambda *_a, **_k: None,
@@ -1136,3 +1132,111 @@ def test_run_campaign_skip_existing_false_validates_molecule_names(workdir):
     )
     with pytest.raises(ValueError, match="molecule_name"):
         run_campaign(doc, skip_existing=False, save_results=False, write_settings=False)
+
+
+def test_binding_campaign_preserves_prior_resolved_configs_and_empty_dict_not_deleted(
+    workdir, monkeypatch
+):
+    """Binding campaigns sharing a results dir preserve saturation resolved_configs; {} is kept."""
+    import json
+
+    from metalsurfer.campaigns import _write_campaign_run_settings
+    from metalsurfer.io_results import write_run_settings
+
+    st = "shared_resolved_meta"
+    cfg = AdsorptionConfig(seed=1)
+    write_run_settings(
+        st,
+        cfg,
+        campaign="saturation",
+        resolved_configs={"water": {"num_placements": 12}},
+    )
+
+    slab_container = make_substrate()
+    placement = make_screening_result(molecule="demo", energy_adsorption=-1.0)
+    _patch_binding_campaign(
+        monkeypatch,
+        slab_container,
+        process_fn=lambda *_a, **_k: MoleculeScreenOutcome(results=[placement]),
+        save_single=lambda *_a, **_k: None,
+        save_summary=lambda *_a, **_k: None,
+    )
+    run_adsorption(
+        substrate=slab_container,
+        molecules=[("C", "demo")],
+        config=cfg,
+        surface_type=st,
+        skip_existing=False,
+        write_settings=True,
+    )
+    meta_path = workdir / f"results_{st}" / "run_metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["campaign"] == "adsorption"
+    assert meta["resolved_configs"] == {"water": {"num_placements": 12}}
+
+    # {} writes {} (not deleted), while None explicitly deletes resolved_configs.
+    for rc_arg, expected in (({}, {}), (None, None)):
+        _write_campaign_run_settings(
+            st,
+            cfg,
+            campaign="saturation",
+            molecule_names=["water"],
+            resolved_configs=rc_arg,
+        )
+        updated = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert updated.get("resolved_configs") == expected
+        if expected is None:
+            assert "resolved_configs" not in updated
+
+
+def test_run_adsorption_skip_existing_false_prunes_stale_rows_on_zero_results(
+    workdir, monkeypatch
+):
+    """Rerunning with skip_existing=False when a molecule yields 0 results prunes its CSV rows."""
+    import pandas as pd
+
+    from metalsurfer.io_results import save_summary_results
+    from metalsurfer.models import ScreeningRunResult, build_molecule_summary
+
+    st = "prune_zero_results"
+    cfg = AdsorptionConfig(seed=1)
+    save_summary_results(
+        [
+            ScreeningRunResult(
+                molecule=mol,
+                results=(
+                    rows := [
+                        make_screening_result(molecule=mol, energy_adsorption=energy)
+                    ]
+                ),
+                summary=build_molecule_summary(mol, rows),
+            )
+            for mol, energy in (("water", -1.5), ("other", -0.8))
+        ],
+        surface_type=st,
+        config=cfg,
+        material_type="slab",
+    )
+
+    slab_container = make_substrate()
+    _patch_binding_campaign(
+        monkeypatch,
+        slab_container,
+        process_fn=lambda *_a, **_k: MoleculeScreenOutcome(results=[]),
+        save_single=lambda *_a, **_k: None,
+        patch_setup=False,
+    )
+    run_adsorption(
+        substrate=slab_container,
+        molecules=[("O", "water")],
+        config=cfg,
+        surface_type=st,
+        skip_existing=False,
+        save_results=True,
+        write_settings=False,
+    )
+    results_dir = workdir / f"results_{st}"
+    det_df = pd.read_csv(results_dir / "adsorption_energies_detailed.csv")
+    sum_df = pd.read_csv(results_dir / "adsorption_energy_summary.csv")
+    assert list(det_df["molecule"]) == ["other"]
+    assert list(sum_df["molecule"]) == ["other"]

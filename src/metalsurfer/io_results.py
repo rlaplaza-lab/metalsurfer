@@ -84,10 +84,28 @@ _PRESERVE_STRING_COLUMNS: frozenset[str] = _STRING_KEY_COLUMNS | frozenset(
         "ctx_material_type",
     }
 )
-_NO_DEFAULT_NA_COLUMNS: frozenset[str] = _STRING_KEY_COLUMNS | frozenset(
-    {"context_hash", "schema_version", "ctx_dispersion"}
+_NO_DEFAULT_NA_COLUMNS: frozenset[str] = _PRESERVE_STRING_COLUMNS | frozenset(
+    {
+        "xyz_path",
+        "poscar_path",
+        "bo_transfer_disabled_reason",
+        "initial_site_type",
+        "initial_orientation_type",
+        "per_molecule_budgets",
+        "molecule_counts",
+    }
 )
 _VASP_INCAR_UNSAFE_RE = re.compile(r"[\r\n;#!]+")
+_CONFORMER_XYZ_RE = re.compile(r"conformer_\d{3,}\.xyz")
+_CONFORMER_ADS_XYZ_RE = re.compile(r"conformer_\d{3,}_adsorbate\.xyz")
+_CONFORMER_ANY_XYZ_RE = re.compile(r"conformer_\d{3,}(?:_adsorbate)?\.xyz")
+_CONFORMER_DIR_RE = re.compile(r"conformer_\d{3,}")
+_VASP_GENERATED_FILES: frozenset[str] = frozenset({"POSCAR", "INCAR", "KPOINTS"})
+_SAT_STEP_XYZ_RE = re.compile(
+    r"step_(\d{3,})_(?:best_slab|adsorbate|Eads_[-+]?(?:\d+\.\d{4}|nan|inf))\.xyz"
+)
+_SAT_STEP_PLACEMENTS_DIR_RE = re.compile(r"step_(\d{3,})_placements")
+_SAT_VASP_STEP_DIR_RE = re.compile(r"step_(\d{3,})")
 
 
 class _WrittenAtomsRecord(NamedTuple):
@@ -246,7 +264,11 @@ def _atomic_write_text(path: Path, content: str, *, fsync: bool = True) -> None:
 
 
 def _json_default(obj: Any) -> Any:
-    return obj.item() if isinstance(obj, np.generic) else str(obj)
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, os.PathLike):
+        return os.fspath(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
 def _atomic_to_csv(df: pd.DataFrame, path: Path) -> None:
@@ -408,7 +430,8 @@ def _write_run_metadata_file(
         _atomic_replace_write(
             path,
             lambda tmp: tmp.write_text(
-                json.dumps(merged, indent=2, default=_json_default), encoding="utf-8"
+                json.dumps(merged, indent=2, default=_json_default, allow_nan=False),
+                encoding="utf-8",
             ),
         )
     return path
@@ -484,6 +507,85 @@ def setup_directories(
             (results_dir / "vasp_inputs").mkdir(parents=True, exist_ok=True)
 
 
+def _prune_generated_vasp_dir(vasp_dir: Path) -> None:
+    """Unlink generated VASP files in *vasp_dir* and remove it only if empty."""
+    if not vasp_dir.is_dir():
+        return
+    for fname in _VASP_GENERATED_FILES:
+        fpath = vasp_dir / fname
+        if fpath.is_file() or fpath.is_symlink():
+            fpath.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        vasp_dir.rmdir()
+
+
+def _unlink_matching(
+    directory: Path,
+    pattern: re.Pattern[str],
+    keep: Collection[str] = (),
+) -> None:
+    """Unlink files or symlinks in *directory* matching *pattern* and not in *keep*."""
+    if not directory.is_dir():
+        return
+    for entry in directory.iterdir():
+        if (
+            (entry.is_file() or entry.is_symlink())
+            and pattern.fullmatch(entry.name)
+            and entry.name not in keep
+        ):
+            entry.unlink(missing_ok=True)
+
+
+def _prune_placement_tree_xyz(tree_dir: Path, *, recurse: bool = True) -> None:
+    """Prune generated conformer XYZ files under *tree_dir* and rmdir empty dirs."""
+    if not tree_dir.is_dir():
+        return
+    if recurse:
+        for entry in tree_dir.iterdir():
+            if entry.is_dir():
+                _prune_placement_tree_xyz(entry, recurse=False)
+    _unlink_matching(tree_dir, _CONFORMER_ANY_XYZ_RE)
+    with contextlib.suppress(OSError):
+        tree_dir.rmdir()
+
+
+def _prune_placement_tree_vasp(tree_dir: Path, *, recurse: bool = True) -> None:
+    """Prune generated VASP conformer dirs under *tree_dir* and rmdir empty dirs."""
+    if not tree_dir.is_dir():
+        return
+    for entry in tree_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        if _CONFORMER_DIR_RE.fullmatch(entry.name):
+            _prune_generated_vasp_dir(entry)
+        elif recurse:
+            _prune_placement_tree_vasp(entry, recurse=False)
+    with contextlib.suppress(OSError):
+        tree_dir.rmdir()
+
+
+def _prune_stale_placement_batch_artifacts(
+    *,
+    xyz_dir: Path,
+    adsorbate_xyz_dir: Path,
+    vasp_parent: Path | None,
+    written_xyz: set[str],
+    written_ads_xyz: set[str],
+    written_vasp_dirs: set[str],
+) -> None:
+    """Prune stale conformer XYZ and generated VASP files not in the written set."""
+    _unlink_matching(xyz_dir, _CONFORMER_XYZ_RE, keep=written_xyz)
+    _unlink_matching(adsorbate_xyz_dir, _CONFORMER_ADS_XYZ_RE, keep=written_ads_xyz)
+    if vasp_parent is not None and vasp_parent.is_dir():
+        for entry in vasp_parent.iterdir():
+            if (
+                entry.is_dir()
+                and _CONFORMER_DIR_RE.fullmatch(entry.name)
+                and entry.name not in written_vasp_dirs
+            ):
+                _prune_generated_vasp_dir(entry)
+
+
 def _write_placement_batch_artifacts(
     results: Sequence[ScreeningResult],
     *,
@@ -497,15 +599,25 @@ def _write_placement_batch_artifacts(
 ) -> None:
     """Write XYZ/VASP artifacts for a batch of results, deduplicating shared atoms."""
     seen_atoms: dict[int, _WrittenAtomsRecord] = {}
+    written_xyz: set[str] = set()
+    written_ads_xyz: set[str] = set()
+    written_vasp_dirs: set[str] = set()
     for entry in results:
         pid = entry.placement_id
-        xyz_file = xyz_dir / conformer_xyz_name(pid)
-        adsorbate_xyz_file = adsorbate_xyz_dir / conformer_adsorbate_xyz_name(pid)
+        xyz_name = conformer_xyz_name(pid)
+        ads_xyz_name = conformer_adsorbate_xyz_name(pid)
+        xyz_file = xyz_dir / xyz_name
+        adsorbate_xyz_file = adsorbate_xyz_dir / ads_xyz_name
+        written_xyz.add(xyz_name)
+        written_ads_xyz.add(ads_xyz_name)
+        vasp_dir_name = conformer_dir_name(pid)
         vasp_subdir = (
-            vasp_parent / conformer_dir_name(pid)
+            vasp_parent / vasp_dir_name
             if config.write_vasp_inputs and vasp_parent is not None
             else None
         )
+        if vasp_subdir is not None:
+            written_vasp_dirs.add(vasp_dir_name)
 
         atoms_id = id(entry.atoms)
         prior = seen_atoms.get(atoms_id)
@@ -553,6 +665,89 @@ def _write_placement_batch_artifacts(
                 adsorbate_xyz_file,
             )
 
+    _prune_stale_placement_batch_artifacts(
+        xyz_dir=xyz_dir,
+        adsorbate_xyz_dir=adsorbate_xyz_dir,
+        vasp_parent=vasp_parent,
+        written_xyz=written_xyz,
+        written_ads_xyz=written_ads_xyz,
+        written_vasp_dirs=written_vasp_dirs,
+    )
+
+
+def _warn_missing_prune_key(
+    keys: Collection[str],
+    path: Path,
+    key_col: str,
+    columns: Collection[Any],
+) -> None:
+    """Warn that stale CSV rows could not be pruned because *key_col* is absent."""
+    logger.warning(
+        "Cannot prune stale rows for %s from %s: expected key column %r "
+        "is absent (found columns: %s)",
+        sorted(keys),
+        path,
+        key_col,
+        sorted(str(c) for c in columns),
+    )
+
+
+def _prune_csv_rows_raw(
+    path: Path,
+    prune_set: set[str],
+    resolved_key_col: str,
+) -> None:
+    """Prune rows matching *prune_set* via stdlib CSV, keeping untouched rows verbatim."""
+    if not path.exists():
+        return
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.reader(f)
+            header = next((row for row in reader if row), None)
+            if header is None:
+                _warn_unreadable_existing(
+                    path,
+                    pd.errors.EmptyDataError("No columns to parse from file"),
+                )
+                return
+            if resolved_key_col not in header:
+                _warn_missing_prune_key(prune_set, path, resolved_key_col, header)
+                return
+            key_idx = header.index(resolved_key_col)
+            molecules_idx = (
+                header.index("molecules")
+                if resolved_key_col == "molecule" and "molecules" in header
+                else None
+            )
+            kept_rows: list[list[str]] = []
+            dropped = False
+            for row in reader:
+                if not row:
+                    continue
+                key_val = row[key_idx] if key_idx < len(row) else ""
+                is_multi = (
+                    molecules_idx is not None
+                    and molecules_idx < len(row)
+                    and row[molecules_idx] != ""
+                )
+                if key_val in prune_set and not is_multi:
+                    dropped = True
+                else:
+                    kept_rows.append(row)
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        raise OSError(f"Existing results CSV is unreadable ({path}): {exc}") from exc
+
+    if not dropped:
+        return
+
+    def _write(tmp: Path) -> None:
+        with tmp.open("w", encoding="utf-8", newline="") as out:
+            writer = csv.writer(out, lineterminator="\n")
+            writer.writerow(header)
+            writer.writerows(kept_rows)
+
+    _atomic_replace_write(path, _write)
+
 
 def _merge_and_write_csv(
     path: Path,
@@ -567,55 +762,43 @@ def _merge_and_write_csv(
     if not rows and (not prune_set or not path.exists()):
         return
     with _results_dir_lock(path.parent):
-        if rows:
-            new_df = pd.DataFrame(rows)
-            resolved_key_col = (
-                key_col if key_col is not None else saturation_key_col(new_df.columns)
-            )
-            merged = _merge_preserving_existing_molecules(
-                path, new_df, key_col=resolved_key_col
-            )
-            if prune_set and (
-                prune_key_col is None or resolved_key_col == prune_key_col
-            ):
-                present = (
-                    {
-                        str(v)
-                        for v in new_df[resolved_key_col].dropna().tolist()
-                        if str(v) != ""
-                    }
-                    if resolved_key_col in new_df.columns
-                    else set()
-                )
-                effective_prune = prune_set - present
-            else:
-                effective_prune = set()
-        else:
-            existing = _read_csv_or_none(path)
-            if existing is None or existing.empty:
-                return
-            merged = existing
+        if not rows:
             resolved_key_col = prune_key_col or key_col or "molecule"
-            effective_prune = prune_set
+            _prune_csv_rows_raw(path, prune_set, resolved_key_col)
+            return
+
+        new_df = pd.DataFrame(rows)
+        resolved_key_col = (
+            key_col if key_col is not None else saturation_key_col(new_df.columns)
+        )
+        merged = _merge_preserving_existing_molecules(
+            path, new_df, key_col=resolved_key_col
+        )
+        if prune_set and (prune_key_col is None or resolved_key_col == prune_key_col):
+            present = (
+                {
+                    str(v)
+                    for v in new_df[resolved_key_col].dropna().tolist()
+                    if str(v) != ""
+                }
+                if resolved_key_col in new_df.columns
+                else set()
+            )
+            effective_prune = prune_set - present
+        else:
+            effective_prune = set()
 
         if effective_prune:
             if resolved_key_col in merged.columns:
                 drop = _matching_csv_key_mask(
                     merged, effective_prune, key_col=resolved_key_col
                 )
-                if rows or bool(drop.any()):
-                    _atomic_to_csv(merged[~drop], path)
+                _atomic_to_csv(merged[~drop], path)
                 return
-            logger.warning(
-                "Cannot prune stale rows for %s from %s: expected key column %r "
-                "is absent (found columns: %s)",
-                sorted(effective_prune),
-                path,
-                resolved_key_col,
-                sorted(str(c) for c in merged.columns),
+            _warn_missing_prune_key(
+                effective_prune, path, resolved_key_col, merged.columns
             )
-        if rows:
-            _atomic_to_csv(merged, path)
+        _atomic_to_csv(merged, path)
 
 
 def save_molecule_results(
@@ -751,6 +934,7 @@ def save_summary_results(
     config: AdsorptionConfig,
     material_type: str,
     include_structure_paths: bool = True,
+    prune_keys: Collection[str] | None = None,
 ) -> None:
     """Write detailed and summary CSV files from typed run results.
 
@@ -760,7 +944,9 @@ def save_summary_results(
     ``initial_*`` placement provenance.
 
     Existing rows for molecules that are not part of *run_results* are
-    preserved, so incremental runs do not discard earlier results.
+    preserved, so incremental runs do not discard earlier results. Pass
+    *prune_keys* to remove stale rows for molecules that were re-screened
+    and yielded no surviving placements.
 
     Parameters
     ----------
@@ -775,6 +961,9 @@ def save_summary_results(
     include_structure_paths
         Include ``xyz_path`` (and ``poscar_path`` when ``config.write_vasp_inputs``
         is enabled) columns pointing to exported structure files.
+    prune_keys
+        Optional molecule names whose stale CSV rows should be removed when
+        absent from *run_results*.
     """
     results_dir = results_dir_for(surface_type)
     include_provenance = bool(config.export_placement_provenance)
@@ -794,28 +983,108 @@ def save_summary_results(
                 include_provenance=include_provenance,
             )
         )
-    if not all_rows:
+    has_prune = bool(prune_keys)
+    if not all_rows and not has_prune:
         logger.warning("No results to save")
         return
 
-    results_dir.mkdir(parents=True, exist_ok=True)
-    _merge_and_write_csv(results_dir / ADSORPTION_ENERGIES_DETAILED_CSV, all_rows)
+    if all_rows:
+        results_dir.mkdir(parents=True, exist_ok=True)
+    _merge_and_write_csv(
+        results_dir / ADSORPTION_ENERGIES_DETAILED_CSV,
+        all_rows,
+        prune_keys=prune_keys,
+    )
 
     summary_rows = [
         row
         for rr in run_results
         if (row := rr.to_summary_row(context_row=context_row)) is not None
     ]
-    if summary_rows:
-        _merge_and_write_csv(results_dir / ADSORPTION_ENERGY_SUMMARY_CSV, summary_rows)
+    if summary_rows or has_prune:
+        _merge_and_write_csv(
+            results_dir / ADSORPTION_ENERGY_SUMMARY_CSV,
+            summary_rows,
+            prune_keys=prune_keys,
+        )
 
-    logger.info("Saved summary results to %s", results_dir)
+    if all_rows:
+        logger.info("Saved summary results to %s", results_dir)
+
+
+def _prune_step_placements_dir(
+    entry: Path,
+    *,
+    keep: bool,
+    written_placement_steps: set[int],
+    written_multi_subdirs: dict[int, set[str]],
+    prune_tree: Callable[[Path], None],
+    prune_subdir: Callable[[Path], None],
+) -> None:
+    """Prune a ``step_NNN_placements`` dir or its stale multi-mol subdirs."""
+    match = _SAT_STEP_PLACEMENTS_DIR_RE.fullmatch(entry.name)
+    if match is None:
+        return
+    step_num = int(match.group(1))
+    if not keep or step_num not in written_placement_steps:
+        prune_tree(entry)
+    elif step_num in written_multi_subdirs:
+        kept_subs = written_multi_subdirs[step_num]
+        for sub in entry.iterdir():
+            if sub.is_dir() and sub.name not in kept_subs:
+                prune_subdir(sub)
+
+
+def _prune_stale_saturation_structures(
+    *,
+    mol_dir: Path,
+    vasp_mol_dir: Path,
+    written_steps: set[int],
+    written_placement_steps: set[int],
+    written_multi_subdirs: dict[int, set[str]],
+    save_all: bool,
+    write_vasp: bool,
+) -> None:
+    """Prune stale generated saturation step XYZ/placement/VASP artifacts."""
+    if mol_dir.is_dir():
+        for entry in mol_dir.iterdir():
+            if entry.is_file() or entry.is_symlink():
+                match = _SAT_STEP_XYZ_RE.fullmatch(entry.name)
+                if match is not None and int(match.group(1)) not in written_steps:
+                    entry.unlink(missing_ok=True)
+            elif entry.is_dir():
+                _prune_step_placements_dir(
+                    entry,
+                    keep=save_all,
+                    written_placement_steps=written_placement_steps,
+                    written_multi_subdirs=written_multi_subdirs,
+                    prune_tree=_prune_placement_tree_xyz,
+                    prune_subdir=lambda p: _prune_placement_tree_xyz(p, recurse=False),
+                )
+
+    if vasp_mol_dir.is_dir():
+        for entry in vasp_mol_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            step_match = _SAT_VASP_STEP_DIR_RE.fullmatch(entry.name)
+            if step_match is not None:
+                if not write_vasp or int(step_match.group(1)) not in written_steps:
+                    _prune_generated_vasp_dir(entry)
+                continue
+            _prune_step_placements_dir(
+                entry,
+                keep=write_vasp and save_all,
+                written_placement_steps=written_placement_steps,
+                written_multi_subdirs=written_multi_subdirs,
+                prune_tree=_prune_placement_tree_vasp,
+                prune_subdir=lambda p: _prune_placement_tree_vasp(p, recurse=False),
+            )
 
 
 def _write_saturation_run_structures(
     *,
     mol_dir: Path,
-    vasp_mol_dir: Path | None,
+    vasp_mol_dir: Path,
     steps: Sequence[SaturationStepResult | MultiMolSaturationStepResult],
     config: AdsorptionConfig,
     save_all: bool,
@@ -823,10 +1092,16 @@ def _write_saturation_run_structures(
     system_name: str | None = None,
 ) -> None:
     """Write per-step best slabs and optional placement trees for a saturation run."""
+    write_vasp = bool(config.write_vasp_inputs)
+    written_steps: set[int] = set()
+    written_placement_steps: set[int] = set()
+    written_multi_subdirs: dict[int, set[str]] = {}
+
     for step_result in steps:
         step = step_result.step
+        written_steps.add(step)
         _write_saturation_step_xyz(step_result.best_result, mol_dir, step)
-        if vasp_mol_dir is not None:
+        if write_vasp:
             _write_vasp_inputs(
                 step_result.best_result.atoms,
                 vasp_mol_dir / f"step_{step:03d}",
@@ -838,13 +1113,12 @@ def _write_saturation_run_structures(
             continue
         rel = step_placements_dirname(step)
         if isinstance(step_result, MultiMolSaturationStepResult):
+            written_multi_subdirs[step] = set()
             trees = [
                 (
                     res_list,
                     mol_dir / rel / safe_pmol,
-                    vasp_mol_dir / rel / safe_pmol
-                    if vasp_mol_dir is not None
-                    else None,
+                    vasp_mol_dir / rel / safe_pmol,
                     safe_pmol,
                 )
                 for pmol, res_list in step_result.per_molecule_results.items()
@@ -857,12 +1131,15 @@ def _write_saturation_run_structures(
                 (
                     step_result.all_results,
                     mol_dir / rel,
-                    vasp_mol_dir / rel if vasp_mol_dir is not None else None,
+                    vasp_mol_dir / rel,
                     step_result.molecule,
                 )
             ]
         for res_list, step_xyz, step_vasp, mol_name in trees:
             if res_list:
+                written_placement_steps.add(step)
+                if step in written_multi_subdirs:
+                    written_multi_subdirs[step].add(mol_name)
                 _write_placement_batch_artifacts(
                     res_list,
                     xyz_dir=step_xyz,
@@ -873,6 +1150,16 @@ def _write_saturation_run_structures(
                     config=config,
                     log_save=False,
                 )
+
+    _prune_stale_saturation_structures(
+        mol_dir=mol_dir,
+        vasp_mol_dir=vasp_mol_dir,
+        written_steps=written_steps,
+        written_placement_steps=written_placement_steps,
+        written_multi_subdirs=written_multi_subdirs,
+        save_all=save_all,
+        write_vasp=write_vasp,
+    )
 
 
 def _collect_saturation_csv_rows(
@@ -1011,9 +1298,7 @@ def _persist_saturation_run(
 
     for dir_label, steps, final_slab_atoms, molecule_name_for_step in structure_runs:
         mol_dir = saturation_xyz_dir(results_dir_path, dir_label)
-        vasp_mol_dir = (
-            saturation_vasp_dir(results_dir_path, dir_label) if write_vasp else None
-        )
+        vasp_mol_dir = saturation_vasp_dir(results_dir_path, dir_label)
         _write_saturation_run_structures(
             mol_dir=mol_dir,
             vasp_mol_dir=vasp_mol_dir,
@@ -1148,10 +1433,14 @@ def save_saturation_results(
         )
 
     if write_settings:
+        unique_molecules = {sr.molecule for sr in singles} | {
+            m for r in multis for m in r.molecules
+        }
         write_run_settings(
             surface_type,
             config,
-            n_molecules=len(singles) + sum(len(m.molecules) for m in multis),
+            n_molecules=len(unique_molecules),
+            n_saturation_runs=len(singles) + len(multis),
             total_steps=sum(len(sr.steps) for sr in singles)
             + sum(len(m.steps) for m in multis),
             n_molecules_at_saturation=sum(
@@ -1169,7 +1458,11 @@ def _timing_extra_fields(
     t_ref_s: float,
     t_total_s: float,
 ) -> dict[str, Any]:
-    """Build the input/timing/results block for :func:`write_run_settings`."""
+    """Build the input/timing/results block for :func:`write_run_settings`.
+
+    ``total_configs`` (persisted as ``results.total_configurations``) counts
+    post-filter surviving configurations.
+    """
     mol_per_s = n_molecules / t_total_s if t_total_s > 0 else 0.0
     cfg_per_s = total_configs / t_total_s if t_total_s > 0 else 0.0
     return {

@@ -222,12 +222,13 @@ def _prior_recency_weights(
     lengthscale: float,
 ) -> np.ndarray:
     """Exponential decay for older saturation-step observations (age 0 = most recent)."""
+    ls = check_positive("lengthscale", lengthscale)
     ages = np.asarray(step_ages, dtype=float)
     if ages.size == 0:
         return np.array([], dtype=float)
     if not bool(np.all(np.isfinite(ages))) or bool(np.any(ages < 0.0)):
         raise ValueError("step_ages must contain finite non-negative values")
-    return np.exp(-ages / lengthscale)
+    return np.exp(-ages / ls)
 
 
 def _prior_proximity_weights(
@@ -238,8 +239,9 @@ def _prior_proximity_weights(
     floor: float = 0.0,
 ) -> np.ndarray:
     """Weight prior observations by exponential proximity to anchor placements."""
+    floor_val = check_in_range("floor", floor, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS)
     proximity = _prior_similarity_to_current(X_prior, X_anchor, lengthscale=lengthscale)
-    return np.maximum(floor, proximity)
+    return np.maximum(floor_val, proximity)
 
 
 def _transfer_trust_gate(
@@ -786,6 +788,20 @@ def _run_transfer_round(
     )
 
 
+def _validate_transfer_surrogate_and_cap(
+    surrogate: BOTransferCapableSurrogate,
+    weight_cap: float,
+) -> float:
+    """Validate transfer-capable *surrogate* and return checked *weight_cap*."""
+    require_transfer_capable_surrogate(surrogate)
+    return check_in_range(
+        "weight_cap",
+        weight_cap,
+        *BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
+        high_inclusive=False,
+    )
+
+
 def build_transfer_surrogate(
     X_current: pd.DataFrame,
     y_current: np.ndarray,
@@ -854,13 +870,7 @@ def build_transfer_surrogate(
         Optional group identifiers aligned with *X_current* so rows sharing a
         group (e.g. identical ``trial_id``) are never split across OOF folds.
     """
-    require_transfer_capable_surrogate(surrogate)
-    cap_val = check_in_range(
-        "weight_cap",
-        weight_cap,
-        *BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
-        high_inclusive=False,
-    )
+    cap_val = _validate_transfer_surrogate_and_cap(surrogate, weight_cap)
     sim_ls = check_positive("similarity_lengthscale", similarity_lengthscale)
     min_sim = check_in_range(
         "min_similarity", min_similarity, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS
@@ -938,13 +948,7 @@ def build_cumulative_refit_surrogate(
     Mirrors :func:`build_transfer_surrogate` but concatenates prior + current
     with proximity weights instead of similarity-gated prior rows.
     """
-    require_transfer_capable_surrogate(surrogate)
-    cap_val = check_in_range(
-        "weight_cap",
-        weight_cap,
-        *BO_TRANSFER_UNIT_INTERVAL_BOUNDS,
-        high_inclusive=False,
-    )
+    cap_val = _validate_transfer_surrogate_and_cap(surrogate, weight_cap)
     prox_ls = check_positive("proximity_lengthscale", proximity_lengthscale)
     prox_floor = check_in_range(
         "proximity_floor", proximity_floor, *BO_TRANSFER_UNIT_INTERVAL_BOUNDS

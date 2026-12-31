@@ -14,9 +14,13 @@ import textwrap
 import tomllib
 from pathlib import Path
 
+import pytest
+
 import metalsurfer
 from metalsurfer import campaign_schema, surface_prep
 from metalsurfer._numeric_defaults import DEFAULT_BO_ACQUISITION
+
+from .conftest import STALE_CONFIG_KEYS
 
 _ROOT = Path(__file__).resolve().parents[1]
 _API_DIR = _ROOT / "docs" / "api"
@@ -154,27 +158,6 @@ def test_docs_do_not_revive_slabcontainer_or_config_material_type():
 _RUNNER_CALL = re.compile(
     r"run_(?:adsorption_bo|adsorption|saturation_bo|saturation)\s*\("
 )
-_STALE_CONFIG_KEYS = (
-    "total_budget",
-    "contact_distance_threshold",
-    "optimize_isolated_sequentially",
-    "saturation_autobatcher_reuse",
-    "saturation_autobatcher_reuse_growth_atoms",
-    "saturation_autobatcher_reuse_growth_fraction",
-    "placement_z_range",
-    "placement_z_scale_by_covalent_radius",
-    "stage1_steps",
-    "stage2_steps",
-    "voronoi_probe_radius",
-    "voronoi_max_site_distance",
-    "voronoi_site_enrichment",
-    "voronoi_auto_widen",
-    "site_classification_method",
-    "planar_z_variance_threshold",
-    "adaptive_grid_spacing",
-    "adaptive_grid_refine_levels",
-    "adaptive_grid_nms_framework_scale",
-)
 
 
 def _drift_scan_paths() -> list[Path]:
@@ -214,7 +197,7 @@ def test_docs_do_not_revive_v010_renamed_apis():
     for path in _drift_scan_paths():
         text = path.read_text(encoding="utf-8")
         rel = path.relative_to(_ROOT).as_posix()
-        for key in _STALE_CONFIG_KEYS:
+        for key in STALE_CONFIG_KEYS:
             if key in text:
                 stale.append(f"{rel}: {key}")
         for span in _runner_call_spans(text):
@@ -233,7 +216,7 @@ _STALE_BO_ACQUISITION = re.compile(r"(?i)\bPI acquisition\b|\bdefault\s+(?:``)?P
 def test_docs_do_not_describe_pi_as_default_acquisition():
     """Guide prose must follow the configured default BO acquisition."""
     if DEFAULT_BO_ACQUISITION == "pi":
-        return
+        pytest.skip("PI is the configured default BO acquisition")
     stale: list[str] = []
     for path in _drift_scan_paths():
         rel = path.relative_to(_ROOT).as_posix()

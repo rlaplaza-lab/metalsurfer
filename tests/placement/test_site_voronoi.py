@@ -398,3 +398,36 @@ def test_voronoi_extreme_sheared_5x5x5_cu_matches_cubic_exactly():
         np.asarray([s.normal for s in sites_c], dtype=float),
         atol=1e-6,
     )
+
+
+def test_generate_voronoi_void_sites_input_validation():
+    """Validate void_min_clearance > 0 & finite, symbols length, and 1D framework_radii."""
+    pos = np.array([[0.0, 0.0, 0.0], [3.0, 3.0, 3.0]], dtype=float)
+    cell = np.diag([6.0, 6.0, 6.0])
+    pbc = np.array([True, True, True], dtype=bool)
+
+    for bad_clear in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="void_min_clearance"):
+            generate_voronoi_void_sites(
+                pos,
+                cell,
+                pbc,
+                symbols=["Cu", "Cu"],
+                void_min_clearance=bad_clear,
+            )
+
+    with pytest.raises(ValueError, match="symbols length"):
+        generate_voronoi_void_sites(
+            pos, cell, pbc, symbols=["Cu"], void_min_clearance=1.0
+        )
+
+    for bad_radii in (np.array([1.2]), np.array([[1.2], [1.2]]), np.ones((2, 2))):
+        with pytest.raises(ValueError, match="framework_radii"):
+            generate_voronoi_void_sites(
+                pos,
+                cell,
+                pbc,
+                symbols=["Cu", "Cu"],
+                framework_radii=bad_radii,
+                void_min_clearance=1.0,
+            )

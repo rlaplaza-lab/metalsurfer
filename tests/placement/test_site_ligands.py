@@ -84,11 +84,28 @@ def test_ligand_bridge_porous_primary_and_slab_bottom_face():
     )
     bot_bridges = [
         s
-        for s in ligand_local_sites(sub_s, full_bot, material_type="slab")
+        for s in ligand_local_sites(
+            sub_s, full_bot, material_type="slab", side_policy="all"
+        )
         if s.site_type == "bridge"
     ]
     assert bot_bridges
     assert all(float(s.normal[2]) < 0.0 for s in bot_bridges)
+
+    # Default side_policy="positive" filters out bottom-face slab ligand sites.
+    assert ligand_local_sites(sub_s, full_bot, material_type="slab") == []
+
+    from metalsurfer.placement.site_context import SiteContext, attach_ligand_sites
+
+    base_ctx = SiteContext(sites=[], use_sites=False, source="no_sites")
+    attached_default = attach_ligand_sites(
+        base_ctx, sub_s, full_bot, material_type="slab"
+    )
+    assert attached_default.sites == []
+    attached_all = attach_ligand_sites(
+        base_ctx, sub_s, full_bot, material_type="slab", side_policy="all"
+    )
+    assert any(float(s.normal[2]) < 0.0 for s in attached_all.sites)
 
 
 def test_vertical_ml_bond_skips_buried_bridge_and_drop_near_catalog_pbc():

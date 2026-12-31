@@ -1,5 +1,7 @@
 """Adsorbate orientation strategies and parallel-fraction estimation."""
 
+import logging
+
 import numpy as np
 import pytest
 
@@ -557,3 +559,36 @@ def test_orient_from_spec_rotated_tangent_basis_sets_azimuth_zero():
     np.testing.assert_allclose(
         out_rot_basis.rotated_pos, out_default_basis.rotated_pos, atol=1e-12
     )
+
+
+def test_untagged_smiles_heavy_composition_mismatch_warns_and_falls_back(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Mismatched untagged SMILES warns and falls back; permuted heavy atoms still use SMILES."""
+    c4no = ["C"] * 4 + ["N", "O"] + ["H"] * 4
+    permuted = ["O", "N"] + ["C"] * 6 + ["H"] * 6
+    with caplog.at_level(logging.WARNING, logger="metalsurfer.placement.orientation"):
+        # 1. _estimate_parallel_fraction: C4NOH4 has 2 binders / 4 C -> 0.3 SMILES-less.
+        # Mismatched naphthalene (10 aromatic atoms) would give 2/10 = 0.2 -> 0.5 without guard.
+        caplog.clear()
+        assert (
+            _estimate_parallel_fraction(c4no, "c1ccc2ccccc2c1")
+            == _estimate_parallel_fraction(c4no, None)
+            == 0.3
+        )
+        assert "heavy-atom composition" in caplog.text
+
+        # 2. _is_flat_aromatic: mismatched aromatic/aliphatic SMILES fall back with warning.
+        for shape, smi, syms, expected in (
+            ("round", "c1ccccc1O", ["C", "C", "O"], False),
+            ("flat", "CCO", ["C"] * 5 + ["N"] + ["H"] * 5, True),
+        ):
+            caplog.clear()
+            assert _is_flat_aromatic(shape, smi, syms) is expected
+            assert "heavy-atom composition" in caplog.text
+
+        # 3. Permuted-order matching heavy atoms (plus off-by-one H count) keep SMILES metadata.
+        caplog.clear()
+        assert _estimate_parallel_fraction(permuted, "c1ccc(O)c(N)c1") == 0.5
+        assert _is_flat_aromatic("round", "c1ccc(O)c(N)c1", permuted) is True
+        assert "heavy-atom composition" not in caplog.text

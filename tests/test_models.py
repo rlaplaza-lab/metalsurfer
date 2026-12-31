@@ -951,3 +951,33 @@ def test_step_to_rows_empty_skip_detail_transfer_precedence_and_oof_column():
     )
     with pytest.raises(ValueError):
         bad_mm_step.to_rows(results_dir="results_test", molecules_label="A")
+
+
+def test_placement_descriptor_and_bo_memory_validation_guards():
+    incomplete = dataclasses.replace(
+        make_placement_descriptor(placement_id=0),
+        x_abs=None,
+    )
+    with pytest.raises(ValueError, match="requires absolute pose"):
+        incomplete.to_row()
+
+    rich_row = make_placement_descriptor(placement_id=0).to_row(include_provenance=True)
+    rich_row.pop("initial_site_type")
+    with pytest.raises(ValueError, match="missing initial_\\* provenance columns"):
+        PlacementDescriptor.from_row(rich_row, placement_index=0)
+
+    mem_a = BOStepMemory(
+        observed_X_rows=[{"x": 0.0}],
+        observed_y=[-1.0],
+        molecule="water",
+        smiles="O",
+    )
+    for overrides, match in (
+        ({"molecule": "methane"}, "mixed molecule"),
+        ({"smiles": "C"}, "mixed smiles"),
+    ):
+        other = dataclasses.replace(
+            mem_a, observed_X_rows=[{"x": 1.0}], observed_y=[-1.1], **overrides
+        )
+        with pytest.raises(ValueError, match=match):
+            merge_bo_step_memories([mem_a, other])

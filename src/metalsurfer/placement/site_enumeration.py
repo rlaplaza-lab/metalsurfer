@@ -268,8 +268,10 @@ def _get_unified_sites_with_plugin_vertices(
             )
         if local_tree is None or (
             bool(np.any(pbc_for_sites))
-            and batch.accessibility_tree_margin is not None
-            and batch.accessibility_tree_margin < req_margin
+            and (
+                batch.accessibility_tree_margin is None
+                or batch.accessibility_tree_margin < req_margin
+            )
         ):
             local_tree = periodic_accessibility_tree(
                 positions,

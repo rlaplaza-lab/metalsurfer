@@ -77,6 +77,8 @@ class Site:
         )
         object.__setattr__(self, "kind", resolved_kind)
         xyz = np.asarray(self.xyz, dtype=float).reshape(3).copy()
+        if not bool(np.all(np.isfinite(xyz))):
+            raise ValueError(f"Site.xyz must be finite, got {self.xyz!r}")
         xyz.flags.writeable = False
         object.__setattr__(self, "xyz", xyz)
         normal = np.asarray(self.normal, dtype=float).reshape(3).copy()
@@ -232,12 +234,18 @@ def concat_candidate_batches(
     non_empty = [b for b in batches if len(b.vertices) > 0]
     best_tree = None
     best_margin: float | None = None
+    best_rank = float("-inf")
     for b in batches:
         if b.accessibility_tree is not None:
-            m = float(b.accessibility_tree_margin or 0.0)
-            if best_tree is None or best_margin is None or m > best_margin:
+            rank = (
+                float("-inf")
+                if b.accessibility_tree_margin is None
+                else float(b.accessibility_tree_margin)
+            )
+            if best_tree is None or rank > best_rank:
                 best_tree = b.accessibility_tree
-                best_margin = m
+                best_margin = b.accessibility_tree_margin
+                best_rank = rank
     if not non_empty:
         return empty_candidate_batch(
             accessibility_tree=best_tree,

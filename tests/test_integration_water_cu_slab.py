@@ -20,13 +20,8 @@ from tests.mlip_marks import GPU_MLIP_MARKS, load_uma
 pytestmark = GPU_MLIP_MARKS
 
 
-@pytest.mark.gpu_smoke
-def test_run_adsorption_water_on_cu111(workdir):
-    """Campaign-level e2e: prepare_substrate → run_adsorption for water/Cu."""
-    # Height-shell stratification samples related poses on few sites; a short
-    # draw can collapse under energy/RMSD dedup, so keep enough budget for
-    # unique survivors while still locking yield and E_ads.
-    num_placements = 16
+def _make_water_cu_setup(*, num_placements: int, results_dir: str):
+    """Build GPU AdsorptionConfig (with default-pinning checks) and Cu(111) slab."""
     config = AdsorptionConfig(
         seed=42,
         num_conformers=1,
@@ -46,8 +41,22 @@ def test_run_adsorption_water_on_cu111(workdir):
             fcc111("Cu", size=(3, 3, 3), a=3.6, vacuum=10.0), material_type="slab"
         ),
         config=config,
-        results_dir="results_test_water_cu_slab",
+        results_dir=results_dir,
         material_type="slab",
+    )
+    return config, slab
+
+
+@pytest.mark.gpu_smoke
+def test_run_adsorption_water_on_cu111(workdir):
+    """Campaign-level e2e: prepare_substrate → run_adsorption for water/Cu."""
+    # Height-shell stratification samples related poses on few sites; a short
+    # draw can collapse under energy/RMSD dedup, so keep enough budget for
+    # unique survivors while still locking yield and E_ads.
+    num_placements = 16
+    config, slab = _make_water_cu_setup(
+        num_placements=num_placements,
+        results_dir="results_test_water_cu_slab",
     )
     campaign = run_adsorption(
         substrate=slab,
@@ -136,23 +145,9 @@ def test_run_adsorption_water_on_cu111(workdir):
 
 def test_water_cu_run_twice_reproducible(workdir):
     """Same seed twice → E_ads within GPU noise (atol 1e-2 eV)."""
-    num_placements = 4
-    config = AdsorptionConfig(
-        seed=42,
-        num_conformers=1,
-        num_placements=num_placements,
-        device="cuda",
-        min_pbc_image_separation=4.5,
-        slab_relaxation_mode="none",
-        **GPU_AUTOBATCH,
-    )
-    slab = prepare_substrate(
-        slab=apply_surface_constraints(
-            fcc111("Cu", size=(3, 3, 3), a=3.6, vacuum=10.0), material_type="slab"
-        ),
-        config=config,
+    config, slab = _make_water_cu_setup(
+        num_placements=4,
         results_dir="results_water_cu_repro",
-        material_type="slab",
     )
 
     calculator, ts_model = load_uma(config.model_name, config.device, config.task_name)

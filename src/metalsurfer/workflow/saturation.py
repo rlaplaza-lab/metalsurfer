@@ -286,6 +286,8 @@ def _commit_bo_memory_state(
             [state.prior_cumulative_memory, new_memory]
         )
         return
+    # Retain None placeholders so prior_step_window ages observations by
+    # saturation step count even when an intervening step yielded no BO data.
     state.prior_step_memories.append(new_memory)
     window = config.bo.transfer.prior_step_window
     if window is not None:
@@ -1080,6 +1082,8 @@ def _run_multi_molecule_saturation(
     largest_mol = max(active_molecules, key=lambda m: len(conformer_cache[m][0][0]))
     steps: list[MultiMolSaturationStepResult] = []
     molecule_counts: dict[str, int] = dict.fromkeys(molecules, 0)
+    # Run-scoped: once a species succeeds at any step, later empty steps
+    # reflect steric saturation rather than an initial placement failure.
     succeeded_molecules: set[str] = set()
     bo_states: dict[str, _BoMemoryState] = {
         mol: _BoMemoryState() for mol in active_molecules

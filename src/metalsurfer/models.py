@@ -1448,7 +1448,12 @@ class MoleculeCampaignSummary:
 
 @dataclass
 class BindingCampaignResult:
-    """High-level result contract for campaign runs."""
+    """High-level result contract for campaign runs.
+
+    ``total_configurations`` counts post-filter surviving configurations
+    across screened molecules (the sum of ``len(rr.results)`` over
+    ``run_results``).
+    """
 
     mode: Literal["non_bo", "bo"]
     surface_type: str

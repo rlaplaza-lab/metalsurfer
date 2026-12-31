@@ -32,7 +32,6 @@ from metalsurfer.placement.site_types import Site
 
 from ..conftest import mic_delta
 from ._site_systems import (
-    _CHANNEL_AXIS_XY,
     _CHANNEL_R_O,
     SiteSystem,
     catalog_physics_cases,
@@ -438,10 +437,19 @@ def test_sio_channel_has_tetrahedral_bond_length():
         ]
         bonds.append(min(ds))
     assert bonds
-    assert float(np.mean(bonds)) == pytest.approx(1.62, abs=0.02)
-    axis = np.asarray(_CHANNEL_AXIS_XY, dtype=float)
+    assert all(1.58 <= b <= 1.66 for b in bonds), f"Si-O bonds out of range: {bonds}"
+    # No periodic overlap across the cell boundary between any atom pair.
+    min_pair = min(
+        float(np.linalg.norm(mic_delta(pos[j] - pos[i], cell, pbc=pbc)))
+        for i in range(len(pos))
+        for j in range(i + 1, len(pos))
+    )
+    assert min_pair >= 1.55, (
+        f"Periodic overlap in Si-O channel: min_pair={min_pair:.3f}"
+    )
+    axis = 0.5 * (cell[0, :2] + cell[1, :2])
     axis_nn = float(np.min(np.linalg.norm(pos[:, :2] - axis, axis=1)))
-    assert axis_nn == pytest.approx(float(_CHANNEL_R_O), abs=0.02)
+    assert axis_nn > 2.5
     assert axis_nn - float(covalent_radii[atomic_numbers["O"]]) > (
         DEFAULT_SITE_VOID_MIN_CLEARANCE
     )

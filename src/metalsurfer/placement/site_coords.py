@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 from .._geom_pbc import (
     _invert_gram,
+    build_periodic_images,
     cart_to_frac,
     minimum_image_cartesian_delta,
     oriented_slab_heights,
@@ -158,7 +159,6 @@ def _slab_side_policy_mask(
 __all__ = [
     "SidePolicy",
     "_as_pts64",
-    "_build_periodic_images",
     "_deduplicate_points",
     "_normals_distinct",
     "_pbc_pair_min_distances",
@@ -484,18 +484,6 @@ def _normals_distinct(
     return float(np.dot(a / na, b / nb)) < _DISTINCT_NORMAL_DOT_MAX
 
 
-def _build_periodic_images(
-    positions: np.ndarray,
-    offsets: Sequence[np.ndarray] | np.ndarray,
-) -> np.ndarray:
-    """Return extended positions shifted by each Cartesian offset in *offsets*."""
-    pos = np.asarray(positions, dtype=float).reshape(-1, 3)
-    off_arr = np.asarray(offsets, dtype=float).reshape(-1, 3)
-    if len(pos) == 0 or len(off_arr) == 0:
-        return np.empty((0, 3), dtype=float)
-    return (pos[None, :, :] + off_arr[:, None, :]).reshape(-1, 3)
-
-
 def _kdtree_min_valid_distances(
     tree: KDTree,
     query_pts: np.ndarray,
@@ -564,7 +552,7 @@ def _mic_nn_periodic_kdtree(
             np.linalg.norm(offsets, axis=1) <= resolved_margin + _GEOM_TOL_TINY
         )
     )
-    ext = _build_periodic_images(pts, offsets)
+    ext = build_periodic_images(pts, offsets)
     tree = KDTree(ext)
     k = min(len(ext), max(pbc_init_k, short_self_images + 1))
     out = _kdtree_min_valid_distances(
@@ -843,7 +831,7 @@ def _reduced_basis_tree_for_cell(
             if np.any(keep):
                 shifts_p = shifts_p[keep]
     cart_offsets = shifts_p.astype(float) @ eff_p
-    extended = _build_periodic_images(pos, cart_offsets)
+    extended = build_periodic_images(pos, cart_offsets)
     return KDTree(extended)
 
 
@@ -866,7 +854,7 @@ def periodic_accessibility_tree_with_shifts(
     wrapped = wrap_cartesian(pos, cell_arr, pbc_arr)
     shifts = periodic_image_shifts(cell_arr, pbc_arr, float(max_distance))
     cart_offsets = shifts.astype(float) @ cell_arr
-    extended = _build_periodic_images(wrapped, cart_offsets)
+    extended = build_periodic_images(wrapped, cart_offsets)
     return KDTree(extended), shifts
 
 
@@ -969,7 +957,7 @@ def _pbc_origin_pair_arrays(
         len(half_offsets) > 0
         and float(np.max(np.abs(half_offsets[0]))) <= _GEOM_TOL_TINY
     )
-    all_pts = _build_periodic_images(pts, half_offsets)
+    all_pts = build_periodic_images(pts, half_offsets)
     hits = KDTree(pts).query_ball_tree(KDTree(all_pts), r=r)
     if has_zero_first:
         pairs_ij = [
