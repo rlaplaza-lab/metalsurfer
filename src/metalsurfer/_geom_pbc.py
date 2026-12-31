@@ -289,7 +289,19 @@ def wrap_cartesian(
         if bool(np.all(in_cell_p)):
             return pts.copy()
         wrapped_p = _wrap_unit_interval(frac_p)
-        wrapped = pts + (wrapped_p - frac_p) @ periodic_rows
+        if len(periodic_rows) == 2:
+            n_vec = np.cross(periodic_rows[0], periodic_rows[1])
+            n_hat = n_vec / float(np.linalg.norm(n_vec))
+            pts_perp = (pts @ n_hat)[..., None] * n_hat
+        else:
+            a_hat = periodic_rows[0] / float(np.linalg.norm(periodic_rows[0]))
+            trial = np.zeros(3, dtype=float)
+            trial[int(np.argmin(np.abs(a_hat)))] = 1.0
+            u1 = trial - float(np.dot(trial, a_hat)) * a_hat
+            u1 /= float(np.linalg.norm(u1))
+            u2 = np.cross(a_hat, u1)
+            pts_perp = (pts @ u1)[..., None] * u1 + (pts @ u2)[..., None] * u2
+        wrapped = pts_perp + wrapped_p @ periodic_rows
         if bool(np.any(in_cell_p)):
             return np.where(in_cell_p[..., None], pts, wrapped)
         return wrapped

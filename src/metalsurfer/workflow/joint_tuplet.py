@@ -818,7 +818,7 @@ def screen_joint_tuplet_multi(
 
     def _build_pool(
         mol: str, pool_size: int, e_mol: float
-    ) -> tuple[list[ScreeningResult], SiteContext, tuple[int, dict[str, int]] | None]:
+    ) -> tuple[list[ScreeningResult], SiteContext, tuple[int, dict[str, int]]]:
         built_pool_sizes[mol] = max(built_pool_sizes.get(mol, 0), int(pool_size))
         confs, conf_energies = conformer_cache[mol]
         return _materialize_pose_pool(
@@ -839,12 +839,11 @@ def screen_joint_tuplet_multi(
         mol: str,
         built: list[ScreeningResult],
         resolved_ctx: SiteContext,
-        gen_failure: tuple[int, dict[str, int]] | None,
+        gen_failure: tuple[int, dict[str, int]],
     ) -> None:
         pools[mol] = built
         ctx_by_mol[mol] = resolved_ctx
-        if gen_failure is not None:
-            pool_gen_failures[mol] = gen_failure
+        pool_gen_failures[mol] = gen_failure
 
     def _materialize_species(mol: str, slots: int) -> None:
         nonlocal missing_ref_failure

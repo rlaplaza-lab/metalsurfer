@@ -134,7 +134,7 @@ def test_homogeneous_pool_size_uses_slot_oversample(monkeypatch):
 
     def _fake_materialize(**kwargs):
         captured["pool_size"] = kwargs["pool_size"]
-        return [], kwargs.get("site_context"), None
+        return [], kwargs.get("site_context"), (kwargs["pool_size"], {})
 
     monkeypatch.setattr(
         "metalsurfer.workflow.joint_tuplet.site_context_for_sampling",
@@ -190,7 +190,7 @@ def test_homogeneous_empty_pool_returns_placement_failure(monkeypatch):
     )
     monkeypatch.setattr(
         "metalsurfer.workflow.joint_tuplet._materialize_pose_pool",
-        lambda **kw: ([], kw.get("site_context"), None),
+        lambda **kw: ([], kw.get("site_context"), (kw["pool_size"], {})),
     )
     monkeypatch.setattr(
         "metalsurfer.workflow.joint_tuplet._relax_groups",
@@ -200,7 +200,7 @@ def test_homogeneous_empty_pool_returns_placement_failure(monkeypatch):
     out = _call_multi(slab, config, ref, ["water"])
     assert out.valid_configs == []
     assert isinstance(out.failure_summary, PlacementFailure)
-    assert out.failure_summary.n_placements_attempted == 5
+    assert out.failure_summary.n_placements_attempted == 20
     assert out.failure_summary.n_initial_placements == 0
     assert relax_calls == []
 
@@ -995,10 +995,10 @@ def test_screen_joint_tuplet_multi_redistributes_unspent_budget_on_empty_pool(
     monkeypatch.setattr(
         joint_tuplet_mod,
         "_materialize_pose_pool",
-        lambda *, molecule_name, site_context, **_k: (
+        lambda *, molecule_name, site_context, pool_size, **_k: (
             list(poses_a) if molecule_name == "A" else [],
             site_context,
-            None,
+            (pool_size, {}),
         ),
     )
 
@@ -1274,7 +1274,7 @@ def test_joint_tuplet_missing_ref_and_untried_fallback(monkeypatch):
         mol, pool_size = kwargs["molecule_name"], kwargs["pool_size"]
         pool_requests.append((mol, pool_size))
         if mol == "A":
-            return [], kwargs.get("site_context"), None
+            return [], kwargs.get("site_context"), (pool_size, {})
         return (
             _make_pose_list(
                 slab.atoms,
@@ -1283,7 +1283,7 @@ def test_joint_tuplet_missing_ref_and_untried_fallback(monkeypatch):
                 mol_fn=make_water,
             ),
             kwargs.get("site_context"),
-            None,
+            (pool_size, {}),
         )
 
     monkeypatch.setattr(joint_tuplet_mod, "_materialize_pose_pool", _selective_pool)
@@ -1337,7 +1337,7 @@ def test_sub_viable_multi_mol_pools_preserve_slots_and_record_placement_failure(
                 slab.atoms, [2.0], molecule=kw["molecule_name"], mol_fn=make_water
             ),
             kw.get("site_context"),
-            None,
+            (kw["pool_size"], {}),
         ),
     )
 
@@ -1416,7 +1416,7 @@ def test_multi_mol_joint_tuplet_records_per_molecule_failure_when_other_species_
                 mol_fn=make_water,
             ),
             kw.get("site_context"),
-            None,
+            (kw["pool_size"], {}),
         ),
     )
 
@@ -1474,7 +1474,7 @@ def test_funded_nonempty_pool_packing_failure_and_tight_working_pools_no_starvat
                 mol_fn=make_water,
             ),
             kw.get("site_context"),
-            None,
+            (kw["pool_size"], {}),
         ),
     )
     monkeypatch.setattr(
@@ -1512,7 +1512,7 @@ def test_funded_nonempty_pool_packing_failure_and_tight_working_pools_no_starvat
                 mol_fn=make_h2,
             ),
             kw.get("site_context"),
-            None,
+            (kw["pool_size"], {}),
         ),
     )
     out_tight = _call_multi(
@@ -1630,7 +1630,7 @@ def test_multi_species_distinct_site_contexts_isolated_and_merged(
                     slab.atoms, [2.0, 8.0], molecule="A", site_indices=[0, 1]
                 ),
                 base_ctx,
-                None,
+                (2, {}),
             )
         # B sits on void0 (index 0 in ctx_b) and wall0 (index 1 in ctx_b).
         return (
@@ -1663,7 +1663,7 @@ def test_multi_species_distinct_site_contexts_isolated_and_merged(
                 ),
             ],
             ctx_b,
-            None,
+            (2, {}),
         )
 
     monkeypatch.setattr(joint_tuplet_mod, "_materialize_pose_pool", _fake_pool)
@@ -1827,7 +1827,7 @@ def test_screen_joint_tuplet_multi_assigns_unique_placement_ids_on_cross_composi
                 mol_fn=make_h2,
             ),
             kw.get("site_context"),
-            None,
+            (kw["pool_size"], {}),
         ),
     )
     monkeypatch.setattr(
@@ -1891,7 +1891,7 @@ def test_screen_joint_tuplet_multi_rotates_count_phase_across_compositions_when_
                 mol_fn=make_h2,
             ),
             kw.get("site_context"),
-            None,
+            (kw["pool_size"], {}),
         ),
     )
     monkeypatch.setattr(
@@ -2093,7 +2093,11 @@ def test_joint_tuplet_winning_label_empty_compositions_and_exact_ids(monkeypatch
     monkeypatch.setattr(
         joint_tuplet_mod,
         "_materialize_pose_pool",
-        lambda **kw: ([poses_a[0], poses_a[1]], kw.get("site_context"), None),
+        lambda **kw: (
+            [poses_a[0], poses_a[1]],
+            kw.get("site_context"),
+            (kw["pool_size"], {}),
+        ),
     )
     monkeypatch.setattr(
         joint_tuplet_mod,

@@ -132,8 +132,9 @@ def test_generate_placements_from_specs_preserves_order(monkeypatch, workers):
 
 def _patch_materialize_mocks(monkeypatch, *, generate_fn=None, pose_cache=None):
     from metalsurfer.placement import generators as gen_mod
+    from metalsurfer.placement.pose.context import _PoseBatchCache
 
-    sentinel = object() if pose_cache is None else pose_cache
+    sentinel = _PoseBatchCache() if pose_cache is None else pose_cache
     build_calls: list[tuple] = []
     generate_calls: list[tuple] = []
 

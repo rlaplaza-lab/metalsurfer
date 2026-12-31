@@ -614,21 +614,17 @@ def test_geom_pbc_fold_cluster_oriented_and_principal_axes():
     frac_red = folded @ pinv_b
     assert np.all(frac_red >= -1e-12) and np.all(frac_red < 1.0 + 1e-12)
 
-    # Height clustering and dense height bounds with custom layer_tol.
+    # Height clustering and dense height bounds (peeled vs merged).
     assert _peel_sparse_height_clusters(np.array([]), gap_tol=0.5)[0] == []
     h = np.array([4.0, 0.1, 2.0, 0.0, 4.1, 2.2])
     clusters, lo, hi = _peel_sparse_height_clusters(h, gap_tol=0.5)
     assert [c.tolist() for c in clusters] == [[3, 1], [2, 5], [0, 4]]
     assert (lo, hi) == (0, 2)
-    h_lo, h_hi = _slab_dense_height_bounds(
-        np.array([0.0, 0.0, 1.2, 1.2, 2.5]), layer_tol=0.5
-    )
+    h_lo, h_hi = _slab_dense_height_bounds(np.array([0.0, 0.0, 1.2, 1.2, 2.5]))
     assert h_lo == pytest.approx(0.0) and h_hi == pytest.approx(1.2)
-    # Larger layer_tol merges all layers so bounds span full range.
-    h_lo2, h_hi2 = _slab_dense_height_bounds(
-        np.array([0.0, 0.0, 1.2, 1.2, 2.5]), layer_tol=1.5
-    )
-    assert h_lo2 == pytest.approx(0.0) and h_hi2 == pytest.approx(2.5)
+    # Within default layer tolerance, layers merge so bounds span full range.
+    h_lo2, h_hi2 = _slab_dense_height_bounds(np.array([0.0, 0.0, 0.5, 0.5, 1.0]))
+    assert h_lo2 == pytest.approx(0.0) and h_hi2 == pytest.approx(1.0)
 
     # oriented_slab_heights
     empty_h, empty_sign = oriented_slab_heights(np.empty((0, 3)), cell)
