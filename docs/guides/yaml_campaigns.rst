@@ -9,25 +9,25 @@ calling ``run_*`` directly.
 How to run
 ----------
 
-Requires the MLIP stack (``pip install -e ".[mlip]"``). From the project root::
+Requires the MLIP stack (``pip install -e ".[mlip]"``). From the project root:
+
+.. code-block:: python
 
    from metalsurfer import load_campaign_yaml, run_campaign
 
    document = load_campaign_yaml("examples/ethene_ru_slab_binding_energy.yaml")
    result = run_campaign(document)
 
-Or use the demo runner::
+Or use the demo runner:
+
+.. code-block:: bash
 
    python examples/run_campaign_yaml.py examples/ethene_ru_slab_binding_energy.yaml
 
-The default for :func:`~metalsurfer.run_campaign` is ``skip_existing=True``
-(skip molecules already listed in result CSVs after validating ``context_hash``;
-settings mismatches raise ``ValueError``). Use a distinct ``surface_type``,
-pass ``skip_existing=False`` (which prunes stale CSV rows and superseded
-generated placement/VASP artifacts for re-screened molecules while preserving
-untouched molecules and user DFT files), or delete the results directory to
-run with different settings. The demo runner
-``examples/run_campaign_yaml.py`` also locks best E_ads to a QC band.
+:func:`~metalsurfer.run_campaign` defaults to ``skip_existing=True`` (same
+``context_hash`` check and ``skip_existing=False`` pruning semantics as
+:doc:`quickstart`). The demo runner ``examples/run_campaign_yaml.py`` also
+checks best :math:`E_\mathrm{ads}` against a QC band for known demos.
 
 Limitations
 -----------
@@ -40,16 +40,14 @@ YAML covers the same four run modes, with these limits:
 - Substrate from file only — use ``bulk_id`` or ``slab_file``. Hand-built
   clusters and custom ASE structures need the Python API.
 - Molecules are an inline ``{smiles, name}`` list — no CSV path.
-- ``run_campaign`` exposes ``skip_existing``, ``save_results``,
+- ``run_campaign`` forwards ``skip_existing``, ``save_results``,
   ``write_settings``, ``run_metadata_out``, ``process_kwargs``, and
-  ``system_name`` (forwarding them to the selected runner).
-- The YAML API itself has no post-run validation hooks; the demo runner
-  ``examples/run_campaign_yaml.py`` adds best-E_ads locks for known demos.
-- Still needs the MLIP stack (and usually a GPU).
+  ``system_name`` to the selected runner.
+- No built-in post-run validation hooks (use ``examples/run_campaign_yaml.py``
+  or Python). Still requires the MLIP stack (and usually a GPU).
 
-For custom ASE construction, molecule CSVs, or result checks, use
-``prepare_substrate`` + ``run_*`` instead. See :doc:`quickstart` and
-``examples/``.
+For custom ASE construction, molecule CSVs, or post-run checks, use
+``prepare_substrate`` + ``run_*`` directly (:doc:`quickstart`).
 
 Document structure
 ------------------
@@ -83,34 +81,31 @@ Allowed keys match :func:`~metalsurfer.surface_prep.prepare_substrate` (see
 ``slab_file``, ``slab``, ``miller_indices``, ``supercell``,
 ``termination_index``, alloy / adatom knobs, ``align``, ``slab_relaxation_*``,
 ``adatom_relaxation_*``, ``relax_top_layer``, ``freeze_symbols``,
-``top_layer_tolerance``. Combining a
-non-empty ``freeze_symbols`` list with ``relax_top_layer: true`` raises
-``ValueError`` (set ``relax_top_layer: false`` when using ``freeze_symbols``).
+``top_layer_tolerance``. Combining a non-empty ``freeze_symbols`` list with
+``relax_top_layer: true`` raises ``ValueError``.
 
 Unknown substrate keys raise. ``miller_indices`` and ``supercell`` must be
 3-element lists (parsed as tuples). From a YAML **file**, use ``bulk_id`` or
 ``slab_file``; ``slab`` exists for programmatic
-:func:`~metalsurfer.campaign_schema.parse_campaign_dict` use with an ASE
-object, not for serializing atoms into YAML text.
+``metalsurfer.campaign_schema.parse_campaign_dict`` use with an ASE object,
+not for serializing atoms into YAML text.
 
 Config
 ~~~~~~
 
 ``config:`` maps onto :class:`~metalsurfer.AdsorptionConfig`. Put Bayesian
 hyperparameters under a nested ``bo:`` block (and optional ``bo.transfer:``);
-flat ``bo_*`` / ``bo_transfer_*`` keys are rejected. ``material_type``
-belongs under ``substrate:`` (``config.material_type`` is rejected). Field
-recipes: :doc:`configuration`; full reference: :doc:`../api/config`.
+flat ``bo_*`` / ``bo_transfer_*`` keys are rejected. ``material_type`` belongs
+under ``substrate:``. Recipes: :doc:`configuration`; full reference:
+:doc:`../api/config`.
 
 Demo examples
 -------------
 
 Demo-scale YAML files live under ``examples/`` (run from the project root).
-They rely on library defaults and use small ``num_placements`` for speed.
-Omit ``num_placements`` for production-quality GPU-autotuned budgets.
-Production templates: ``scripts/campaigns/``.
-Schema smoke fixtures (tiny steps, not intended as physics demos):
-``tests/fixtures/campaigns/``.
+They use small ``num_placements`` for speed; omit ``num_placements`` for
+GPU-autotuned production budgets. Production templates: ``scripts/campaigns/``.
+Schema smoke fixtures: ``tests/fixtures/campaigns/``.
 
 Ethene on Ru(0001) (standard adsorption)::
 

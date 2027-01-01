@@ -306,25 +306,90 @@ def test_guide_code_blocks_pass_required_helper_kwargs():
 # ---------------------------------------------------------------------------
 
 _CONFIG_RST = _ROOT / "docs" / "api" / "config.rst"
+_EXPECTED_TABLE_HEADER = ("Field", "Type", "Default", "Description")
+
+
+def _config_table_rows() -> list[tuple[str, str, str, str]]:
+    """Parse all non-header 4-column ``.. list-table::`` rows in config.rst."""
+    lines = _CONFIG_RST.read_text(encoding="utf-8").splitlines()
+    all_rows: list[tuple[str, str, str, str]] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() != ".. list-table::":
+            i += 1
+            continue
+        i += 1
+        table_rows: list[list[list[str]]] = []
+        row_indent: int | None = None
+        current_row: list[list[str]] | None = None
+        while i < len(lines):
+            raw = lines[i]
+            stripped = raw.strip()
+            if not stripped:
+                i += 1
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            if indent == 0:
+                break
+            if row_indent is None:
+                if stripped.startswith(":"):
+                    i += 1
+                    continue
+                assert stripped.startswith("* -"), (
+                    f"Unexpected list-table line {i + 1}: {raw!r}"
+                )
+                row_indent = indent
+            if indent == row_indent and stripped.startswith("* -"):
+                if current_row is not None:
+                    table_rows.append(current_row)
+                first_cell = stripped[3:].strip()
+                current_row = [[first_cell] if first_cell else []]
+            elif (
+                current_row is not None
+                and indent == row_indent + 2
+                and (stripped == "-" or stripped.startswith("- "))
+            ):
+                cell_text = stripped[1:].strip()
+                current_row.append([cell_text] if cell_text else [])
+            elif current_row is not None and indent > row_indent + 2:
+                current_row[-1].append(stripped)
+            else:
+                raise AssertionError(
+                    f"Malformed list-table row at config.rst:{i + 1}: {raw!r}"
+                )
+            i += 1
+        if current_row is not None:
+            table_rows.append(current_row)
+        assert table_rows, "Empty list-table in docs/api/config.rst"
+        parsed = [tuple(" ".join(parts).strip() for parts in row) for row in table_rows]
+        for row_tuple in parsed:
+            assert len(row_tuple) == 4, (
+                f"Expected 4 columns in config.rst list-table row, got {row_tuple!r}"
+            )
+        assert parsed[0] == _EXPECTED_TABLE_HEADER, (
+            f"Unexpected config.rst table header: {parsed[0]!r}"
+        )
+        all_rows.extend(parsed[1:])  # type: ignore[arg-type]
+    return all_rows
+
+
+def _documented_field_rows() -> dict[str, tuple[str, str, str]]:
+    """Map each documented field name to ``(type_cell, default_cell, desc_cell)``."""
+    rows: dict[str, tuple[str, str, str]] = {}
+    for field_cell, type_cell, default_cell, desc_cell in _config_table_rows():
+        match = re.fullmatch(r"``([^`]+)``", field_cell)
+        assert match is not None, (
+            f"Each config.rst Field cell must contain exactly one backticked "
+            f"field name, got {field_cell!r}"
+        )
+        name = match.group(1)
+        assert name not in rows, f"Duplicate documented field in config.rst: {name}"
+        rows[name] = (type_cell, default_cell, desc_cell)
+    return rows
 
 
 def _documented_field_names() -> set[str]:
-    text = _CONFIG_RST.read_text(encoding="utf-8").splitlines()
-    documented: set[str] = set()
-    for i, line in enumerate(text):
-        if "**Type:**" not in line:
-            continue
-        prev = ""
-        for j in range(i - 1, -1, -1):
-            candidate = text[j].strip()
-            if candidate:
-                prev = text[j]
-                break
-        if not prev:
-            continue
-        for token in re.finditer(r"``([^`]+)``", prev):
-            documented.add(token.group(1))
-    return documented
+    return set(_documented_field_rows())
 
 
 def test_all_config_fields_documented():
@@ -365,44 +430,32 @@ def test_no_stale_documented_fields():
 
 
 def test_documented_defaults_match_simple_scalars():
-    """Every simple backticked Default in docs/api/config.rst must match code."""
+    """Every simple scalar Default cell in docs/api/config.rst must match code."""
     import math
     from dataclasses import MISSING, fields
 
     from metalsurfer.config import AdsorptionConfig, BOConfig, BOTransferConfig
 
-    text = _CONFIG_RST.read_text(encoding="utf-8").splitlines()
+    rows = _documented_field_rows()
     configs_by_name: dict[str, object] = {f.name: f for f in fields(AdsorptionConfig)}
     configs_by_name.update({f"bo.{f.name}": f for f in fields(BOConfig)})
     configs_by_name.update(
         {f"bo.transfer.{f.name}": f for f in fields(BOTransferConfig)}
     )
-    bad: list[tuple[str, object, list[str]]] = []
+    bad: list[tuple[str, object, str]] = []
     checked = 0
-    for i, line in enumerate(text):
-        if "**Default:**" not in line:
-            continue
-        default_part = line.split("**Default:**", 1)[1]
-        tick_vals = re.findall(r"``([^`]+)``", default_part)
-        if len(tick_vals) != 1:
-            continue
-        doc_val = tick_vals[0]
-        name = None
-        for j in range(i, max(-1, i - 12), -1):
-            if "**Type:**" in text[j]:
-                for k in range(j - 1, max(-1, j - 6), -1):
-                    if text[k].strip():
-                        names = re.findall(r"``([^`]+)``", text[k])
-                        if len(names) == 1 and names[0] in configs_by_name:
-                            name = names[0]
-                        break
-                break
-        if name is None:
-            continue
-        field = configs_by_name[name]
-        if field.default is MISSING:
+    for name, (_type_cell, default_cell, _desc_cell) in rows.items():
+        field = configs_by_name.get(name)
+        if field is None or field.default is MISSING:
             continue
         val = field.default
+        if not (val is None or isinstance(val, (bool, int, float, str, tuple))):
+            continue
+        tick_vals = re.findall(r"``([^`]+)``", default_cell)
+        if len(tick_vals) != 1:
+            bad.append((name, val, default_cell))
+            continue
+        doc_val = tick_vals[0]
         if val is None:
             ok = doc_val == "None"
         elif isinstance(val, (bool, int)):
@@ -422,34 +475,15 @@ def test_documented_defaults_match_simple_scalars():
             continue
         checked += 1
         if not ok:
-            bad.append((name, val, tick_vals))
+            bad.append((name, val, default_cell))
     assert checked >= 100, (
         f"Expected >= 100 documented scalar defaults, checked {checked}"
     )
     assert not bad, f"Documented defaults disagree with code: {bad[:10]}"
 
 
-def _field_doc_block(field_name: str) -> tuple[str, str] | None:
-    """Return (type_line, default_line) for a documented AdsorptionConfig field."""
-    text = _CONFIG_RST.read_text(encoding="utf-8").splitlines()
-    header = f"``{field_name}``"
-    for i, line in enumerate(text):
-        if line.strip() != header:
-            continue
-        type_line = default_line = ""
-        for j in range(i + 1, min(len(text), i + 8)):
-            if "**Type:**" in text[j]:
-                type_line = text[j]
-            if "**Default:**" in text[j]:
-                default_line = text[j]
-                break
-        if type_line and default_line:
-            return type_line, default_line
-    return None
-
-
 def test_connectivity_multiplier_documentation_matches_code():
-    """Catch list-vs-scalar doc drift that multi-token Default lines hide."""
+    """Catch list-vs-scalar doc drift in the config.rst field table."""
     from dataclasses import fields
 
     from metalsurfer.config import AdsorptionConfig
@@ -457,9 +491,11 @@ def test_connectivity_multiplier_documentation_matches_code():
     field = next(
         f for f in fields(AdsorptionConfig) if f.name == "connectivity_multiplier"
     )
-    block = _field_doc_block("connectivity_multiplier")
-    assert block is not None, "connectivity_multiplier section missing from config.rst"
-    type_line, default_line = block
-    assert "float" in type_line, type_line
-    assert "list" not in type_line.lower(), type_line
-    assert str(field.default) in default_line, default_line
+    rows = _documented_field_rows()
+    assert "connectivity_multiplier" in rows, (
+        "connectivity_multiplier row missing from config.rst"
+    )
+    type_cell, default_cell, _desc_cell = rows["connectivity_multiplier"]
+    assert "float" in type_cell, type_cell
+    assert "list" not in type_cell.lower(), type_cell
+    assert str(field.default) in default_cell, default_cell

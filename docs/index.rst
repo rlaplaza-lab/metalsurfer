@@ -33,11 +33,11 @@ Start with :doc:`guides/quickstart`. Common settings:
    :caption: Guides
 
    guides/quickstart
-   guides/yaml_campaigns
    guides/configuration
-   guides/development
-   guides/architecture
    guides/surface_engineering
+   guides/yaml_campaigns
+   guides/architecture
+   guides/development
 
 .. toctree::
    :maxdepth: 2

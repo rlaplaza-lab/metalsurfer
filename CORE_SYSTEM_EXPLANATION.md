@@ -1,34 +1,31 @@
 # Metalsurfer: core system
 
-Short mental model for developers.
-This covers what the code does in general.
+One-page mental model for developers.
 
 Install / demos: [`README.md`](README.md), [`examples/`](examples/). Field knobs:
 [configuration](https://metalsurfer.readthedocs.io/en/latest/guides/configuration.html).
 YAML campaigns:
 [yaml_campaigns](https://metalsurfer.readthedocs.io/en/latest/guides/yaml_campaigns.html).
-Full mechanics (sites, placement, TorchSim, BO, validation, AdsorbML/BOSS):
+Full mechanics:
 [architecture](https://metalsurfer.readthedocs.io/en/latest/guides/architecture.html).
 
 ## What it does
 
-The pipeline takes a material (the *substrate*) and a list of molecules, then
-decides where on the material each molecule could plausibly stick, gives each
-guess a geometry, relaxes that geometry with a machine-learned interatomic
-potential, and keeps the survivors. It can repeat that loop to pack more and
-more molecules onto the surface until they stop binding.
+Metalsurfer takes a material (the *substrate*) and a list of molecules, finds
+candidate surface/pore binding sites, builds 3D initial poses, batch-relaxes
+them with a machine-learned interatomic potential (MLIP), and keeps the best
+unique survivors. In saturation mode it repeats that loop to grow coverage
+until adsorption stops being favorable.
 
-Adsorption energy — the number the whole pipeline is trying to rank — is always
-computed the same way:
+Adsorption energy is always defined the same way:
 
 ```text
 E_ads = E_adslab - E_slab - E_molecule
 ```
 
-A negative `E_ads` means the molecule prefers to be on the surface. In coverage
-mode the loop stops when the next molecule is unbound on the ranking energy
-(`Ω >= 0`). `Ω = E_ads − k_B T ln(a · p / p°)`; SATP defaults make `Ω` equal
-`E_ads`.
+A negative `E_ads` means favorable binding. Coverage mode ranks and stops on
+`Ω = E_ads − k_B T ln(a · p / p°)` (terminating when `Ω >= 0`; SATP defaults
+make `Ω == E_ads`).
 
 ## How to enter
 
@@ -39,27 +36,15 @@ mode the loop stops when the next molecule is unbound on the ranking energy
 | YAML campaign                | `load_campaign_yaml` + `run_campaign`                      |
 | Build/load the surface first | `prepare_substrate` (also `surface_prep.prepare_substrate`) |
 
-Prefer `run_*_bo` when you want Bayesian placement selection. BO mode is chosen
-by the entry point (`run_adsorption_bo` / `run_saturation_bo`) or YAML
-`campaign: adsorption_bo` / `saturation_bo`; config only holds nested BO
-hyperparameters (`AdsorptionConfig.bo` / `bo.transfer`). Flat `bo_*` constructor
-and YAML keys are rejected.
-
-YAML is a convenience dispatch layer (`bulk_id` / `slab_file`, inline molecules,
-forwarding `skip_existing`, `save_results`, `write_settings`, `run_metadata_out`,
-`process_kwargs`, and `system_name` on `run_campaign`)—not a full substitute for
-`prepare_substrate` + `run_*` (custom ASE `slab=` into prep, molecule CSVs,
-post-run checks).
-
-Inputs: prepared `Substrate` (bare ASE `Atoms` rejected at campaign entry),
-molecules (list or CSV), `AdsorptionConfig`, `surface_type` (results folder
-label only). `material_type` lives on the substrate (required); prep freeze
-policy is set in `prepare_substrate`, not on campaign kwargs.
+BO vs non-BO is chosen by the entry point (`run_*_bo` or YAML
+`campaign: *_bo`); config holds only nested hyperparameters (`config.bo` /
+`config.bo.transfer`, flat `bo_*` keys are rejected). Campaign APIs require a
+prepared `Substrate` (bare ASE `Atoms` are rejected), with `material_type`
+(`slab`, `nanoparticle`, or `porous`) validated against ASE PBC
+(`[T,T,F]`, `[F,F,F]`, or `[T,T,T]`). `surface_type` is only the results folder
+label; freeze constraints are set during prep, not on campaign kwargs.
 
 ## 1. The pipeline, end to end
-
-Read this section first if you have never looked at the code. The whole system
-is one loop:
 
 ```mermaid
 flowchart LR
@@ -73,56 +58,29 @@ flowchart LR
   filter -. saturation only .-> sites
 ```
 
-Step by step, for a single molecule:
-
-1. **Prepare the substrate.** The material — a slab, a nanoparticle, or a porous
-   framework — is cleaned up and, by default, equilibrated via TorchSim
-   `ts.optimize()` (including single-batch multi-variant relaxation when
-   `deposit_adatoms` is used). Site *finding*
-   always looks at the bare substrate atoms (where the surface geometry lives).
-   Once molecules are already on the surface, *sampling* still uses that same
-   site list: every remaining equivalent copy of a site is considered, and
-   spots already occupied by an adsorbate are skipped.
-2. **Compute reference energies.** The energy of the bare slab (`E_slab`) and of
-   the free molecule (`E_molecule`) are calculated so that every later
-   `E_ads` can be formed by subtraction. The same reference step also caches
+1. **Prepare the substrate.** Build or load a slab, nanoparticle, or porous
+   framework, equilibrate via TorchSim `ts.optimize()` (by default), enforce
+   `material_type`-matched PBC, and attach ASE `FixAtoms`.
+2. **Compute reference energies.** Compute `E_slab` and `E_molecule`, and cache
    each molecule's pre-optimized conformer pack on
-   `ReferenceEnergies.conformer_packs` so placement
-   reuses those geometries instead of regenerating them.
-3. **Generate conformers.** The molecule is sampled into several 3D shapes (a
-   *conformer* is one folded shape of the same molecule). They are cheap,
-   pre-relaxed shapes; the pipeline never invents new shapes later.
-4. **Find candidate sites.** The code looks at the surface geometry and returns a
-   list of points where a molecule might bind — an *atop* atom, a *bridge*
-   between two atoms, a *hollow* over a gap, a *pore* in a framework, and so on.
-   (See §3 for how this differs per material type.)
-5. **Build placements.** For each site it picks an orientation (which way the
-   molecule faces the surface) and a height, producing a full 3D geometry. A
-   *placement* is therefore one concrete candidate structure: a specific
-   conformer, at a specific site, in a specific orientation, at a specific
-   height. (See §4.)
-6. **Relax.** All candidates are relaxed together in one batch via TorchSim
-   0.8+'s native `ts.optimize()` (`InFlightAutoBatcher`) using a
-   machine-learned potential (UMA via FairChem by default: model
-   `uma-s-1p2`, task head `oc25`, dispersion off — configurable on
-   `AdsorptionConfig` as `model_name` / `task_name` / `dispersion`).
-   Opt-in checkpoints are `uma-s-1p2p1` (same heads), `uma-s-1p2p1-ft-d4rev`
-   (`omol` only), and `uma-s-1p2p1-ft-r2scan` (`omat` only). `dispersion="d3"`
-   is TorchSim DFT-D3(BJ) for base `omat` (PBE) or the r²SCAN fine-tune;
-   `oc25` already includes D3 and rejects a second term.
-7. **Filter and keep the best.** Relaxed candidates that crashed, flew away, or
-   ended up unbound are dropped. Placements that relax to the same pose,
-   including the same pose on another part of a periodic surface, collapse
-   to one structure. The reported set keeps the lowest `E_ads` in each group.
-
-In saturation mode the loop jumps back to step 4 after committing the step's
-winner(s) onto the slab, refreshing `E_slab`, and continuing until the next
-molecule would not bind or no valid sites remain. By default one placement is
-committed per step; several can be committed at once (see §6).
-
-The key idea to internalise: the pipeline does not hand-place one perfect pose.
-It generates *many* candidate placements, lets physics decide, and reports the
-survivor with the most negative `E_ads`.
+   `ReferenceEnergies.conformer_packs`.
+3. **Generate conformers.** Sample 3D molecular conformers once; placement
+   reuses these pre-relaxed shapes.
+4. **Find candidate sites.** Enumerate contact sites (`atop`, `bridge`,
+   `hollow`, and porous `pore` voids) on the bare substrate geometry, cluster
+   duplicates by `env_fingerprint`, and apply spglib symmetry reduction on
+   clean bare surfaces.
+5. **Build placements.** Pair sites and conformers with orientations,
+   contact-solved heights, validation, and automatic distance/clash recovery
+   into a seeded, stratified batch (or BO acquisition batch).
+6. **Relax.** Batch-relax all candidate adslabs with TorchSim 0.8+
+   `ts.optimize()` (`InFlightAutoBatcher`) using FairChem UMA (default
+   `uma-s-1p2` / `oc25`, dispersion off).
+7. **Filter and keep the best.** Drop unconverged, desorbed, or
+   topology-broken runs, deduplicate symmetry/translation-equivalent relaxed
+   poses, and report the lowest `E_ads` per unique structure. In saturation
+   mode, commit the step winner(s) onto the slab, refresh `E_slab`, and loop
+   back to step 4 until `Ω >= 0` or no valid sites remain.
 
 ## 2. The three views that matter
 
@@ -154,384 +112,21 @@ the code keeps deliberately separate:
    VASP `POSCAR`). In saturation the original substrate length is preserved so
    newly added adsorbate atoms are free to move.
 
-## 3. System types: how sites are found
+## Where the detail lives
 
-Everything in this section is organised by `material_type`. That field is
-**required on the substrate** (`slab`, `nanoparticle`, or `porous`) — not on
-`AdsorptionConfig` — and must match the substrate ASE PBC mask exactly:
-
-- slab → `[True, True, False]` (2D): one open face; sites keep the selected
-  vacuum face and ignore the other
-- nanoparticle → `[False, False, False]` (3D closed): whole exterior surface
-- porous → `[True, True, True]` (3D periodic): every wall
-
-A mismatch raises; metalsurfer does not rewrite PBC or detect a vacuum gap to
-reinterpret the system. Site enumeration, placement, filters, and clustering
-all read `atoms.get_pbc()` after that check. At the UMA calculator boundary,
-copies may be promoted to `[True, True, True]`; stored substrates restore the
-declared mask via `material_aware_pbc`.
-
-A *site* is always a point in space plus a local *outward normal* (the direction
-away from the material) and a *site type*. The site types are:
-
-- `atop` — directly above a single surface atom;
-- `bridge` — above the midpoint between two surface atoms;
-- `hollow` — above a gap surrounded by three or four surface atoms;
-- `pore` — inside the open void of a framework, far from any wall (only porous).
-
-Sites are labelled exactly from their geometric support cardinality:
-0 supports is a free-volume `pore` (`kind="void"`), 1 support is `atop`,
-2 supports is `bridge`, and 3 or more supports is `hollow` (with `hollow_order`
-recording 3-fold, 4-fold, etc.).
-
-Which *points* are proposed is controlled by `site_generator` (default
-`auto`):
-
-- **`rolling_probe`** (used by `auto` on slabs, nanoparticles, and porous
-  walls) rolls a probe sphere of radius `site_probe_radius` (default `1.0` Å)
-  outside each framework atom's covalent radius (`R_i = r_i + site_probe_radius`),
-  finding exact clash-free contacts tangent to 1 (atop), 2 (bridge), or 3+
-  (hollow) spheres. Support-shell completion within `site_contact_tolerance`
-  (default `0.12` Å) automatically merges 4-fold hollows and suppresses
-  diagonal pseudo-bridges; a non-support sightline check filters occluded bonds;
-  and a unified outward ray check drops buried pockets.
-- **`voronoi`** (composed into `auto` on porous frameworks when
-  `site_include_voids=True`) computes 3D periodic Voronoi free-volume pore
-  centres with per-element radius-subtracted clearance
-  `>= site_void_min_clearance` (default `None`: auto-adapted to adsorbate
-  cross-section, with a `1.5` Å standalone baseline), capped at
-  `binding_distance_threshold` so detached mesopore centres do not fail
-  desorption checks, and subdividing long channel ridges automatically.
-- **`topology`** (optional fast path for `slab` and `nanoparticle`) builds 2D
-  Delaunay motifs on the slab top layer (`top_layer_tolerance`) or convex-hull
-  + covalent-bond motifs on nanoparticles, filtered by probe clearance
-  `>= site_probe_radius`.
-
-On slabs, every site path explores the face with more vacuum along `a×b` by
-default (`side_policy="positive"`); `"negative"` is the opposite face, and
-`"all"` keeps both.
-
-### 3.1 Slab
-
-Default `auto` (`rolling_probe`) handles flat close-packed and open facets
-(`(111)`, `(100)`, `(110)`), stepped/defected slabs, alloys, and corrugated
-oxides with the same geometric contact engine. Wall-near `Site.xyz` is stored
-as the unlifted support-plane anchor; `clearance` and `nn_distance` retain
-accessibility metadata. The optional `topology` plugin constructs atop, bridge,
-and 3-/4-fold hollow motifs directly from a 2D Delaunay triangulation of the
-`top_layer_tolerance` band.
-
-### 3.2 Nanoparticle
-
-A nanoparticle is a finite cluster with no periodicity. Default `auto`
-(`rolling_probe`) finds exterior 1/2/3/4+-atom contacts across convex polyhedra,
-cuboctahedral `(100)` facets, vacancy dents, and both sides of 2D flakes. The
-optional `topology` plugin uses the convex hull plus covalent nearest-neighbour
-edges.
-
-### 3.3 Porous
-
-A porous framework (zeolite/MOF/COF) is fully 3D periodic. Default `auto`
-composes `rolling_probe` (every internal pore wall) with `voronoi` (3D periodic
-free-volume `pore` centres when `site_include_voids=True`). Free-volume `pore`
-sites skip the wall contact solve in §4; wall-near porous sites use the same
-pairwise solver as slabs and nanoparticles.
-
-### 3.4 Shared behaviour across all three types
-
-Regardless of material type, two catalog steps run on the classified sites:
-
-- **Clustering** merges near-duplicate points into one representative within
-  `site_equivalence_tolerance`. Sites merge only when they are spatially close,
-  have non-opposing normals, *and* share the same `env_fingerprint`: sorted
-  support-atom symbols, binned distances to those support atoms, and a side
-  label (which face of a slab). Classified `site_type` and `site_source` are
-  **not** part of that fingerprint. Separation is the Cartesian minimum image;
-  slabs also require matching height along the surface normal. Dissociative
-  pairs use this full clustered list's wall hollow/bridge subset (never void
-  `pore` sites), and adatom placement uses its hollow/pore subset, so both see
-  every translational copy.
-- **Symmetry reduction** uses spglib to keep one representative of each
-  crystallographically equivalent site, cutting wasted work on a clean bare
-  substrate. It runs after clustering. A match is the Cartesian minimum image
-  under the material periodicity; cluster mode does not fold those deltas, and
-  each representative stores the orbit members' xyz. Sites of different classified
-  `site_type` are not collapsed into each other. Adsorbates alone do not count
-  as "broken symmetry": saturation strips the adsorbate suffix before that
-  check. Once anything is adsorbed, or when more than one molecule will be
-  placed in the same step (`saturation_molecules_per_step` > 1), sampling uses
-  the full clustered list again and drops occupied spots. Substrate
-  reconstruction, strong ionic motion, or a failed symmetry analysis also skip
-  the reduction. Multi-molecule steps reuse the per-geometry cache. Bayesian
-  transfer uses geometry features, not site indices.
-
-Site detection results are cached per substrate geometry and relevant site
-settings, so repeating the same material does not recompute them.
-
-## 4. How a placement is built from a site
-
-Once sites exist, the code turns each (site, conformer) pair into one or more
-concrete placements. A placement is defined by:
-
-- **which conformer** (which folded shape of the molecule);
-- **orientation** (which way the molecule faces the surface);
-- **height** (how far above the site);
-- **in-plane jitter** (a small sideways nudge, used for recovery);
-- **tilt and azimuth** (how much the molecule is tipped and rotated).
-
-### 4.1 Orientation choice
-
-The code first decides whether the molecule is *flat and aromatic* (for example
-benzene, or a pyridine-like ring with binding atoms). Flatness comes from the
-molecule's inertia — a flat molecule has most of its mass in a plane. Aromaticity
-and binding atoms come from the SMILES string when available, otherwise from the
-atom types.
-
-Two orientation families result:
-
-- **Parallel (π-stacking).** The molecular plane is laid flat, parallel to the
-  surface — like a coin set face-down. Used for flat aromatics.
-- **Binder-down.** The molecule is rotated so a binding atom (an oxygen,
-  nitrogen, sulfur, or halogen) points toward the surface.
-
-For flat aromatics the *fraction* of placements done parallel versus binder-down
-is controlled by `flat_aromatic_parallel_fraction` (default `None`). When left
-at `None` and `adaptive_parallel_fraction` is on (the default), that fraction
-is estimated from the molecule: a ring with no binders leans heavily parallel
-(≈0.8), a ring with a single binder leans binder-down (≈0.3), and rings with
-several binders scale between those based on how many binders sit on the ring.
-Setting `flat_aromatic_parallel_fraction` to an explicit float overrides the
-adaptive estimate directly. Monoatomic adsorbates collapse to a single
-orientation per `(site, z)` to avoid duplicates, and asymmetric linear
-molecules (such as `CO` or `NO`) sample both poles by default.
-
-### 4.2 Height / z-offset
-
-After orientation, height is **contact-solved** on slabs, nanoparticles, and
-wall-near porous sites (free-volume `pore` sites keep a fractional window
-without contact-solve).
-
-1. Fix the lateral seed at the catalog `Site.xyz` (support-plane anchor) and
-   the oriented molecule frame.
-2. Solve the lowest cleared COM height interval along the site normal such that
-   **every** nearby adsorbate–substrate atom pair meets the same clearance gate
-   used by validation (`max(min_initial_distance, covalent_sum * min_contact_ratio)`,
-   plus the VDW-sum floor when `reject_vdw_overlaps` is on), while remaining
-   below any opposite pore wall in 3D periodic frameworks. A 1e-6 Å pad keeps
-   rigid poses off the `dists < allowed` edge under MIC wrap noise.
-3. On walls and dissociative poses, `z_fraction` 0.5, 0.7, and 0.9 are the
-   covalent contact, the halfway height, and the van der Waals standoff (at
-   least 0.8 Å above the contact). Values below 0.5 repeat the contact. Void
-   sites stay on the free-volume centre; a 0.2 step matches the wall step from
-   0.5 to 0.7.
-
-The site-type label does not shift that height. A multi-support hollow sits
-closer only when the vertical projection of the pairwise clearance gate is
-lower. Inside free-volume pores the local normal is not a unique "away"
-direction, so contact-solve is skipped there.
-
-### 4.3 Validation and distance recovery
-
-Before relaxing, each placement is checked against the surface: the closest
-adsorbate–substrate distance must exceed a floor (the larger of
-`min_initial_distance` and a covalent-radius-based minimum), and optionally must
-not exceed `max_initial_distance`. If `reject_vdw_overlaps` is on, hard
-van-der-Waals clashes are also rejected.
-
-If a placement fails these checks, the code can **recover automatically**
-(`placement_distance_recovery`, on by default). It applies **one** analytic
-height nudge when the failure is along the surface normal (`too_close`,
-`too_far`, `contact_distance_too_large`, `vdw_overlap`; on free-volume `void`
-sites it moves away from a penetrating wall or toward the void centre instead,
-while porous `wall` sites nudge along the wall normal). Mostly
-in-plane penetrations skip the height nudge. Huge normal penetration (molecule
-clearly through the surface) fails cheaply before Packmol clash. When
-`placement_clash_descent` is on, a Packmol-style rigid-body clash descent
-follows, with discrete in-plane offsets as a cheap fallback. Substrate
-columns of that descent use the covalent crash floor
-`max(min_initial_distance, min_contact_ratio * (r_i + r_j))`. Pre-adsorbed
-and packed adsorbates use `connectivity_multiplier` on the covalent radius
-sum, and a pose is kept only when every pair sits strictly outside its
-cutoff. Van der Waals radii are used only when `reject_vdw_overlaps` rejects
-a mol–substrate pair. Only `too_close`,
-`too_far`, `contact_distance_too_large`, `vdw_overlap`, and `adsorbate_overlap`
-are recoverable; other failures are final. Overhead obstacles (`n_dot > 0`)
-reverse the analytic height nudge across all material types (skipping height
-recovery when already at `com_lo`). On a flat slab (where the site normal aligns
-with `a × b`) an in-plane offset wraps by integer *a*/*b* translations and
-leaves fractional *c* unchanged, preserving the height along `a × b`; tilted
-slab sites and 3D-PBC porous frameworks stay unwrapped to preserve normal
-projections. Recorded `site_xy_frac_a/b` are those wrapped crystal fractions of
-the full center of mass, including a dissociative centroid.
-
-## 5. Sampling many placements
-
-For every (conformer, site) pair the code enumerates a full Cartesian grid of
-variations: every conformer, a set of tilts, a set of azimuthal rotations, a set
-of height fractions, and the site itself. The grid is capped at an internal
-upper bound so a tiny molecule on a huge surface cannot explode the count.
-
-Because that raw grid is far larger than the number of placements you actually
-want (`num_placements`), the code takes a **deterministic, stratified subsample**
-down to the requested count:
-
-- Within each site-type bucket, candidates are ordered by a soft prior that
-  prefers *milder tilts* and *mid-window heights* (so the sample is not biased
-  toward extreme poses).
-- For flat aromatics the parallel and binder-down branches are each subsampled
-  proportionally to the parallel fraction from §4.1.
-- For porous frameworks, pore sites are drawn first and in an order biased
-  toward the most open pores.
-- The whole draw is seeded (`seed`) and reproducible: same inputs, same placements.
-
-Two further behaviours:
-
-- **Conformer Boltzmann prior.** When `conformer_weighting="boltzmann"` and the
-  conformer energies are available, the slots are allocated across conformers in
-  proportion to `exp(-(E_i - E_min) / (k_B * T))` using `boltzmann_temperature`.
-  Higher temperature flattens the preference toward uniform; lower temperature
-  concentrates on the lowest-energy conformers. If energies are missing, the
-  wrong length, or unusable, the code logs a warning and falls back to the
-  uniform draw.
-- **Conformer-count budgeting across molecules.** Each molecule is weighted by
-  `max(1, n_conformers)`, and `distribute_placement_budget` splits the total
-  placement budget across molecules in proportion to those weights, guaranteeing
-  every molecule gets at least one. Fill-loop clamping still uses
-  `estimate_placement_spec_capacity` (enumerable policy-grid size) so retries
-  stop when the requested count exceeds what can be enumerated.
-
-## 6. Coverage and saturation
-
-When molecules are already on the surface (saturation, or any retry round), the
-pipeline prunes sites that are *occupied*.
-
-**Occupancy pruning** filters bound and surface-contacting pre-adsorbed atoms
-(`bound_existing_adsorbate_cloud`: covalently bound atoms plus physisorbed /
-flat-lying surface-contact segments, excluding upright tails) and keeps sites
-that clear every existing adsorbate atom by at least `min_adsorbate_separation`
-(using a bounded overhead
-column tapering to 3D MIC on wall sites, and 3D Euclidean MIC on void sites).
-When `occupancy_use_footprint` is on (default), surviving sites are ranked by
-kind, coordination, and clearance (incoming lateral disk scaled by
-`occupancy_footprint_scale`, not `site_source`) so open sites are tried first —
-footprint is a sort key, not a second reject mask. For porous frameworks open
-pore sites are preferred in that ranking.
-
-If occupancy pruning removes *all* sites under coverage (mask empty),
-the capacity for that step is empty. The code does **not** fall back to
-random (x, y) scatter guesses — it simply reports zero available sites and moves
-on. This avoids packing molecules on top of each other inside a filled region.
-
-Distance recovery (`placement_distance_recovery`) applies one analytic height
-nudge, then a chemistry-scaled Packmol-style clash descent
-(`placement_clash_descent`, default on). Discrete XY jitter remains as a
-fallback when clash is off or does not fully clear.
-
-On top of pruning, a **one-shot fill** in the workflow makes sure you actually
-get close to `num_placements` valid structures:
-
-- **Capacity clamp** (`placement_fill_clamp_to_capacity`, default `True`). The
-  success target is clamped to the enumerable spec capacity, so fill cannot
-  request more successes than occupancy-aware enumeration can supply.
-- **Oversample** (`placement_retry_oversample_max`, default 2.0). One pass
-  requests up to `num_placements * oversample` specs (capped by capacity when
-  clamping is on), then **materializes in chunks** of about `num_placements`
-  and stops early once the target is met.
-- **Optional diversity retry** (`placement_retry_enabled`, default `True`). If
-  the first pass is short and at least one spec failed materialization,
-  contact-family bans were recorded, or the initial pool was undersized
-  (`0 < len(pool) < effective_target`), one extra round re-enumerates excluding
-  those exact failed-spec keys, same-height
-  `z_fraction` siblings after `too_close` / `vdw_overlap` / `adsorbate_overlap`
-  (with full `(conformer_index, site_index)` pairs banned after 3 repeated
-  `adsorbate_overlap` failures), and orientation/tilt families after
-  `insufficient_contact_*` / `infeasible_pose`
-  failures. Pose failures (`too_close`, etc.) do **not** ban other sites that
-  share an `env_fingerprint` — on a clean metal every atop can share one
-  fingerprint.
-
-### 6.1 Saturation run modes
-
-Three ways to grow the coverage, set on `AdsorptionConfig`:
-
-- **Sequential (default).** One molecule at a time; each molecule is
-  saturated independently starting from the clean initial slab, folding its
-  own best binder into the slab across its steps.
-- **Competitive multi-molecule** (`multi_molecule_saturation=True`, two or
-  more molecules). All molecules compete at every step: the placement budget
-  is split across them in proportion to each species' conformer count
-  (`max(1, n_conformers)`), every pool is screened on the same current
-  slab, and the best binder advances the surface. Each molecule keeps its own BO memory chain in
-  `run_saturation_bo`. A real example running water and hydroxide together on
-  rutile TiO₂(110) lives at `examples/water_oh_rutile_saturation.py`.
-- **n-tuplet steps** (`saturation_molecules_per_step > 1`). Each screening
-  trial is one initial structure with exactly *n* adsorbates: CPU placement
-  builds many clash-free packs (`num_placements` joint configs), TorchSim
-  relaxes every pack with all *n* units together, and the step commits the
-  best binding config (all *n* units folded onto the slab). There is no
-  single-adsorbate relaxation pass and no partial-tuplet or single-winner
-  fallback. Overlapping packs are rejected when clash descent is off;
-  otherwise near-misses are rescued with the same substrate / adsorbate
-  connectivity scales as pose recovery (`connectivity_multiplier` on
-  adsorbate–adsorbate pairs). Stored `energy_adsorption` is **per molecule**
-  (`E_ads_total / n`); composite totals remain on `energy_adslab` /
-  `energy_adsorbate`. Stop and ranking use Ω_tuplet (equivalently Ω/n at
-  default reservoir conditions). With BO enabled on a single adsorbate,
-  acquisition still scores single-site features but labels use Ω/n from each
-  joint eval. Competitive multi-molecule n-tuplet enumerates every species
-  composition of size *n*, funds each species' pure pack first then mixed
-  packs (largest-remainder shares; a short `num_placements` can leave
-  mixtures unfunded), and ranks packs by Ω_tuplet (joint BO is
-  single-species only).
-
-**Reservoir ranking.** Pick and stop use
-`Ω = E_ads − k_B T ln(a_i · p / p°)` with optional
-`saturation_temperature` (K), `saturation_pressure` (bar),
-`saturation_activities` (list parallel to molecules), and
-`saturation_omega_shift` (eV scalar or per-species sequence subtracted
-from Ω). SATP defaults
-(`T = 298.15 K`, `p = p° = 1 bar`, `a_i = 1`, `δ = 0`) recover `Ω = E_ads`.
-n-tuplet stop uses `Ω_tuplet = E_ads_tuplet − k_B T Σ ln(a_i p / p°)`
-(with stored `energy_adsorption = E_ads_tuplet / n`). BO `observed_y` stays
-electronic `E_ads` in sequential mode and uses `Ω/n` labels under joint
-n-tuplet BO. If activities already encode `p_i / p°`, leave pressure at 1 bar.
-Not `boltzmann_temperature` (conformer prior only).
-
-All three modes stop when a step commits nothing (including n-tuplet with no
-valid joint config), committed Ω (or Ω_tuplet) ≥ 0, no valid placements
-remain, or `saturation_max_steps` is reached.
-
-## 7. Dissociative placement
-
-Some molecules, such as H₂, do not stay intact on a surface — they split into two
-atoms that sit on two separate sites. This is handled by a dedicated path enabled
-with `enable_dissociative_placement` (usually together with
-`skip_topology_check`, so the connectivity filters allow a fragmented adsorbate).
-
-It applies only to *homonuclear diatomics* (two identical atoms, e.g. H₂, O₂,
-N₂) on `slab`, `nanoparticle`, or `porous`. The code pairs nearby wall `hollow`
-and `bridge` sites (not void `pore` sites) and places one fragment atom at each.
-The separation between the two
-fragments is chosen adaptively: a minimum set by the atoms' covalent radii and a
-maximum set by the spacing between neighbouring hollow sites, clipped to a sane
-range. The resulting geometry is stored not just as xyz but with an explicit
-*fragment positions* record, so replaying the placement reproduces the split
-exactly.
-
-## 8. Where the detail lives
-
-Field reference for `AdsorptionConfig` (and nested `bo` / `bo.transfer`) is maintained
-in Sphinx only — see the configuration guide and API config pages below, not
-hand-copied tables here.
+All detailed mechanics and field tables live in Sphinx docs (not duplicated here):
 
 | Topic | Doc |
 |-------|-----|
-| API layers, sites, placement, TorchSim, BO, validation, materials, outputs, AdsorbML/BOSS | [Architecture](https://metalsurfer.readthedocs.io/en/latest/guides/architecture.html) |
-| `AdsorptionConfig` recipes and common mistakes | [Configuration](https://metalsurfer.readthedocs.io/en/latest/guides/configuration.html) |
-| YAML schema, limitations, demo files | [YAML campaigns](https://metalsurfer.readthedocs.io/en/latest/guides/yaml_campaigns.html) |
-| Prep, freeze, resize, adatoms | [Surface engineering](https://metalsurfer.readthedocs.io/en/latest/guides/surface_engineering.html) |
-| Field reference | [API: config](https://metalsurfer.readthedocs.io/en/latest/api/config.html), [API: campaigns](https://metalsurfer.readthedocs.io/en/latest/api/campaigns.html), [API: surface_prep](https://metalsurfer.readthedocs.io/en/latest/api/surface_prep.html) |
-| Tests / CI | [Development](https://metalsurfer.readthedocs.io/en/latest/guides/development.html) |
+| Architecture overview & API layers | [Architecture](https://metalsurfer.readthedocs.io/en/latest/guides/architecture.html) (`docs/guides/architecture.rst`) |
+| Site detection, clustering, symmetry, placement, recovery & dissociative pairs | [Sites & placement](https://metalsurfer.readthedocs.io/en/latest/guides/architecture_sites_placement.html) (`docs/guides/architecture_sites_placement.rst`) |
+| TorchSim relaxation, BO surrogates, transfer & saturation modes | [Relaxation, BO & saturation](https://metalsurfer.readthedocs.io/en/latest/guides/architecture_relaxation_bo.html) (`docs/guides/architecture_relaxation_bo.rst`) |
+| Validation, deduplication, outputs & AdsorbML/BOSS comparison | [Validation & outputs](https://metalsurfer.readthedocs.io/en/latest/guides/architecture_outputs.html) (`docs/guides/architecture_outputs.rst`) |
+| `AdsorptionConfig` recipes, UMA/D3, logging & gotchas | [Configuration](https://metalsurfer.readthedocs.io/en/latest/guides/configuration.html) (`docs/guides/configuration.rst`) |
+| Prep, freeze, resize, alloys & adatoms | [Surface engineering](https://metalsurfer.readthedocs.io/en/latest/guides/surface_engineering.html) (`docs/guides/surface_engineering.rst`) |
+| YAML schema, limitations & demo files | [YAML campaigns](https://metalsurfer.readthedocs.io/en/latest/guides/yaml_campaigns.html) (`docs/guides/yaml_campaigns.rst`) |
+| Field & API reference | [API: config](https://metalsurfer.readthedocs.io/en/latest/api/config.html) (`docs/api/config.rst`) · [API: campaigns](https://metalsurfer.readthedocs.io/en/latest/api/campaigns.html) · [API: surface_prep](https://metalsurfer.readthedocs.io/en/latest/api/surface_prep.html) |
+| Tests, CI & release | [Development](https://metalsurfer.readthedocs.io/en/latest/guides/development.html) (`docs/guides/development.rst`) |
 
 Python **3.12+**. Core deps: `numpy`, `ase`, `pandas`, `rdkit`, `scipy`,
 `scikit-learn`, `spglib`. Optional MLIP stack: `torch`, `torch-sim-atomistic`,

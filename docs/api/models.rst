@@ -69,6 +69,10 @@ Placement specifications
    :members:
    :undoc-members:
 
+.. autoclass:: metalsurfer.models.PlacementPose
+   :members:
+   :undoc-members:
+
 .. autoclass:: metalsurfer.models.PlacementDescriptor
    :members:
    :undoc-members:
@@ -103,7 +107,7 @@ Failure reporting
 
 Structured failure summaries attached to
 :attr:`~metalsurfer.workflow.MoleculeScreenOutcome.failure_summary` and
-joint-tuplet outcomes live in :mod:`metalsurfer.reporting`.
+joint-tuplet outcomes live in ``metalsurfer.reporting``.
 
 .. autoclass:: metalsurfer.reporting.FailureSummary
    :members:

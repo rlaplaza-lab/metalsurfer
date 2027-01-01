@@ -13,44 +13,30 @@ Pass any ASE `Atoms` structure after optional prep with `prepare_substrate`, sup
 ## Features
 
 - **Substrate-agnostic** — slabs, nanoparticles, and porous frameworks
-- **MLIP relaxation** — TorchSim 0.8+ / FairChem UMA (default `uma-s-1p2` / `oc25`, dispersion off)
+- **MLIP relaxation** — TorchSim 0.8+ / FairChem UMA (default `uma-s-1p2` / `oc25`, dispersion off; opt-in `uma-s-1p2p1`, `d4rev`, `r2scan`, and D3 — see [model selection](https://metalsurfer.readthedocs.io/en/latest/guides/configuration.html#which-energy-model))
 - **Automatic sites** — exact rolling-probe wall sites across slabs, nanoparticles, and porous walls plus 3D Voronoi voids in pores; optional fast `topology` / `voronoi` plugins
 - **Four campaign modes** — screening, Bayesian screening, saturation, and BO saturation
 - **Surface prep** — equilibration, alloys, adatoms, and freeze constraints
 - **Reproducible output** — seeded sampling; CSV and XYZ results
 
-The default checkpoint stays `uma-s-1p2` with the `oc25` head and no extra dispersion. Opt-in checkpoints are `uma-s-1p2p1` (same heads, including `oc25`), `uma-s-1p2p1-ft-d4rev` (`omol` only; dispersion is already in the labels), and `uma-s-1p2p1-ft-r2scan` (`omat` only). Set `dispersion="d3"` only for a base `omat` head (PBE-D3) or the r²SCAN fine-tune. `oc25` already includes D3 and refuses a second correction. TorchSim adds that term with `SumModel`, using its own 95 Bohr hard cutoff rather than fairchem's ASE wrapper.
-
 ## Install
 
-Requires **Python 3.12 or newer**.
-
-From PyPI (core library; MLIP stack for campaigns):
+Requires **Python 3.12 or newer**. Running examples or any `run_*` campaign requires the `[mlip]` extra.
 
 ```bash
+# From PyPI (core library, or with TorchSim/FairChem MLIP stack)
 pip install metalsurfer
 pip install "metalsurfer[mlip]"
 ```
 
-Editable install from a clone (core dependencies only — library import and CPU-only workflow tests):
-
 ```bash
+# Editable install from a clone (core, MLIP stack, or full dev toolchain)
 pip install -e .
-```
-
-**Running examples, scripts, or any `run_*` campaign requires the MLIP stack:**
-
-```bash
 pip install -e ".[mlip]"
-```
-
-For TorchSim/FairChem-backed relaxation plus the developer toolchain:
-
-```bash
 pip install -e ".[mlip,dev]"
 ```
 
-See the [installation guide](https://metalsurfer.readthedocs.io/en/latest/guides/quickstart.html#installation) for editable installs and documentation build extras.
+See the [installation guide](https://metalsurfer.readthedocs.io/en/latest/guides/quickstart.html#installation) for extras and documentation builds.
 
 ## Quick start
 
@@ -90,9 +76,9 @@ for summary in result.molecule_summaries:
 | Configuration options | `AdsorptionConfig` | [Field reference](https://metalsurfer.readthedocs.io/en/latest/api/config.html) · [Configuration guide](https://metalsurfer.readthedocs.io/en/latest/guides/configuration.html) |
 | YAML campaign | `load_campaign_yaml` + `run_campaign` | Demo YAMLs in [`examples/`](examples/); production templates in [`scripts/campaigns/`](scripts/campaigns/); `campaign:` is `adsorption` / `adsorption_bo` / `saturation` / `saturation_bo` ([API](https://metalsurfer.readthedocs.io/en/latest/api/campaigns.html)) |
 
-`material_type` is required on the substrate (`slab`, `nanoparticle`, or `porous`) — pass it to `prepare_substrate` / `finalize_substrate` or construct `Substrate(..., material_type=...)`. It must match the ASE PBC mask (`[T,T,F]`, `[F,F,F]`, or `[T,T,T]`). Geometry follows that mask: 2D slabs ignore one face; 3D systems use the whole surface. Campaign APIs take a prepared `Substrate` via `substrate=` (bare `Atoms` are rejected). See the [configuration guide](https://metalsurfer.readthedocs.io/en/latest/guides/configuration.html).
+`material_type` is required on the substrate (`slab`, `nanoparticle`, or `porous`) and must match the ASE PBC mask (`[T,T,F]`, `[F,F,F]`, or `[T,T,T]`). Campaign APIs require a prepared `Substrate` via `substrate=` (bare `Atoms` are rejected). See the [configuration guide](https://metalsurfer.readthedocs.io/en/latest/guides/configuration.html).
 
-Output is written under `results_{surface_type}/` (XYZ structures, CSV summaries, optional VASP inputs). See [architecture — output structure](https://metalsurfer.readthedocs.io/en/latest/guides/architecture.html#output-structure) for layout details.
+Outputs live under `results_{surface_type}/` (XYZ structures, CSV summaries, optional VASP inputs). See [outputs and durability](https://metalsurfer.readthedocs.io/en/latest/guides/architecture_outputs.html).
 
 ## Examples
 

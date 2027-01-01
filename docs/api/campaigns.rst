@@ -1,42 +1,28 @@
 Run-Mode Functions
 ==================
 
-These are the canonical high-level entry points for adsorption screening.
-All are importable directly from :mod:`metalsurfer`.
+Canonical high-level entry points for adsorption screening, all importable
+directly from ``metalsurfer``.
 
-Substrates must be campaign-ready: pass a prepared
+Every ``run_*`` runner requires a prepared
 :class:`~metalsurfer.surface_prep.Substrate` via ``substrate=`` (bare ASE
-``Atoms`` are rejected). ``material_type`` must match the ASE PBC mask
-(slab ``[T,T,F]``, nanoparticle ``[F,F,F]``, porous ``[T,T,T]``), plus slab
-alignment when applicable and (typically) ASE ``FixAtoms`` from prep. Freeze
-policy is prep-only — not via ``AdsorptionConfig`` or these ``run_*`` kwargs.
-Omitting FixAtoms is allowed (campaigns warn; the substrate stays fully mobile).
-Use :func:`~metalsurfer.surface_prep.prepare_substrate` or
-:func:`~metalsurfer.surface_prep.finalize_substrate` as described in
-:doc:`../guides/surface_engineering`.
-
-The Python ``run_*`` functions accept ``write_settings=True`` (default) to write
-``run_metadata.json``; set ``write_settings=False`` to suppress it. When both
-``save_results=False`` and ``write_settings=False`` (and debug structure flags
-are off), no results directories are created on disk. ``surface_type`` and
-molecule names must be safe single-segment path labels (non-empty, at most
-200 UTF-8 bytes, without path separators or ``.`` / ``..``).
-:func:`~metalsurfer.run_campaign` exposes ``skip_existing``, ``save_results``,
-``write_settings``, ``run_metadata_out``, ``process_kwargs``, and
-``system_name`` (forwarding them to the selected runner).
-
-BO vs non-BO is chosen by **which function you call** (or the YAML
-``campaign`` field below)—not by a flag on
-:class:`~metalsurfer.AdsorptionConfig`. Config only holds nested BO
-hyperparameters (``config.bo`` / ``config.bo.transfer``). Flat ``bo_*``
-constructor and YAML keys are rejected—use nested ``bo:`` / ``bo.transfer:``.
+``Atoms`` are rejected; freeze policy is prep-only — see
+:doc:`../guides/surface_engineering`). BO vs standard mode is chosen by which
+runner you call (or the YAML ``campaign`` key), not a flag on
+:class:`~metalsurfer.AdsorptionConfig` (see :doc:`../guides/configuration`).
+``surface_type`` and molecule names must be safe single-segment path labels
+(non-empty, ≤ 200 UTF-8 bytes, no separators or ``.`` / ``..``); setting both
+``save_results=False`` and ``write_settings=False`` creates no results
+directories.
 
 YAML campaigns
 --------------
 
-Load a campaign document and dispatch with the Python API. Full schema,
-limitations, and demo YAML files: :doc:`../guides/yaml_campaigns`
-(also ``scripts/campaigns/`` and ``tests/fixtures/campaigns/``)::
+Load a campaign document and dispatch with :func:`~metalsurfer.run_campaign`.
+Full schema and demo files: :doc:`../guides/yaml_campaigns` (also
+``scripts/campaigns/`` and ``tests/fixtures/campaigns/``):
+
+.. code-block:: python
 
    from metalsurfer import load_campaign_yaml, run_campaign
 
@@ -54,10 +40,9 @@ The top-level ``campaign`` key selects the runner:
 ``saturation_bo``  :func:`~metalsurfer.run_saturation_bo`
 ================== ==========================================
 
-``config:`` maps onto :class:`~metalsurfer.AdsorptionConfig` fields. Put
-Bayesian hyperparameters under a nested ``bo:`` block (flat ``bo_*`` keys
-are rejected). ``bo_enabled`` is not a config field; ``material_type``
-belongs under ``substrate:``.
+``config:`` maps onto :class:`~metalsurfer.AdsorptionConfig` fields with BO
+hyperparameters nested under ``bo:`` / ``bo.transfer:`` (flat ``bo_*`` keys
+are rejected); ``material_type`` belongs under ``substrate:``.
 
 .. autofunction:: metalsurfer.load_campaign_yaml
 
@@ -80,17 +65,15 @@ Bayesian Screening
 Sequential Saturation
 ---------------------
 
-``config`` is required. ``surface_type`` defaults to ``"default"`` (results
-land under ``results_default/``). Pass ``surface_type`` explicitly in production
-scripts.
+``config`` is required; ``surface_type`` defaults to ``"default"`` (pass it
+explicitly in production scripts).
 
 .. autofunction:: metalsurfer.run_saturation
 
 Bayesian Saturation
 -------------------
 
-``config`` is required, as for :func:`~metalsurfer.run_saturation`.
-``surface_type`` defaults to ``"default"``.
+``config`` is required; ``surface_type`` defaults to ``"default"``.
 
 .. autofunction:: metalsurfer.run_saturation_bo
 
@@ -99,7 +82,7 @@ Placement helpers
 
 Public entry points for enumerating placement specs and materializing a single
 pose from a :class:`~metalsurfer.models.PlacementSpec`. See
-:doc:`../guides/architecture` for the placement pipeline.
+:doc:`../guides/architecture_sites_placement` for the placement pipeline.
 
 .. autofunction:: metalsurfer.enumerate_placement_specs
 
