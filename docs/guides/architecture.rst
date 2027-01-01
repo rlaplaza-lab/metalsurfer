@@ -113,7 +113,7 @@ End-to-end computational flow
 Module layout
 -------------
 
-::
+.. code-block:: text
 
    metalsurfer/
    ├── campaigns.py          # run_adsorption, run_adsorption_bo, run_campaign, ...

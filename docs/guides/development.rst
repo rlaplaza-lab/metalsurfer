@@ -143,7 +143,9 @@ Documentation
 
 Install docs extras, then build HTML (Sphinx + Furo). ``make html`` defaults to
 the same ``-W --keep-going`` flags as CI and Read the Docs
-(``fail_on_warning: true``)::
+(``fail_on_warning: true``):
+
+.. code-block:: bash
 
    pip install -e ".[docs]"
    cd docs

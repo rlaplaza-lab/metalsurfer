@@ -767,11 +767,17 @@ Helper functions
 Nested BO types
 ---------------
 
-.. autoclass:: metalsurfer.BOConfig
-   :no-members:
+.. py:class:: metalsurfer.BOConfig
 
-.. autoclass:: metalsurfer.BOTransferConfig
-   :no-members:
+   Bayesian placement-selection hyperparameters nested at
+   ``AdsorptionConfig.bo``. See the *Bayesian Optimization* table above for all
+   fields and defaults.
+
+.. py:class:: metalsurfer.BOTransferConfig
+
+   Saturation BO transfer-learning hyperparameters nested at
+   ``AdsorptionConfig.bo.transfer``. See the *Bayesian Optimization Transfer*
+   table above for all fields and defaults.
 
 Site plugin identifiers
 -----------------------

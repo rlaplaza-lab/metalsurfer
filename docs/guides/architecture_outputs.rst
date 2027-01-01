@@ -55,7 +55,7 @@ Durability and rerun cleanup
   updates across threads and processes via POSIX ``flock`` (falling back to
   in-process locking on unsupported filesystems). Atomic writers ``fsync`` both
   the temporary file and its parent directory before/after ``os.replace``.
-- **``skip_existing`` & ``context_hash`` conflict check** — with
+- **Skip-existing and context-hash conflict check** — with
   ``skip_existing=True``, already-present molecules are skipped only after
   validating ``context_hash`` against existing CSVs; mismatched settings raise
   ``ValueError`` (use a distinct ``surface_type`` or ``skip_existing=False``).
@@ -69,7 +69,7 @@ Durability and rerun cleanup
   ``step_*_placements/``, and generated VASP ``POSCAR`` / ``INCAR`` /
   ``KPOINTS``) while preserving user or external DFT files (e.g. ``OUTCAR``,
   ``POTCAR``).
-- **``run_metadata.json`` merge semantics** — serialized as strict RFC 8259
+- **Metadata merge semantics** (``run_metadata.json``) — serialized as strict RFC 8259
   JSON (``allow_nan=False``; converts ``np.generic`` and ``os.PathLike``, while
   non-JSON-serializable objects raise ``TypeError``). Records ``timestamp``,
   ``surface_type``, as-authored ``config`` (callables omitted),

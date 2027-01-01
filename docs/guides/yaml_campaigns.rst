@@ -107,35 +107,45 @@ They use small ``num_placements`` for speed; omit ``num_placements`` for
 GPU-autotuned production budgets. Production templates: ``scripts/campaigns/``.
 Schema smoke fixtures: ``tests/fixtures/campaigns/``.
 
-Ethene on Ru(0001) (standard adsorption)::
+Ethene on Ru(0001) (standard adsorption):
+
+.. code-block:: bash
 
    python examples/run_campaign_yaml.py examples/ethene_ru_slab_binding_energy.yaml
 
 .. literalinclude:: ../../examples/ethene_ru_slab_binding_energy.yaml
    :language: yaml
 
-H₂ on Ru(0001) with dissociative placements::
+H₂ on Ru(0001) with dissociative placements:
+
+.. code-block:: bash
 
    python examples/run_campaign_yaml.py examples/h2_ru_slab_binding_energy.yaml
 
 .. literalinclude:: ../../examples/h2_ru_slab_binding_energy.yaml
    :language: yaml
 
-CO₂ in a MOF (``slab_file`` + porous)::
+CO₂ in a MOF (``slab_file`` + porous):
+
+.. code-block:: bash
 
    python examples/run_campaign_yaml.py examples/co2_mof_binding_energy.yaml
 
 .. literalinclude:: ../../examples/co2_mof_binding_energy.yaml
    :language: yaml
 
-Water on Cu(111) with nested ``bo:`` (``adsorption_bo``)::
+Water on Cu(111) with nested ``bo:`` (``adsorption_bo``):
+
+.. code-block:: bash
 
    python examples/run_campaign_yaml.py examples/water_cu111_adsorption_bo.yaml
 
 .. literalinclude:: ../../examples/water_cu111_adsorption_bo.yaml
    :language: yaml
 
-Slim ethane / Cu(111) saturation::
+Slim ethane / Cu(111) saturation:
+
+.. code-block:: bash
 
    python examples/run_campaign_yaml.py examples/ethane_cu_saturation.yaml
 

@@ -1,6 +1,8 @@
 Substrate preparation
 =====================
 
+.. py:module:: metalsurfer.surface_prep
+
 All substrate and material preparation lives in ``metalsurfer.surface_prep``
 (with freeze helpers re-exported from ``metalsurfer.surface_prep.freeze``).
 Campaign APIs validate substrates but never align, resize, rewrite constraints,

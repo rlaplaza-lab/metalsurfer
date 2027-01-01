@@ -1,6 +1,8 @@
 Run-Mode Functions
 ==================
 
+.. py:module:: metalsurfer
+
 Canonical high-level entry points for adsorption screening, all importable
 directly from ``metalsurfer``.
 
