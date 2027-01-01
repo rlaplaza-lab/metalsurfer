@@ -121,8 +121,10 @@ You can also pass a CSV path instead of an in-memory list (same outputs; optiona
 By default, ``skip_existing=True`` skips molecules already listed in
 ``adsorption_energies_detailed.csv`` (in-memory lists and CSV paths) after
 validating ``context_hash`` against existing CSVs; a settings mismatch raises
-``ValueError``. Use a distinct ``surface_type``, pass ``skip_existing=False``,
-or delete the results directory to force a fresh run with different settings.
+``ValueError``. Use a distinct ``surface_type``, pass ``skip_existing=False``
+(which prunes stale CSV rows and superseded generated artifacts for
+re-screened molecules while leaving untouched molecules intact), or delete the
+results directory to force a fresh run with different settings.
 
 Campaign APIs require a prepared
 :class:`~metalsurfer.surface_prep.Substrate` (bare ASE ``Atoms`` are rejected).

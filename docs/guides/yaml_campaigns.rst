@@ -23,8 +23,10 @@ Or use the demo runner::
 The default for :func:`~metalsurfer.run_campaign` is ``skip_existing=True``
 (skip molecules already listed in result CSVs after validating ``context_hash``;
 settings mismatches raise ``ValueError``). Use a distinct ``surface_type``,
-pass ``skip_existing=False``, or delete the results directory to run with
-different settings. The demo runner
+pass ``skip_existing=False`` (which prunes stale CSV rows and superseded
+generated placement/VASP artifacts for re-screened molecules while preserving
+untouched molecules and user DFT files), or delete the results directory to
+run with different settings. The demo runner
 ``examples/run_campaign_yaml.py`` also locks best E_ads to a QC band.
 
 Limitations
@@ -78,9 +80,10 @@ Substrate
 
 Allowed keys match :func:`~metalsurfer.surface_prep.prepare_substrate` (see
 :doc:`surface_engineering`): ``material_type`` (**required**), ``bulk_id``,
-``slab_file``, ``slab``, ``miller_indices``, ``supercell``, alloy / adatom
-knobs, ``align``, ``slab_relaxation_*``, ``adatom_relaxation_*``,
-``relax_top_layer``, ``freeze_symbols``, ``top_layer_tolerance``. Combining a
+``slab_file``, ``slab``, ``miller_indices``, ``supercell``,
+``termination_index``, alloy / adatom knobs, ``align``, ``slab_relaxation_*``,
+``adatom_relaxation_*``, ``relax_top_layer``, ``freeze_symbols``,
+``top_layer_tolerance``. Combining a
 non-empty ``freeze_symbols`` list with ``relax_top_layer: true`` raises
 ``ValueError`` (set ``relax_top_layer: false`` when using ``freeze_symbols``).
 

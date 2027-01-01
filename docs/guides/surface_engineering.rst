@@ -77,6 +77,12 @@ alloy substitution, and adatom deposition into a single convenience call:
        adatom_relaxation_mode="ionic_only",
    )
 
+:func:`~metalsurfer.surface_prep.prepare_substrate` writes only a single
+finalized reference artifact under ``results_dir`` (no stale intermediate slab
+or alloy snapshots); for the combined alloy + adatom call above, that file is
+``clean_Ru_Cu_25_slab_Sn20.xyz`` (stem
+``clean_{host}_{guest}_{pct}_slab_{symbol}{adatom_pct}``).
+
 
 Step-by-Step Preparation
 ------------------------
@@ -123,9 +129,13 @@ Fast structural modification
    substrate = finalize_substrate(slab, config, material_type="slab")
 
 ``deposit_adatoms`` refreshes ASE ``FixAtoms`` after appending adatoms so
-stale base-slab freeze indices do not leave adatoms mobile. Prefer
-``finalize_substrate`` / ``prepare_substrate`` when you need a non-default
-freeze band (``relax_top_layer=True``).
+stale base-slab freeze indices do not leave adatoms mobile, and defaults
+``min_adatom_separation`` to ``max(2.0 * r_cov, 1.5 * r_vdw)`` when ``None``
+(preventing adjacent hollow-site clashes for light adatoms such as H, O, and
+N). ``create_slab_from_bulk``, ``substitute_alloy``, and ``deposit_adatoms``
+all accept ``results_dir=None`` to suppress intermediate reference writes.
+Prefer ``finalize_substrate`` / ``prepare_substrate`` when you need a
+non-default freeze band (``relax_top_layer=True``).
 
 This fast path calls :func:`~metalsurfer.surface_prep.finalize_substrate` without
 :func:`~metalsurfer.surface_prep.relax_substrate`, so it does **not** equilibrate
@@ -377,9 +387,14 @@ or ``run_*`` arguments.
 Manual constraints
 ~~~~~~~~~~~~~~~~~~
 
-Attach your own ASE ``FixAtoms`` (or other constraints)
-to the substrate before calling campaign APIs, or call lower-level helpers and
-finalize with custom constraints instead of ``relax_top_layer``.
+Attach your own ASE ``FixAtoms`` (or other constraints) to the substrate before
+calling campaign APIs, or call lower-level helpers and finalize with custom
+constraints instead of ``relax_top_layer``.
+:func:`~metalsurfer.surface_prep.finalize_substrate` preserves pre-existing
+``FixAtoms`` unless an explicit freeze-policy argument (``relax_top_layer``,
+``freeze_symbols``, or ``top_layer_tolerance``) is passed, always preserves
+non-``FixAtoms`` constraints, and still attaches default ``FixAtoms`` when no
+``FixAtoms`` constraint is present.
 
 Symbol-specific freeze
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -391,9 +406,9 @@ combining non-empty ``freeze_symbols`` with ``relax_top_layer=True`` raises
 Saturation stores the prepared covered slab once as the growing start and the
 default freeze reference; ``FixAtoms`` indices on that structure stay fixed as
 later saturation adsorbates accumulate. Earlier committed saturation units may
-relax in later steps. After adatom deposition, compare structures to the
-post-adatom reference (e.g. ``clean_slab_Au20``), not ``clean_slab`` from before
-deposition.
+relax in later steps. After adatom deposition (or alloy + adatoms), compare
+structures to the finalized post-prep reference (e.g. ``clean_slab_Au20`` or
+``clean_Ru_Cu_25_slab_Sn20``), not an earlier pre-deposition snapshot.
 
 Site cut vs freeze (pre-covered substrates)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

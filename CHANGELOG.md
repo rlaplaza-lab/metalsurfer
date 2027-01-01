@@ -5,6 +5,50 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Surface prep defaults & artifacts**: raised `deposit_adatoms`'s default
+  `min_adatom_separation` to `max(2.0 * r_cov, 1.5 * r_vdw)` so light adatoms
+  (H, O, N) do not clash across adjacent fcc–hcp hollow sites; allowed
+  `results_dir=None` on `create_slab_from_bulk`, `substitute_alloy`, and
+  `deposit_adatoms`; updated `prepare_substrate` to write a single finalized
+  reference artifact (with combined stem
+  `clean_{host}_{guest}_{pct}_slab_{symbol}{adatom_pct}` when alloy and adatoms
+  are combined); and aligned `ligand_local_sites` / `attach_ligand_sites`
+  default `side_policy` to `"positive"`.
+- **Metadata & rerun cleanup**: enforced strict RFC 8259 JSON in
+  `run_metadata.json` (`allow_nan=False`, `TypeError` on non-JSON objects),
+  preserved prior saturation `resolved_configs` when a binding campaign shares
+  the same results directory, unified direct `save_saturation_results`
+  `n_molecules` to unique species count (adding `n_saturation_runs`), pruned
+  stale screening CSV rows via `save_summary_results(..., prune_keys=...)`, and
+  added regex-scoped pruning of superseded generated placement/saturation XYZ
+  and VASP files while preserving user DFT outputs.
+
+### Fixed
+
+- **Surface prep & optimization edge cases**: narrowed `finalize_substrate`'s
+  constraint guard to check specifically for `FixAtoms` (preserving
+  non-`FixAtoms` constraints while still attaching default `FixAtoms` when
+  absent), eliminated shared mutable ASE calculator aliasing across
+  multi-variant relaxation, stamped `atoms.info["converged"]` on ASE prep
+  relaxations, allowed multi-variant serial salvage on all-NaN batched ranking,
+  normalized NumPy `frozen_indices_per_system` arrays safely in batched
+  relaxation, and scaled `max_steps <= 0` static `(3, 3)` stresses to
+  `CellFilter.unit` cell forces `-(volume / n_atoms) * stress`.
+- **Placement, BO & workflow accuracy**: decoupled `ACQUISITION_SIGMA_FLOOR`
+  from per-candidate division in `_improvement_scores` (continuous EI/PI across
+  `sigma > 0`), switched flat-aromatic parallel quota rounding to half-up
+  `math.floor(n_desired * parallel_fraction + 0.5)`, added heavy-atom
+  composition checks between conformers and SMILES in `orientation.py`,
+  validated `Site.xyz` finiteness and `None`-margin PBC accessibility trees,
+  added per-SMILES ASE fallback on batched reference length mismatch, triggered
+  placement-fill diversity retry on `contact_families` bans, recorded
+  `"packing_infeasible"` penalties for unpacked joint-BO anchors, and separated
+  `"Optimization failures:"` from `validation_failures`.
+
 ## [0.12.0] - 2026-12-30
 
 ### Added

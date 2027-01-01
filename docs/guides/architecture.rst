@@ -114,8 +114,10 @@ Physical stages across run modes:
 
    Saturation refreshes ``E_slab`` each step (``slab_energy_override``).
    ``E_molecule`` is the lowest relaxed conformer energy (batched TorchSim
-   MLIP optimization, or ASE ``LBFGS`` relaxation + dedup for non-TorchSim ASE
-   calculators), or the UMA isolated-atom ``atom_refs`` table when the
+   MLIP optimization — falling back to per-SMILES ASE ``LBFGS`` if a batched
+   call returns a mismatched length — or ASE ``LBFGS`` relaxation + dedup for
+   non-TorchSim ASE calculators), or the UMA isolated-atom ``atom_refs`` table
+   when the
    adsorbate is a single atom (``workflow/reference.py``). Clean-slab energy
    must be finite and not ~0. Neutral single atoms receive Hund's-rule
    ground-state spins (and ``O2``/``S2`` triplet), and non-PBC nanoparticles
@@ -192,8 +194,8 @@ Module layout
        ├── reference.py      # reference energy preparation
        └── shared.py         # bootstrap, outcomes, validation, autotune
 
-``ml/bayesian/`` holds ``surrogate``, ``acquisition``, ``transfer``, and
-``types`` (same import path: ``metalsurfer.ml.bayesian``). ``placement/``
+``ml/bayesian/`` holds ``surrogate``, ``acquisition``, and ``transfer``
+(same import path: ``metalsurfer.ml.bayesian``). ``placement/``
 internals: ``site_types``, ``site_coords``, ``site_voronoi``,
 ``site_topology``, ``site_classify``, ``site_enumeration``,
 ``site_rolling_probe``, ``site_plugins``, ``site_ligands``, ``site_context``,
@@ -416,7 +418,8 @@ cut.
 
 Occupancy pruning
 ~~~~~~~~~~~~~~~~~
-``available_site_indices`` into the sampling ``SiteContext.sites`` catalog
+Occupancy masking (``_sites_clearance_and_anchor_mask`` in
+``placement/occupancy.py``) filters the sampling ``SiteContext.sites`` catalog
 (shortest **in-plane** MIC distance from each catalog anchor to existing
 adsorbate atoms ≥ ``min_adsorbate_separation``, using each site's normal)
 without remapping indices—replay/BO keep stable ``site_index`` values.
@@ -537,8 +540,9 @@ in chunks of about ``effective_target`` (threaded via
 ``placement_materialize_workers``), and stops early once the target is met.
 Family / overlap bans apply to the rest of the current pool between chunks.
 When ``placement_retry_enabled``, the first pass is short, and either at least
-one spec failed materialization or the initial pool was undersized
-(``0 < len(pool) < effective_target``), one diversity round re-enumerates
+one spec failed materialization, contact-family bans were recorded, or the
+initial pool was undersized (``0 < len(pool) < effective_target``), one
+diversity round re-enumerates
 excluding those exact failed-spec keys plus reason-aware bans:
 ``adsorbate_overlap`` bans same-height ``z_fraction`` siblings immediately
 and bans ``(conformer_index, site_index)`` after 3 repeated overlaps;
@@ -711,8 +715,11 @@ Bayesian screening and transfer
 
 Finite ``PlacementSpec`` pool → initial batch (``bo.initial_sampling``,
 default ``spread_xyz``) → geometry-aware features → surrogate → acquisition
-(LCB / EI / PI; default EI with ``bo.acquisition_xi=0.01``) until ``bo.total_batches`` acquisition rounds
-after the initial batch.
+(LCB / EI / PI; default EI with ``bo.acquisition_xi=0.01``; EI/PI evaluate
+continuously for all ``sigma > 0``, using the degenerate Dirac branch only at
+exact ``sigma == 0`` and falling back to ``-mu`` only when every valid
+candidate has ``sigma <= ACQUISITION_SIGMA_FLOOR``) until ``bo.total_batches``
+acquisition rounds after the initial batch.
 
 Surrogates (``bo.surrogate``): ``random_forest``, ``extra_trees``,
 ``gradient_boost`` (default), ``ridge``, ``gaussian_process``, ``ensemble``.
@@ -782,7 +789,10 @@ Output structure
 Root: ``results_{surface_type}/`` (see :func:`~metalsurfer.results_dir_for`).
 
 - ``adsorption_energies_detailed.csv`` / ``adsorption_energy_summary.csv`` —
-  binding.
+  binding. Re-running with ``skip_existing=False`` (including zero-result
+  reruns) prunes stale CSV rows for re-screened molecules via
+  ``save_summary_results(..., prune_keys=...)`` while preserving untouched
+  molecules.
 - ``saturation_summary.csv`` / ``saturation_details.csv`` — saturation.
 - ``saturation_placements_detailed.csv`` and ``step_{NNN}_placements/`` when
   ``saturation_save_all_placements=True`` (default); both single- and
@@ -800,20 +810,31 @@ Root: ``results_{surface_type}/`` (see :func:`~metalsurfer.results_dir_for`).
   (created in the results directory to serialize read-modify-write metadata/CSV
   merges and multi-file saturation-step XYZ updates across threads and
   processes, falling back to in-process locking on unsupported filesystems and
-  listed in ``.gitignore``). Atomic writers ``fsync`` both the temporary file
-  and its parent directory before/after ``os.replace``.
-- ``run_metadata.json`` records top-level ``timestamp``, ``surface_type``,
-  as-authored ``config`` (callables omitted), ``placement_filter_set``,
-  optional campaign keys (``campaign`` using the canonical campaign kind
-  ``"adsorption"`` / ``"adsorption_bo"`` / ``"saturation"`` /
-  ``"saturation_bo"``, ``molecules``, ``n_molecules``, ``resolved_configs``
-  for per-run/molecule autotuned saturation configs), and ``input`` /
-  ``results`` / ``timing`` blocks. Repeated writes merge nested dicts
-  recursively, whereas ``config`` uses atomic-replace/delete semantics (a
-  non-``None`` value replaces wholesale; ``None`` deletes the key) and
-  ``resolved_configs`` shallow-merges top-level molecule keys (replacing each
-  updated molecule's config wholesale while preserving untouched molecules, or
-  deleting the key when ``None``).
+  listed in ``.gitignore``). Rewriting placement or saturation artifacts prunes
+  superseded generated files (``conformer_*.xyz``,
+  ``conformer_*_adsorbate.xyz``, saturation ``step_*`` XYZ /
+  ``step_*_placements/``, and generated VASP ``POSCAR`` / ``INCAR`` /
+  ``KPOINTS``) while preserving user/external DFT files (e.g. ``OUTCAR``,
+  ``POTCAR``). Atomic writers ``fsync`` both the temporary file and its parent
+  directory before/after ``os.replace``.
+- ``run_metadata.json`` is serialized as strict RFC 8259 JSON
+  (``allow_nan=False``; ``np.generic`` and ``os.PathLike`` are converted while
+  non-JSON-serializable objects raise ``TypeError``) and records top-level
+  ``timestamp``, ``surface_type``, as-authored ``config`` (callables omitted),
+  ``placement_filter_set``, optional campaign keys (``campaign`` using the
+  canonical campaign kind ``"adsorption"`` / ``"adsorption_bo"`` /
+  ``"saturation"`` / ``"saturation_bo"``, ``molecules``, ``n_molecules``,
+  ``n_saturation_runs`` on direct ``save_saturation_results`` writes,
+  ``resolved_configs`` for per-run/molecule autotuned saturation configs), and
+  ``input`` / ``results`` / ``timing`` blocks (``results.total_configurations``
+  and ``n_configurations`` count post-filter surviving configurations).
+  Repeated writes merge nested dicts recursively, whereas ``config`` uses
+  atomic-replace/delete semantics (a non-``None`` value replaces wholesale;
+  ``None`` deletes the key) and ``resolved_configs`` shallow-merges top-level
+  molecule keys (replacing each updated molecule's config wholesale while
+  preserving untouched molecules, leaving prior saturation ``resolved_configs``
+  intact when a binding campaign shares the same directory, and deleting the
+  key only when ``None`` is passed explicitly).
 
 Writers and CSV row builders share path layout via :mod:`metalsurfer.result_paths`
 (directory helpers such as ``molecule_all_xyz_dir`` / ``saturation_xyz_dir``,

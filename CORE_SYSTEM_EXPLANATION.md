@@ -46,9 +46,10 @@ hyperparameters (`AdsorptionConfig.bo` / `bo.transfer`). Flat `bo_*` constructor
 and YAML keys are rejected.
 
 YAML is a convenience dispatch layer (`bulk_id` / `slab_file`, inline molecules,
-`skip_existing` only on `run_campaign`)—not a full substitute for `prepare_substrate`
-+ `run_*` (custom ASE `slab=` into prep, molecule CSVs, extra kwargs, post-run
-checks).
+forwarding `skip_existing`, `save_results`, `write_settings`, `run_metadata_out`,
+`process_kwargs`, and `system_name` on `run_campaign`)—not a full substitute for
+`prepare_substrate` + `run_*` (custom ASE `slab=` into prep, molecule CSVs,
+post-run checks).
 
 Inputs: prepared `Substrate` (bare ASE `Atoms` rejected at campaign entry),
 molecules (list or CSV), `AdsorptionConfig`, `surface_type` (results folder
@@ -207,8 +208,8 @@ Which *points* are proposed is controlled by `site_generator` (default
   `>= site_probe_radius`.
 
 On slabs, every site path explores the face with more vacuum along `a×b` by
-default (`side_policy="positive"`); `"negative"` is the opposite face, `"all"`
-keeps both, and `"external"` disables the face filter on `rolling_probe`.
+default (`side_policy="positive"`); `"negative"` is the opposite face, and
+`"all"` keeps both.
 
 ### 3.1 Slab
 
@@ -392,11 +393,10 @@ Two further behaviours:
   concentrates on the lowest-energy conformers. If energies are missing, the
   wrong length, or unusable, the code logs a warning and falls back to the
   uniform draw.
-- **Conformer-count budgeting across molecules.** The function
-  `estimate_conformer_count` scores each molecule by its conformer count
-  (floor of 1), and `distribute_placement_budget` splits the total placement
-  budget across molecules in proportion to those scores, guaranteeing every
-  molecule gets at least one. Fill-loop clamping still uses
+- **Conformer-count budgeting across molecules.** Each molecule is weighted by
+  `max(1, n_conformers)`, and `distribute_placement_budget` splits the total
+  placement budget across molecules in proportion to those weights, guaranteeing
+  every molecule gets at least one. Fill-loop clamping still uses
   `estimate_placement_spec_capacity` (enumerable policy-grid size) so retries
   stop when the requested count exceeds what can be enumerated.
 
@@ -406,10 +406,10 @@ When molecules are already on the surface (saturation, or any retry round), the
 pipeline prunes sites that are *occupied*.
 
 **Occupancy pruning** filters bound and surface-contacting pre-adsorbed atoms
-(`bound_adsorbate_cloud`: covalently bound atoms plus physisorbed / flat-lying
-surface-contact segments, excluding upright tails) and keeps sites that clear
-every existing adsorbate atom by at least `min_adsorbate_separation` (using a
-bounded overhead
+(`bound_existing_adsorbate_cloud`: covalently bound atoms plus physisorbed /
+flat-lying surface-contact segments, excluding upright tails) and keeps sites
+that clear every existing adsorbate atom by at least `min_adsorbate_separation`
+(using a bounded overhead
 column tapering to 3D MIC on wall sites, and 3D Euclidean MIC on void sites).
 When `occupancy_use_footprint` is on (default), surviving sites are ranked by
 kind, coordination, and clearance (incoming lateral disk scaled by
@@ -438,8 +438,10 @@ get close to `num_placements` valid structures:
   clamping is on), then **materializes in chunks** of about `num_placements`
   and stops early once the target is met.
 - **Optional diversity retry** (`placement_retry_enabled`, default `True`). If
-  the first pass is short and at least one spec failed materialization, one
-  extra round re-enumerates excluding those exact failed-spec keys, same-height
+  the first pass is short and at least one spec failed materialization,
+  contact-family bans were recorded, or the initial pool was undersized
+  (`0 < len(pool) < effective_target`), one extra round re-enumerates excluding
+  those exact failed-spec keys, same-height
   `z_fraction` siblings after `too_close` / `vdw_overlap` / `adsorbate_overlap`
   (with full `(conformer_index, site_index)` pairs banned after 3 repeated
   `adsorbate_overlap` failures), and orientation/tilt families after
@@ -458,7 +460,7 @@ Three ways to grow the coverage, set on `AdsorptionConfig`:
 - **Competitive multi-molecule** (`multi_molecule_saturation=True`, two or
   more molecules). All molecules compete at every step: the placement budget
   is split across them in proportion to each species' conformer count
-  (`estimate_conformer_count`), every pool is screened on the same current
+  (`max(1, n_conformers)`), every pool is screened on the same current
   slab, and the best binder advances the surface. Each molecule keeps its own BO memory chain in
   `run_saturation_bo`. A real example running water and hydroxide together on
   rutile TiO₂(110) lives at `examples/water_oh_rutile_saturation.py`.

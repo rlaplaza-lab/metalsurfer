@@ -289,7 +289,8 @@ Placement generation
    **Type:** ``bool`` · **Default:** ``True``
 
    When the first one-shot fill pass is short of ``num_placements`` and at
-   least one spec failed materialization, run one diversity round that
+   least one spec failed materialization, contact-family bans were recorded, or
+   the initial pool was undersized, run one diversity round that
    re-enumerates excluding those exact failed-spec keys, same-height
    ``z_fraction`` siblings after ``too_close`` / ``vdw_overlap`` /
    ``adsorbate_overlap`` (with full ``(conformer_index, site_index)`` pairs
@@ -733,9 +734,11 @@ Used by :func:`~metalsurfer.run_adsorption_bo` and
 
    Cap on the number of unexecuted placement specs considered during each
    acquisition step. When ``None``, the enumerated placement capacity is capped
-   at ``max(2500, 4 * resolved_bo_eval_budget)``. If capacity is ``<= 0``, the
-   BO step fails with an empty-pool outcome instead of inventing a synthetic
-   pool size.
+   at ``max(2500, 4 * resolved_bo_eval_budget * poses_per_eval)`` (where
+   ``poses_per_eval`` is ``1`` for standard BO and
+   ``saturation_molecules_per_step`` for joint n-tuplet BO). If capacity is
+   ``<= 0``, the BO step fails with an empty-pool outcome instead of inventing
+   a synthetic pool size.
 
 ``bo.include_failure_negatives``
    **Type:** ``bool`` · **Default:** ``True``

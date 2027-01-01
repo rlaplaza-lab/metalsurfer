@@ -283,9 +283,16 @@ Orchestration reference
 
 .. autofunction:: metalsurfer.surface_prep.resize_substrate_for_molecule
 
-Prep writes reference structures under ``results_dir`` (for example
-``clean_slab.xyz`` before adatoms and ``clean_slab_Au20.xyz`` after 20\%
-coverage). By default saturation freezes from the post-prep slab
+:func:`~metalsurfer.surface_prep.prepare_substrate` writes a single finalized
+reference structure under ``results_dir`` (no stale intermediate files):
+``clean_slab.xyz`` (bulk only), ``clean_{host}_{guest}_{pct}_slab.xyz``
+(alloy), ``clean_slab_{symbol}{pct}.xyz`` (adatoms, e.g.
+``clean_slab_Au20.xyz``), or
+``clean_{host}_{guest}_{pct}_slab_{symbol}{pct}.xyz`` when alloy and adatoms
+are combined (loaded ``slab`` / ``slab_file`` inputs without alloy or adatoms
+write no reference file). When chaining the building-block helpers directly,
+pass ``results_dir=None`` to skip intermediate files. By default saturation
+freezes from the post-prep slab
 (``FixAtoms`` on that structure). When the prepared substrate already includes
 a permanent pre-adsorbed suffix, pass an explicit site-base cut via
 ``process_kwargs`` (``base_slab_for_sites_n`` or ``base_slab_for_sites``) so
