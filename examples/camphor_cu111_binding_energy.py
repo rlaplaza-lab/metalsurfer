@@ -16,7 +16,7 @@ Run (conda env metalsurfer)::
   export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   python examples/camphor_cu111_binding_energy.py
 
-Uses the paper's 192-atom Cu(111) slab from NOMAD and a 25-batch BO budget to search
+Uses the paper's 192-atom Cu(111) slab from NOMAD and a 15-batch BO budget to search
 for placements comparable to the eight published DFT minima.
 """
 
@@ -61,8 +61,8 @@ CAMPHOR_SMILES = "[H][C@]12CC[C@](C)(C(=O)C1)C2(C)C"
 MOLECULE_NAME = "camphor"
 SURFACE_TYPE = "camphor_cu111"
 RESULTS_DIR = str(results_dir_for(SURFACE_TYPE))
-# Acquisition batches after the initial random batch (~300+ MLIP evals on a 15GB GPU).
-BO_TOTAL_BATCHES = 25
+# Acquisition batches after the initial random batch (~200+ MLIP evals on a 15GB GPU).
+BO_TOTAL_BATCHES = 15
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
 DATA_DIR = EXAMPLE_DIR / "camphor_cu111"
