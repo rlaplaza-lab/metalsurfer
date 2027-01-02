@@ -2,7 +2,7 @@
 
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/) [![PyPI](https://img.shields.io/pypi/v/metalsurfer.svg)](https://pypi.org/project/metalsurfer/) [![Docs](https://img.shields.io/readthedocs/metalsurfer.svg)](https://metalsurfer.readthedocs.io/) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-![Metalsurfer Logo](docs/_static/logo_metalsurfer.svg)
+![Metalsurfer Logo](https://raw.githubusercontent.com/rlaplaza-lab/metalsurfer/main/docs/_static/logo_metalsurfer.svg)
 
 Library for adsorption on arbitrary materials (slabs, nanoparticles, and periodic porous frameworks).
 
@@ -74,7 +74,7 @@ for summary in result.molecule_summaries:
 | BO saturation | `run_saturation_bo` | [Quick start — Saturation](https://metalsurfer.readthedocs.io/en/latest/guides/quickstart.html#sequential-saturation) |
 | Substrate preparation | `prepare_substrate` | [Surface engineering](https://metalsurfer.readthedocs.io/en/latest/guides/surface_engineering.html) |
 | Configuration options | `AdsorptionConfig` | [Field reference](https://metalsurfer.readthedocs.io/en/latest/api/config.html) · [Configuration guide](https://metalsurfer.readthedocs.io/en/latest/guides/configuration.html) |
-| YAML campaign | `load_campaign_yaml` + `run_campaign` | Demo YAMLs in [`examples/`](examples/); production templates in [`scripts/campaigns/`](scripts/campaigns/); `campaign:` is `adsorption` / `adsorption_bo` / `saturation` / `saturation_bo` ([API](https://metalsurfer.readthedocs.io/en/latest/api/campaigns.html)) |
+| YAML campaign | `load_campaign_yaml` + `run_campaign` | Demo YAMLs in [`examples/`](https://github.com/rlaplaza-lab/metalsurfer/tree/main/examples); production templates in [`scripts/campaigns/`](https://github.com/rlaplaza-lab/metalsurfer/tree/main/scripts/campaigns); `campaign:` is `adsorption` / `adsorption_bo` / `saturation` / `saturation_bo` ([API](https://metalsurfer.readthedocs.io/en/latest/api/campaigns.html)) |
 
 `material_type` is required on the substrate (`slab`, `nanoparticle`, or `porous`) and must match the ASE PBC mask (`[T,T,F]`, `[F,F,F]`, or `[T,T,T]`). Campaign APIs require a prepared `Substrate` via `substrate=` (bare `Atoms` are rejected). See the [configuration guide](https://metalsurfer.readthedocs.io/en/latest/guides/configuration.html).
 
@@ -82,20 +82,20 @@ Outputs live under `results_{surface_type}/` (XYZ structures, CSV summaries, opt
 
 ## Examples
 
-Runnable scripts in [`examples/`](examples/) (requires `pip install -e ".[mlip]"`):
+Runnable scripts in [`examples/`](https://github.com/rlaplaza-lab/metalsurfer/tree/main/examples) (requires `pip install -e ".[mlip]"`):
 
 | Script | `material_type` | Notes |
 |--------|-----------------|-------|
-| [`examples/ethene_pt12_binding_energy.py`](examples/ethene_pt12_binding_energy.py) | `nanoparticle` | Ethene on a Pt₁₂ cluster |
-| [`examples/ethene_ru55_binding_energy.py`](examples/ethene_ru55_binding_energy.py) | `nanoparticle` | Ethene on ASE Ru₅₅ icosahedron |
-| [`examples/h2_pt13_binding_energy.py`](examples/h2_pt13_binding_energy.py) | `nanoparticle` | H₂ dissociative adsorption on ASE Pt₁₃ icosahedron |
-| [`examples/co2_mof_binding_energy.py`](examples/co2_mof_binding_energy.py) | `porous` | CO₂ in a MOF (RUBTAK01) |
-| [`examples/ethene_ru_slab_binding_energy.py`](examples/ethene_ru_slab_binding_energy.py) | `slab` | Ethene on Ru(0001) |
-| [`examples/h2_ru_slab_binding_energy.py`](examples/h2_ru_slab_binding_energy.py) | `slab` | H₂ dissociative adsorption (`enable_dissociative_placement` + `skip_topology_check`) |
-| [`examples/water_oh_rutile_saturation.py`](examples/water_oh_rutile_saturation.py) | `slab` | Water + OH⁻ competing on rutile TiO₂(110) (multi-molecule + joint n-tuplet saturation) |
-| [`examples/camphor_cu111_binding_energy.py`](examples/camphor_cu111_binding_energy.py) | `slab` | Bayesian placement search on literature Cu(111) slab |
+| [`examples/ethene_pt12_binding_energy.py`](https://github.com/rlaplaza-lab/metalsurfer/blob/main/examples/ethene_pt12_binding_energy.py) | `nanoparticle` | Ethene on a Pt₁₂ cluster |
+| [`examples/ethene_ru55_binding_energy.py`](https://github.com/rlaplaza-lab/metalsurfer/blob/main/examples/ethene_ru55_binding_energy.py) | `nanoparticle` | Ethene on ASE Ru₅₅ icosahedron |
+| [`examples/h2_pt13_binding_energy.py`](https://github.com/rlaplaza-lab/metalsurfer/blob/main/examples/h2_pt13_binding_energy.py) | `nanoparticle` | H₂ dissociative adsorption on ASE Pt₁₃ icosahedron |
+| [`examples/co2_mof_binding_energy.py`](https://github.com/rlaplaza-lab/metalsurfer/blob/main/examples/co2_mof_binding_energy.py) | `porous` | CO₂ in a MOF (RUBTAK01) |
+| [`examples/ethene_ru_slab_binding_energy.py`](https://github.com/rlaplaza-lab/metalsurfer/blob/main/examples/ethene_ru_slab_binding_energy.py) | `slab` | Ethene on Ru(0001) |
+| [`examples/h2_ru_slab_binding_energy.py`](https://github.com/rlaplaza-lab/metalsurfer/blob/main/examples/h2_ru_slab_binding_energy.py) | `slab` | H₂ dissociative adsorption (`enable_dissociative_placement` + `skip_topology_check`) |
+| [`examples/water_oh_rutile_saturation.py`](https://github.com/rlaplaza-lab/metalsurfer/blob/main/examples/water_oh_rutile_saturation.py) | `slab` | Water + OH⁻ competing on rutile TiO₂(110) (multi-molecule + joint n-tuplet saturation) |
+| [`examples/camphor_cu111_binding_energy.py`](https://github.com/rlaplaza-lab/metalsurfer/blob/main/examples/camphor_cu111_binding_energy.py) | `slab` | Bayesian placement search on literature Cu(111) slab |
 
-Omit `num_placements` in production to autotune to GPU parallel capacity. See [`examples/README.md`](examples/README.md) for how to run them.
+Omit `num_placements` in production to autotune to GPU parallel capacity. See [`examples/README.md`](https://github.com/rlaplaza-lab/metalsurfer/blob/main/examples/README.md) for how to run them.
 
 ## Development
 
@@ -109,8 +109,8 @@ python -m pytest tests/ -m quick \
   --cov=src/metalsurfer --cov-report=term-missing --tb=short -v
 ```
 
-CI parity (including Kaggle GPU), coverage gates, and contributor test markers: [development guide](https://metalsurfer.readthedocs.io/en/latest/guides/development.html). Mental model: [`CORE_SYSTEM_EXPLANATION.md`](CORE_SYSTEM_EXPLANATION.md). Full mechanics: [architecture guide](https://metalsurfer.readthedocs.io/en/latest/guides/architecture.html).
+CI parity (including Kaggle GPU), coverage gates, and contributor test markers: [development guide](https://metalsurfer.readthedocs.io/en/latest/guides/development.html). Mental model: [`CORE_SYSTEM_EXPLANATION.md`](https://github.com/rlaplaza-lab/metalsurfer/blob/main/CORE_SYSTEM_EXPLANATION.md). Full mechanics: [architecture guide](https://metalsurfer.readthedocs.io/en/latest/guides/architecture.html).
 
 ---
 
-MIT License — see [`LICENSE`](LICENSE).
+MIT License — see [`LICENSE`](https://github.com/rlaplaza-lab/metalsurfer/blob/main/LICENSE).
